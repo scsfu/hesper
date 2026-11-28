@@ -1,0 +1,211 @@
+//! XDG TOML 配置持久化（含首次启动 0600 独立随机 `device_id` 与逃生口）。
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+
+use crate::offset::LyricsOffsetStore;
+
+/// 环境变量覆盖 `developer-token` 的逃生口名称。
+pub const ENV_HESPER_DEV_TOKEN: &str = "HESPER_DEV_TOKEN";
+
+/// PipeWire Hi-Res 动态采样率配置引导信息。
+pub struct HiresPipewireConfigGuide;
+
+impl HiresPipewireConfigGuide {
+    pub const RELATIVE_CONF_PATH: &'static str =
+        "~/.config/pipewire/pipewire.conf.d/99-hesper-hires.conf";
+
+    pub fn recommended_conf_content() -> &'static str {
+        "context.properties = {\n    default.clock.allowed-rates = [ 44100 48000 88200 96000 176400 192000 ]\n}\n"
+    }
+}
+
+/// 持久化在 `$XDG_CONFIG_HOME/hesper/config.toml` 的应用配置。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HesperConfig {
+    /// 首次启动生成的独立随机 64-bit 设备 ID（16 位小写十六进制），仅“忘记设备”时轮换。
+    pub device_id: String,
+    /// Strict Bit-Perfect 开关（默认 false，允许软件音量与占频降级但标黄）。
+    pub strict_bit_perfect: bool,
+    /// 默认软件音量（0.0..=1.0）。
+    pub volume: f32,
+    /// `Wrapper v2` 回环基址（默认 `http://127.0.0.1:10021`，仅允许回环）。
+    pub wrapper_url: String,
+    /// `developer-token` TOML 手动覆盖逃生口（优先级低于 `HESPER_DEV_TOKEN` 环境变量）。
+    pub developer_token_override: Option<String>,
+    /// 按输出设备与路由模式记忆的毫秒级歌词延迟偏移。
+    pub lyrics_offsets: LyricsOffsetStore,
+}
+
+impl Default for HesperConfig {
+    fn default() -> Self {
+        Self {
+            device_id: generate_random_device_id(),
+            strict_bit_perfect: false,
+            volume: 1.0,
+            wrapper_url: "http://127.0.0.1:10021".to_string(),
+            developer_token_override: None,
+            lyrics_offsets: LyricsOffsetStore::default(),
+        }
+    }
+}
+
+impl HesperConfig {
+    /// 解析标准 XDG 配置路径：`$XDG_CONFIG_HOME/hesper/config.toml`。
+    pub fn default_config_path() -> Result<PathBuf, std::io::Error> {
+        let dirs = ProjectDirs::from("io", "hesper", "hesper").ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "无法解析 XDG 配置目录")
+        })?;
+        Ok(dirs.config_dir().join("config.toml"))
+    }
+
+    /// 加载或初始化默认路径配置文件（首次创建以 `0600` 权限落盘并生成随机 `device_id`）。
+    pub fn load_or_init() -> Result<(Self, PathBuf), ConfigError> {
+        let path = Self::default_config_path()?;
+        let cfg = Self::load_or_init_at(&path)?;
+        Ok((cfg, path))
+    }
+
+    /// 在指定路径加载配置；若不存在则原子创建并赋予 `0600` 权限。
+    pub fn load_or_init_at(path: &Path) -> Result<Self, ConfigError> {
+        if path.exists() {
+            let raw = fs::read_to_string(path)?;
+            let mut cfg: Self = toml::from_str(&raw)?;
+            if cfg.device_id.trim().is_empty() {
+                cfg.device_id = generate_random_device_id();
+                cfg.save_at(path)?;
+            }
+            return Ok(cfg);
+        }
+
+        let cfg = Self::default();
+        cfg.save_at(path)?;
+        Ok(cfg)
+    }
+
+    /// 以 `0600` 权限持久化配置至指定路径（先写临时文件再原子重命名）。
+    pub fn save_at(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = toml::to_string_pretty(self)?;
+        let tmp = path.with_extension("toml.tmp");
+        write_private_file(&tmp, body.as_bytes())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// 用户主动触发“忘记设备”时轮换随机 `device_id`。
+    pub fn rotate_device_id(&mut self) -> &str {
+        self.device_id = generate_random_device_id();
+        &self.device_id
+    }
+
+    /// 按优先级解析手动覆盖的 `developer-token`：`HESPER_DEV_TOKEN` > TOML 覆盖。
+    pub fn resolve_developer_token_override(&self) -> Option<String> {
+        if let Ok(env_val) = std::env::var(ENV_HESPER_DEV_TOKEN) {
+            let trimmed = env_val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        self.developer_token_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+}
+
+/// 生成 16 位小写十六进制随机 64-bit `device_id`。
+pub fn generate_random_device_id() -> String {
+    let mut bytes = [0u8; 8];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    fs::write(path, data)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("配置 I/O 错误: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("配置反序列化错误: {0}")]
+    TomlDe(#[from] toml::de::Error),
+    #[error("配置序列化错误: {0}")]
+    TomlSer(#[from] toml::ser::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_launch_creates_0600_config_with_persistent_random_device_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "hesper-cfg-test-{}-{}",
+            std::process::id(),
+            generate_random_device_id()
+        ));
+        let path = dir.join("config.toml");
+
+        let cfg1 = HesperConfig::load_or_init_at(&path).expect("init config");
+        assert_eq!(cfg1.device_id.len(), 16);
+        assert!(cfg1.device_id.chars().all(|c| c.is_ascii_hexdigit()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let mut cfg2 = HesperConfig::load_or_init_at(&path).expect("reload config");
+        assert_eq!(cfg1.device_id, cfg2.device_id);
+
+        let old_id = cfg2.device_id.clone();
+        cfg2.rotate_device_id();
+        assert_ne!(cfg2.device_id, old_id);
+        assert_eq!(cfg2.device_id.len(), 16);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toml_override_works_when_env_unset() {
+        let cfg = HesperConfig {
+            developer_token_override: Some("  toml.jwt.token  ".to_string()),
+            ..HesperConfig::default()
+        };
+        if std::env::var_os(ENV_HESPER_DEV_TOKEN).is_none() {
+            assert_eq!(
+                cfg.resolve_developer_token_override().as_deref(),
+                Some("toml.jwt.token")
+            );
+        }
+    }
+}

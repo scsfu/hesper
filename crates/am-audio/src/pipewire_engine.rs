@@ -1,0 +1,1189 @@
+//! PipeWire 实时音频直出引擎（M1a）。
+//!
+//! 关键特性：
+//! - 独立 PipeWire `MainLoop` 线程 + Registry 监听 `settings` / `default` 元数据与 Sink `ParamType::Format`；
+//! - 同率 Gapless 复用当前 `pw_stream`；跨率经 `DrainingForRateSwitch` 排空后重建流；
+//! - 流进入 `Streaming` 后才核对真实 Driver 时钟并裁决 `BitPerfectBadge`；
+//! - RT 回调零锁、零分配从 `rtrb` 消费 `S32LE` PCM，经 `Stream::time()` (`pw_stream_get_time_n`) 发布 `AudioClockSnapshot`。
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use am_core::{
+    AtomicClockStore, AudioClockReader, AudioClockSnapshot, BitPerfectBadge,
+    HiresPipewireConfigGuide, OutputRouteMode, PlaybackController, PlaybackError, PlaybackEvent,
+    PlaybackSnapshot, PlaybackState, TrackMetadata,
+};
+use libspa_sys as spa_sys;
+use pipewire as pw;
+use pw::metadata::Metadata;
+use pw::node::Node;
+use pw::properties::properties;
+use pw::proxy::{Listener, ProxyT};
+use pw::spa;
+use pw::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
+use pw::types::ObjectType;
+use rtrb::{Consumer, Producer, RingBuffer};
+use tokio::sync::{broadcast, mpsc, watch};
+
+use crate::decoder::{AudioDecoder, FfmpegDecoder};
+use crate::ffi_pw::{build_s32le_format_pod, stream_get_nsec};
+use crate::rate_switch::{
+    DriverClockObservation, RateSwitchAction, RateSwitchPlanner, verify_driver_clock,
+};
+
+const RING_BUFFER_SECONDS: usize = 2;
+const SINK_MAX_CHANNELS: usize = 8;
+
+/// 单曲播放结果报告（供无头 CLI 与日志展示）。
+#[derive(Debug, Clone)]
+pub struct TrackPlaybackReport {
+    pub track: TrackMetadata,
+    pub badge: BitPerfectBadge,
+    pub driver_rate_hz: u32,
+    pub allowed_rates_hz: Vec<u32>,
+    pub active_sink_name: String,
+    pub switch_action: String,
+    pub last_position_ms: u64,
+}
+
+/// `hesper smoke play-local` 执行汇总。
+#[derive(Debug, Clone)]
+pub struct PlayLocalOutcome {
+    pub reports: Vec<TrackPlaybackReport>,
+}
+
+/// 通过 `rtrb` 与同步命令驱动 PipeWire 线程的内部消息。
+enum PwCmd {
+    OpenStream {
+        rate_hz: u32,
+        channels: u16,
+        volume: f32,
+        consumer: Consumer<i32>,
+        generation: u64,
+        logical_base_pts_ns: u64,
+        gapless_anchor: Arc<GaplessAnchor>,
+        reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    DrainAndClose {
+        reply: std::sync::mpsc::Sender<()>,
+    },
+    SetVolume(f32),
+    SetPaused(bool),
+    QueryRuntimeInfo {
+        reply: std::sync::mpsc::Sender<PwRuntimeTelemetry>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PwRuntimeTelemetry {
+    is_streaming: bool,
+    stream_graph_rate_hz: u32,
+    driver_rate_hz: u32,
+    allowed_rates_hz: Vec<u32>,
+    active_sink_name: String,
+    sink_supported_rates: Vec<u32>,
+    now_pw_ns: u64,
+}
+
+struct SinkInfoCache {
+    node_name: String,
+    active_rate_hz: u32,
+    supported_rates: Vec<u32>,
+}
+
+struct RegistryState {
+    default_sink_name: String,
+    settings_clock_rate_hz: u32,
+    allowed_rates_hz: Vec<u32>,
+    force_rate_hz: u32,
+    sinks: HashMap<u32, SinkInfoCache>,
+    proxies: Vec<Box<dyn ProxyT>>,
+    listeners: Vec<Box<dyn Listener>>,
+}
+
+impl RegistryState {
+    fn new() -> Self {
+        Self {
+            default_sink_name: String::new(),
+            settings_clock_rate_hz: 0,
+            allowed_rates_hz: Vec::new(),
+            force_rate_hz: 0,
+            sinks: HashMap::new(),
+            proxies: Vec::new(),
+            listeners: Vec::new(),
+        }
+    }
+
+    fn active_sink(&self) -> Option<&SinkInfoCache> {
+        if !self.default_sink_name.is_empty()
+            && let Some(s) = self
+                .sinks
+                .values()
+                .find(|s| s.node_name == self.default_sink_name)
+        {
+            return Some(s);
+        }
+        self.sinks.values().next()
+    }
+}
+
+/// 同采样率 Gapless 切曲时的无锁样本边界锚点。
+#[derive(Default)]
+struct GaplessAnchor {
+    pending: AtomicBool,
+    boundary_frame: AtomicU64,
+    next_generation: AtomicU64,
+    next_base_pts_ns: AtomicU64,
+}
+
+impl GaplessAnchor {
+    fn schedule(&self, boundary_frame: u64, next_generation: u64, next_base_pts_ns: u64) {
+        self.boundary_frame.store(boundary_frame, Ordering::Release);
+        self.next_generation
+            .store(next_generation, Ordering::Release);
+        self.next_base_pts_ns
+            .store(next_base_pts_ns, Ordering::Release);
+        self.pending.store(true, Ordering::Release);
+    }
+}
+
+struct StreamUserData {
+    consumer: Consumer<i32>,
+    channels: usize,
+    sample_rate_hz: u32,
+    clock_store: Arc<AtomicClockStore>,
+    generation: u64,
+    logical_base_pts_ns: u64,
+    pw_base_ticks: Option<u64>,
+    consumed_frames: u64,
+    gapless_anchor: Arc<GaplessAnchor>,
+    is_playing: bool,
+    drained_flag: Arc<AtomicBool>,
+    is_streaming_flag: Arc<AtomicBool>,
+    stream_graph_rate: Arc<AtomicU64>,
+    end_of_input: Arc<AtomicBool>,
+}
+
+struct ActiveStream {
+    stream: StreamRc,
+    _listener: StreamListener<StreamUserData>,
+    channels: u16,
+    is_streaming_flag: Arc<AtomicBool>,
+    drained_flag: Arc<AtomicBool>,
+    stream_graph_rate: Arc<AtomicU64>,
+    end_of_input: Arc<AtomicBool>,
+    pending_drain_reply: Option<std::sync::mpsc::Sender<()>>,
+}
+
+/// PipeWire 线程句柄。
+struct PipeWireThread {
+    tx: pw::channel::Sender<PwCmd>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PipeWireThread {
+    fn spawn(clock_store: Arc<AtomicClockStore>) -> Result<Self, String> {
+        let (pw_tx, pw_rx) = pw::channel::channel::<PwCmd>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+        let join = std::thread::Builder::new()
+            .name("hesper-pipewire".to_string())
+            .spawn(move || {
+                run_pipewire_loop(pw_rx, clock_store, ready_tx);
+            })
+            .map_err(|e| format!("启动 PipeWire 线程失败: {e}"))?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self {
+                tx: pw_tx,
+                join: Some(join),
+            }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(e) => {
+                let _ = join.join();
+                Err(format!("等待 PipeWire 主循环就绪超时: {e}"))
+            }
+        }
+    }
+
+    fn send(&self, cmd: PwCmd) -> Result<(), String> {
+        self.tx
+            .send(cmd)
+            .map_err(|_| "PipeWire 通道已关闭".to_string())
+    }
+}
+
+impl Drop for PipeWireThread {
+    fn drop(&mut self) {
+        let _ = self.tx.send(PwCmd::Shutdown);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn run_pipewire_loop(
+    pw_rx: pw::channel::Receiver<PwCmd>,
+    clock_store: Arc<AtomicClockStore>,
+    ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
+) {
+    pw::init();
+
+    let mainloop = match pw::main_loop::MainLoopRc::new(None) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("创建 PipeWire MainLoop 失败: {e}")));
+            return;
+        }
+    };
+    let context = match pw::context::ContextRc::new(&mainloop, None) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("创建 PipeWire Context 失败: {e}")));
+            return;
+        }
+    };
+    let core = match context.connect_rc(None) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("连接 PipeWire Core 失败: {e}")));
+            return;
+        }
+    };
+    let registry = match core.get_registry_rc() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("获取 PipeWire Registry 失败: {e}")));
+            return;
+        }
+    };
+
+    let reg_state = Rc::new(RefCell::new(RegistryState::new()));
+    let reg_weak = registry.downgrade();
+    let reg_state_cb = Rc::clone(&reg_state);
+
+    let _reg_listener = registry
+        .add_listener_local()
+        .global(move |obj| {
+            let Some(reg) = reg_weak.upgrade() else {
+                return;
+            };
+            match obj.type_ {
+                ObjectType::Metadata => {
+                    let meta_name = obj
+                        .props
+                        .and_then(|p| p.get("metadata.name"))
+                        .unwrap_or("")
+                        .to_string();
+                    if meta_name != "settings" && meta_name != "default" {
+                        return;
+                    }
+                    if let Ok(meta) = reg.bind::<Metadata, _>(obj) {
+                        let st = Rc::clone(&reg_state_cb);
+                        let is_settings = meta_name == "settings";
+                        let listener = meta
+                            .add_listener_local()
+                            .property(move |_subject, key, _ty, value| {
+                                let Some(k) = key else {
+                                    return 0;
+                                };
+                                let mut guard = st.borrow_mut();
+                                if is_settings {
+                                    match k {
+                                        "clock.rate" => {
+                                            if let Some(v) =
+                                                value.and_then(|s| s.trim().parse::<u32>().ok())
+                                            {
+                                                guard.settings_clock_rate_hz = v;
+                                            }
+                                        }
+                                        "clock.allowed-rates" => {
+                                            if let Some(v) = value {
+                                                guard.allowed_rates_hz = parse_rate_list(v);
+                                            }
+                                        }
+                                        "clock.force-rate" => {
+                                            if let Some(v) =
+                                                value.and_then(|s| s.trim().parse::<u32>().ok())
+                                            {
+                                                guard.force_rate_hz = v;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                } else if (k == "default.audio.sink"
+                                    || k == "default.configured.audio.sink")
+                                    && let Some(v) = value
+                                    && let Some(name) = extract_json_name_field(v)
+                                {
+                                    guard.default_sink_name = name;
+                                }
+                                0
+                            })
+                            .register();
+                        let mut guard = reg_state_cb.borrow_mut();
+                        guard.proxies.push(Box::new(meta));
+                        guard.listeners.push(Box::new(listener));
+                    }
+                }
+                ObjectType::Node => {
+                    let is_sink = obj
+                        .props
+                        .and_then(|p| p.get("media.class"))
+                        .is_some_and(|c| c == "Audio/Sink");
+                    if !is_sink {
+                        return;
+                    }
+                    let node_name = obj
+                        .props
+                        .and_then(|p| p.get("node.name"))
+                        .unwrap_or("unknown-sink")
+                        .to_string();
+                    let node_id = obj.id;
+                    if let Ok(node) = reg.bind::<Node, _>(obj) {
+                        {
+                            let mut guard = reg_state_cb.borrow_mut();
+                            guard.sinks.insert(
+                                node_id,
+                                SinkInfoCache {
+                                    node_name,
+                                    active_rate_hz: 0,
+                                    supported_rates: Vec::new(),
+                                },
+                            );
+                        }
+                        node.subscribe_params(&[
+                            spa::param::ParamType::Format,
+                            spa::param::ParamType::EnumFormat,
+                        ]);
+                        node.enum_params(0, Some(spa::param::ParamType::Format), 0, u32::MAX);
+                        node.enum_params(0, Some(spa::param::ParamType::EnumFormat), 0, u32::MAX);
+
+                        let st_info = Rc::clone(&reg_state_cb);
+                        let st_param = Rc::clone(&reg_state_cb);
+                        let listener = node
+                            .add_listener_local()
+                            .info(move |info| {
+                                if let Some(props) = info.props()
+                                    && let Some(name) = props.get("node.name")
+                                    && let mut guard = st_info.borrow_mut()
+                                    && let Some(sink) = guard.sinks.get_mut(&node_id)
+                                {
+                                    sink.node_name = name.to_string();
+                                }
+                            })
+                            .param(move |_seq, id, _index, _next, param| {
+                                let Some(pod) = param else {
+                                    return;
+                                };
+                                let mut guard = st_param.borrow_mut();
+                                let Some(sink) = guard.sinks.get_mut(&node_id) else {
+                                    return;
+                                };
+                                if id == spa::param::ParamType::Format {
+                                    let mut raw = spa::param::audio::AudioInfoRaw::new();
+                                    if raw.parse(pod).is_ok() && raw.rate() > 0 {
+                                        sink.active_rate_hz = raw.rate();
+                                    }
+                                } else if id == spa::param::ParamType::EnumFormat {
+                                    collect_rates_from_enum_pod(pod, &mut sink.supported_rates);
+                                }
+                            })
+                            .register();
+                        let mut guard = reg_state_cb.borrow_mut();
+                        guard.proxies.push(Box::new(node));
+                        guard.listeners.push(Box::new(listener));
+                    }
+                }
+                _ => {}
+            }
+        })
+        .register();
+
+    let active_stream: Rc<RefCell<Option<ActiveStream>>> = Rc::new(RefCell::new(None));
+    let active_stream_cb = Rc::clone(&active_stream);
+    let core_cb = core.clone();
+    let mainloop_cb = mainloop.clone();
+    let reg_state_cmd = Rc::clone(&reg_state);
+    let clock_store_cb = Arc::clone(&clock_store);
+
+    let _rx_guard = pw_rx.attach(mainloop.loop_(), move |cmd| match cmd {
+        PwCmd::OpenStream {
+            rate_hz,
+            channels,
+            volume,
+            consumer,
+            generation,
+            logical_base_pts_ns,
+            gapless_anchor,
+            reply,
+        } => {
+            *active_stream_cb.borrow_mut() = None;
+            let res = create_and_connect_stream(
+                &core_cb,
+                rate_hz,
+                channels,
+                volume,
+                consumer,
+                Arc::clone(&clock_store_cb),
+                generation,
+                logical_base_pts_ns,
+                gapless_anchor,
+            );
+            match res {
+                Ok(stream) => {
+                    *active_stream_cb.borrow_mut() = Some(stream);
+                    let _ = reply.send(Ok(()));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            }
+        }
+        PwCmd::DrainAndClose { reply } => {
+            let mut slot = active_stream_cb.borrow_mut();
+            if let Some(active) = slot.as_mut() {
+                active.end_of_input.store(true, Ordering::Release);
+                if active.drained_flag.load(Ordering::Acquire) {
+                    *slot = None;
+                    let _ = reply.send(());
+                } else {
+                    let _ = active.stream.flush(true);
+                    active.pending_drain_reply = Some(reply);
+                }
+            } else {
+                let _ = reply.send(());
+            }
+        }
+        PwCmd::SetVolume(vol) => {
+            if let Some(active) = active_stream_cb.borrow().as_ref() {
+                let vols = vec![vol.clamp(0.0, 1.0); active.channels.max(1) as usize];
+                let _ = active
+                    .stream
+                    .set_control(spa_sys::SPA_PROP_channelVolumes, &vols);
+            }
+        }
+        PwCmd::SetPaused(paused) => {
+            if let Some(active) = active_stream_cb.borrow().as_ref() {
+                let _ = active.stream.set_active(!paused);
+            }
+        }
+        PwCmd::QueryRuntimeInfo { reply } => {
+            // 完成排空挂起回调检查（若 drained 已完成则立即通知）
+            {
+                let mut slot = active_stream_cb.borrow_mut();
+                if let Some(active) = slot.as_mut()
+                    && active.drained_flag.load(Ordering::Acquire)
+                    && let Some(drain_reply) = active.pending_drain_reply.take()
+                {
+                    let _ = drain_reply.send(());
+                    *slot = None;
+                }
+            }
+
+            let st = reg_state_cmd.borrow();
+            let sink = st.active_sink();
+            let active_sink_name = sink.map(|s| s.node_name.clone()).unwrap_or_default();
+            let sink_rate = sink.map(|s| s.active_rate_hz).unwrap_or(0);
+            let sink_supported_rates = sink.map(|s| s.supported_rates.clone()).unwrap_or_default();
+            let driver_rate_hz = if sink_rate > 0 {
+                sink_rate
+            } else {
+                st.settings_clock_rate_hz
+            };
+
+            let (is_streaming, stream_graph_rate_hz, now_pw_ns) =
+                if let Some(active) = active_stream_cb.borrow().as_ref() {
+                    (
+                        active.is_streaming_flag.load(Ordering::Acquire),
+                        active.stream_graph_rate.load(Ordering::Acquire) as u32,
+                        stream_get_nsec(&active.stream),
+                    )
+                } else {
+                    (false, 0, 0)
+                };
+
+            let _ = reply.send(PwRuntimeTelemetry {
+                is_streaming,
+                stream_graph_rate_hz,
+                driver_rate_hz,
+                allowed_rates_hz: st.allowed_rates_hz.clone(),
+                active_sink_name,
+                sink_supported_rates,
+                now_pw_ns,
+            });
+        }
+        PwCmd::Shutdown => {
+            *active_stream_cb.borrow_mut() = None;
+            mainloop_cb.quit();
+        }
+    });
+
+    // 定时器轮询已完成的 Drain 通知，避免 DrainingForRateSwitch 在空载时等待下一次 QueryRuntimeInfo
+    let active_for_timer = Rc::clone(&active_stream);
+    let _timer = mainloop.loop_().add_timer(move |_| {
+        let mut slot = active_for_timer.borrow_mut();
+        if let Some(active) = slot.as_mut()
+            && active.drained_flag.load(Ordering::Acquire)
+            && let Some(drain_reply) = active.pending_drain_reply.take()
+        {
+            let _ = drain_reply.send(());
+            *slot = None;
+        }
+    });
+    let _ = _timer.update_timer(
+        Some(Duration::from_millis(10)),
+        Some(Duration::from_millis(10)),
+    );
+
+    let _ = ready_tx.send(Ok(()));
+    mainloop.run();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_and_connect_stream(
+    core: &pw::core::CoreRc,
+    rate_hz: u32,
+    channels: u16,
+    volume: f32,
+    consumer: Consumer<i32>,
+    clock_store: Arc<AtomicClockStore>,
+    generation: u64,
+    logical_base_pts_ns: u64,
+    gapless_anchor: Arc<GaplessAnchor>,
+) -> Result<ActiveStream, String> {
+    let rate_prop = format!("1/{rate_hz}");
+    let ch_prop = channels.to_string();
+    let stream = StreamRc::new(
+        core.clone(),
+        "hesper-audio",
+        properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_ROLE => "Music",
+            *pw::keys::MEDIA_CATEGORY => "Playback",
+            *pw::keys::NODE_RATE => rate_prop.as_str(),
+            *pw::keys::AUDIO_CHANNELS => ch_prop.as_str(),
+        },
+    )
+    .map_err(|e| format!("创建 PipeWire Stream 失败: {e}"))?;
+
+    let drained_flag = Arc::new(AtomicBool::new(false));
+    let is_streaming_flag = Arc::new(AtomicBool::new(false));
+    let stream_graph_rate = Arc::new(AtomicU64::new(0));
+    let end_of_input = Arc::new(AtomicBool::new(false));
+
+    let user_data = StreamUserData {
+        consumer,
+        channels: channels.max(1) as usize,
+        sample_rate_hz: rate_hz,
+        clock_store,
+        generation,
+        logical_base_pts_ns,
+        pw_base_ticks: None,
+        consumed_frames: 0,
+        gapless_anchor,
+        is_playing: true,
+        drained_flag: Arc::clone(&drained_flag),
+        is_streaming_flag: Arc::clone(&is_streaming_flag),
+        stream_graph_rate: Arc::clone(&stream_graph_rate),
+        end_of_input: Arc::clone(&end_of_input),
+    };
+
+    let listener = stream
+        .add_local_listener_with_user_data(user_data)
+        .state_changed(|stream, data, _old, new| {
+            let streaming = matches!(new, StreamState::Streaming);
+            data.is_streaming_flag.store(streaming, Ordering::Release);
+            data.is_playing = streaming;
+            if streaming && let Ok(t) = stream.time() {
+                if data.pw_base_ticks.is_none() {
+                    data.pw_base_ticks = Some(t.ticks());
+                }
+                data.stream_graph_rate
+                    .store(t.rate().denom as u64, Ordering::Release);
+            }
+        })
+        .drained(|_stream, data| {
+            data.drained_flag.store(true, Ordering::Release);
+        })
+        .process(|stream, data| {
+            // 读取 RT-safe 时钟并发布给 AtomicClockStore（绝对无锁/无分配）
+            if let Ok(t) = stream.time() {
+                let rate = t.rate();
+                if data.pw_base_ticks.is_none() {
+                    data.pw_base_ticks = Some(t.ticks());
+                }
+                if rate.denom > 0 {
+                    data.stream_graph_rate
+                        .store(rate.denom as u64, Ordering::Release);
+                }
+                let delay_ns = if rate.denom > 0 {
+                    ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
+                        / (rate.denom as i128)) as i64
+                } else {
+                    0
+                };
+                data.clock_store.publish(AudioClockSnapshot {
+                    generation: data.generation,
+                    logical_base_pts_ns: data.logical_base_pts_ns,
+                    pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
+                    pw_now_ns: t.now(),
+                    pw_delay_ns: delay_ns,
+                    pw_ticks: t.ticks(),
+                    pw_rate_num: rate.num.max(1),
+                    pw_rate_denom: rate.denom,
+                    pw_buffered_frames: t.buffered(),
+                    sample_rate_hz: data.sample_rate_hz,
+                    is_playing: data.is_playing,
+                });
+            }
+
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let stride = std::mem::size_of::<i32>() * data.channels;
+            let datas = buffer.datas_mut();
+            if datas.is_empty() {
+                return;
+            }
+            let buf_data = &mut datas[0];
+            let avail_samples = data.consumer.slots();
+
+            let written_bytes = if let Some(slice) = buf_data.data() {
+                let max_frames = slice.len() / stride;
+                let readable_frames = (avail_samples / data.channels).min(max_frames);
+                let mut written_frames = 0usize;
+
+                if readable_frames > 0
+                    && let Ok(chunk) = data.consumer.read_chunk(readable_frames * data.channels)
+                {
+                    let (first, second) = chunk.as_slices();
+                    let mut byte_off = 0usize;
+                    for &s in first.iter().chain(second.iter()) {
+                        slice[byte_off..byte_off + 4].copy_from_slice(&s.to_le_bytes());
+                        byte_off += 4;
+                    }
+                    written_frames = (first.len() + second.len()) / data.channels;
+                    chunk.commit_all();
+                    data.consumed_frames =
+                        data.consumed_frames.saturating_add(written_frames as u64);
+                    if data.gapless_anchor.pending.load(Ordering::Acquire)
+                        && data.consumed_frames
+                            >= data.gapless_anchor.boundary_frame.load(Ordering::Acquire)
+                    {
+                        data.gapless_anchor.pending.store(false, Ordering::Release);
+                        data.generation =
+                            data.gapless_anchor.next_generation.load(Ordering::Acquire);
+                        data.logical_base_pts_ns =
+                            data.gapless_anchor.next_base_pts_ns.load(Ordering::Acquire);
+                        data.pw_base_ticks = stream.time().ok().map(|t| t.ticks());
+                    }
+                }
+
+                // 若输入尚未结束且环形缓冲短暂不足，补零帧防止播放垃圾内存；若已结束则交由 flush(true) 排空。
+                if written_frames == 0
+                    && !data.end_of_input.load(Ordering::Acquire)
+                    && max_frames > 0
+                {
+                    let fill_frames = max_frames.min(256);
+                    let fill_bytes = fill_frames * stride;
+                    slice[..fill_bytes].fill(0);
+                    written_frames = fill_frames;
+                }
+
+                written_frames * stride
+            } else {
+                0
+            };
+
+            let chunk = buf_data.chunk_mut();
+            *chunk.offset_mut() = 0;
+            *chunk.stride_mut() = stride as _;
+            *chunk.size_mut() = written_bytes as _;
+
+            if data.end_of_input.load(Ordering::Acquire) && data.consumer.slots() < data.channels {
+                let _ = stream.flush(true);
+            }
+        })
+        .register()
+        .map_err(|e| format!("注册 PipeWire StreamListener 失败: {e}"))?;
+
+    let pod_bytes = build_s32le_format_pod(rate_hz, channels as u32)?;
+    let pod =
+        spa::pod::Pod::from_bytes(&pod_bytes).ok_or_else(|| "构造 SPA Pod 失败".to_string())?;
+    let mut params = [pod];
+
+    stream
+        .connect(
+            spa::utils::Direction::Output,
+            None,
+            StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
+            &mut params,
+        )
+        .map_err(|e| format!("连接 PipeWire Stream 失败: {e}"))?;
+
+    let vols = vec![volume.clamp(0.0, 1.0); channels.max(1) as usize];
+    let _ = stream.set_control(spa_sys::SPA_PROP_channelVolumes, &vols);
+
+    Ok(ActiveStream {
+        stream,
+        _listener: listener,
+        channels,
+        is_streaming_flag,
+        drained_flag,
+        stream_graph_rate,
+        end_of_input,
+        pending_drain_reply: None,
+    })
+}
+
+/// 高层本地无损播放引擎（供 M1a CLI 与后续 M2+ 桌面前端复用）。
+pub struct LocalPlaybackEngine {
+    pw: PipeWireThread,
+    clock_store: Arc<AtomicClockStore>,
+    controller: PlaybackController,
+    _cmd_rx: mpsc::Receiver<am_core::PlaybackCommand>,
+    snap_tx: watch::Sender<PlaybackSnapshot>,
+    event_tx: broadcast::Sender<PlaybackEvent>,
+    generation_seq: AtomicU64,
+}
+
+impl LocalPlaybackEngine {
+    pub fn new(initial_strict: bool, initial_volume: f32) -> Result<Self, String> {
+        let clock_store = Arc::new(AtomicClockStore::new());
+        let pw = PipeWireThread::spawn(Arc::clone(&clock_store))?;
+        let initial = PlaybackSnapshot {
+            strict_bit_perfect: initial_strict,
+            volume: initial_volume.clamp(0.0, 1.0),
+            ..PlaybackSnapshot::default()
+        };
+        let (controller, cmd_rx, snap_tx, event_tx) = PlaybackController::channel(initial);
+        Ok(Self {
+            pw,
+            clock_store,
+            controller,
+            _cmd_rx: cmd_rx,
+            snap_tx,
+            event_tx,
+            generation_seq: AtomicU64::new(0),
+        })
+    }
+
+    pub fn clock_reader(&self) -> Arc<dyn AudioClockReader> {
+        Arc::clone(&self.clock_store) as Arc<dyn AudioClockReader>
+    }
+
+    pub fn controller(&self) -> PlaybackController {
+        self.controller.clone()
+    }
+
+    /// 依次播放本地文件列表（自动执行同率 Gapless 复用与跨率 `DrainingForRateSwitch`）。
+    pub fn play_local_sequence<F>(
+        &self,
+        paths: &[PathBuf],
+        strict_bit_perfect: bool,
+        volume: f32,
+        max_secs_per_track: Option<u64>,
+        cancel: Arc<AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<PlayLocalOutcome, PlaybackError>
+    where
+        F: FnMut(&PlaybackSnapshot, u64, u64),
+    {
+        let mut planner = RateSwitchPlanner::default();
+        let mut active_producer: Option<Producer<i32>> = None;
+        let mut active_anchor: Option<Arc<GaplessAnchor>> = None;
+        let mut total_pushed_frames: u64 = 0;
+        let mut reports = Vec::with_capacity(paths.len());
+
+        for (idx, path) in paths.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+
+            let mut decoder = FfmpegDecoder::open_file(path, Arc::clone(&cancel))
+                .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+            let info = decoder.info().clone();
+            let track = TrackMetadata {
+                track_id: format!("local-{idx}"),
+                title: path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                artist: "Local Lossless".to_string(),
+                album: String::new(),
+                codec: info.codec_name.clone(),
+                sample_rate_hz: info.sample_rate_hz,
+                bit_depth: info.bit_depth,
+                channels: info.channels,
+                duration_ms: info.duration_ms,
+            };
+
+            let action = planner.plan_next(info.sample_rate_hz, info.channels);
+            let switch_label = match action {
+                RateSwitchAction::CreateFreshStream => "CreateFreshStream".to_string(),
+                RateSwitchAction::ReuseGapless => "ReuseGapless".to_string(),
+                RateSwitchAction::DrainAndRecreate { from_hz, to_hz } => {
+                    format!("DrainingForRateSwitch({from_hz}->{to_hz})")
+                }
+            };
+            tracing::debug!(
+                track = %track.title,
+                rate_hz = info.sample_rate_hz,
+                action = %switch_label,
+                "规划 PipeWire 音轨切换动作"
+            );
+
+            if let RateSwitchAction::DrainAndRecreate { from_hz, to_hz } = action {
+                // 1. 进入 DrainingForRateSwitch 状态，等待旧缓冲彻底排空
+                self.update_snapshot(|s| {
+                    s.state = PlaybackState::DrainingForRateSwitch {
+                        from_hz,
+                        to_hz,
+                        next_track_id: track.track_id.clone(),
+                    };
+                });
+                drop(active_producer.take());
+                let (d_tx, d_rx) = std::sync::mpsc::channel();
+                self.pw
+                    .send(PwCmd::DrainAndClose { reply: d_tx })
+                    .map_err(PlaybackError::AudioFailure)?;
+                let _ = d_rx.recv_timeout(Duration::from_secs(3));
+                let _ = self
+                    .event_tx
+                    .send(PlaybackEvent::RateSwitched { from_hz, to_hz });
+            }
+
+            let generation = self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+            // 同率 Gapless 直接复用已有 rtrb 生产者；否则创建新环形缓冲并建流
+            let producer = match action {
+                RateSwitchAction::ReuseGapless if active_producer.is_some() => {
+                    if let Some(anchor) = active_anchor.as_ref() {
+                        anchor.schedule(total_pushed_frames, generation, 0);
+                    }
+                    active_producer.take().expect("checked")
+                }
+                _ => {
+                    total_pushed_frames = 0;
+                    let anchor = Arc::new(GaplessAnchor::default());
+                    active_anchor = Some(Arc::clone(&anchor));
+                    let ring_elems = (info.sample_rate_hz as usize)
+                        * (info.channels as usize).min(SINK_MAX_CHANNELS)
+                        * RING_BUFFER_SECONDS;
+                    let (prod, cons) = RingBuffer::<i32>::new(ring_elems.max(16_384));
+                    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                    self.pw
+                        .send(PwCmd::OpenStream {
+                            rate_hz: info.sample_rate_hz,
+                            channels: info.channels,
+                            volume,
+                            consumer: cons,
+                            generation,
+                            logical_base_pts_ns: 0,
+                            gapless_anchor: anchor,
+                            reply: reply_tx,
+                        })
+                        .map_err(PlaybackError::AudioFailure)?;
+                    reply_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .map_err(|e| PlaybackError::AudioFailure(format!("建流超时: {e}")))?
+                        .map_err(PlaybackError::AudioFailure)?;
+                    planner.record_active(info.sample_rate_hz, info.channels);
+                    prod
+                }
+            };
+
+            self.update_snapshot(|s| {
+                s.current_track = Some(track.clone());
+                s.state = PlaybackState::Playing;
+                s.volume = volume;
+                s.strict_bit_perfect = strict_bit_perfect;
+            });
+            let _ = self
+                .event_tx
+                .send(PlaybackEvent::TrackChanged(Some(track.clone())));
+
+            // 等待流进入 Streaming 后再异步核对真实 Driver 时钟
+            let telemetry = self.wait_for_streaming_and_query(Duration::from_secs(2))?;
+            let sink_supports_rate = telemetry.sink_supported_rates.is_empty()
+                || telemetry
+                    .sink_supported_rates
+                    .contains(&info.sample_rate_hz);
+
+            let verdict = verify_driver_clock(&DriverClockObservation {
+                track_rate_hz: info.sample_rate_hz,
+                track_bit_depth: info.bit_depth,
+                driver_rate_hz: telemetry.driver_rate_hz,
+                stream_graph_rate_hz: telemetry.stream_graph_rate_hz,
+                allowed_rates_hz: telemetry.allowed_rates_hz.clone(),
+                sink_supports_rate,
+                volume,
+                strict_bit_perfect,
+            });
+
+            self.update_snapshot(|s| {
+                s.badge = verdict.badge.clone();
+                s.driver_rate_hz = telemetry.driver_rate_hz;
+                s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                s.active_sink_name = telemetry.active_sink_name.clone();
+                s.route_mode = if matches!(verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
+                    OutputRouteMode::PcmBitPerfect
+                } else {
+                    OutputRouteMode::PcmStandard
+                };
+            });
+            let _ = self
+                .event_tx
+                .send(PlaybackEvent::BadgeChanged(verdict.badge.clone()));
+
+            if let Err(err) = verdict.strict_result {
+                // Strict 模式立即停流并上报 ClockMismatch（含一键配置模板指引）
+                let (d_tx, d_rx) = std::sync::mpsc::channel();
+                let _ = self.pw.send(PwCmd::DrainAndClose { reply: d_tx });
+                let _ = d_rx.recv_timeout(Duration::from_millis(500));
+                self.update_snapshot(|s| {
+                    s.state = PlaybackState::Error(err.clone());
+                });
+                return Err(err);
+            }
+
+            let mut producer = producer;
+            let track_start = Instant::now();
+            let mut last_print = Instant::now() - Duration::from_millis(250);
+            let mut last_pos_ms = 0u64;
+
+            // 解码并向 PipeWire 环形缓冲泵送 PCM
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(max_s) = max_secs_per_track
+                    && track_start.elapsed() >= Duration::from_secs(max_s)
+                {
+                    break;
+                }
+
+                match decoder.read_next_chunk() {
+                    Ok(Some(chunk)) => {
+                        push_all_blocking(&mut producer, &chunk.samples_s32, &cancel);
+                        total_pushed_frames =
+                            total_pushed_frames.saturating_add(chunk.frames as u64);
+                        if last_print.elapsed() >= Duration::from_millis(250) {
+                            let tele = self.query_telemetry().unwrap_or_default();
+                            if let Some(reading) =
+                                self.clock_store.extrapolated_position_ms(tele.now_pw_ns, 0)
+                            {
+                                last_pos_ms = reading.position_ms;
+                                let snap = self.clock_store.read_snapshot();
+                                on_progress(
+                                    &self.controller.snapshot(),
+                                    reading.position_ms,
+                                    snap.pw_buffered_frames,
+                                );
+                            }
+                            last_print = Instant::now();
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(crate::decoder::DecoderError::Cancelled) => break,
+                    Err(e) => return Err(PlaybackError::AudioFailure(e.to_string())),
+                }
+            }
+
+            active_producer = Some(producer);
+            reports.push(TrackPlaybackReport {
+                track,
+                badge: verdict.badge,
+                driver_rate_hz: telemetry.driver_rate_hz,
+                allowed_rates_hz: telemetry.allowed_rates_hz,
+                active_sink_name: telemetry.active_sink_name,
+                switch_action: switch_label,
+                last_position_ms: last_pos_ms,
+            });
+        }
+
+        // 收尾排空剩余缓冲
+        drop(active_producer.take());
+        let (d_tx, d_rx) = std::sync::mpsc::channel();
+        let _ = self.pw.send(PwCmd::DrainAndClose { reply: d_tx });
+        let _ = d_rx.recv_timeout(Duration::from_secs(3));
+        self.update_snapshot(|s| {
+            s.state = PlaybackState::Idle;
+        });
+
+        Ok(PlayLocalOutcome { reports })
+    }
+
+    pub fn set_volume(&self, volume: f32) -> Result<(), String> {
+        self.pw.send(PwCmd::SetVolume(volume))
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        self.pw.send(PwCmd::SetPaused(paused))
+    }
+
+    fn wait_for_streaming_and_query(
+        &self,
+        timeout: Duration,
+    ) -> Result<PwRuntimeTelemetry, PlaybackError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let tele = self
+                .query_telemetry()
+                .map_err(PlaybackError::AudioFailure)?;
+            if tele.is_streaming && (tele.driver_rate_hz > 0 || tele.stream_graph_rate_hz > 0) {
+                // 等待一小个 graph 周期让 Sink Format 参数完成重协商收敛
+                std::thread::sleep(Duration::from_millis(60));
+                return self.query_telemetry().map_err(PlaybackError::AudioFailure);
+            }
+            if Instant::now() >= deadline {
+                return Ok(tele);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn query_telemetry(&self) -> Result<PwRuntimeTelemetry, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pw.send(PwCmd::QueryRuntimeInfo { reply: tx })?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|e| format!("查询 PipeWire 运行时状态超时: {e}"))
+    }
+
+    fn update_snapshot<F: FnOnce(&mut PlaybackSnapshot)>(&self, f: F) {
+        self.snap_tx.send_modify(f);
+    }
+}
+
+/// 生成供用户快速开启多采样率的参考提示。
+pub fn format_strict_mismatch_advice(err: &PlaybackError) -> String {
+    format!(
+        "{err}\n建议检查 `{}`，写入：\n{}",
+        HiresPipewireConfigGuide::RELATIVE_CONF_PATH,
+        HiresPipewireConfigGuide::recommended_conf_content()
+    )
+}
+
+fn push_all_blocking(producer: &mut Producer<i32>, mut samples: &[i32], cancel: &AtomicBool) {
+    while !samples.is_empty() && !cancel.load(Ordering::Acquire) {
+        let avail = producer.slots();
+        if avail == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let n = avail.min(samples.len());
+        if let Ok(mut chunk) = producer.write_chunk(n) {
+            let (first, second) = chunk.as_mut_slices();
+            let f_len = first.len();
+            first.copy_from_slice(&samples[..f_len]);
+            if !second.is_empty() {
+                second.copy_from_slice(&samples[f_len..f_len + second.len()]);
+            }
+            chunk.commit_all();
+            samples = &samples[n..];
+        }
+    }
+}
+
+fn parse_rate_list(raw: &str) -> Vec<u32> {
+    raw.split(|c: char| !c.is_ascii_digit())
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .filter(|&r| (8_000..=768_000).contains(&r))
+        .collect()
+}
+
+fn extract_json_name_field(raw: &str) -> Option<String> {
+    let idx = raw.find("\"name\"")?;
+    let rest = &raw[idx + 6..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let stripped = after_colon.strip_prefix('"')?;
+    let end = stripped.find('"')?;
+    Some(stripped[..end].to_string())
+}
+
+fn collect_rates_from_enum_pod(pod: &spa::pod::Pod, out: &mut Vec<u32>) {
+    use spa::pod::deserialize::PodDeserializer;
+    use spa::pod::{ChoiceValue, Value};
+
+    let Ok((_, Value::Object(obj))) = PodDeserializer::deserialize_any_from(pod.as_bytes()) else {
+        return;
+    };
+    let mut rates_set: HashSet<u32> = out.iter().copied().collect();
+    for prop in obj.properties {
+        if prop.key == spa_sys::SPA_FORMAT_AUDIO_rate {
+            match prop.value {
+                Value::Int(r) if r > 0 => {
+                    rates_set.insert(r as u32);
+                }
+                Value::Choice(ChoiceValue::Int(choice)) => match choice.1 {
+                    spa::utils::ChoiceEnum::None(r) if r > 0 => {
+                        rates_set.insert(r as u32);
+                    }
+                    spa::utils::ChoiceEnum::Enum {
+                        default,
+                        alternatives,
+                    } => {
+                        if default > 0 {
+                            rates_set.insert(default as u32);
+                        }
+                        for r in alternatives {
+                            if r > 0 {
+                                rates_set.insert(r as u32);
+                            }
+                        }
+                    }
+                    spa::utils::ChoiceEnum::Range { min, max, default } => {
+                        for common in [
+                            44_100u32, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
+                        ] {
+                            if (common as i32) >= min && (common as i32) <= max {
+                                rates_set.insert(common);
+                            }
+                        }
+                        if default > 0 {
+                            rates_set.insert(default as u32);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    let mut sorted: Vec<u32> = rates_set.into_iter().collect();
+    sorted.sort_unstable();
+    *out = sorted;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pipewire_metadata_rate_list_and_sink_json() {
+        assert_eq!(parse_rate_list("[ 48000 ]"), vec![48_000]);
+        assert_eq!(
+            parse_rate_list("[ 44100, 48000, 96000, 192000 ]"),
+            vec![44_100, 48_000, 96_000, 192_000]
+        );
+        assert_eq!(
+            extract_json_name_field(
+                "{\"name\":\"alsa_output.usb-Generic_USB_DAC-00.analog-stereo\"}"
+            ),
+            Some("alsa_output.usb-Generic_USB_DAC-00.analog-stereo".to_string())
+        );
+    }
+}

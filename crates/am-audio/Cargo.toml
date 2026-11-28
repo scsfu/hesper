@@ -1,0 +1,18 @@
+[package]
+name = "am-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+am-core.workspace = true
+ffmpeg-next.workspace = true
+pipewire.workspace = true
+libspa.workspace = true
+pipewire-sys.workspace = true
+libspa-sys.workspace = true
+rtrb.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

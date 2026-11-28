@@ -1,0 +1,22 @@
+//! Hesper 核心契约、状态机、无锁时钟读接口与配置模型。
+
+pub mod clock;
+pub mod config;
+pub mod fallback;
+pub mod offset;
+pub mod playback;
+pub mod theme;
+
+pub use clock::{
+    AtomicClockStore, AudioClockReader, AudioClockSnapshot, ClockReading,
+    compute_extrapolated_position,
+};
+pub use config::{HesperConfig, HiresPipewireConfigGuide};
+pub use fallback::{AudioFallbackEvent, AudioFallbackState, AudioRouteTarget, StreamMediaKind};
+pub use offset::{DeviceOffsetKey, LyricsOffsetStore, OutputRouteMode};
+pub use playback::{
+    BitPerfectBadge, NonBitPerfectReason, PlaybackCommand, PlaybackController, PlaybackError,
+    PlaybackEvent, PlaybackSnapshot, PlaybackState, TrackMetadata, check_strict_bit_perfect,
+    evaluate_bit_perfect_badge,
+};
+pub use theme::{DynamicPalette, RgbaColor};
