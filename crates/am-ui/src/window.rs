@@ -395,7 +395,7 @@ mod imp {
                 offset_state: RefCell::new(OffsetState::default()),
                 current_collection_id: RefCell::new(None),
                 strict_bit_perfect: Cell::new(false),
-                is_opaque: Cell::new(false),
+                is_opaque: Cell::new(true),
                 device_id: RefCell::new(String::new()),
                 active_auth_dialog: RefCell::new(None),
                 active_settings_dialog: RefCell::new(None),
@@ -469,6 +469,7 @@ impl HesperWindow {
             };
 
         apply_scheme(&window, &css_manager, &lyrics_view, style_manager.is_dark());
+        sync_window_opaque_class(&window, true);
 
         let win_weak = window.downgrade();
         let lv_weak = lyrics_view.downgrade();
@@ -1269,13 +1270,15 @@ mod tests {
                 "window min width {min_width}px exceeds 500px narrow tiling budget"
             );
 
-            // 3. 窗口透明切换与歌词 BottomSheet 切换
-            win.set_window_opaque(true);
+            // 3. 窗口默认不透明实色与可选透明切换 + 歌词 BottomSheet 切换
             assert!(win.is_window_opaque());
             assert!(win.has_css_class(crate::THEME_CLASS_OPAQUE));
             win.set_window_opaque(false);
             assert!(!win.is_window_opaque());
             assert!(!win.has_css_class(crate::THEME_CLASS_OPAQUE));
+            win.set_window_opaque(true);
+            assert!(win.is_window_opaque());
+            assert!(win.has_css_class(crate::THEME_CLASS_OPAQUE));
 
             win.set_lyrics_open(true);
             assert!(win.is_lyrics_open());
@@ -1313,7 +1316,7 @@ mod tests {
 
             let settings_dlg = HesperSettingsDialog::new(win.action_sender());
             settings_dlg.set_strict_bit_perfect(true);
-            settings_dlg.set_opaque_window(false);
+            settings_dlg.set_opaque_window(true);
             settings_dlg.set_device_id("0123456789abcdef");
             settings_dlg.apply_offset_state(&OffsetState::default());
 

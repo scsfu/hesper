@@ -100,6 +100,8 @@ mod tests {
         assert!(css.contains("backdrop-filter: blur(1px)"));
         assert!(css.contains("backdrop-filter: none"));
         assert!(css.contains("entry.hesper-search-entry"));
+        assert!(css.contains("border-radius: 0px;"));
+        assert!(css.contains(".hesper-nav-icon"));
         assert!(css.contains("hesper-play-paused"));
 
         // 校验 window.ui 中不包含 GtkScrolledWindow 包裹 lyrics_slot

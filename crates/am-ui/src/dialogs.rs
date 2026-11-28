@@ -745,7 +745,7 @@ impl HesperSettingsDialog {
             if let Some(dlg) = dlg_weak.upgrade()
                 && !dlg.imp().suppress_signals.get()
             {
-                dlg.emit_action(UiAction::SetWindowOpaque(row.is_active()));
+                dlg.emit_action(UiAction::SetWindowOpaque(!row.is_active()));
             }
         });
 
@@ -798,7 +798,7 @@ impl HesperSettingsDialog {
     pub fn set_opaque_window(&self, opaque: bool) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
-        imp.opaque_window_row.set_active(opaque);
+        imp.opaque_window_row.set_active(!opaque);
         imp.suppress_signals.set(prev);
     }
 

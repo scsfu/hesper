@@ -8,7 +8,7 @@ template $HesperWindow: Adw.ApplicationWindow {
   title: "Hesper";
   default-width: 1120;
   default-height: 740;
-  styles ["hesper-window"]
+  styles ["hesper-window", "hesper-opaque"]
 
   Adw.Breakpoint narrow_breakpoint {
     condition ("max-width: 820sp")
@@ -51,10 +51,10 @@ template $HesperWindow: Adw.ApplicationWindow {
               content: Gtk.Box sidebar_box {
                 orientation: vertical;
                 spacing: 8;
-                margin-top: 4;
+                margin-top: 6;
                 margin-bottom: 12;
-                margin-start: 8;
-                margin-end: 8;
+                margin-start: 0;
+                margin-end: 0;
 
                 Gtk.ListBox nav_list {
                   selection-mode: single;
@@ -67,12 +67,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                       orientation: horizontal;
                       spacing: 12;
                       valign: center;
-                      margin-top: 6;
-                      margin-bottom: 6;
-                      margin-start: 12;
-                      margin-end: 12;
-                      Gtk.Image { icon-name: "system-search-symbolic"; pixel-size: 16; valign: center; }
-                      Gtk.Label { label: "Search"; xalign: 0.0; valign: center; }
+                      Gtk.Image {
+                        icon-name: "system-search-symbolic";
+                        pixel-size: 16;
+                        valign: center;
+                        styles ["hesper-nav-icon"]
+                      }
+                      Gtk.Label {
+                        label: "Search";
+                        xalign: 0.0;
+                        valign: center;
+                        styles ["hesper-nav-label"]
+                      }
                     }
                   }
 
@@ -82,12 +88,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                       orientation: horizontal;
                       spacing: 12;
                       valign: center;
-                      margin-top: 6;
-                      margin-bottom: 6;
-                      margin-start: 12;
-                      margin-end: 12;
-                      Gtk.Image { icon-name: "folder-music-symbolic"; pixel-size: 16; valign: center; }
-                      Gtk.Label { label: "Album / Playlist"; xalign: 0.0; valign: center; }
+                      Gtk.Image {
+                        icon-name: "folder-music-symbolic";
+                        pixel-size: 16;
+                        valign: center;
+                        styles ["hesper-nav-icon"]
+                      }
+                      Gtk.Label {
+                        label: "Album / Playlist";
+                        xalign: 0.0;
+                        valign: center;
+                        styles ["hesper-nav-label"]
+                      }
                     }
                   }
 
@@ -97,12 +109,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                       orientation: horizontal;
                       spacing: 12;
                       valign: center;
-                      margin-top: 6;
-                      margin-bottom: 6;
-                      margin-start: 12;
-                      margin-end: 12;
-                      Gtk.Image { icon-name: "view-list-symbolic"; pixel-size: 16; valign: center; }
-                      Gtk.Label { label: "Queue"; xalign: 0.0; valign: center; }
+                      Gtk.Image {
+                        icon-name: "view-list-symbolic";
+                        pixel-size: 16;
+                        valign: center;
+                        styles ["hesper-nav-icon"]
+                      }
+                      Gtk.Label {
+                        label: "Queue";
+                        xalign: 0.0;
+                        valign: center;
+                        styles ["hesper-nav-label"]
+                      }
                     }
                   }
 
@@ -112,12 +130,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                       orientation: horizontal;
                       spacing: 12;
                       valign: center;
-                      margin-top: 6;
-                      margin-bottom: 6;
-                      margin-start: 12;
-                      margin-end: 12;
-                      Gtk.Image { icon-name: "avatar-default-symbolic"; pixel-size: 16; valign: center; }
-                      Gtk.Label { label: "Account & Wrapper"; xalign: 0.0; valign: center; }
+                      Gtk.Image {
+                        icon-name: "avatar-default-symbolic";
+                        pixel-size: 16;
+                        valign: center;
+                        styles ["hesper-nav-icon"]
+                      }
+                      Gtk.Label {
+                        label: "Account & Wrapper";
+                        xalign: 0.0;
+                        valign: center;
+                        styles ["hesper-nav-label"]
+                      }
                     }
                   }
 
@@ -127,12 +151,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                       orientation: horizontal;
                       spacing: 12;
                       valign: center;
-                      margin-top: 6;
-                      margin-bottom: 6;
-                      margin-start: 12;
-                      margin-end: 12;
-                      Gtk.Image { icon-name: "emblem-system-symbolic"; pixel-size: 16; valign: center; }
-                      Gtk.Label { label: "Settings"; xalign: 0.0; valign: center; }
+                      Gtk.Image {
+                        icon-name: "emblem-system-symbolic";
+                        pixel-size: 16;
+                        valign: center;
+                        styles ["hesper-nav-icon"]
+                      }
+                      Gtk.Label {
+                        label: "Settings";
+                        xalign: 0.0;
+                        valign: center;
+                        styles ["hesper-nav-label"]
+                      }
                     }
                   }
                 }
@@ -140,6 +170,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                 Gtk.Box sidebar_status_card {
                   orientation: vertical;
                   spacing: 4;
+                  margin-start: 10;
+                  margin-end: 10;
                   styles ["hesper-tonal-card"]
 
                   Gtk.Label sidebar_account_label {
