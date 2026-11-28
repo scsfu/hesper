@@ -2,3 +2,6 @@
 
 pub mod amp;
 pub mod auth;
+pub mod decrypt;
+pub mod stream;
+pub mod wrapper;

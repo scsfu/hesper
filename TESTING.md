@@ -119,3 +119,109 @@ cargo run -- smoke play-local --strict --volume 0.5 /tmp/hesper-m1a-smoke/t48k_a
 ```bash
 rm -rf /tmp/hesper-m1a-smoke
 ```
+
+---
+
+## M1b：在线认证、HLS 与 FairPlay 无损流控闭环
+
+### 1. 离线质量门禁与扩展集成测试
+
+常规离线门禁（覆盖 `developer-token` 提取/覆盖、Netscape Cookie 解析、`401/403` 单次刷新恢复状态机、Enhanced HLS Master 解析与无 ALAC 时回退 AAC 256、`Wrapper v2` 回环白名单、`/info` 校验、`P0 > P1 > P2` 调度、2FA 取消句柄、CMAF Init 修补、11-`trun` 多 `trun` 累加、非 pattern CBCS subsample 拼接、`256 MiB` 预算缓存与 `playback_lease_unavailable` 自动恢复）：
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+```
+
+联网 / 需实机回环 Wrapper v2 的扩展验证（默认 `#[ignore]`）：
+
+```bash
+cargo test -p am-api -- --ignored --nocapture
+```
+
+---
+
+### 2. Checkpoint 1：无 WebView 认证、密钥环与明文 `previews` 试听
+
+#### 2.1 `developer-token` 提取与逃生口
+
+默认首次运行会自动抓取 `https://music.apple.com` 的 `/assets/index~*.js` 并提取 JWT 缓存至 `$XDG_CACHE_HOME/hesper/developer_token.json`。若前端变更需要紧急覆盖，支持两种逃生口（优先级：`HESPER_DEV_TOKEN` > TOML）：
+
+```bash
+export HESPER_DEV_TOKEN="eyJ..."
+# 或写入 ~/.config/hesper/config.toml 中的 developer_token_override = "eyJ..."
+```
+
+#### 2.2 `auth-check`、`import-cookie` 与 `preview`
+
+```bash
+# 1. 检查 developer-token、oo7 密钥环 (gnome-keyring) 与账号订阅探测
+cargo run -- smoke auth-check
+
+# 2. 导入外部系统浏览器导出的 Netscape cookies.txt（或通过 --token 直接导入）至 oo7
+cargo run -- smoke import-cookie ~/Downloads/music.apple.com_cookies.txt
+# 脱敏预期输出：
+# [keyring] 已写入并核验 oo7 密钥环 token=<redacted len=...>
+# [account] 验证通过 storefront=jp subscription_active=true restrictions=[]
+
+# 3. 无 Wrapper v2 时播放在线试听并显示引导（以曲目 6814997425 为例）
+cargo run -- smoke preview --max-secs 5 --volume 0.5 6814997425
+```
+
+**脱敏预期输出**：
+
+```text
+[config] path=/home/<user>/.config/hesper/config.toml device_id=<16-hex> wrapper_url=http://127.0.0.1:10021
+[auth] developer-token source=WebJsExtracted token=<redacted len=268> exp_unix=Some(...)
+...
+[catalog] id=6814997425 title="Patient Zero" artist="Taylor Swift" album="The Life of a Showgirl: The Encore" traits=["atmos", "lossless", "lossy-stereo", "spatial"]
+[preview] 下载完成 (3090 KiB)，送入 am-audio PipeWire 引擎播放...
+=== M1b Preview 汇总 ===
+  * Patient Zero [Preview] | aac 24bit/44100Hz | driver=48000Hz | badge=YELLOW:NonBitPerfect(...)
+```
+
+---
+
+### 3. Checkpoint 2：外部 `Wrapper v2 1.0.1` 启动与 `play-online` 闭环
+
+#### 3.1 安全启动外部 `Wrapper v2 1.0.1`（仅回环映射）
+
+- **严禁将 `Wrapper v2` 绑定公网/局域网接口**（`/session/credentials` 无 HTTP 鉴权且 Hesper 客户端强制拒绝非 `127.0.0.1`/`::1`/`localhost` 地址）；
+- **务必挂载持久化 `wrapper_data` 卷**（禁止使用 `docker compose down -v` 清空随机会话设备 ID）：
+
+```bash
+# 使用用户在私有环境构建好的 wrapper-v2:1.0.1 镜像（Docker / rootless Podman 兼容）：
+docker run -d --name hesper-wrapper \
+  -p 127.0.0.1:10021:10021 \
+  -v wrapper_data:/app/data \
+  wrapper-v2:1.0.1
+
+# 启动后确认 /health 与 /info：
+curl -s http://127.0.0.1:10021/health
+curl -s http://127.0.0.1:10021/info
+```
+
+#### 3.2 在线 Hi-Res ALAC / AAC 256 播放、Fragment Seek 与 Prefetch 验证
+
+```bash
+# 1. Strict Hi-Res ALAC 播放 + Fragment-Level Seek（如从第 45 秒直跳目标片段起播）+ 下一首预取
+cargo run -- smoke play-online --strict --seek 45 <alac_adam_id> <next_adam_id>
+
+# 2. 验证无 ALAC 资源的旧曲目自动回退至 Enhanced HLS AAC 256 kbps（仍走 FairPlay 解密）
+cargo run -- smoke play-online --max-secs 10 <aac_only_adam_id>
+```
+
+**脱敏预期日志**：
+
+```text
+[wrapper] health=ok version=1.0.1 protocol_version=1 context_format=temari decryption=client_side profile=Some("apple-music-1109-x86_64")
+[account] storefront=jp subscription_active=true
+[plan] track="<song_title>" id=<adam_id> tier="Hi-Res ALAC 24bit/96000Hz" segments=... seek_seg=7 seg_start_ms=42000ms
+[progress] track="<song_title>" driver_hz=96000 badge=GREEN:BitPerfect(96000Hz/24bit) pos_ms=45210 gen=1 buffered_frames=48
+
+=== M1b PlayOnline 汇总 (2 首) ===
+  * <song_1> | alac 24bit/96000Hz | action=CreateFreshStream | ... | driver=96000Hz | badge=GREEN:BitPerfect(96000Hz/24bit)
+  * <song_2> | alac 24bit/44100Hz | action=DrainingForRateSwitch(96000->44100) | ... | driver=44100Hz | badge=GREEN:BitPerfect(44100Hz/24bit)
+```
+

@@ -13,6 +13,12 @@ use am_api::auth::{
     AuthSessionManager, DeveloperTokenProvider, KeyringStore, parse_media_user_token_from_file,
     validate_media_user_token,
 };
+#[cfg(feature = "online")]
+use am_api::stream::{
+    OnlineFragmentReader, OnlineQualityTier, PrefetchCoordinator, resolve_online_track_plan,
+};
+#[cfg(feature = "online")]
+use am_api::wrapper::{WrapperClient, WrapperPriority};
 use am_audio::LocalPlaybackEngine;
 use am_audio::pipewire_engine::format_strict_mismatch_advice;
 #[cfg(feature = "online")]
@@ -59,6 +65,10 @@ pub enum SmokeCommand {
     /// 播放 Apple Music 目录试听片段（未配置 Wrapper v2 时的明文兜底验证）
     #[cfg(feature = "online")]
     Preview(PreviewArgs),
+
+    /// 连接本地回环 Wrapper v2 + Temari 并行解密在线 ALAC / AAC 256，串通 Seek、Prefetch 与动态切率
+    #[cfg(feature = "online")]
+    PlayOnline(PlayOnlineArgs),
 }
 
 #[derive(Debug, Args)]
@@ -135,8 +145,44 @@ pub struct PreviewArgs {
     #[arg(long)]
     pub max_secs: Option<u64>,
 
-    /// Apple Music 目录曲目 Adam ID（如 1440857781）
+    /// Apple Music 目录曲目 Adam ID（如 6814997425）
     pub song_id: String,
+}
+
+#[cfg(feature = "online")]
+#[derive(Debug, Args)]
+pub struct PlayOnlineArgs {
+    /// 开启 Strict Bit-Perfect 校验
+    #[arg(long)]
+    pub strict: bool,
+
+    /// 软件音量（0.0..=1.0；默认读取配置 1.0）
+    #[arg(long)]
+    pub volume: Option<f32>,
+
+    /// Fragment-Level Range Seeking 起始偏移秒数（如 --seek 45）
+    #[arg(long, default_value_t = 0)]
+    pub seek: u64,
+
+    /// 每首曲目最多播放秒数（可选，便于多曲/预取快速回归）
+    #[arg(long)]
+    pub max_secs: Option<u64>,
+
+    /// 显式覆盖 Wrapper v2 回环地址（仅允许 127.0.0.1 / ::1 / localhost）
+    #[arg(long)]
+    pub wrapper_url: Option<String>,
+
+    /// 不请求高解析度 (>48 kHz)，上限锁定 48 kHz ALAC
+    #[arg(long)]
+    pub no_hires: bool,
+
+    /// 曲目所在区域 storefront（默认读取账号所属区或 us）
+    #[arg(long)]
+    pub storefront: Option<String>,
+
+    /// 待按顺序播放的一个或多个 Apple Music Adam ID
+    #[arg(required = true)]
+    pub adam_ids: Vec<String>,
 }
 
 pub async fn run_smoke(cmd: SmokeCommand) -> Result<()> {
@@ -148,6 +194,8 @@ pub async fn run_smoke(cmd: SmokeCommand) -> Result<()> {
         SmokeCommand::ImportCookie(args) => run_import_cookie(args).await,
         #[cfg(feature = "online")]
         SmokeCommand::Preview(args) => run_preview(args).await,
+        #[cfg(feature = "online")]
+        SmokeCommand::PlayOnline(args) => run_play_online(args).await,
     }
 }
 
@@ -511,6 +559,334 @@ async fn play_preview_song(
         Err(err) => {
             eprintln!("\n[error] {}", format_strict_mismatch_advice(&err));
             Err(anyhow::anyhow!("{err}"))
+        }
+    }
+}
+
+#[cfg(feature = "online")]
+async fn run_play_online(args: PlayOnlineArgs) -> Result<()> {
+    let (config, cfg_path) = HesperConfig::load_or_init().context("初始化 Hesper 配置失败")?;
+    let strict = args.strict || config.strict_bit_perfect;
+    let volume = args.volume.unwrap_or(config.volume).clamp(0.0, 1.0);
+    let wrapper_raw = args.wrapper_url.as_deref().unwrap_or(&config.wrapper_url);
+    let prefer_hires = !args.no_hires;
+
+    println!(
+        "[config] path={} device_id={} wrapper_url={} strict={} volume={:.2} seek_s={}",
+        cfg_path.display(),
+        config.device_id,
+        wrapper_raw,
+        strict,
+        volume,
+        args.seek
+    );
+
+    let http = default_http_client().context("初始化 HTTP 客户端失败")?;
+    let wrapper = WrapperClient::new(wrapper_raw, http.clone())
+        .context("Wrapper v2 地址校验失败（安全策略仅允许回环地址）")?;
+
+    let health = wrapper.health().await.with_context(|| {
+        format!(
+            "连接 Wrapper v2 `/health` 失败。\n{}",
+            wrapper_v2_onboarding_guide(wrapper_raw, None)
+        )
+    })?;
+    let info = wrapper
+        .info()
+        .await
+        .context("校验 Wrapper v2 `/info` 契约失败")?;
+    println!(
+        "[wrapper] health={} version={} protocol_version={} context_format={} decryption={} profile={:?}",
+        health.status,
+        info.version,
+        info.protocol_version,
+        info.context_format,
+        info.decryption,
+        info.profile
+    );
+
+    let dev_provider = Arc::new(DeveloperTokenProvider::from_config(http.clone(), &config));
+    let keyring = Arc::new(KeyringStore::new());
+    let auth = Arc::new(AuthSessionManager::new(dev_provider, keyring));
+    let amp = Arc::new(AmpClient::new(http.clone(), Arc::clone(&auth)));
+
+    // 若尚未在 oo7 导入凭证，尝试从可信回环 Wrapper v2 自动同步
+    if matches!(auth.media_user_token().await, Ok(None))
+        && let Ok(creds) = wrapper.credentials().await
+    {
+        let _ = auth.import_media_user_token(creds.music_user_token).await;
+        println!("[auth] 已从本地回环 Wrapper v2 同步会话凭证并加密存入 oo7 密钥环");
+    }
+
+    let storefront = if let Some(sf) = args.storefront.clone() {
+        sf
+    } else if let Ok(acc) = amp.fetch_account_status().await {
+        println!(
+            "[account] storefront={} subscription_active={}",
+            acc.storefront, acc.subscription_active
+        );
+        acc.storefront
+    } else {
+        "us".to_string()
+    };
+
+    let prefetch = Arc::new(PrefetchCoordinator::default());
+    let runtime = tokio::runtime::Handle::current();
+    let cancel = spawn_ctrl_c_token();
+
+    // 首曲使用 P0 实时分辨率立刻起播；第二首及后续交给后台任务异步预热，绝不阻塞首曲起播或抢占 P0 锁
+    let first_id = &args.adam_ids[0];
+    let first_plan = resolve_online_track_plan(
+        first_id,
+        &storefront,
+        prefer_hires,
+        &http,
+        Some(amp.as_ref()),
+        &wrapper,
+        WrapperPriority::P0Realtime,
+    )
+    .await
+    .with_context(|| format!("解析在线曲目 `{first_id}` 失败"))?;
+
+    let seek_ms = args.seek.saturating_mul(1_000);
+    let mut sources = Vec::with_capacity(args.adam_ids.len());
+
+    // 构造首曲 DecoderTrackSource
+    {
+        let tier_label = format_online_tier(first_plan.quality_tier);
+        let title = first_plan
+            .song
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| format!("Adam {}", first_plan.adam_id));
+        let artist = first_plan
+            .song
+            .as_ref()
+            .map(|s| s.artist_name.clone())
+            .unwrap_or_else(|| "Apple Music".to_string());
+        let album = first_plan
+            .song
+            .as_ref()
+            .map(|s| s.album_name.clone())
+            .unwrap_or_default();
+
+        let planned_start_seg =
+            am_api::stream::locate_segment_for_ms(&first_plan.playlist.segments, seek_ms);
+        let planned_seg_start_ms = first_plan
+            .playlist
+            .segments
+            .get(planned_start_seg)
+            .map(|s| s.start_ms)
+            .unwrap_or(0);
+        let fine_seek_ms = if seek_ms > planned_seg_start_ms {
+            Some(seek_ms)
+        } else {
+            None
+        };
+
+        println!(
+            "[plan] track=\"{}\" id={} tier=\"{}\" segments={} seek_seg={} seg_start_ms={}ms",
+            title,
+            first_plan.adam_id,
+            tier_label,
+            first_plan.playlist.segments.len(),
+            planned_start_seg,
+            planned_seg_start_ms
+        );
+
+        let rt_h = runtime.clone();
+        let http_c = http.clone();
+        let wrapper_c = wrapper.clone();
+        let prefetch_c = Arc::clone(&prefetch);
+        sources.push(DecoderTrackSource {
+            track_id: first_plan.adam_id.clone(),
+            title,
+            artist,
+            album,
+            start_pts_ms: planned_seg_start_ms,
+            post_open_seek_ms: fine_seek_ms,
+            open_decoder: Box::new(move |tok| {
+                let (reader, _actual_ms) = OnlineFragmentReader::open_at_ms(
+                    rt_h,
+                    http_c,
+                    wrapper_c,
+                    prefetch_c,
+                    first_plan,
+                    seek_ms,
+                    Arc::clone(&tok),
+                );
+                let dec = FfmpegDecoder::open_reader(reader, Some("stream.m4a"), tok)
+                    .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+                Ok(Box::new(dec) as Box<dyn AudioDecoder>)
+            }),
+        });
+    }
+
+    // 对第 2..N 首启动非阻塞后台 Prefetch 任务（P1/P2），按序通过 oneshot 交付结果，切曲时若未就绪可 P0 兜底
+    if args.adam_ids.len() > 1 {
+        let mut prefetch_rxs = Vec::with_capacity(args.adam_ids.len() - 1);
+        let mut prefetch_txs = Vec::with_capacity(args.adam_ids.len() - 1);
+        for upcoming_id in &args.adam_ids[1..] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            prefetch_txs.push((upcoming_id.clone(), tx));
+            prefetch_rxs.push((upcoming_id.clone(), rx));
+        }
+
+        let auth_bg = Arc::clone(&auth);
+        let http_bg = http.clone();
+        let amp_bg = Arc::clone(&amp);
+        let wrapper_bg = wrapper.clone();
+        let prefetch_bg = Arc::clone(&prefetch);
+        let sf_bg = storefront.clone();
+        tokio::spawn(async move {
+            for (upcoming_id, tx) in prefetch_txs {
+                let res = prefetch_bg
+                    .prefetch_upcoming_track(
+                        &auth_bg,
+                        &http_bg,
+                        Some(amp_bg.as_ref()),
+                        &wrapper_bg,
+                        &upcoming_id,
+                        &sf_bg,
+                        prefer_hires,
+                        10_000,
+                    )
+                    .await;
+                let _ = tx.send(res);
+            }
+        });
+
+        for (upcoming_id, rx) in prefetch_rxs {
+            let rt_h = runtime.clone();
+            let http_c = http.clone();
+            let amp_c = Arc::clone(&amp);
+            let wrapper_c = wrapper.clone();
+            let prefetch_c = Arc::clone(&prefetch);
+            let sf_c = storefront.clone();
+
+            sources.push(DecoderTrackSource {
+                track_id: upcoming_id.clone(),
+                title: format!("Adam {upcoming_id}"),
+                artist: "Apple Music".to_string(),
+                album: String::new(),
+                start_pts_ms: 0,
+                post_open_seek_ms: None,
+                open_decoder: Box::new(move |tok| {
+                    let plan = match rt_h.block_on(rx) {
+                        Ok(Some(p)) => p,
+                        _ => rt_h
+                            .block_on(resolve_online_track_plan(
+                                &upcoming_id,
+                                &sf_c,
+                                prefer_hires,
+                                &http_c,
+                                Some(amp_c.as_ref()),
+                                &wrapper_c,
+                                WrapperPriority::P0Realtime,
+                            ))
+                            .map_err(PlaybackError::from)?,
+                    };
+                    println!(
+                        "[plan] track=\"{}\" id={} tier=\"{}\" segments={}",
+                        plan.song
+                            .as_ref()
+                            .map(|s| s.name.as_str())
+                            .unwrap_or(&upcoming_id),
+                        plan.adam_id,
+                        format_online_tier(plan.quality_tier),
+                        plan.playlist.segments.len()
+                    );
+                    let (reader, _actual_ms) = OnlineFragmentReader::open_at_ms(
+                        rt_h,
+                        http_c,
+                        wrapper_c,
+                        prefetch_c,
+                        plan,
+                        0,
+                        Arc::clone(&tok),
+                    );
+                    let dec = FfmpegDecoder::open_reader(reader, Some("stream.m4a"), tok)
+                        .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+                    Ok(Box::new(dec) as Box<dyn AudioDecoder>)
+                }),
+            });
+        }
+    }
+
+    let engine = LocalPlaybackEngine::new(strict, volume)
+        .map_err(|e| anyhow::anyhow!("初始化音频引擎失败: {e}"))?;
+    let clock_reader = engine.clock_reader();
+    let max_secs = args.max_secs;
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        engine.play_sources(
+            sources,
+            strict,
+            volume,
+            max_secs,
+            cancel,
+            |snap, pos_ms, buffered_frames| {
+                let clk = clock_reader.read_snapshot();
+                println!(
+                    "[progress] track=\"{}\" driver_hz={} badge={} pos_ms={} gen={} buffered_frames={}",
+                    snap.current_track
+                        .as_ref()
+                        .map(|t| t.title.as_str())
+                        .unwrap_or("-"),
+                    snap.driver_rate_hz,
+                    format_badge(&snap.badge),
+                    pos_ms,
+                    clk.generation,
+                    buffered_frames,
+                );
+            },
+        )
+    })
+    .await
+    .context("在线播放工作线程异常退出")?;
+
+    match outcome {
+        Ok(summary) => {
+            println!(
+                "\n=== M1b PlayOnline 汇总 ({} 首) ===",
+                summary.reports.len()
+            );
+            for r in &summary.reports {
+                println!(
+                    "  * {} | {} {}bit/{}Hz | action={} | sink={} | driver={}Hz | badge={} | last_pos={}ms",
+                    r.track.title,
+                    r.track.codec,
+                    r.track.bit_depth,
+                    r.track.sample_rate_hz,
+                    r.switch_action,
+                    r.active_sink_name,
+                    r.driver_rate_hz,
+                    format_badge(&r.badge),
+                    r.last_position_ms,
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("\n[error] {}", format_strict_mismatch_advice(&err));
+            Err(anyhow::anyhow!("{err}"))
+        }
+    }
+}
+
+#[cfg(feature = "online")]
+fn format_online_tier(tier: OnlineQualityTier) -> String {
+    match tier {
+        OnlineQualityTier::HiResAlac {
+            sample_rate_hz,
+            bit_depth,
+        } => format!("Hi-Res ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
+        OnlineQualityTier::LosslessAlac {
+            sample_rate_hz,
+            bit_depth,
+        } => format!("Lossless ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
+        OnlineQualityTier::Aac256Fallback => {
+            "AAC 256 kbps Fallback (无 ALAC 资源，复用 FairPlay 解密链路)".to_string()
         }
     }
 }
