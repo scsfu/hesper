@@ -446,8 +446,6 @@ impl HesperAuthDialog {
             {
                 let apple_id = dlg.imp().wrapper_apple_id_entry.text().trim().to_string();
                 let password = dlg.imp().wrapper_password_entry.text().to_string();
-                // 立即清空密码输入框避免明文滞留 UI 缓冲
-                dlg.imp().wrapper_password_entry.set_text("");
                 if apple_id.is_empty() || password.is_empty() {
                     dlg.imp()
                         .wrapper_validation_label
@@ -455,6 +453,8 @@ impl HesperAuthDialog {
                     dlg.imp().wrapper_validation_label.set_visible(true);
                     return;
                 }
+                // 立即清空密码输入框避免明文滞留 UI 缓冲
+                dlg.imp().wrapper_password_entry.set_text("");
                 dlg.imp().wrapper_validation_label.set_visible(false);
                 let canonical = valid_url.as_str().trim_end_matches('/').to_string();
                 dlg.emit_action(UiAction::WrapperLogin {

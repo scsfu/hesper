@@ -542,33 +542,34 @@ impl WrapperClient {
 
     pub async fn login(
         &self,
-        apple_id: &str,
+        username: &str,
         password: &str,
     ) -> Result<LoginOutcome, WrapperError> {
         #[derive(Serialize)]
         struct LoginBody<'a> {
-            apple_id: &'a str,
+            username: &'a str,
             password: &'a str,
         }
+        let trimmed_username = username.trim();
         let url = self.endpoint("session/login")?;
         let (status, body) = self
             .send_serialized(WrapperPriority::P0Realtime, Duration::from_secs(60), || {
-                self.http
-                    .post(url.clone())
-                    .json(&LoginBody { apple_id, password })
+                self.http.post(url.clone()).json(&LoginBody {
+                    username: trimmed_username,
+                    password,
+                })
             })
             .await?;
 
         if status == StatusCode::ACCEPTED {
             let v: Value =
                 serde_json::from_str(&body).map_err(|e| WrapperError::Parse(e.to_string()))?;
-            let challenge_id = v
-                .get("challenge_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            let challenge_id = extract_challenge_id(&v).ok_or_else(|| {
+                WrapperError::Parse("202 Accepted 响应缺少有效的 challenge_id".to_string())
+            })?;
             let kind = v
                 .get("kind")
+                .or_else(|| v.get("challenge").and_then(|c| c.get("kind")))
                 .and_then(Value::as_str)
                 .unwrap_or("two_factor")
                 .to_string();
@@ -744,11 +745,56 @@ fn extract_enhanced_hls_from_playback(v: &Value) -> Option<String> {
     None
 }
 
+fn extract_challenge_id(v: &Value) -> Option<String> {
+    v.get("challenge_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            v.get("challenge")
+                .and_then(|c| c.get("challenge_id").or_else(|| c.get("id")))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_http_json_request(sock: &mut TcpStream) -> (String, Value) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let n = sock.read(&mut chunk).await.expect("read request");
+            assert!(n > 0, "unexpected EOF while reading HTTP headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| val.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = sock.read(&mut chunk).await.expect("read body");
+            assert!(n > 0, "unexpected EOF while reading HTTP body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = &buf[header_end..header_end + content_length];
+        let json: Value = serde_json::from_slice(body).expect("parse request JSON");
+        (head, json)
+    }
 
     #[test]
     fn loopback_validator_allows_only_loopback_hosts() {
@@ -847,6 +893,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_and_challenge_submit_send_exact_wrapper_v2_json_keys() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            // 1. POST /session/login
+            let (mut sock, _) = listener.accept().await.expect("accept login");
+            let (head, json) = read_http_json_request(&mut sock).await;
+            assert!(
+                head.starts_with("POST /session/login "),
+                "unexpected request line: {head}"
+            );
+            let obj = json.as_object().expect("login body must be JSON object");
+            let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, vec!["password", "username"]);
+            assert!(!obj.contains_key("apple_id"));
+            assert_eq!(obj["username"], "user@example.com");
+            assert_eq!(obj["password"], "s3cr3t! ");
+
+            let resp_body = r#"{"challenge_id":"ch-202","kind":"two_factor"}"#;
+            let resp = format!(
+                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write login");
+
+            // 2. POST /session/challenge
+            let (mut sock, _) = listener.accept().await.expect("accept challenge");
+            let (head, json) = read_http_json_request(&mut sock).await;
+            assert!(
+                head.starts_with("POST /session/challenge "),
+                "unexpected request line: {head}"
+            );
+            let obj = json
+                .as_object()
+                .expect("challenge body must be JSON object");
+            let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, vec!["challenge_id", "code"]);
+            assert_eq!(obj["challenge_id"], "ch-202");
+            assert_eq!(obj["code"], "123456");
+
+            let resp_body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            sock.write_all(resp.as_bytes())
+                .await
+                .expect("write challenge");
+        });
+
+        let client =
+            WrapperClient::new(&format!("http://{addr}"), Client::new()).expect("loopback");
+        match client
+            .login(" user@example.com ", "s3cr3t! ")
+            .await
+            .expect("login")
+        {
+            LoginOutcome::TwoFactorRequired(handle) => {
+                assert_eq!(handle.challenge_id, "ch-202");
+                assert_eq!(handle.kind, "two_factor");
+                handle.submit_code(" 123456 ").await.expect("submit 2fa");
+            }
+            LoginOutcome::Authenticated => panic!("expected 2FA"),
+        }
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
     async fn two_factor_cancel_sends_empty_code_to_unlock_worker() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -856,17 +973,26 @@ mod tests {
         tokio::spawn(async move {
             for idx in 0..2 {
                 let (mut sock, _) = listener.accept().await.expect("accept");
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.expect("read");
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (head, json) = read_http_json_request(&mut sock).await;
                 let resp = if idx == 0 {
+                    assert!(head.starts_with("POST /session/login "));
+                    let obj = json.as_object().expect("login object");
+                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    keys.sort_unstable();
+                    assert_eq!(keys, vec!["password", "username"]);
+
                     let body = r#"{"challenge_id":"ch-42","kind":"two_factor"}"#;
                     format!(
                         "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                 } else {
-                    if req.contains("/session/challenge") && req.contains("\"code\":\"\"") {
+                    assert!(head.starts_with("POST /session/challenge "));
+                    let obj = json.as_object().expect("challenge object");
+                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    keys.sort_unstable();
+                    assert_eq!(keys, vec!["challenge_id", "code"]);
+                    if obj["challenge_id"] == "ch-42" && obj["code"] == "" {
                         saw_clone.store(true, Ordering::Release);
                     }
                     let body = r#"{"cancelled":true}"#;
@@ -889,6 +1015,28 @@ mod tests {
             LoginOutcome::Authenticated => panic!("expected 2FA"),
         }
         assert!(saw_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn extract_challenge_id_handles_top_level_nested_and_missing() {
+        assert_eq!(
+            extract_challenge_id(&serde_json::json!({"challenge_id": "ch-1"})).as_deref(),
+            Some("ch-1")
+        );
+        assert_eq!(
+            extract_challenge_id(&serde_json::json!({"challenge": {"id": "ch-2"}})).as_deref(),
+            Some("ch-2")
+        );
+        assert_eq!(
+            extract_challenge_id(&serde_json::json!({"challenge": {"challenge_id": "ch-3"}}))
+                .as_deref(),
+            Some("ch-3")
+        );
+        assert_eq!(extract_challenge_id(&serde_json::json!({})), None);
+        assert_eq!(
+            extract_challenge_id(&serde_json::json!({"challenge_id": "   "})),
+            None
+        );
     }
 
     #[test]
