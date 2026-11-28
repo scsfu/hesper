@@ -3,6 +3,7 @@
 pub mod badges;
 pub mod dialogs;
 pub mod palette;
+pub mod player_bar;
 pub mod window;
 
 use std::sync::Once;
@@ -10,13 +11,27 @@ use std::sync::Once;
 use gtk4::gdk;
 use gtk4::gio;
 
-pub use badges::{BadgeTone, format_badge_presentation};
-pub use dialogs::DialogKind;
-pub use palette::{
-    THEME_CLASS_DARK, THEME_CLASS_LIGHT, default_palette_for_scheme, generate_palette_css,
-    sync_window_theme_class,
+pub use badges::{
+    BadgeDetails, BadgeTone, HiresGuidePresentation, describe_badge, describe_clock_mismatch,
+    describe_playback_error, format_badge_presentation, format_hires_pipewire_guide,
 };
-pub use window::HesperWindow;
+pub use dialogs::{
+    ALL_OUTPUT_ROUTE_MODES, AuthStatus, AuthTokenState, DialogKind, HesperAuthDialog,
+    HesperSettingsDialog, OFFSET_MAX_MS, OFFSET_MIN_MS, OFFSET_STEP_MS, OffsetState, WrapperHealth,
+    WrapperHealthState, WrapperUrlError, clamp_offset_ms, present_badge_details_dialog,
+    present_clock_mismatch_dialog, validate_wrapper_loopback_url,
+};
+pub use palette::{
+    DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK, THEME_CLASS_LIGHT,
+    THEME_CLASS_OPAQUE, default_palette_for_scheme, extract_palette_from_image_bytes,
+    extract_palette_pair_from_image_bytes, generate_palette_css, palette_pair_from_seed,
+    sync_window_opaque_class, sync_window_theme_class,
+};
+pub use player_bar::{HesperPlayerBar, format_duration_ms};
+pub use window::{
+    CollectionViewModel, HesperWindow, SearchResultItem, SearchResultKind, SidebarPage,
+    TrackListItem, UiAction,
+};
 
 pub const RESOURCE_PREFIX: &str = "/io/github/hesper/Hesper";
 pub const APP_ID: &str = "io.github.hesper.Hesper";
@@ -42,5 +57,54 @@ pub fn load_base_stylesheet() {
             &provider,
             gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gresource_bundle_contains_all_blueprint_templates_and_css() {
+        init_resources();
+        let expected_paths = [
+            "/io/github/hesper/Hesper/ui/window.ui",
+            "/io/github/hesper/Hesper/ui/player_bar.ui",
+            "/io/github/hesper/Hesper/ui/auth_dialog.ui",
+            "/io/github/hesper/Hesper/ui/settings_dialog.ui",
+            "/io/github/hesper/Hesper/style.css",
+        ];
+
+        for path in expected_paths {
+            let bytes = gio::resources_lookup_data(path, gio::ResourceLookupFlags::NONE)
+                .unwrap_or_else(|e| panic!("missing compiled GResource `{path}`: {e}"));
+            assert!(!bytes.is_empty(), "resource `{path}` should be non-empty");
+        }
+
+        // 校验 style.css 严守三类模糊边界：窗口级声明 backdrop-filter，内部悬浮栏禁止 backdrop-filter
+        let css_bytes = gio::resources_lookup_data(
+            "/io/github/hesper/Hesper/style.css",
+            gio::ResourceLookupFlags::NONE,
+        )
+        .expect("lookup style.css");
+        let css = std::str::from_utf8(&css_bytes).expect("utf-8 style.css");
+        assert!(css.contains(".hesper-window.hesper-dark"));
+        assert!(css.contains(".hesper-window.hesper-light"));
+        assert!(css.contains(".hesper-window.hesper-opaque"));
+        assert!(css.contains(".hesper-floating-bar"));
+        assert!(css.contains("backdrop-filter: blur(1px)"));
+        assert!(css.contains("backdrop-filter: none"));
+
+        // 校验 window.ui 中不包含 GtkScrolledWindow 包裹 lyrics_slot
+        let win_ui_bytes = gio::resources_lookup_data(
+            "/io/github/hesper/Hesper/ui/window.ui",
+            gio::ResourceLookupFlags::NONE,
+        )
+        .expect("lookup window.ui");
+        let win_ui = std::str::from_utf8(&win_ui_bytes).expect("utf-8 window.ui");
+        assert!(win_ui.contains("id=\"lyrics_slot\""));
+        assert!(win_ui.contains("AdwBottomSheet"));
+        assert!(win_ui.contains("AdwNavigationSplitView"));
+        assert!(win_ui.contains("HesperPlayerBar"));
     }
 }

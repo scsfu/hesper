@@ -1,0 +1,144 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $HesperSettingsDialog: Adw.PreferencesDialog {
+  title: "Settings";
+  content-width: 560;
+  content-height: 640;
+
+  Adw.PreferencesPage settings_page {
+    title: "Preferences";
+    icon-name: "emblem-system-symbolic";
+
+    Adw.PreferencesGroup audio_group {
+      title: "Audio &amp; Bit-Perfect";
+      description: "PipeWire clock verification and Strict hardware rate matching.";
+
+      Adw.SwitchRow strict_bit_perfect_row {
+        title: "Strict Bit-Perfect Mode";
+        subtitle: "Lock software volume to 100% and stop immediately on clock mismatch";
+      }
+
+      Adw.ActionRow hires_conf_row {
+        title: "PipeWire Hi-Res Config";
+        subtitle: "~/.config/pipewire/pipewire.conf.d/99-hesper-hires.conf";
+
+        [suffix]
+        Gtk.Box {
+          orientation: horizontal;
+          spacing: 6;
+          valign: center;
+
+          Gtk.Button copy_hires_conf_btn {
+            label: "Copy Config";
+          }
+
+          Gtk.Button open_hires_guide_btn {
+            label: "Guide";
+          }
+        }
+      }
+
+      Adw.ActionRow {
+        activatable: false;
+
+        child: Gtk.Label hires_conf_preview_label {
+          wrap: true;
+          selectable: true;
+          xalign: 0.0;
+          margin-top: 8;
+          margin-bottom: 8;
+          margin-start: 12;
+          margin-end: 12;
+          styles ["hesper-code-preview"]
+        };
+      }
+    }
+
+    Adw.PreferencesGroup offset_group {
+      title: "Lyrics Offset Calibration";
+      description: "Stored per active output sink and route mode (-2000 to +2000 ms; positive advances lyrics).";
+
+      Adw.ActionRow offset_sink_row {
+        title: "Active Output Sink";
+        subtitle: "Default PipeWire Sink";
+      }
+
+      Adw.ComboRow offset_mode_row {
+        title: "Output Route Mode";
+        model: Gtk.StringList {
+          strings [
+            "PCM Bit-Perfect",
+            "PCM Standard",
+            "Atmos Binaural",
+            "Atmos Multichannel",
+            "HDMI Passthrough"
+          ]
+        };
+      }
+
+      Adw.SpinRow offset_spin_row {
+        title: "Calibration Offset (ms)";
+        subtitle: "Adjust synchronization between audio output and TTML lyrics";
+        numeric: true;
+        adjustment: Gtk.Adjustment offset_adjustment {
+          lower: -2000.0;
+          upper: 2000.0;
+          step-increment: 10.0;
+          page-increment: 50.0;
+          value: 0.0;
+        };
+      }
+
+      Adw.ActionRow offset_quick_row {
+        title: "Quick Fine-Tuning";
+
+        [suffix]
+        Gtk.Box {
+          orientation: horizontal;
+          spacing: 6;
+          valign: center;
+
+          Gtk.Button offset_minus_btn {
+            label: "-10 ms";
+          }
+
+          Gtk.Button offset_reset_btn {
+            label: "0 ms";
+          }
+
+          Gtk.Button offset_plus_btn {
+            label: "+10 ms";
+          }
+        }
+      }
+    }
+
+    Adw.PreferencesGroup appearance_group {
+      title: "Appearance &amp; Compositor Blur";
+      description: "Window-level ext-background-effect-v1 region declaration respects Hyprland blur settings.";
+
+      Adw.SwitchRow opaque_window_row {
+        title: "Opaque Window Surface";
+        subtitle: "Disable window transparency and compositor blur region (.hesper-opaque)";
+      }
+    }
+
+    Adw.PreferencesGroup device_group {
+      title: "Device Identity";
+      description: "Persistent random 64-bit device_id stored with 0600 permissions.";
+
+      Adw.ActionRow device_id_row {
+        title: "Device ID";
+        subtitle: "Not initialized";
+
+        [suffix]
+        Gtk.Button rotate_device_id_btn {
+          label: "Forget Device";
+          valign: center;
+          styles ["destructive-action"]
+        }
+      }
+    }
+  }
+}

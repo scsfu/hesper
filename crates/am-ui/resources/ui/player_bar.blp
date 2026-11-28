@@ -1,0 +1,180 @@
+using Gtk 4.0;
+
+template $HesperPlayerBar: Gtk.Box {
+  orientation: horizontal;
+  spacing: 14;
+  valign: center;
+  styles ["hesper-floating-bar"]
+
+  Gtk.Box artwork_container {
+    width-request: 52;
+    height-request: 52;
+    valign: center;
+    overflow: hidden;
+    styles ["hesper-artwork-frame"]
+
+    Gtk.Stack artwork_stack {
+      transition-type: crossfade;
+
+      Gtk.StackPage {
+        name: "fallback";
+        child: Gtk.Image {
+          icon-name: "audio-x-generic-symbolic";
+          pixel-size: 24;
+          halign: center;
+          valign: center;
+          styles ["dim-label"]
+        };
+      }
+
+      Gtk.StackPage {
+        name: "image";
+        child: Gtk.Picture cover_picture {
+          content-fit: cover;
+          can-shrink: true;
+          width-request: 52;
+          height-request: 52;
+        };
+      }
+    }
+  }
+
+  Gtk.Box track_meta_box {
+    orientation: vertical;
+    valign: center;
+    spacing: 2;
+    width-request: 180;
+
+    Gtk.Label track_title_label {
+      label: "Not Playing";
+      xalign: 0.0;
+      ellipsize: end;
+      single-line-mode: true;
+      styles ["heading"]
+    }
+
+    Gtk.Label track_subtitle_label {
+      label: "Select a track or import Apple Music cookies";
+      xalign: 0.0;
+      ellipsize: end;
+      single-line-mode: true;
+      styles ["caption", "dim-label"]
+    }
+  }
+
+  Gtk.Box transport_seek_box {
+    orientation: vertical;
+    hexpand: true;
+    valign: center;
+    spacing: 2;
+
+    Gtk.Box transport_buttons_box {
+      orientation: horizontal;
+      halign: center;
+      spacing: 6;
+
+      Gtk.Button prev_button {
+        icon-name: "media-skip-backward-symbolic";
+        tooltip-text: "Previous Track";
+        styles ["flat", "circular"]
+      }
+
+      Gtk.Button play_pause_button {
+        icon-name: "media-playback-start-symbolic";
+        tooltip-text: "Play / Pause";
+        styles ["circular", "suggested-action"]
+      }
+
+      Gtk.Button next_button {
+        icon-name: "media-skip-forward-symbolic";
+        tooltip-text: "Next Track";
+        styles ["flat", "circular"]
+      }
+    }
+
+    Gtk.Box seek_row_box {
+      orientation: horizontal;
+      spacing: 8;
+
+      Gtk.Label position_label {
+        label: "0:00";
+        width-chars: 5;
+        xalign: 1.0;
+        styles ["caption", "numeric", "dim-label"]
+      }
+
+      Gtk.Scale seek_scale {
+        orientation: horizontal;
+        hexpand: true;
+        draw-value: false;
+        adjustment: Gtk.Adjustment seek_adjustment {
+          lower: 0.0;
+          upper: 100.0;
+          step-increment: 1.0;
+          page-increment: 5.0;
+          value: 0.0;
+        };
+      }
+
+      Gtk.Label duration_label {
+        label: "0:00";
+        width-chars: 5;
+        xalign: 0.0;
+        styles ["caption", "numeric", "dim-label"]
+      }
+    }
+  }
+
+  Gtk.Box controls_right_box {
+    orientation: horizontal;
+    valign: center;
+    spacing: 8;
+
+    Gtk.Button badge_button {
+      tooltip-text: "View Bit-Perfect & PipeWire Clock Details";
+      styles ["flat", "hesper-badge-button"]
+
+      Gtk.Label badge_label {
+        label: "Idle";
+        styles ["hesper-badge-pill", "hesper-badge-neutral"]
+      }
+    }
+
+    Gtk.ToggleButton strict_toggle {
+      label: "Strict";
+      tooltip-text: "Strict Bit-Perfect (locks software volume to 100% and halts on clock mismatch)";
+      styles ["flat"]
+    }
+
+    Gtk.Box volume_box {
+      orientation: horizontal;
+      spacing: 4;
+      valign: center;
+
+      Gtk.Image volume_icon {
+        icon-name: "audio-volume-high-symbolic";
+        styles ["dim-label"]
+      }
+
+      Gtk.Scale volume_scale {
+        orientation: horizontal;
+        width-request: 92;
+        draw-value: false;
+        tooltip-text: "Software Volume (locked to 100% in Strict Bit-Perfect mode)";
+        adjustment: Gtk.Adjustment volume_adjustment {
+          lower: 0.0;
+          upper: 1.0;
+          step-increment: 0.02;
+          page-increment: 0.1;
+          value: 1.0;
+        };
+      }
+    }
+
+    Gtk.ToggleButton lyrics_toggle_button {
+      icon-name: "view-reveal-symbolic";
+      tooltip-text: "Expand / Collapse Lyrics Sheet";
+      styles ["flat", "circular"]
+    }
+  }
+}

@@ -3,50 +3,440 @@ using Adw 1;
 
 template $HesperWindow: Adw.ApplicationWindow {
   title: "Hesper";
-  default-width: 960;
-  default-height: 640;
+  default-width: 1120;
+  default-height: 740;
   styles ["hesper-window"]
 
-  content: Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {
-      title-widget: Adw.WindowTitle {
-        title: "Hesper";
-        subtitle: "Lossless Apple Music";
+  content: Adw.ToastOverlay toast_overlay {
+    child: Adw.BottomSheet lyrics_bottom_sheet {
+      can-open: true;
+      can-close: true;
+      full-width: true;
+      show-drag-handle: true;
+      reveal-bottom-bar: true;
+      modal: true;
+
+      content: Adw.NavigationSplitView split_view {
+        min-sidebar-width: 220;
+        max-sidebar-width: 280;
+
+        sidebar: Adw.NavigationPage sidebar_nav_page {
+          title: "Hesper";
+
+          child: Adw.ToolbarView {
+            [top]
+            Adw.HeaderBar {
+              show-end-title-buttons: false;
+            }
+
+            content: Gtk.Box sidebar_box {
+              orientation: vertical;
+              spacing: 8;
+              margin-top: 4;
+              margin-bottom: 92;
+              margin-start: 8;
+              margin-end: 8;
+
+              Gtk.ListBox nav_list {
+                selection-mode: single;
+                vexpand: true;
+                styles ["navigation-sidebar"]
+
+                Gtk.ListBoxRow nav_search_row {
+                  name: "search";
+                  Gtk.Box {
+                    orientation: horizontal;
+                    spacing: 10;
+                    margin-top: 8;
+                    margin-bottom: 8;
+                    margin-start: 6;
+                    margin-end: 6;
+                    Gtk.Image { icon-name: "system-search-symbolic"; }
+                    Gtk.Label { label: "Search"; xalign: 0.0; }
+                  }
+                }
+
+                Gtk.ListBoxRow nav_collection_row {
+                  name: "collection";
+                  Gtk.Box {
+                    orientation: horizontal;
+                    spacing: 10;
+                    margin-top: 8;
+                    margin-bottom: 8;
+                    margin-start: 6;
+                    margin-end: 6;
+                    Gtk.Image { icon-name: "library-music-symbolic"; }
+                    Gtk.Label { label: "Album / Playlist"; xalign: 0.0; }
+                  }
+                }
+
+                Gtk.ListBoxRow nav_queue_row {
+                  name: "queue";
+                  Gtk.Box {
+                    orientation: horizontal;
+                    spacing: 10;
+                    margin-top: 8;
+                    margin-bottom: 8;
+                    margin-start: 6;
+                    margin-end: 6;
+                    Gtk.Image { icon-name: "view-list-symbolic"; }
+                    Gtk.Label { label: "Queue"; xalign: 0.0; }
+                  }
+                }
+
+                Gtk.ListBoxRow nav_account_row {
+                  name: "account";
+                  Gtk.Box {
+                    orientation: horizontal;
+                    spacing: 10;
+                    margin-top: 8;
+                    margin-bottom: 8;
+                    margin-start: 6;
+                    margin-end: 6;
+                    Gtk.Image { icon-name: "avatar-default-symbolic"; }
+                    Gtk.Label { label: "Account & Wrapper"; xalign: 0.0; }
+                  }
+                }
+
+                Gtk.ListBoxRow nav_settings_row {
+                  name: "settings";
+                  Gtk.Box {
+                    orientation: horizontal;
+                    spacing: 10;
+                    margin-top: 8;
+                    margin-bottom: 8;
+                    margin-start: 6;
+                    margin-end: 6;
+                    Gtk.Image { icon-name: "emblem-system-symbolic"; }
+                    Gtk.Label { label: "Settings"; xalign: 0.0; }
+                  }
+                }
+              }
+
+              Gtk.Box sidebar_status_card {
+                orientation: vertical;
+                spacing: 4;
+                styles ["hesper-tonal-card"]
+
+                Gtk.Label sidebar_account_label {
+                  label: "Account: Not Signed In";
+                  xalign: 0.0;
+                  ellipsize: end;
+                  styles ["caption-heading"]
+                }
+
+                Gtk.Label sidebar_wrapper_label {
+                  label: "Wrapper v2: Unconfigured";
+                  xalign: 0.0;
+                  ellipsize: end;
+                  styles ["caption", "dim-label"]
+                }
+
+                Gtk.Button sidebar_auth_button {
+                  label: "Manage Auth & Wrapper";
+                  margin-top: 4;
+                  styles ["pill"]
+                }
+              }
+            };
+          };
+        };
+
+        content: Adw.NavigationPage content_nav_page {
+          title: "Search";
+
+          child: Adw.ToolbarView {
+            [top]
+            Adw.HeaderBar {
+              title-widget: Adw.WindowTitle header_title {
+                title: "Hesper";
+                subtitle: "Lossless Apple Music";
+              };
+
+              [end]
+              Gtk.Button open_settings_button {
+                icon-name: "emblem-system-symbolic";
+                tooltip-text: "Settings";
+              }
+
+              [end]
+              Gtk.Button open_auth_button {
+                icon-name: "avatar-default-symbolic";
+                tooltip-text: "Account & Wrapper v2";
+              }
+            }
+
+            content: Gtk.Box main_content_box {
+              orientation: vertical;
+              spacing: 8;
+              margin-top: 8;
+              margin-bottom: 92;
+              margin-start: 16;
+              margin-end: 16;
+
+              Gtk.Stack content_stack {
+                hexpand: true;
+                vexpand: true;
+                transition-type: crossfade;
+
+                Gtk.StackPage {
+                  name: "search";
+                  child: Gtk.Box search_page_box {
+                    orientation: vertical;
+                    spacing: 12;
+
+                    Gtk.Box search_bar_box {
+                      orientation: horizontal;
+                      spacing: 8;
+
+                      Gtk.SearchEntry search_entry {
+                        hexpand: true;
+                        placeholder-text: "Search Apple Music catalog (songs, albums, playlists)...";
+                      }
+
+                      Gtk.Button search_submit_button {
+                        label: "Search";
+                        styles ["suggested-action"]
+                      }
+                    }
+
+                    Gtk.Stack search_results_stack {
+                      vexpand: true;
+
+                      Gtk.StackPage {
+                        name: "empty";
+                        child: Adw.StatusPage search_empty_status {
+                          icon-name: "system-search-symbolic";
+                          title: "Search Apple Music";
+                          description: "Search Hi-Res Lossless ALAC, AAC 256, and Spatial Audio tracks.";
+                        };
+                      }
+
+                      Gtk.StackPage {
+                        name: "list";
+                        child: Gtk.ScrolledWindow {
+                          vexpand: true;
+                          hscrollbar-policy: never;
+
+                          Gtk.ListBox search_results_list {
+                            selection-mode: none;
+                            styles ["boxed-list"]
+                          }
+                        };
+                      }
+                    }
+                  };
+                }
+
+                Gtk.StackPage {
+                  name: "collection";
+                  child: Gtk.Box collection_page_box {
+                    orientation: vertical;
+                    spacing: 12;
+
+                    Gtk.Stack collection_stack {
+                      vexpand: true;
+
+                      Gtk.StackPage {
+                        name: "empty";
+                        child: Adw.StatusPage collection_empty_status {
+                          icon-name: "library-music-symbolic";
+                          title: "No Collection Selected";
+                          description: "Select an album or playlist from Search to view tracks.";
+                        };
+                      }
+
+                      Gtk.StackPage {
+                        name: "loaded";
+                        child: Gtk.Box {
+                          orientation: vertical;
+                          spacing: 12;
+
+                          Gtk.Box collection_header_box {
+                            orientation: horizontal;
+                            spacing: 12;
+                            styles ["hesper-tonal-card"]
+
+                            Gtk.Box collection_info_box {
+                              orientation: vertical;
+                              spacing: 4;
+                              hexpand: true;
+
+                              Gtk.Label collection_title_label {
+                                xalign: 0.0;
+                                ellipsize: end;
+                                styles ["title-2"]
+                              }
+
+                              Gtk.Label collection_subtitle_label {
+                                xalign: 0.0;
+                                ellipsize: end;
+                                styles ["dim-label"]
+                              }
+                            }
+
+                            Gtk.Button collection_play_all_btn {
+                              label: "Play All";
+                              valign: center;
+                              styles ["suggested-action", "pill"]
+                            }
+
+                            Gtk.Button collection_queue_all_btn {
+                              label: "Queue All";
+                              valign: center;
+                              styles ["pill"]
+                            }
+                          }
+
+                          Gtk.ScrolledWindow {
+                            vexpand: true;
+                            hscrollbar-policy: never;
+
+                            Gtk.ListBox collection_tracks_list {
+                              selection-mode: none;
+                              styles ["boxed-list"]
+                            }
+                          }
+                        };
+                      }
+                    }
+                  };
+                }
+
+                Gtk.StackPage {
+                  name: "queue";
+                  child: Gtk.Box queue_page_box {
+                    orientation: vertical;
+                    spacing: 12;
+
+                    Gtk.Box queue_header_box {
+                      orientation: horizontal;
+                      spacing: 12;
+
+                      Gtk.Label queue_summary_label {
+                        label: "Playback Queue (0 tracks)";
+                        hexpand: true;
+                        xalign: 0.0;
+                        styles ["title-3"]
+                      }
+
+                      Gtk.Button clear_queue_button {
+                        label: "Clear Queue";
+                        styles ["destructive-action", "pill"]
+                      }
+                    }
+
+                    Gtk.Stack queue_stack {
+                      vexpand: true;
+
+                      Gtk.StackPage {
+                        name: "empty";
+                        child: Adw.StatusPage queue_empty_status {
+                          icon-name: "view-list-symbolic";
+                          title: "Queue is Empty";
+                          description: "Play or enqueue tracks from Search or an Album/Playlist.";
+                        };
+                      }
+
+                      Gtk.StackPage {
+                        name: "list";
+                        child: Gtk.ScrolledWindow {
+                          vexpand: true;
+                          hscrollbar-policy: never;
+
+                          Gtk.ListBox queue_tracks_list {
+                            selection-mode: none;
+                            styles ["boxed-list"]
+                          }
+                        };
+                      }
+                    }
+                  };
+                }
+              }
+
+              Gtk.Label status_label {
+                label: "Ready · Hesper";
+                xalign: 0.0;
+                ellipsize: end;
+                styles ["caption", "dim-label"]
+              }
+            };
+          };
+        };
       };
-    }
 
-    content: Gtk.Box root_box {
-      orientation: vertical;
-      spacing: 12;
-      margin-top: 12;
-      margin-bottom: 12;
-      margin-start: 16;
-      margin-end: 16;
+      bottom-bar: $HesperPlayerBar player_bar {
+        margin-start: 12;
+        margin-end: 12;
+        margin-bottom: 12;
+      };
 
-      // 冻结契约：直接在此容器内挂载 am_lyrics::LyricsView，严禁外套 Gtk.ScrolledWindow
-      Gtk.Box lyrics_slot {
+      sheet: Gtk.Box lyrics_sheet_box {
         orientation: vertical;
-        hexpand: true;
-        vexpand: true;
-      }
-
-      Gtk.Box status_bar {
-        orientation: horizontal;
         spacing: 12;
-        styles ["hesper-floating-bar"]
+        margin-top: 28;
+        margin-bottom: 16;
+        margin-start: 20;
+        margin-end: 20;
+        styles ["hesper-lyrics-sheet"]
 
-        Gtk.Label status_label {
-          label: "Ready · M2 Skeleton Lock";
+        Gtk.Box sheet_header_box {
+          orientation: horizontal;
+          spacing: 10;
+
+          Gtk.Button collapse_lyrics_button {
+            icon-name: "go-down-symbolic";
+            tooltip-text: "Collapse Lyrics";
+            styles ["flat", "circular"]
+          }
+
+          Gtk.Box sheet_track_box {
+            orientation: vertical;
+            hexpand: true;
+            spacing: 2;
+
+            Gtk.Label sheet_track_title {
+              label: "Lyrics";
+              xalign: 0.0;
+              ellipsize: end;
+              styles ["heading"]
+            }
+
+            Gtk.Label sheet_track_subtitle {
+              label: "240Hz Native TTML View";
+              xalign: 0.0;
+              ellipsize: end;
+              styles ["caption", "dim-label"]
+            }
+          }
+
+          Gtk.Button sheet_offset_minus_btn {
+            label: "-10ms";
+            tooltip-text: "Delay lyrics by 10ms";
+            styles ["flat"]
+          }
+
+          Gtk.Button sheet_offset_indicator_btn {
+            label: "0 ms";
+            tooltip-text: "Open Offset Calibration";
+            styles ["flat"]
+          }
+
+          Gtk.Button sheet_offset_plus_btn {
+            label: "+10ms";
+            tooltip-text: "Advance lyrics by 10ms";
+            styles ["flat"]
+          }
+        }
+
+        // 冻结契约：直接在此容器内挂载 am_lyrics::LyricsView，严禁外套 Gtk.ScrolledWindow
+        Gtk.Box lyrics_slot {
+          orientation: vertical;
           hexpand: true;
-          xalign: 0.0;
+          vexpand: true;
         }
-
-        Gtk.Label badge_label {
-          label: "Idle";
-          styles ["hesper-badge-pill"]
-        }
-      }
+      };
     };
   };
 }
