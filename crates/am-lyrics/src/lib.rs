@@ -5,9 +5,12 @@ pub mod ttml;
 pub mod view;
 
 pub use layout::{
-    BLUR_DOWNGRADE_THRESHOLD_MS, SpringScrollState, TARGET_FRAME_BUDGET_MS, TARGET_RENDER_MS,
+    BLUR_DOWNGRADE_THRESHOLD_MS, ClockTracker, FrameLatencyStats, FrameLatencyTracker,
+    HitTestResult, MeasuredLineMeta, SpringScrollState, TARGET_FRAME_BUDGET_MS, TARGET_RENDER_MS,
+    compute_active_lines, compute_syllable_progress, hit_test_line,
 };
 pub use ttml::{
     AgentRole, LyricLine, LyricSyllable, LyricsTimingMode, ParsedLyrics, TtmlError, parse_ttml,
+    parse_ttml_timestamp,
 };
 pub use view::LyricsView;

@@ -1,5 +1,8 @@
-//! Apple Music TTML 歌词数据模型与骨架解析器（M2a Track A 补全全量解析）。
+//! Apple Music TTML 歌词全特性解析器（Word/Line/Unsynced、`ttm:agent`、`x-bg`、`iTunesMetadata` 翻译/音译）。
 
+use std::collections::HashMap;
+
+use roxmltree::Node;
 use thiserror::Error;
 
 /// TTML 计时粒度。
@@ -78,10 +81,662 @@ pub enum TtmlError {
     MissingRootTt,
 }
 
+#[derive(Debug, Default)]
+struct SidecarMap {
+    translations: HashMap<String, Vec<(String, String)>>,
+    transliterations: HashMap<String, Vec<(String, String)>>,
+}
+
+/// 解析 Apple Music TTML 时间戳为毫秒。
+///
+/// 支持 `HH:MM:SS.mmm`、`MM:SS.mmm`、`SS.mmm`（小数部分可为任意位数）、
+/// 无小数秒以及 `1234ms` / `12.5s` / `1.5m` / `1h` 偏移时间格式。
+pub fn parse_ttml_timestamp(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    if let Some(ms_part) = s.strip_suffix("ms") {
+        let val: f64 = ms_part.trim().parse().ok()?;
+        return (val >= 0.0 && val.is_finite()).then_some(val.round() as u64);
+    }
+    if let Some(sec_part) = s.strip_suffix('s') {
+        let val: f64 = sec_part.trim().parse().ok()?;
+        return (val >= 0.0 && val.is_finite()).then_some((val * 1000.0).round() as u64);
+    }
+    if let Some(min_part) = s.strip_suffix('m') {
+        let val: f64 = min_part.trim().parse().ok()?;
+        return (val >= 0.0 && val.is_finite()).then_some((val * 60_000.0).round() as u64);
+    }
+    if let Some(hr_part) = s.strip_suffix('h') {
+        let val: f64 = hr_part.trim().parse().ok()?;
+        return (val >= 0.0 && val.is_finite()).then_some((val * 3_600_000.0).round() as u64);
+    }
+
+    let parts: Vec<&str> = s.split(':').collect();
+    let (hours, minutes, sec_str) = match parts.as_slice() {
+        [sec] => (0u64, 0u64, *sec),
+        [min, sec] => (0u64, min.trim().parse().ok()?, *sec),
+        [hr, min, sec] => (hr.trim().parse().ok()?, min.trim().parse().ok()?, *sec),
+        _ => return None,
+    };
+
+    let (whole_sec, millis) = parse_seconds_and_millis(sec_str.trim())?;
+    let total_ms = hours
+        .checked_mul(3_600_000)?
+        .checked_add(minutes.checked_mul(60_000)?)?
+        .checked_add(whole_sec.checked_mul(1_000)?)?
+        .checked_add(millis)?;
+    Some(total_ms)
+}
+
+fn parse_seconds_and_millis(s: &str) -> Option<(u64, u64)> {
+    if let Some((sec_part, frac_part)) = s.split_once('.') {
+        let secs: u64 = if sec_part.is_empty() {
+            0
+        } else {
+            sec_part.parse().ok()?
+        };
+        if frac_part.is_empty() || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut ms_digits = [b'0'; 3];
+        for (idx, b) in frac_part.bytes().take(3).enumerate() {
+            ms_digits[idx] = b;
+        }
+        let mut millis: u64 = std::str::from_utf8(&ms_digits).ok()?.parse().ok()?;
+        if let Some(&fourth) = frac_part.as_bytes().get(3)
+            && fourth >= b'5'
+        {
+            millis += 1;
+        }
+        if millis >= 1_000 {
+            Some((secs.checked_add(1)?, millis - 1_000))
+        } else {
+            Some((secs, millis))
+        }
+    } else {
+        Some((s.parse().ok()?, 0))
+    }
+}
+
+fn attr_value<'a>(node: Node<'a, 'a>, local_name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attr| attr.name() == local_name)
+        .map(|attr| attr.value())
+}
+
+fn attr_value_ns_preferred<'a>(
+    node: Node<'a, 'a>,
+    local_name: &str,
+    ns_hint: &str,
+) -> Option<&'a str> {
+    node.attributes()
+        .find(|attr| {
+            attr.name() == local_name && attr.namespace().is_some_and(|ns| ns.contains(ns_hint))
+        })
+        .or_else(|| node.attributes().find(|attr| attr.name() == local_name))
+        .map(|attr| attr.value())
+}
+
+fn collect_agents(root: Node<'_, '_>) -> HashMap<String, AgentRole> {
+    let mut roles = HashMap::new();
+    let Some(head) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "head")
+    else {
+        return roles;
+    };
+
+    let mut person_idx = 0usize;
+    for node in head.descendants() {
+        if !node.is_element() || node.tag_name().name() != "agent" {
+            continue;
+        }
+        let Some(id) = attr_value(node, "id") else {
+            continue;
+        };
+        let agent_type = attr_value(node, "type");
+        let role = match agent_type {
+            Some("group") | Some("other") | Some("character") => AgentRole::Other(id.to_string()),
+            _ => {
+                let assigned = match id {
+                    "v1" => AgentRole::Primary,
+                    "v2" => AgentRole::Secondary,
+                    _ => match person_idx {
+                        0 => AgentRole::Primary,
+                        1 => AgentRole::Secondary,
+                        _ => AgentRole::Other(id.to_string()),
+                    },
+                };
+                person_idx += 1;
+                assigned
+            }
+        };
+        roles.insert(id.to_string(), role);
+    }
+    roles
+}
+
+fn resolve_agent_role(agent_id: Option<&str>, agents: &HashMap<String, AgentRole>) -> AgentRole {
+    let Some(id) = agent_id else {
+        return AgentRole::Primary;
+    };
+    if let Some(role) = agents.get(id) {
+        return role.clone();
+    }
+    match id {
+        "v1" => AgentRole::Primary,
+        "v2" => AgentRole::Secondary,
+        other => AgentRole::Other(other.to_string()),
+    }
+}
+
+fn collect_plain_text(node: Node<'_, '_>) -> String {
+    let mut out = String::new();
+    append_plain_text_rec(node, &mut out);
+    normalize_line_text(&out)
+}
+
+fn append_plain_text_rec(node: Node<'_, '_>, out: &mut String) {
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(t) = child.text() {
+                append_normalized_chunk(out, t);
+            }
+        } else if child.is_element() {
+            let name = child.tag_name().name();
+            if name == "br" {
+                if !out.ends_with(char::is_whitespace) && !out.is_empty() {
+                    out.push(' ');
+                }
+            } else {
+                append_plain_text_rec(child, out);
+            }
+        }
+    }
+}
+
+fn append_normalized_chunk(out: &mut String, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    let has_newline = chunk.contains(['\n', '\r']);
+    if !has_newline {
+        out.push_str(chunk);
+        return;
+    }
+
+    // Collapse XML indentation newlines while keeping semantic inter-word separation.
+    let trimmed = chunk.trim_matches(['\r', '\n', '\t', ' ']);
+    if trimmed.is_empty() {
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+    } else {
+        if chunk.starts_with(char::is_whitespace)
+            && !out.is_empty()
+            && !out.ends_with(char::is_whitespace)
+        {
+            out.push(' ');
+        }
+        let mut prev_ws = false;
+        for ch in trimmed.chars() {
+            if ch.is_whitespace() {
+                if !prev_ws {
+                    out.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                out.push(ch);
+                prev_ws = false;
+            }
+        }
+        if chunk.ends_with(char::is_whitespace) && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+    }
+}
+
+fn normalize_line_text(raw: &str) -> String {
+    raw.trim().to_string()
+}
+
+fn collect_sidecar_metadata(root: Node<'_, '_>) -> SidecarMap {
+    let mut map = SidecarMap::default();
+    let Some(head) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "head")
+    else {
+        return map;
+    };
+
+    for meta in head
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "iTunesMetadata")
+    {
+        for group in meta.children().filter(|n| n.is_element()) {
+            match group.tag_name().name() {
+                "translations" => {
+                    for entry in group
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "translation")
+                    {
+                        let group_lang = attr_value(entry, "lang").unwrap_or("").to_string();
+                        for text_node in entry
+                            .children()
+                            .filter(|n| n.is_element() && n.tag_name().name() == "text")
+                        {
+                            let Some(for_key) = attr_value(text_node, "for") else {
+                                continue;
+                            };
+                            let lang = attr_value(text_node, "lang")
+                                .map(str::to_string)
+                                .unwrap_or_else(|| group_lang.clone());
+                            let value = collect_plain_text(text_node);
+                            if !value.is_empty() {
+                                map.translations
+                                    .entry(for_key.to_string())
+                                    .or_default()
+                                    .push((lang, value));
+                            }
+                        }
+                    }
+                }
+                "transliterations" => {
+                    for entry in group
+                        .children()
+                        .filter(|n| n.is_element() && n.tag_name().name() == "transliteration")
+                    {
+                        let group_lang = attr_value(entry, "lang").unwrap_or("").to_string();
+                        for text_node in entry
+                            .children()
+                            .filter(|n| n.is_element() && n.tag_name().name() == "text")
+                        {
+                            let Some(for_key) = attr_value(text_node, "for") else {
+                                continue;
+                            };
+                            let lang = attr_value(text_node, "lang")
+                                .map(str::to_string)
+                                .unwrap_or_else(|| group_lang.clone());
+                            let value = collect_plain_text(text_node);
+                            if !value.is_empty() {
+                                map.transliterations
+                                    .entry(for_key.to_string())
+                                    .or_default()
+                                    .push((lang, value));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    map
+}
+
+#[derive(Default)]
+struct InlineStream {
+    text: String,
+    syllables: Vec<LyricSyllable>,
+    pending_prefix: String,
+}
+
+impl InlineStream {
+    fn push_text(&mut self, raw: &str) {
+        let mut chunk = String::new();
+        append_normalized_chunk(&mut chunk, raw);
+        if chunk.is_empty() {
+            return;
+        }
+        // Ignore leading whitespace before any syllable/text has appeared.
+        if self.text.is_empty() && self.syllables.is_empty() && chunk.trim().is_empty() {
+            return;
+        }
+        // Avoid doubling whitespace across formatting newlines.
+        if chunk.trim().is_empty() && self.text.ends_with(char::is_whitespace) {
+            return;
+        }
+        if chunk.starts_with(char::is_whitespace) && self.text.ends_with(char::is_whitespace) {
+            let trimmed_start = chunk.trim_start();
+            if trimmed_start.is_empty() {
+                return;
+            }
+            chunk = trimmed_start.to_string();
+        }
+
+        self.text.push_str(&chunk);
+        if let Some(last) = self.syllables.last_mut() {
+            last.text.push_str(&chunk);
+        } else {
+            self.pending_prefix.push_str(&chunk);
+        }
+    }
+
+    fn push_syllable(&mut self, text: String, begin_ms: u64, end_ms: u64, is_background: bool) {
+        if text.is_empty() && self.pending_prefix.is_empty() {
+            return;
+        }
+        let mut combined = String::new();
+        if !self.pending_prefix.is_empty() {
+            combined.push_str(&self.pending_prefix);
+            self.pending_prefix.clear();
+        }
+        combined.push_str(&text);
+        self.text.push_str(&text);
+        self.syllables.push(LyricSyllable {
+            text: combined,
+            begin_ms,
+            end_ms: end_ms.max(begin_ms),
+            is_background,
+        });
+    }
+
+    fn finalize(mut self) -> (String, Vec<LyricSyllable>) {
+        let trimmed_len = self.text.trim_end().len();
+        if trimmed_len < self.text.len() {
+            self.text.truncate(trimmed_len);
+            if let Some(last) = self.syllables.last_mut() {
+                let last_trimmed = last.text.trim_end().len();
+                last.text.truncate(last_trimmed);
+            }
+        }
+        let trimmed_start = self.text.trim_start();
+        if trimmed_start.len() < self.text.len() {
+            let leading = self.text.len() - trimmed_start.len();
+            self.text = trimmed_start.to_string();
+            if let Some(first) = self.syllables.first_mut()
+                && first.text.len() >= leading
+            {
+                first.text = first.text.trim_start().to_string();
+            }
+        }
+        self.syllables.retain(|s| !s.text.is_empty());
+        (self.text, self.syllables)
+    }
+}
+
+fn parse_span_times(node: Node<'_, '_>, fallback_begin: u64) -> Option<(u64, u64)> {
+    let begin = attr_value(node, "begin").and_then(parse_ttml_timestamp);
+    let end = attr_value(node, "end").and_then(parse_ttml_timestamp);
+    let dur = attr_value(node, "dur").and_then(parse_ttml_timestamp);
+    match (begin, end, dur) {
+        (Some(b), Some(e), _) => Some((b, e.max(b))),
+        (Some(b), None, Some(d)) => Some((b, b.saturating_add(d))),
+        (Some(b), None, None) => Some((b, b)),
+        (None, Some(e), _) => Some((fallback_begin.min(e), e)),
+        (None, None, _) => None,
+    }
+}
+
+#[derive(Default)]
+struct LineParseAcc<'a> {
+    line_begin_ms: u64,
+    doc_lang: Option<&'a str>,
+    main: InlineStream,
+    bg: InlineStream,
+    inline_translations: Vec<(String, String)>,
+    inline_transliterations: Vec<(String, String)>,
+}
+
+fn process_inline_node(node: Node<'_, '_>, in_background: bool, acc: &mut LineParseAcc<'_>) {
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(t) = child.text() {
+                if in_background {
+                    acc.bg.push_text(t);
+                } else {
+                    acc.main.push_text(t);
+                }
+            }
+            continue;
+        }
+        if !child.is_element() {
+            continue;
+        }
+        let tag = child.tag_name().name();
+        if tag == "br" {
+            if in_background {
+                acc.bg.push_text(" ");
+            } else {
+                acc.main.push_text(" ");
+            }
+            continue;
+        }
+        if tag != "span" {
+            process_inline_node(child, in_background, acc);
+            continue;
+        }
+
+        let role = attr_value_ns_preferred(child, "role", "metadata");
+        match role {
+            Some("x-bg") => {
+                // Background vocal span: may have timed child spans, or direct timing on itself.
+                let has_timed_children = child.children().any(|c| {
+                    c.is_element()
+                        && c.tag_name().name() == "span"
+                        && parse_span_times(c, acc.line_begin_ms).is_some()
+                });
+                if has_timed_children {
+                    process_inline_node(child, true, acc);
+                } else if let Some((b, e)) = parse_span_times(child, acc.line_begin_ms) {
+                    let span_text = collect_plain_text(child);
+                    acc.bg.push_syllable(span_text, b, e, true);
+                } else {
+                    process_inline_node(child, true, acc);
+                }
+            }
+            Some("x-translation") => {
+                let lang = attr_value(child, "lang")
+                    .or(acc.doc_lang)
+                    .unwrap_or("")
+                    .to_string();
+                let value = collect_plain_text(child);
+                if !value.is_empty() {
+                    acc.inline_translations.push((lang, value));
+                }
+            }
+            Some("x-roman") | Some("x-transliteration") => {
+                let lang = attr_value(child, "lang")
+                    .or(acc.doc_lang)
+                    .unwrap_or("")
+                    .to_string();
+                let value = collect_plain_text(child);
+                if !value.is_empty() {
+                    acc.inline_transliterations.push((lang, value));
+                }
+            }
+            _ => {
+                let has_child_elements = child.children().any(|c| c.is_element());
+                if !has_child_elements {
+                    if let Some((b, e)) = parse_span_times(child, acc.line_begin_ms) {
+                        let span_text = collect_plain_text_raw_spaces(child);
+                        if in_background {
+                            acc.bg.push_syllable(span_text, b, e, true);
+                        } else {
+                            acc.main.push_syllable(span_text, b, e, false);
+                        }
+                    } else if let Some(t) = child.text() {
+                        if in_background {
+                            acc.bg.push_text(t);
+                        } else {
+                            acc.main.push_text(t);
+                        }
+                    }
+                } else if let Some((b, e)) = parse_span_times(child, acc.line_begin_ms) {
+                    // Timed span with nested inline formatting (without nested timed spans).
+                    let nested_timed = child.descendants().skip(1).any(|d| {
+                        d.is_element()
+                            && d.tag_name().name() == "span"
+                            && (attr_value(d, "begin").is_some()
+                                || attr_value_ns_preferred(d, "role", "metadata").is_some())
+                    });
+                    if nested_timed {
+                        process_inline_node(child, in_background, acc);
+                    } else {
+                        let span_text = collect_plain_text_raw_spaces(child);
+                        if in_background {
+                            acc.bg.push_syllable(span_text, b, e, true);
+                        } else {
+                            acc.main.push_syllable(span_text, b, e, false);
+                        }
+                    }
+                } else {
+                    process_inline_node(child, in_background, acc);
+                }
+            }
+        }
+    }
+}
+
+fn collect_plain_text_raw_spaces(node: Node<'_, '_>) -> String {
+    let mut out = String::new();
+    append_plain_text_rec(node, &mut out);
+    out
+}
+
+fn parse_p_node(
+    p: Node<'_, '_>,
+    song_part: Option<&str>,
+    doc_lang: Option<&str>,
+    agents: &HashMap<String, AgentRole>,
+    sidecar: &SidecarMap,
+) -> Option<LyricLine> {
+    let explicit_begin = attr_value(p, "begin").and_then(parse_ttml_timestamp);
+    let explicit_end = attr_value(p, "end").and_then(parse_ttml_timestamp);
+    let explicit_dur = attr_value(p, "dur").and_then(parse_ttml_timestamp);
+
+    let key = attr_value_ns_preferred(p, "key", "itunes")
+        .or_else(|| attr_value(p, "id"))
+        .map(str::to_string);
+
+    let agent_id = attr_value_ns_preferred(p, "agent", "metadata").map(str::to_string);
+    let agent_role = resolve_agent_role(agent_id.as_deref(), agents);
+
+    let mut acc = LineParseAcc {
+        line_begin_ms: explicit_begin.unwrap_or(0),
+        doc_lang,
+        ..Default::default()
+    };
+
+    process_inline_node(p, false, &mut acc);
+
+    let (text, syllables) = acc.main.finalize();
+    let (bg_text, bg_syllables) = acc.bg.finalize();
+    let inline_translations = acc.inline_translations;
+    let inline_transliterations = acc.inline_transliterations;
+    let background_text = if bg_text.is_empty() {
+        None
+    } else {
+        Some(bg_text)
+    };
+
+    if text.is_empty() && background_text.is_none() {
+        return None;
+    }
+
+    let inferred_begin = syllables
+        .iter()
+        .chain(bg_syllables.iter())
+        .map(|s| s.begin_ms)
+        .min()
+        .unwrap_or(0);
+    let inferred_end = syllables
+        .iter()
+        .chain(bg_syllables.iter())
+        .map(|s| s.end_ms)
+        .max()
+        .unwrap_or(inferred_begin);
+
+    let begin_ms = explicit_begin.unwrap_or(inferred_begin);
+    let end_ms = match (explicit_end, explicit_dur) {
+        (Some(e), _) => e.max(begin_ms),
+        (None, Some(d)) => begin_ms.saturating_add(d),
+        (None, None) => inferred_end.max(begin_ms),
+    };
+
+    let mut translations = key
+        .as_deref()
+        .and_then(|k| sidecar.translations.get(k))
+        .cloned()
+        .unwrap_or_default();
+    for item in inline_translations {
+        if !translations.contains(&item) {
+            translations.push(item);
+        }
+    }
+
+    let mut transliterations = key
+        .as_deref()
+        .and_then(|k| sidecar.transliterations.get(k))
+        .cloned()
+        .unwrap_or_default();
+    for item in inline_transliterations {
+        if !transliterations.contains(&item) {
+            transliterations.push(item);
+        }
+    }
+
+    Some(LyricLine {
+        key,
+        begin_ms,
+        end_ms,
+        agent_id,
+        agent_role,
+        song_part: song_part.map(str::to_string),
+        text,
+        syllables,
+        background_text,
+        background_syllables: bg_syllables,
+        translations,
+        transliterations,
+    })
+}
+
+fn walk_body_node(
+    node: Node<'_, '_>,
+    current_song_part: Option<&str>,
+    doc_lang: Option<&str>,
+    agents: &HashMap<String, AgentRole>,
+    sidecar: &SidecarMap,
+    out_lines: &mut Vec<LyricLine>,
+) {
+    for child in node.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "div" => {
+                let part =
+                    attr_value_ns_preferred(child, "song-part", "itunes").or(current_song_part);
+                walk_body_node(child, part, doc_lang, agents, sidecar, out_lines);
+            }
+            "p" => {
+                if let Some(line) =
+                    parse_p_node(child, current_song_part, doc_lang, agents, sidecar)
+                {
+                    out_lines.push(line);
+                }
+            }
+            _ => {
+                walk_body_node(
+                    child,
+                    current_song_part,
+                    doc_lang,
+                    agents,
+                    sidecar,
+                    out_lines,
+                );
+            }
+        }
+    }
+}
+
 /// 解析 Apple Music TTML 文档。
 ///
-/// M2 骨架阶段验证 `<tt>` 根节点、语言标记与 `itunes:timing` 属性；
-/// 完整的逐字时间戳、`x-bg`、`ttm:agent` 与 `<iTunesMetadata>` 解析将在 M2a Track A 落地。
+/// 支持 `itunes:timing="Word"|"Line"|Unsynced`、多种 TTML 时间戳格式、
+/// `<div itunes:song-part="...">`、`<ttm:agent>` 对唱对齐、
+/// `<span ttm:role="x-bg">` 背景人声，以及 `<iTunesMetadata>` 翻译/音译侧车与内联回退。
 pub fn parse_ttml(xml: &str) -> Result<ParsedLyrics, TtmlError> {
     let doc = roxmltree::Document::parse(xml)?;
     let root = doc.root_element();
@@ -89,25 +744,35 @@ pub fn parse_ttml(xml: &str) -> Result<ParsedLyrics, TtmlError> {
         return Err(TtmlError::MissingRootTt);
     }
 
-    let timing_mode = match root
-        .attributes()
-        .find(|attr| attr.name() == "timing")
-        .map(|attr| attr.value())
-    {
-        Some("Word") => LyricsTimingMode::Word,
-        Some("Line") => LyricsTimingMode::Line,
+    let timing_mode = match attr_value_ns_preferred(root, "timing", "itunes") {
+        Some(v) if v.eq_ignore_ascii_case("Word") => LyricsTimingMode::Word,
+        Some(v) if v.eq_ignore_ascii_case("Line") => LyricsTimingMode::Line,
         _ => LyricsTimingMode::Unsynced,
     };
 
-    let language = root
-        .attributes()
-        .find(|attr| attr.name() == "lang")
-        .map(|attr| attr.value().to_string());
+    let language = attr_value(root, "lang").map(str::to_string);
+    let agents = collect_agents(root);
+    let sidecar = collect_sidecar_metadata(root);
+
+    let mut lines = Vec::new();
+    if let Some(body) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "body")
+    {
+        walk_body_node(
+            body,
+            None,
+            language.as_deref(),
+            &agents,
+            &sidecar,
+            &mut lines,
+        );
+    }
 
     Ok(ParsedLyrics {
         timing_mode,
         language,
-        lines: Vec::new(),
+        lines,
     })
 }
 
@@ -142,5 +807,167 @@ mod tests {
             parse_ttml("<tt><unclosed></tt>"),
             Err(TtmlError::Xml(_))
         ));
+    }
+
+    #[test]
+    fn parses_all_ttml_timestamp_formats() {
+        assert_eq!(parse_ttml_timestamp("01:02:03.456"), Some(3_723_456));
+        assert_eq!(parse_ttml_timestamp("02:15.500"), Some(135_500));
+        assert_eq!(parse_ttml_timestamp("02:15.5"), Some(135_500));
+        assert_eq!(parse_ttml_timestamp("45.12"), Some(45_120));
+        assert_eq!(parse_ttml_timestamp("1234ms"), Some(1_234));
+        assert_eq!(parse_ttml_timestamp("12.5s"), Some(12_500));
+        assert_eq!(parse_ttml_timestamp("00:30"), Some(30_000));
+        assert_eq!(parse_ttml_timestamp(""), None);
+        assert_eq!(parse_ttml_timestamp("-5s"), None);
+    }
+
+    #[test]
+    fn parses_word_duet_xbg_and_itunes_metadata_sidecar() {
+        let xml = r#"
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions"
+    xml:lang="en"
+    itunes:timing="Word">
+  <head>
+    <metadata>
+      <ttm:agent type="person" xml:id="v1"/>
+      <ttm:agent type="person" xml:id="v2"/>
+      <ttm:agent type="group" xml:id="v1000"/>
+      <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+        <translations>
+          <translation xml:lang="zh-Hans">
+            <text for="L1">在夜色中闪烁</text>
+            <text for="L2">一起唱吧</text>
+          </translation>
+        </translations>
+        <transliterations>
+          <transliteration xml:lang="en-Latn">
+            <text for="L1"><span>Shi</span><span>ning</span></text>
+          </transliteration>
+        </transliterations>
+      </iTunesMetadata>
+    </metadata>
+  </head>
+  <body>
+    <div itunes:song-part="Chorus">
+      <p begin="00:10.000" end="00:14.200" itunes:key="L1" ttm:agent="v1">
+        <span begin="00:10.000" end="00:10.600">Shi</span><span begin="00:10.600" end="00:11.200">ning</span> <span begin="00:11.200" end="00:12.000">bright</span>, <span begin="00:12.100" end="00:12.800">tonight</span>!
+        <span ttm:role="x-bg"><span begin="00:12.900" end="00:13.500">(oh </span><span begin="00:13.500" end="00:14.100">yeah)</span></span>
+      </p>
+      <p begin="15.0s" end="18500ms" itunes:key="L2" ttm:agent="v2">
+        <span begin="15.0s" end="16.0s">Sing </span>
+        <span begin="16.0s" end="18.0s">along</span>
+        <span ttm:role="x-translation" xml:lang="ja">一緒に歌おう</span>
+        <span ttm:role="x-roman" xml:lang="en-Latn">shing arong</span>
+      </p>
+      <p begin="00:00:20.000" end="00:00:22.000" ttm:agent="v1000">
+        <span begin="00:00:20.000" end="00:00:22.000">Everybody</span>
+      </p>
+    </div>
+  </body>
+</tt>
+"#;
+        let parsed = parse_ttml(xml).expect("parse full ttml");
+        assert_eq!(parsed.timing_mode, LyricsTimingMode::Word);
+        assert_eq!(parsed.lines.len(), 3);
+        assert_eq!(parsed.duration_ms(), 22_000);
+
+        let l1 = &parsed.lines[0];
+        assert_eq!(l1.key.as_deref(), Some("L1"));
+        assert_eq!(l1.song_part.as_deref(), Some("Chorus"));
+        assert_eq!(l1.agent_role, AgentRole::Primary);
+        assert_eq!(l1.begin_ms, 10_000);
+        assert_eq!(l1.end_ms, 14_200);
+        assert_eq!(l1.text, "Shining bright, tonight!");
+        assert_eq!(l1.syllables.len(), 4);
+        assert_eq!(l1.syllables[0].text, "Shi");
+        assert_eq!(l1.syllables[1].text, "ning ");
+        assert_eq!(l1.syllables[2].text, "bright, ");
+        assert_eq!(l1.syllables[3].text, "tonight!");
+        assert!(l1.syllables.iter().all(|s| !s.is_background));
+
+        assert_eq!(l1.background_text.as_deref(), Some("(oh yeah)"));
+        assert_eq!(l1.background_syllables.len(), 2);
+        assert!(l1.background_syllables.iter().all(|s| s.is_background));
+        assert_eq!(l1.background_syllables[0].text, "(oh ");
+        assert_eq!(l1.background_syllables[1].text, "yeah)");
+
+        assert_eq!(
+            l1.translations,
+            vec![("zh-Hans".to_string(), "在夜色中闪烁".to_string())]
+        );
+        assert_eq!(
+            l1.transliterations,
+            vec![("en-Latn".to_string(), "Shining".to_string())]
+        );
+
+        let l2 = &parsed.lines[1];
+        assert_eq!(l2.agent_role, AgentRole::Secondary);
+        assert_eq!(l2.begin_ms, 15_000);
+        assert_eq!(l2.end_ms, 18_500);
+        assert_eq!(l2.text, "Sing along");
+        assert_eq!(
+            l2.translations,
+            vec![
+                ("zh-Hans".to_string(), "一起唱吧".to_string()),
+                ("ja".to_string(), "一緒に歌おう".to_string()),
+            ]
+        );
+        assert_eq!(
+            l2.transliterations,
+            vec![("en-Latn".to_string(), "shing arong".to_string())]
+        );
+
+        let l3 = &parsed.lines[2];
+        assert_eq!(l3.agent_role, AgentRole::Other("v1000".to_string()));
+        assert_eq!(l3.begin_ms, 20_000);
+        assert_eq!(l3.end_ms, 22_000);
+    }
+
+    #[test]
+    fn parses_line_and_unsynced_modes_with_inline_xbg() {
+        let line_xml = r#"
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions"
+    itunes:timing="Line">
+  <body>
+    <div itunes:song-part="Verse">
+      <p begin="00:05.000" end="00:08.000">
+        Line one
+        <span ttm:role="x-bg" begin="00:07.000" end="00:08.000">(bg line)</span>
+      </p>
+    </div>
+  </body>
+</tt>
+"#;
+        let parsed_line = parse_ttml(line_xml).expect("line mode");
+        assert_eq!(parsed_line.timing_mode, LyricsTimingMode::Line);
+        assert_eq!(parsed_line.lines.len(), 1);
+        assert_eq!(parsed_line.lines[0].text, "Line one");
+        assert!(parsed_line.lines[0].syllables.is_empty());
+        assert_eq!(
+            parsed_line.lines[0].background_text.as_deref(),
+            Some("(bg line)")
+        );
+        assert_eq!(parsed_line.lines[0].background_syllables.len(), 1);
+        assert!(parsed_line.lines[0].background_syllables[0].is_background);
+
+        let unsynced_xml = r#"
+<tt xmlns="http://www.w3.org/ns/ttml">
+  <body>
+    <div>
+      <p>Plain verse line</p>
+    </div>
+  </body>
+</tt>
+"#;
+        let parsed_unsynced = parse_ttml(unsynced_xml).expect("unsynced");
+        assert_eq!(parsed_unsynced.timing_mode, LyricsTimingMode::Unsynced);
+        assert_eq!(parsed_unsynced.lines.len(), 1);
+        assert_eq!(parsed_unsynced.lines[0].text, "Plain verse line");
+        assert_eq!(parsed_unsynced.lines[0].begin_ms, 0);
     }
 }
