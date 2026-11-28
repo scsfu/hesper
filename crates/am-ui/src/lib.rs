@@ -59,7 +59,7 @@ pub fn load_base_stylesheet() {
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            gtk4::STYLE_PROVIDER_PRIORITY_USER + 1,
         );
     }
 }
@@ -99,6 +99,8 @@ mod tests {
         assert!(css.contains(".hesper-floating-bar"));
         assert!(css.contains("backdrop-filter: blur(1px)"));
         assert!(css.contains("backdrop-filter: none"));
+        assert!(css.contains("entry.hesper-search-entry"));
+        assert!(css.contains("hesper-play-paused"));
 
         // 校验 window.ui 中不包含 GtkScrolledWindow 包裹 lyrics_slot
         let win_ui_bytes = gio::resources_lookup_data(
@@ -110,6 +112,9 @@ mod tests {
         assert!(win_ui.contains("id=\"lyrics_slot\""));
         assert!(win_ui.contains("AdwBottomSheet"));
         assert!(win_ui.contains("AdwNavigationSplitView"));
+        assert!(win_ui.contains("AdwBreakpoint"));
         assert!(win_ui.contains("HesperPlayerBar"));
+        assert!(win_ui.contains("folder-music-symbolic"));
+        assert!(!win_ui.contains("library-music-symbolic"));
     }
 }

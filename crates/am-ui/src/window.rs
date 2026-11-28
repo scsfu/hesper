@@ -235,9 +235,15 @@ mod imp {
     #[template(resource = "/io/github/hesper/Hesper/ui/window.ui")]
     pub struct HesperWindow {
         #[template_child]
+        pub narrow_breakpoint: TemplateChild<adw::Breakpoint>,
+        #[template_child]
+        pub compact_breakpoint: TemplateChild<adw::Breakpoint>,
+        #[template_child]
         pub toast_overlay: TemplateChild<adw::ToastOverlay>,
         #[template_child]
         pub lyrics_bottom_sheet: TemplateChild<adw::BottomSheet>,
+        #[template_child]
+        pub split_view: TemplateChild<adw::NavigationSplitView>,
         #[template_child]
         pub nav_list: TemplateChild<gtk::ListBox>,
         #[template_child]
@@ -336,8 +342,11 @@ mod imp {
         fn default() -> Self {
             let (action_tx, action_rx) = async_channel::unbounded();
             Self {
+                narrow_breakpoint: Default::default(),
+                compact_breakpoint: Default::default(),
                 toast_overlay: Default::default(),
                 lyrics_bottom_sheet: Default::default(),
+                split_view: Default::default(),
                 nav_list: Default::default(),
                 nav_search_row: Default::default(),
                 nav_collection_row: Default::default(),
@@ -484,6 +493,20 @@ impl HesperWindow {
 
     fn wire_signals(&self, lyrics_view: &LyricsView) {
         let imp = self.imp();
+
+        // 窄屏断点同步控制栏紧凑态（隐藏内联音量滑块以防 1/2 屏平铺右侧裁切）
+        let win_weak = self.downgrade();
+        imp.compact_breakpoint.connect_apply(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.imp().player_bar.set_compact(true);
+            }
+        });
+        let win_weak = self.downgrade();
+        imp.compact_breakpoint.connect_unapply(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.imp().player_bar.set_compact(false);
+            }
+        });
 
         // LyricsView 点击行触发 Seek -> UiAction::SeekMs
         let win_weak = self.downgrade();
@@ -963,18 +986,21 @@ impl HesperWindow {
                 imp.content_nav_page.set_title("Search");
                 imp.header_title.set_subtitle("Search Catalog");
                 imp.nav_list.select_row(Some(&*imp.nav_search_row));
+                imp.split_view.set_show_content(true);
             }
             SidebarPage::Collection => {
                 imp.content_stack.set_visible_child_name("collection");
                 imp.content_nav_page.set_title("Album / Playlist");
                 imp.header_title.set_subtitle("Collection");
                 imp.nav_list.select_row(Some(&*imp.nav_collection_row));
+                imp.split_view.set_show_content(true);
             }
             SidebarPage::Queue => {
                 imp.content_stack.set_visible_child_name("queue");
                 imp.content_nav_page.set_title("Queue");
                 imp.header_title.set_subtitle("Up Next");
                 imp.nav_list.select_row(Some(&*imp.nav_queue_row));
+                imp.split_view.set_show_content(true);
             }
             SidebarPage::Account => self.present_auth_dialog(),
             SidebarPage::Settings => self.present_settings_dialog(),
@@ -1213,8 +1239,35 @@ mod tests {
             assert!(win.player_bar().strict_switch().is_active());
             assert_eq!(win.player_bar().compact_badge_text(), "24/96");
             assert!(win.player_bar().seek_scale().hexpands());
-            assert!(win.player_bar().seek_scale().width_request() >= 360);
+            assert!((100..=120).contains(&win.player_bar().seek_scale().width_request()));
+            assert!(
+                win.player_bar()
+                    .play_pause_button()
+                    .has_css_class("hesper-play-paused")
+            );
             assert!(win.imp().lyrics_bottom_sheet.bottom_bar().is_none());
+
+            let playing_snap = PlaybackSnapshot {
+                state: am_core::PlaybackState::Playing,
+                ..snap
+            };
+            win.bind_playback_snapshot(&playing_snap);
+            assert!(
+                !win.player_bar()
+                    .play_pause_button()
+                    .has_css_class("hesper-play-paused")
+            );
+
+            win.player_bar().set_compact(true);
+            assert!(!win.player_bar().volume_scale().property::<bool>("visible"));
+            win.player_bar().set_compact(false);
+            assert!(win.player_bar().volume_scale().property::<bool>("visible"));
+
+            let (min_width, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                min_width <= 500,
+                "window min width {min_width}px exceeds 500px narrow tiling budget"
+            );
 
             // 3. 窗口透明切换与歌词 BottomSheet 切换
             win.set_window_opaque(true);

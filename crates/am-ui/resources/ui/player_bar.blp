@@ -1,4 +1,5 @@
 using Gtk 4.0;
+using Adw 1;
 
 // 灵感来源：
 // - High Tide (data/ui/window.blp) & Spotify 经典三栏底栏：左封面与曲目信息、中垂直叠放“播控 + 纤细进度条”、右无边框音质芯片 + 歌词入口 + 紧凑内联音量条；
@@ -10,23 +11,23 @@ template $HesperPlayerBar: Gtk.Box {
   hexpand: true;
   styles ["hesper-floating-bar", "hesper-player-bar"]
 
-  // 单层三栏紧凑布局（目标总高度 ~72-76px）：[曲目封面与标题 | 居中播控+进度条 | 音质芯片+歌词+内联音量]
+  // 单层三栏紧凑布局：宽屏自适应铺开，半屏/窄屏下自动收缩避免右侧裁切
   Gtk.CenterBox main_row_box {
     hexpand: true;
-    margin-start: 16;
-    margin-end: 16;
+    margin-start: 14;
+    margin-end: 14;
     margin-top: 8;
     margin-bottom: 8;
 
     [start]
     Gtk.Box track_info_box {
       orientation: horizontal;
-      spacing: 12;
+      spacing: 10;
       valign: center;
 
       Gtk.Box artwork_container {
-        width-request: 46;
-        height-request: 46;
+        width-request: 44;
+        height-request: 44;
         valign: center;
         overflow: hidden;
         styles ["hesper-artwork-frame"]
@@ -50,8 +51,8 @@ template $HesperPlayerBar: Gtk.Box {
             child: Gtk.Picture cover_picture {
               content-fit: cover;
               can-shrink: true;
-              width-request: 46;
-              height-request: 46;
+              width-request: 44;
+              height-request: 44;
             };
           }
         }
@@ -61,12 +62,12 @@ template $HesperPlayerBar: Gtk.Box {
         orientation: vertical;
         valign: center;
         spacing: 2;
-        width-request: 184;
 
         Gtk.Label track_title_label {
           label: "Not Playing";
           xalign: 0.0;
-          max-width-chars: 24;
+          width-chars: 6;
+          max-width-chars: 22;
           ellipsize: end;
           single-line-mode: true;
           styles ["heading"]
@@ -75,7 +76,8 @@ template $HesperPlayerBar: Gtk.Box {
         Gtk.Label track_subtitle_label {
           label: "Select a track or import cookies";
           xalign: 0.0;
-          max-width-chars: 26;
+          width-chars: 6;
+          max-width-chars: 24;
           ellipsize: end;
           single-line-mode: true;
           styles ["caption", "dim-label"]
@@ -84,85 +86,95 @@ template $HesperPlayerBar: Gtk.Box {
     }
 
     [center]
-    Gtk.Box center_column_box {
-      orientation: vertical;
-      halign: center;
+    Adw.Clamp {
+      maximum-size: 460;
+      tightening-threshold: 320;
+      hexpand: true;
+      halign: fill;
       valign: center;
-      spacing: 2;
 
-      Gtk.Box transport_buttons_box {
-        orientation: horizontal;
-        halign: center;
+      child: Gtk.Box center_column_box {
+        orientation: vertical;
+        hexpand: true;
+        halign: fill;
         valign: center;
-        spacing: 10;
+        spacing: 2;
 
-        Gtk.Button prev_button {
-          icon-name: "media-skip-backward-symbolic";
-          tooltip-text: "Previous Track";
-          halign: center;
-          valign: center;
-          width-request: 32;
-          height-request: 32;
-          styles ["flat", "circular", "hesper-transport-btn"]
-        }
-
-        Gtk.Button play_pause_button {
-          icon-name: "media-playback-start-symbolic";
-          tooltip-text: "Play / Pause";
-          halign: center;
-          valign: center;
-          width-request: 38;
-          height-request: 38;
-          styles ["circular", "hesper-play-button"]
-        }
-
-        Gtk.Button next_button {
-          icon-name: "media-skip-forward-symbolic";
-          tooltip-text: "Next Track";
-          halign: center;
-          valign: center;
-          width-request: 32;
-          height-request: 32;
-          styles ["flat", "circular", "hesper-transport-btn"]
-        }
-      }
-
-      Gtk.Box seek_strip_box {
-        orientation: horizontal;
-        spacing: 8;
-        halign: center;
-        valign: center;
-
-        Gtk.Label position_label {
-          label: "0:00";
-          width-chars: 5;
-          xalign: 1.0;
-          styles ["caption", "numeric", "dim-label"]
-        }
-
-        Gtk.Scale seek_scale {
+        Gtk.Box transport_buttons_box {
           orientation: horizontal;
-          hexpand: true;
-          width-request: 400;
-          draw-value: false;
+          halign: center;
           valign: center;
-          styles ["hesper-seek-scale"]
-          adjustment: Gtk.Adjustment seek_adjustment {
-            lower: 0.0;
-            upper: 100.0;
-            step-increment: 1.0;
-            page-increment: 5.0;
-            value: 0.0;
-          };
+          spacing: 10;
+
+          Gtk.Button prev_button {
+            icon-name: "media-skip-backward-symbolic";
+            tooltip-text: "Previous Track";
+            halign: center;
+            valign: center;
+            width-request: 32;
+            height-request: 32;
+            styles ["flat", "circular", "hesper-transport-btn"]
+          }
+
+          Gtk.Button play_pause_button {
+            icon-name: "media-playback-start-symbolic";
+            tooltip-text: "Play / Pause";
+            halign: center;
+            valign: center;
+            width-request: 38;
+            height-request: 38;
+            styles ["circular", "hesper-play-button", "hesper-play-paused"]
+          }
+
+          Gtk.Button next_button {
+            icon-name: "media-skip-forward-symbolic";
+            tooltip-text: "Next Track";
+            halign: center;
+            valign: center;
+            width-request: 32;
+            height-request: 32;
+            styles ["flat", "circular", "hesper-transport-btn"]
+          }
         }
 
-        Gtk.Label duration_label {
-          label: "0:00";
-          width-chars: 5;
-          xalign: 0.0;
-          styles ["caption", "numeric", "dim-label"]
+        Gtk.Box seek_strip_box {
+          orientation: horizontal;
+          spacing: 6;
+          hexpand: true;
+          halign: fill;
+          valign: center;
+
+          Gtk.Label position_label {
+            label: "0:00";
+            width-chars: 4;
+            xalign: 1.0;
+            styles ["caption", "numeric", "dim-label"]
+          }
+
+          Gtk.Scale seek_scale {
+            orientation: horizontal;
+            hexpand: true;
+            width-request: 110;
+            draw-value: false;
+            valign: center;
+            styles ["hesper-seek-scale"]
+            adjustment: Gtk.Adjustment seek_adjustment {
+              lower: 0.0;
+              upper: 100.0;
+              step-increment: 1.0;
+              page-increment: 5.0;
+              value: 0.0;
+            };
+          }
+
+          Gtk.Label duration_label {
+            label: "0:00";
+            width-chars: 4;
+            xalign: 0.0;
+            styles ["caption", "numeric", "dim-label"]
+          }
         }
-      }
+      };
     }
 
     [end]
@@ -274,7 +286,7 @@ template $HesperPlayerBar: Gtk.Box {
         styles ["flat", "circular", "hesper-icon-button", "hesper-lyrics-toggle"]
       }
 
-      // 平衡右栏的内联紧凑音量条（静音键 + 84px 纤细音量轨，支持滚轮微调）
+      // 平衡右栏的内联紧凑音量条（静音键 + 64px 纤细音量轨；极窄屏幕下自动折叠滑块保留滚轮与点击静音）
       Gtk.Box volume_box {
         orientation: horizontal;
         spacing: 4;
@@ -291,7 +303,7 @@ template $HesperPlayerBar: Gtk.Box {
 
         Gtk.Scale volume_scale {
           orientation: horizontal;
-          width-request: 84;
+          width-request: 64;
           draw-value: false;
           valign: center;
           tooltip-text: "Software Volume (scroll to adjust; locked to 100% in Strict Bit-Perfect mode)";

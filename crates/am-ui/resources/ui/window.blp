@@ -10,6 +10,18 @@ template $HesperWindow: Adw.ApplicationWindow {
   default-height: 740;
   styles ["hesper-window"]
 
+  Adw.Breakpoint narrow_breakpoint {
+    condition ("max-width: 820sp")
+
+    setters {
+      split_view.collapsed: true;
+    }
+  }
+
+  Adw.Breakpoint compact_breakpoint {
+    condition ("max-width: 680sp")
+  }
+
   content: Adw.ToastOverlay toast_overlay {
     child: Adw.BottomSheet lyrics_bottom_sheet {
       can-open: true;
@@ -25,6 +37,7 @@ template $HesperWindow: Adw.ApplicationWindow {
         content: Adw.NavigationSplitView split_view {
           min-sidebar-width: 220;
           max-sidebar-width: 280;
+          show-content: true;
 
           sidebar: Adw.NavigationPage sidebar_nav_page {
             title: "Hesper";
@@ -73,7 +86,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                       margin-bottom: 6;
                       margin-start: 12;
                       margin-end: 12;
-                      Gtk.Image { icon-name: "library-music-symbolic"; pixel-size: 16; valign: center; }
+                      Gtk.Image { icon-name: "folder-music-symbolic"; pixel-size: 16; valign: center; }
                       Gtk.Label { label: "Album / Playlist"; xalign: 0.0; valign: center; }
                     }
                   }
@@ -254,7 +267,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                         Gtk.StackPage {
                           name: "empty";
                           child: Adw.StatusPage collection_empty_status {
-                            icon-name: "library-music-symbolic";
+                            icon-name: "folder-music-symbolic";
                             title: "No Collection Selected";
                             description: "Select an album or playlist from Search to view tracks.";
                           };
@@ -331,6 +344,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                           label: "Playback Queue (0 tracks)";
                           hexpand: true;
                           xalign: 0.0;
+                          ellipsize: end;
                           styles ["title-3"]
                         }
 

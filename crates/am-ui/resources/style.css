@@ -59,13 +59,19 @@
   margin-bottom: 2px;
 }
 
-searchentry.hesper-search-entry {
+searchentry.hesper-search-entry,
+entry.hesper-search-entry {
   min-height: 40px;
   border-radius: 9999px;
   padding-top: 0px;
   padding-bottom: 0px;
   padding-left: 14px;
   padding-right: 14px;
+}
+
+searchentry.hesper-search-entry > text,
+entry.hesper-search-entry > text {
+  border-radius: 9999px;
 }
 
 button.hesper-search-btn {
@@ -125,6 +131,10 @@ button.hesper-play-button:hover {
 
 button.hesper-play-button:active {
   transform: scale(0.95);
+}
+
+button.hesper-play-button.hesper-play-paused image {
+  margin-left: 2px;
 }
 
 button.hesper-transport-btn {

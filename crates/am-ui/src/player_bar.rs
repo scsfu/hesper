@@ -67,6 +67,10 @@ mod imp {
     #[template(resource = "/io/github/hesper/Hesper/ui/player_bar.ui")]
     pub struct HesperPlayerBar {
         #[template_child]
+        pub main_row_box: TemplateChild<gtk::CenterBox>,
+        #[template_child]
+        pub controls_right_box: TemplateChild<gtk::Box>,
+        #[template_child]
         pub artwork_stack: TemplateChild<gtk::Stack>,
         #[template_child]
         pub cover_picture: TemplateChild<gtk::Picture>,
@@ -124,6 +128,8 @@ mod imp {
     impl Default for HesperPlayerBar {
         fn default() -> Self {
             Self {
+                main_row_box: Default::default(),
+                controls_right_box: Default::default(),
                 artwork_stack: Default::default(),
                 cover_picture: Default::default(),
                 track_title_label: Default::default(),
@@ -428,11 +434,15 @@ impl HesperPlayerBar {
         }
 
         let is_playing = matches!(snap.state, PlaybackState::Playing);
-        imp.play_pause_button.set_icon_name(if is_playing {
-            "media-playback-pause-symbolic"
+        if is_playing {
+            imp.play_pause_button
+                .set_icon_name("media-playback-pause-symbolic");
+            imp.play_pause_button.remove_css_class("hesper-play-paused");
         } else {
-            "media-playback-start-symbolic"
-        });
+            imp.play_pause_button
+                .set_icon_name("media-playback-start-symbolic");
+            imp.play_pause_button.add_css_class("hesper-play-paused");
+        }
 
         imp.strict_switch.set_active(snap.strict_bit_perfect);
         if !snap.strict_bit_perfect {
@@ -488,8 +498,23 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
+    /// 窄屏（半屏平铺）紧凑模式切换：收起内联音量滑块（保留静音键与滚轮微调）并适度收紧间距。
+    pub fn set_compact(&self, compact: bool) {
+        let imp = self.imp();
+        imp.volume_scale.set_visible(!compact);
+        let margin = if compact { 8 } else { 14 };
+        imp.main_row_box.set_margin_start(margin);
+        imp.main_row_box.set_margin_end(margin);
+        imp.controls_right_box
+            .set_spacing(if compact { 4 } else { 6 });
+    }
+
     pub fn badge_button(&self) -> &gtk::Button {
         &self.imp().badge_button
+    }
+
+    pub fn play_pause_button(&self) -> &gtk::Button {
+        &self.imp().play_pause_button
     }
 
     pub fn lyrics_toggle_button(&self) -> &gtk::ToggleButton {
@@ -498,6 +523,10 @@ impl HesperPlayerBar {
 
     pub fn seek_scale(&self) -> &gtk::Scale {
         &self.imp().seek_scale
+    }
+
+    pub fn volume_scale(&self) -> &gtk::Scale {
+        &self.imp().volume_scale
     }
 
     pub fn strict_switch(&self) -> &gtk::Switch {
