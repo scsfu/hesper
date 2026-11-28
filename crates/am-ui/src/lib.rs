@@ -18,7 +18,7 @@ pub use badges::{
 };
 pub use dialogs::{
     ALL_OUTPUT_ROUTE_MODES, AuthStatus, AuthTokenState, DialogKind, HesperAuthDialog,
-    HesperSettingsDialog, OFFSET_MAX_MS, OFFSET_MIN_MS, OFFSET_STEP_MS, OffsetState, WrapperHealth,
+    HesperSettingsPage, OFFSET_MAX_MS, OFFSET_MIN_MS, OFFSET_STEP_MS, OffsetState, WrapperHealth,
     WrapperHealthState, WrapperUrlError, clamp_offset_ms, present_badge_details_dialog,
     present_clock_mismatch_dialog, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
@@ -75,7 +75,7 @@ mod tests {
             "/io/github/hesper/Hesper/ui/window.ui",
             "/io/github/hesper/Hesper/ui/player_bar.ui",
             "/io/github/hesper/Hesper/ui/auth_dialog.ui",
-            "/io/github/hesper/Hesper/ui/settings_dialog.ui",
+            "/io/github/hesper/Hesper/ui/settings_page.ui",
             "/io/github/hesper/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
             "/io/github/hesper/Hesper/style.css",
         ];
@@ -119,6 +119,8 @@ mod tests {
         assert!(win_ui.contains("AdwNavigationSplitView"));
         assert!(win_ui.contains("AdwBreakpoint"));
         assert!(win_ui.contains("HesperPlayerBar"));
+        assert!(win_ui.contains("HesperSettingsPage"));
+        assert!(win_ui.contains("id=\"settings_page\""));
         assert!(win_ui.contains("folder-music-symbolic"));
         assert!(!win_ui.contains("library-music-symbolic"));
     }

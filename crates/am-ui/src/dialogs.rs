@@ -590,8 +590,12 @@ mod settings_imp {
     use super::*;
 
     #[derive(Default, CompositeTemplate)]
-    #[template(resource = "/io/github/hesper/Hesper/ui/settings_dialog.ui")]
-    pub struct HesperSettingsDialog {
+    #[template(resource = "/io/github/hesper/Hesper/ui/settings_page.ui")]
+    pub struct HesperSettingsPage {
+        #[template_child]
+        pub account_wrapper_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub open_auth_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub strict_bit_perfect_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
@@ -637,10 +641,10 @@ mod settings_imp {
     }
 
     #[glib::object_subclass]
-    impl ObjectSubclass for HesperSettingsDialog {
-        const NAME: &'static str = "HesperSettingsDialog";
-        type Type = super::HesperSettingsDialog;
-        type ParentType = adw::PreferencesDialog;
+    impl ObjectSubclass for HesperSettingsPage {
+        const NAME: &'static str = "HesperSettingsPage";
+        type Type = super::HesperSettingsPage;
+        type ParentType = adw::Bin;
 
         fn class_init(klass: &mut Self::Class) {
             klass.bind_template();
@@ -651,7 +655,7 @@ mod settings_imp {
         }
     }
 
-    impl ObjectImpl for HesperSettingsDialog {
+    impl ObjectImpl for HesperSettingsPage {
         fn constructed(&self) {
             self.parent_constructed();
             let guide = format_hires_pipewire_guide();
@@ -662,23 +666,26 @@ mod settings_imp {
         }
     }
 
-    impl WidgetImpl for HesperSettingsDialog {}
-    impl AdwDialogImpl for HesperSettingsDialog {}
-    impl PreferencesDialogImpl for HesperSettingsDialog {}
+    impl WidgetImpl for HesperSettingsPage {}
+    impl BinImpl for HesperSettingsPage {}
 }
 
 glib::wrapper! {
-    /// 音频 Strict 模式、PipeWire Hi-Res 引导、歌词设备偏移与窗口透明设置对话框。
-    pub struct HesperSettingsDialog(ObjectSubclass<settings_imp::HesperSettingsDialog>)
-        @extends adw::PreferencesDialog, adw::Dialog, gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
+    /// 内嵌于主内容栈的音频、歌词偏移、外观、桌面集成与存储设置页（替代全窗弹出框，保持 240Hz 无遮罩切换）。
+    pub struct HesperSettingsPage(ObjectSubclass<settings_imp::HesperSettingsPage>)
+        @extends adw::Bin, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
-impl HesperSettingsDialog {
+impl HesperSettingsPage {
     pub fn new(action_tx: async_channel::Sender<UiAction>) -> Self {
-        let dialog: Self = glib::Object::new();
-        *dialog.imp().action_tx.borrow_mut() = Some(action_tx);
-        dialog
+        let page: Self = glib::Object::new();
+        page.set_action_sender(action_tx);
+        page
+    }
+
+    pub fn set_action_sender(&self, action_tx: async_channel::Sender<UiAction>) {
+        *self.imp().action_tx.borrow_mut() = Some(action_tx);
     }
 
     fn emit_action(&self, action: UiAction) {
@@ -690,54 +697,60 @@ impl HesperSettingsDialog {
     fn wire_signals(&self) {
         let imp = self.imp();
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
+        imp.open_auth_btn.connect_clicked(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                page.emit_action(UiAction::OpenAuthDialog);
+            }
+        });
+
+        let page_weak = self.downgrade();
         imp.strict_bit_perfect_row
             .connect_active_notify(move |row| {
-                if let Some(dlg) = dlg_weak.upgrade()
-                    && !dlg.imp().suppress_signals.get()
+                if let Some(page) = page_weak.upgrade()
+                    && !page.imp().suppress_signals.get()
                 {
-                    dlg.emit_action(UiAction::SetStrictBitPerfect(row.is_active()));
+                    page.emit_action(UiAction::SetStrictBitPerfect(row.is_active()));
                 }
             });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.copy_hires_conf_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
+            if let Some(page) = page_weak.upgrade() {
                 let guide = format_hires_pipewire_guide();
                 if let Some(display) = gdk::Display::default() {
                     display.clipboard().set_text(guide.conf_content);
                 }
-                dlg.emit_action(UiAction::CopyTextToClipboard {
+                page.emit_action(UiAction::CopyTextToClipboard {
                     label: guide.conf_path.to_string(),
                     text: guide.conf_content.to_string(),
                 });
-                dlg.add_toast(adw::Toast::new("Copied 99-hesper-hires.conf to clipboard"));
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.open_hires_guide_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
-                dlg.emit_action(UiAction::OpenHiresGuide);
+            if let Some(page) = page_weak.upgrade() {
+                page.emit_action(UiAction::OpenHiresGuide);
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.offset_mode_row.connect_selected_notify(move |row| {
-            if let Some(dlg) = dlg_weak.upgrade()
-                && !dlg.imp().suppress_signals.get()
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
             {
                 let mode = index_to_route_mode(row.selected());
                 let (sink_node_name, offset_ms) = {
-                    let mut st = dlg.imp().offset_state.borrow_mut();
+                    let mut st = page.imp().offset_state.borrow_mut();
                     let resolved = st.set_route_mode(mode);
                     (st.sink_node_name.clone(), resolved)
                 };
-                let prev = dlg.imp().suppress_signals.replace(true);
-                dlg.imp().offset_spin_row.set_value(f64::from(offset_ms));
-                dlg.imp().suppress_signals.set(prev);
-                dlg.emit_action(UiAction::SelectOffsetRouteMode { mode });
-                dlg.emit_action(UiAction::SetLyricsOffset {
+                let prev = page.imp().suppress_signals.replace(true);
+                page.imp().offset_spin_row.set_value(f64::from(offset_ms));
+                page.imp().suppress_signals.set(prev);
+                page.emit_action(UiAction::SelectOffsetRouteMode { mode });
+                page.emit_action(UiAction::SetLyricsOffset {
                     sink_node_name,
                     mode,
                     offset_ms,
@@ -745,81 +758,87 @@ impl HesperSettingsDialog {
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.offset_spin_row.connect_value_notify(move |row| {
-            if let Some(dlg) = dlg_weak.upgrade()
-                && !dlg.imp().suppress_signals.get()
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
             {
                 let val = clamp_offset_ms(row.value().round() as i32);
-                dlg.commit_offset_ms(val);
+                page.commit_offset_ms(val);
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.offset_minus_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
+            if let Some(page) = page_weak.upgrade() {
                 let next = {
-                    let mut st = dlg.imp().offset_state.borrow_mut();
+                    let mut st = page.imp().offset_state.borrow_mut();
                     st.adjust_active_by(-OFFSET_STEP_MS)
                 };
-                dlg.sync_offset_spin_and_emit(next);
+                page.sync_offset_spin_and_emit(next);
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.offset_reset_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
+            if let Some(page) = page_weak.upgrade() {
                 let next = {
-                    let mut st = dlg.imp().offset_state.borrow_mut();
+                    let mut st = page.imp().offset_state.borrow_mut();
                     st.reset_active_ms()
                 };
-                dlg.sync_offset_spin_and_emit(next);
+                page.sync_offset_spin_and_emit(next);
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.offset_plus_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
+            if let Some(page) = page_weak.upgrade() {
                 let next = {
-                    let mut st = dlg.imp().offset_state.borrow_mut();
+                    let mut st = page.imp().offset_state.borrow_mut();
                     st.adjust_active_by(OFFSET_STEP_MS)
                 };
-                dlg.sync_offset_spin_and_emit(next);
+                page.sync_offset_spin_and_emit(next);
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.opaque_window_row.connect_active_notify(move |row| {
-            if let Some(dlg) = dlg_weak.upgrade()
-                && !dlg.imp().suppress_signals.get()
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
             {
-                dlg.emit_action(UiAction::SetWindowOpaque(!row.is_active()));
+                page.emit_action(UiAction::SetWindowOpaque(!row.is_active()));
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.idle_inhibit_row.connect_active_notify(move |row| {
-            if let Some(dlg) = dlg_weak.upgrade()
-                && !dlg.imp().suppress_signals.get()
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
             {
-                dlg.emit_action(UiAction::SetIdleInhibitEnabled(row.is_active()));
+                page.emit_action(UiAction::SetIdleInhibitEnabled(row.is_active()));
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.clear_cache_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
-                dlg.emit_action(UiAction::ClearDiskCache);
+            if let Some(page) = page_weak.upgrade() {
+                page.emit_action(UiAction::ClearDiskCache);
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.rotate_device_id_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
-                dlg.emit_action(UiAction::RotateDeviceId);
-                dlg.add_toast(adw::Toast::new("Requested device_id rotation"));
+            if let Some(page) = page_weak.upgrade() {
+                page.emit_action(UiAction::RotateDeviceId);
             }
         });
+    }
+
+    pub fn set_account_summary(&self, summary: &str) {
+        let row = &self.imp().account_wrapper_row;
+        if row.subtitle().as_deref() != Some(summary) {
+            row.set_subtitle(summary);
+        }
     }
 
     fn commit_offset_ms(&self, offset_ms: i32) {
@@ -1042,7 +1061,7 @@ fn present_badge_details_alert(
         }
         "open-settings" => {
             if let Some(tx) = &action_tx {
-                let _ = tx.try_send(UiAction::OpenSettingsDialog);
+                let _ = tx.try_send(UiAction::OpenSettings);
             }
         }
         _ => {}

@@ -13,13 +13,13 @@ use am_core::{
 };
 use am_lyrics::LyricsView;
 use gtk4 as gtk;
-use gtk4::{CompositeTemplate, gdk, glib};
+use gtk4::{CompositeTemplate, gdk, gio, glib};
 use libadwaita as adw;
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::dialogs::{
-    AuthStatus, HesperAuthDialog, HesperSettingsDialog, OFFSET_STEP_MS, OffsetState, WrapperHealth,
+    AuthStatus, HesperAuthDialog, HesperSettingsPage, OFFSET_STEP_MS, OffsetState, WrapperHealth,
     present_badge_details_dialog, present_clock_mismatch_dialog,
 };
 use crate::palette::{
@@ -172,7 +172,7 @@ pub enum UiAction {
     ClearDiskCache,
     RotateDeviceId,
     OpenAuthDialog,
-    OpenSettingsDialog,
+    OpenSettings,
     OpenHiresGuide,
     CopyTextToClipboard {
         label: String,
@@ -268,7 +268,7 @@ impl fmt::Debug for UiAction {
             Self::ClearDiskCache => f.write_str("ClearDiskCache"),
             Self::RotateDeviceId => f.write_str("RotateDeviceId"),
             Self::OpenAuthDialog => f.write_str("OpenAuthDialog"),
-            Self::OpenSettingsDialog => f.write_str("OpenSettingsDialog"),
+            Self::OpenSettings => f.write_str("OpenSettings"),
             Self::OpenHiresGuide => f.write_str("OpenHiresGuide"),
             Self::CopyTextToClipboard { label, .. } => f
                 .debug_struct("CopyTextToClipboard")
@@ -374,6 +374,8 @@ mod imp {
         #[template_child]
         pub queue_tracks_list: TemplateChild<gtk::ListBox>,
         #[template_child]
+        pub settings_page: TemplateChild<HesperSettingsPage>,
+        #[template_child]
         pub status_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub player_bar: TemplateChild<HesperPlayerBar>,
@@ -403,16 +405,9 @@ mod imp {
         pub offset_state: RefCell<OffsetState>,
         pub current_collection_id: RefCell<Option<String>>,
         pub active_library_tab: Cell<LibraryTab>,
-        pub strict_bit_perfect: Cell<bool>,
         pub is_opaque: Cell<bool>,
-        pub idle_inhibit_enabled: Cell<bool>,
-        pub cache_summary_text: RefCell<String>,
-        pub cache_has_data: Cell<bool>,
         pub suppress_library_tab_sync: Cell<bool>,
-        pub device_id: RefCell<String>,
         pub active_auth_dialog: RefCell<Option<glib::WeakRef<HesperAuthDialog>>>,
-        pub cached_settings_dialog: OnceCell<HesperSettingsDialog>,
-        pub settings_dialog_open: Cell<bool>,
         pub active_palette_pair: RefCell<Option<PalettePair>>,
         pub suppress_sheet_sync: Cell<bool>,
     }
@@ -464,6 +459,7 @@ mod imp {
                 clear_queue_button: Default::default(),
                 queue_stack: Default::default(),
                 queue_tracks_list: Default::default(),
+                settings_page: Default::default(),
                 status_label: Default::default(),
                 player_bar: Default::default(),
                 collapse_lyrics_button: Default::default(),
@@ -484,16 +480,9 @@ mod imp {
                 offset_state: RefCell::new(OffsetState::default()),
                 current_collection_id: RefCell::new(None),
                 active_library_tab: Cell::new(LibraryTab::Songs),
-                strict_bit_perfect: Cell::new(false),
                 is_opaque: Cell::new(true),
-                idle_inhibit_enabled: Cell::new(false),
-                cache_summary_text: RefCell::new("0 B (0 files)".to_string()),
-                cache_has_data: Cell::new(false),
                 suppress_library_tab_sync: Cell::new(false),
-                device_id: RefCell::new(String::new()),
                 active_auth_dialog: RefCell::new(None),
-                cached_settings_dialog: OnceCell::new(),
-                settings_dialog_open: Cell::new(false),
                 active_palette_pair: RefCell::new(None),
                 suppress_sheet_sync: Cell::new(false),
             }
@@ -508,6 +497,7 @@ mod imp {
 
         fn class_init(klass: &mut Self::Class) {
             HesperPlayerBar::ensure_type();
+            HesperSettingsPage::ensure_type();
             klass.bind_template();
         }
 
@@ -547,7 +537,27 @@ impl HesperWindow {
             .imp()
             .player_bar
             .set_action_sender(window.imp().action_tx.clone());
+        window
+            .imp()
+            .settings_page
+            .set_action_sender(window.imp().action_tx.clone());
+        window.imp().settings_page.set_opaque_window(true);
+        window
+            .imp()
+            .settings_page
+            .set_cache_summary("0 B (0 files)", false);
         window.wire_signals(&lyrics_view);
+
+        let open_settings_action = gio::SimpleAction::new("open-settings", None);
+        let win_weak_act = window.downgrade();
+        open_settings_action.connect_activate(move |_, _| {
+            if let Some(win) = win_weak_act.upgrade() {
+                win.set_lyrics_open(false);
+                win.navigate_to(SidebarPage::Settings);
+            }
+        });
+        window.add_action(&open_settings_action);
+        app.set_accels_for_action("win.open-settings", &["<Primary>comma"]);
 
         let style_manager = adw::StyleManager::default();
         let apply_scheme =
@@ -580,14 +590,6 @@ impl HesperWindow {
             .imp()
             .nav_list
             .select_row(Some(&*window.imp().nav_search_row));
-
-        // 空闲时预热可复用的 SettingsDialog，避免首次/多次打开时在 240Hz 主线程集中构造模板树
-        let win_weak_prewarm = window.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(win) = win_weak_prewarm.upgrade() {
-                let _ = win.get_or_create_settings_dialog();
-            }
-        });
 
         window
     }
@@ -637,7 +639,7 @@ impl HesperWindow {
                 "collection" => win.navigate_to(SidebarPage::Collection),
                 "queue" => win.navigate_to(SidebarPage::Queue),
                 "account" => win.present_auth_dialog(),
-                "settings" => win.present_settings_dialog(),
+                "settings" => win.navigate_to(SidebarPage::Settings),
                 _ => {}
             }
         });
@@ -698,7 +700,7 @@ impl HesperWindow {
         let win_weak = self.downgrade();
         imp.open_settings_button.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                win.present_settings_dialog();
+                win.navigate_to(SidebarPage::Settings);
             }
         });
 
@@ -819,7 +821,8 @@ impl HesperWindow {
         let win_weak = self.downgrade();
         imp.sheet_offset_indicator_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                win.present_settings_dialog();
+                win.set_lyrics_open(false);
+                win.navigate_to(SidebarPage::Settings);
             }
         });
     }
@@ -839,15 +842,14 @@ impl HesperWindow {
     }
 
     fn apply_offset_visuals(&self, offset_ms: i32) {
-        self.imp()
-            .sheet_offset_indicator_btn
+        let imp = self.imp();
+        imp.sheet_offset_indicator_btn
             .set_label(&format!("{offset_ms:+} ms"));
         if let Some(lv) = self.lyrics_view() {
             lv.set_offset_ms(offset_ms);
         }
-        if let Some(dlg) = self.imp().cached_settings_dialog.get() {
-            dlg.apply_offset_state(&self.imp().offset_state.borrow());
-        }
+        imp.settings_page
+            .apply_offset_state(&imp.offset_state.borrow());
     }
 
     /// 获取已挂载的 [`LyricsView`] 引用。
@@ -880,7 +882,6 @@ impl HesperWindow {
     /// 将完整 [`PlaybackSnapshot`] 绑定到播放栏、歌词播放态与活跃徽章/错误态。
     pub fn bind_playback_snapshot(&self, snapshot: &PlaybackSnapshot) {
         let imp = self.imp();
-        imp.strict_bit_perfect.set(snapshot.strict_bit_perfect);
         *imp.active_badge.borrow_mut() = snapshot.badge.clone();
         if let PlaybackState::Error(err) = &snapshot.state {
             *imp.active_error.borrow_mut() = Some(err.clone());
@@ -903,9 +904,8 @@ impl HesperWindow {
             lv.set_playing(matches!(snapshot.state, PlaybackState::Playing));
         }
 
-        if let Some(dlg) = imp.cached_settings_dialog.get() {
-            dlg.set_strict_bit_perfect(snapshot.strict_bit_perfect);
-        }
+        imp.settings_page
+            .set_strict_bit_perfect(snapshot.strict_bit_perfect);
     }
 
     /// 刷新播放条当前时间与总时长（ms）。
@@ -1045,12 +1045,25 @@ impl HesperWindow {
         imp.queue_stack.set_visible_child_name("list");
     }
 
-    /// 绑定账号认证状态到侧边栏卡片与已打开的 AuthDialog。
+    fn sync_settings_account_summary(&self) {
+        let imp = self.imp();
+        let auth_summary = imp.auth_status.borrow().status_summary.clone();
+        let wrapper_detail = imp.wrapper_health.borrow().detail.clone();
+        let summary = if wrapper_detail.trim().is_empty() {
+            auth_summary
+        } else {
+            format!("{auth_summary} · Wrapper v2: {wrapper_detail}")
+        };
+        imp.settings_page.set_account_summary(&summary);
+    }
+
+    /// 绑定账号认证状态到侧边栏卡片、设置页与已打开的 AuthDialog。
     pub fn set_auth_status(&self, status: &AuthStatus) {
         let imp = self.imp();
         *imp.auth_status.borrow_mut() = status.clone();
         imp.sidebar_account_label
             .set_label(&format!("Account: {}", status.status_summary));
+        self.sync_settings_account_summary();
         if let Some(weak) = imp.active_auth_dialog.borrow().as_ref()
             && let Some(dlg) = weak.upgrade()
         {
@@ -1058,12 +1071,13 @@ impl HesperWindow {
         }
     }
 
-    /// 绑定 Wrapper v2 健康状态到侧边栏卡片与已打开的 AuthDialog。
+    /// 绑定 Wrapper v2 健康状态到侧边栏卡片、设置页与已打开的 AuthDialog。
     pub fn set_wrapper_health(&self, health: &WrapperHealth) {
         let imp = self.imp();
         *imp.wrapper_health.borrow_mut() = health.clone();
         imp.sidebar_wrapper_label
             .set_label(&format!("Wrapper v2: {}", health.detail));
+        self.sync_settings_account_summary();
         if let Some(weak) = imp.active_auth_dialog.borrow().as_ref()
             && let Some(dlg) = weak.upgrade()
         {
@@ -1080,19 +1094,14 @@ impl HesperWindow {
 
     /// 设置当前展示的持久化随机 `device_id`。
     pub fn set_device_id(&self, device_id: &str) {
-        *self.imp().device_id.borrow_mut() = device_id.to_string();
-        if let Some(dlg) = self.imp().cached_settings_dialog.get() {
-            dlg.set_device_id(device_id);
-        }
+        self.imp().settings_page.set_device_id(device_id);
     }
 
     /// 切换窗口级透明模糊开关（`.hesper-opaque`）。
     pub fn set_window_opaque(&self, opaque: bool) {
         self.imp().is_opaque.set(opaque);
         sync_window_opaque_class(self, opaque);
-        if let Some(dlg) = self.imp().cached_settings_dialog.get() {
-            dlg.set_opaque_window(opaque);
-        }
+        self.imp().settings_page.set_opaque_window(opaque);
     }
 
     pub fn is_window_opaque(&self) -> bool {
@@ -1101,20 +1110,14 @@ impl HesperWindow {
 
     /// 同步 Wayland `zwp_idle_inhibit_manager_v1` 防休眠开关。
     pub fn set_idle_inhibit_enabled(&self, enabled: bool) {
-        self.imp().idle_inhibit_enabled.set(enabled);
-        if let Some(dlg) = self.imp().cached_settings_dialog.get() {
-            dlg.set_idle_inhibit_enabled(enabled);
-        }
+        self.imp().settings_page.set_idle_inhibit_enabled(enabled);
     }
 
     /// 更新设置面板的磁盘缓存体积与可清理状态。
     pub fn set_cache_summary(&self, summary: &str, can_clear: bool) {
-        let imp = self.imp();
-        *imp.cache_summary_text.borrow_mut() = summary.to_string();
-        imp.cache_has_data.set(can_clear);
-        if let Some(dlg) = imp.cached_settings_dialog.get() {
-            dlg.set_cache_summary(summary, can_clear);
-        }
+        self.imp()
+            .settings_page
+            .set_cache_summary(summary, can_clear);
     }
 
     /// 展开或收起底部歌词抽屉 (`AdwBottomSheet`)。
@@ -1163,7 +1166,14 @@ impl HesperWindow {
                 imp.split_view.set_show_content(true);
             }
             SidebarPage::Account => self.present_auth_dialog(),
-            SidebarPage::Settings => self.present_settings_dialog(),
+            SidebarPage::Settings => {
+                imp.content_stack.set_visible_child_name("settings");
+                imp.content_nav_page.set_title("Settings");
+                imp.header_title.set_subtitle("Preferences");
+                imp.nav_list.select_row(Some(&*imp.nav_settings_row));
+                imp.split_view.set_show_content(true);
+                self.emit_action(UiAction::RefreshCacheStats);
+            }
         }
     }
 
@@ -1175,27 +1185,6 @@ impl HesperWindow {
             .as_ref()
             .and_then(glib::WeakRef::upgrade)
             .is_some()
-    }
-
-    /// 是否存在已打开的设置对话框（用于防止从警报弹窗跳转设置时重入）。
-    pub fn has_open_settings_dialog(&self) -> bool {
-        self.imp().settings_dialog_open.get()
-    }
-
-    fn get_or_create_settings_dialog(&self) -> HesperSettingsDialog {
-        let imp = self.imp();
-        imp.cached_settings_dialog
-            .get_or_init(|| {
-                let dlg = HesperSettingsDialog::new(imp.action_tx.clone());
-                let win_weak = self.downgrade();
-                dlg.connect_closed(move |_| {
-                    if let Some(win) = win_weak.upgrade() {
-                        win.imp().settings_dialog_open.set(false);
-                    }
-                });
-                dlg
-            })
-            .clone()
     }
 
     /// 弹出账号认证与 Wrapper v2 设置对话框。
@@ -1210,35 +1199,6 @@ impl HesperWindow {
         *imp.active_auth_dialog.borrow_mut() = Some(dialog.downgrade());
         dialog.present(Some(self));
         self.emit_action(UiAction::OpenAuthDialog);
-    }
-
-    /// 弹出音频、PipeWire Hi-Res、歌词偏移与外观设置对话框（复用缓存实例并延迟磁盘统计，保持 240Hz 开合顺滑）。
-    pub fn present_settings_dialog(&self) {
-        if self.has_open_settings_dialog() {
-            return;
-        }
-        let imp = self.imp();
-        let dialog = self.get_or_create_settings_dialog();
-        dialog.set_strict_bit_perfect(imp.strict_bit_perfect.get());
-        dialog.set_opaque_window(imp.is_opaque.get());
-        dialog.set_idle_inhibit_enabled(imp.idle_inhibit_enabled.get());
-        dialog.set_cache_summary(&imp.cache_summary_text.borrow(), imp.cache_has_data.get());
-        dialog.set_device_id(&imp.device_id.borrow());
-        dialog.apply_offset_state(&imp.offset_state.borrow());
-
-        imp.settings_dialog_open.set(true);
-        dialog.present(Some(self));
-        self.emit_action(UiAction::OpenSettingsDialog);
-
-        // 将磁盘缓存扫描延后至 240Hz 弹窗打开弹簧动画落定之后，避免动画中段重排
-        let win_weak = self.downgrade();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(320), move || {
-            if let Some(win) = win_weak.upgrade()
-                && win.has_open_settings_dialog()
-            {
-                win.emit_action(UiAction::RefreshCacheStats);
-            }
-        });
     }
 
     /// 弹出 Strict Bit-Perfect `ClockMismatch` 错误及 `99-hesper-hires.conf` 配置引导弹窗。
@@ -1631,19 +1591,28 @@ mod tests {
             auth_dlg.apply_wrapper_health(&WrapperHealth::default());
             assert!(auth_dlg.validate_current_wrapper_url().is_ok());
 
-            let settings_dlg = HesperSettingsDialog::new(win.action_sender());
-            settings_dlg.set_strict_bit_perfect(true);
-            settings_dlg.set_opaque_window(true);
-            settings_dlg.set_idle_inhibit_enabled(true);
-            settings_dlg.set_cache_summary("1.20 MiB (12 files)", true);
-            settings_dlg.set_device_id("0123456789abcdef");
-            settings_dlg.apply_offset_state(&OffsetState::default());
+            let settings_page = HesperSettingsPage::new(win.action_sender());
+            settings_page.set_strict_bit_perfect(true);
+            settings_page.set_opaque_window(true);
+            settings_page.set_idle_inhibit_enabled(true);
+            settings_page.set_cache_summary("1.20 MiB (12 files)", true);
+            settings_page.set_device_id("0123456789abcdef");
+            settings_page.set_account_summary("Ready · Wrapper v2: Online");
+            settings_page.apply_offset_state(&OffsetState::default());
 
-            // 测试可复用 SettingsDialog 弹出与关闭重入
-            assert!(!win.has_open_settings_dialog());
-            win.present_settings_dialog();
-            assert!(win.has_open_settings_dialog());
-            win.get_or_create_settings_dialog().close();
+            // 测试主内容栈内置设置页切换并异步触发缓存刷新（零弹窗遮罩）
+            win.navigate_to(SidebarPage::Settings);
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("settings")
+            );
+            let mut saw_refresh_cache = false;
+            while let Ok(act) = win.action_receiver().try_recv() {
+                if matches!(act, UiAction::RefreshCacheStats) {
+                    saw_refresh_cache = true;
+                }
+            }
+            assert!(saw_refresh_cache);
 
             ran_clone.set(true);
             win.close();

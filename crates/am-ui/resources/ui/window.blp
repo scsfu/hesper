@@ -536,6 +536,11 @@ template $HesperWindow: Adw.ApplicationWindow {
                       }
                     };
                   }
+
+                  Gtk.StackPage {
+                    name: "settings";
+                    child: $HesperSettingsPage settings_page {};
+                  }
                 }
 
                 Gtk.Label status_label {

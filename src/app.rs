@@ -554,15 +554,18 @@ fn wire_glib_event_loops(
                 }
                 UiAction::RotateDeviceId => {
                     let _ = backend_act.try_send(BackendAction::RotateDeviceId);
+                    win.show_toast("Requested device_id rotation");
                 }
                 UiAction::OpenAuthDialog => {
-                    let _ = backend_act.try_send(BackendAction::RefreshAccountStatus);
-                }
-                UiAction::OpenSettingsDialog => {
-                    // AlertDialog 点击 "Audio Settings" 时发来此动作；已打开则忽略避免重入
-                    if !win.has_open_settings_dialog() {
-                        win.present_settings_dialog();
+                    if !win.has_open_auth_dialog() {
+                        win.present_auth_dialog();
+                    } else {
+                        let _ = backend_act.try_send(BackendAction::RefreshAccountStatus);
                     }
+                }
+                UiAction::OpenSettings => {
+                    win.set_lyrics_open(false);
+                    win.navigate_to(SidebarPage::Settings);
                 }
                 UiAction::OpenHiresGuide => {
                     present_hires_guide_dialog(&win, Some(win.action_sender()));
