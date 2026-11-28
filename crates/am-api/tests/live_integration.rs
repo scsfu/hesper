@@ -37,7 +37,7 @@ async fn live_extracts_dev_token_and_queries_catalog_song() {
 }
 
 #[tokio::test]
-#[ignore = "需要本地回环运行并登录的 Wrapper v2 1.0.1 服务 (http://127.0.0.1:10021)"]
+#[ignore = "需要本地回环运行并登录的 Wrapper v2 1.0.1 服务 (http://127.0.0.1:8080)"]
 async fn live_wrapper_v2_health_info_and_playback_contract() {
     let cfg = HesperConfig::default();
     let http = default_http_client().expect("http client");

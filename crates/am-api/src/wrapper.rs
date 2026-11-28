@@ -61,6 +61,38 @@ pub struct WrapperSessionStatus {
     pub challenge_id: Option<String>,
 }
 
+impl WrapperSessionStatus {
+    /// 仅当 `state == "authenticated"`（或未提供 `state` 字段且 `authenticated == true`）时判定已登录。
+    pub fn is_authenticated(&self) -> bool {
+        match self
+            .state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(state) => state.eq_ignore_ascii_case("authenticated"),
+            None => self.authenticated,
+        }
+    }
+
+    /// 判断当前会话是否正处于等待 2FA 验证码状态。
+    pub fn is_two_factor_pending(&self) -> bool {
+        if self
+            .challenge_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            return true;
+        }
+        self.state.as_deref().is_some_and(|s| {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("two_factor")
+                || trimmed.eq_ignore_ascii_case("awaiting_challenge")
+                || trimmed.eq_ignore_ascii_case("challenge")
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WrapperCredentials {
     pub dev_token: SecretString,
@@ -720,6 +752,7 @@ mod tests {
 
     #[test]
     fn loopback_validator_allows_only_loopback_hosts() {
+        assert!(validate_loopback_url("http://127.0.0.1:8080").is_ok());
         assert!(validate_loopback_url("http://127.0.0.1:10021").is_ok());
         assert!(validate_loopback_url("http://127.0.1.2:8080").is_ok());
         assert!(validate_loopback_url("http://[::1]:10021").is_ok());
@@ -856,5 +889,25 @@ mod tests {
             LoginOutcome::Authenticated => panic!("expected 2FA"),
         }
         assert!(saw_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn session_status_checks_state_authenticated_and_two_factor_pending() {
+        let auth: WrapperSessionStatus =
+            serde_json::from_str(r#"{"state":"authenticated"}"#).expect("parse auth");
+        assert!(auth.is_authenticated());
+        assert!(!auth.is_two_factor_pending());
+
+        let unauth: WrapperSessionStatus =
+            serde_json::from_str(r#"{"state":"unauthenticated","authenticated":true}"#)
+                .expect("parse unauth");
+        assert!(!unauth.is_authenticated());
+        assert!(!unauth.is_two_factor_pending());
+
+        let two_fa: WrapperSessionStatus =
+            serde_json::from_str(r#"{"state":"awaiting_challenge","challenge_id":"ch-1"}"#)
+                .expect("parse 2fa");
+        assert!(!two_fa.is_authenticated());
+        assert!(two_fa.is_two_factor_pending());
     }
 }

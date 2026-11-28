@@ -99,6 +99,7 @@ pub enum WrapperHealthState {
 pub struct WrapperHealth {
     pub url: String,
     pub state: WrapperHealthState,
+    pub session_authenticated: bool,
     pub version: Option<String>,
     pub protocol_version: Option<u32>,
     pub profile: Option<String>,
@@ -110,8 +111,9 @@ pub struct WrapperHealth {
 impl Default for WrapperHealth {
     fn default() -> Self {
         Self {
-            url: "http://127.0.0.1:10021".to_string(),
+            url: "http://127.0.0.1:8080".to_string(),
             state: WrapperHealthState::Unconfigured,
+            session_authenticated: false,
             version: None,
             protocol_version: None,
             profile: None,
@@ -283,6 +285,12 @@ mod auth_imp {
         #[template_child]
         pub wrapper_health_row: TemplateChild<adw::ActionRow>,
         #[template_child]
+        pub wrapper_apple_id_entry: TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub wrapper_password_entry: TemplateChild<adw::PasswordEntryRow>,
+        #[template_child]
+        pub wrapper_login_btn: TemplateChild<gtk::Button>,
+        #[template_child]
         pub wrapper_validation_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub two_factor_group: TemplateChild<adw::PreferencesGroup>,
@@ -432,6 +440,32 @@ impl HesperAuthDialog {
         });
 
         let dlg_weak = self.downgrade();
+        imp.wrapper_login_btn.connect_clicked(move |_| {
+            if let Some(dlg) = dlg_weak.upgrade()
+                && let Ok(valid_url) = dlg.validate_current_wrapper_url()
+            {
+                let apple_id = dlg.imp().wrapper_apple_id_entry.text().trim().to_string();
+                let password = dlg.imp().wrapper_password_entry.text().to_string();
+                // 立即清空密码输入框避免明文滞留 UI 缓冲
+                dlg.imp().wrapper_password_entry.set_text("");
+                if apple_id.is_empty() || password.is_empty() {
+                    dlg.imp()
+                        .wrapper_validation_label
+                        .set_label("Enter both Apple ID and Password to sign in via Wrapper v2");
+                    dlg.imp().wrapper_validation_label.set_visible(true);
+                    return;
+                }
+                dlg.imp().wrapper_validation_label.set_visible(false);
+                let canonical = valid_url.as_str().trim_end_matches('/').to_string();
+                dlg.emit_action(UiAction::WrapperLogin {
+                    url: canonical,
+                    apple_id,
+                    password,
+                });
+            }
+        });
+
+        let dlg_weak = self.downgrade();
         imp.submit_2fa_btn.connect_clicked(move |_| {
             if let Some(dlg) = dlg_weak.upgrade() {
                 let code = dlg.imp().two_factor_code_entry.text().trim().to_string();
@@ -523,26 +557,32 @@ impl HesperAuthDialog {
         imp.suppress_signals.set(prev);
         let _ = self.validate_current_wrapper_url();
 
-        let state_label = match health.state {
-            WrapperHealthState::Online => "Online",
-            WrapperHealthState::Checking => "Checking…",
-            WrapperHealthState::Incompatible => "Incompatible Protocol",
-            WrapperHealthState::Error => "Offline / Error",
-            WrapperHealthState::Unconfigured => "Unconfigured",
-            WrapperHealthState::Unknown => "Unknown",
+        let detail = if !health.detail.is_empty() {
+            health.detail.clone()
+        } else {
+            match (health.state, health.session_authenticated) {
+                (WrapperHealthState::Online, true) => "Online — Authenticated".to_string(),
+                (WrapperHealthState::Online, false) => "Online — Not signed in".to_string(),
+                (WrapperHealthState::Checking, _) => "Checking…".to_string(),
+                (WrapperHealthState::Incompatible, _) => "Incompatible Protocol".to_string(),
+                (WrapperHealthState::Error, _) => "Offline / Error".to_string(),
+                (WrapperHealthState::Unconfigured, _) => "Unconfigured".to_string(),
+                (WrapperHealthState::Unknown, _) => "Unknown".to_string(),
+            }
         };
-        let mut parts = vec![state_label.to_string()];
+        let mut parts = vec![detail];
         if let Some(ver) = &health.version {
             parts.push(format!("v{ver}"));
         }
         if let Some(proto) = health.protocol_version {
             parts.push(format!("proto={proto}"));
         }
-        if !health.detail.is_empty() {
-            parts.push(health.detail.clone());
-        }
         imp.wrapper_health_row.set_subtitle(&parts.join(" · "));
+        let was_visible = imp.two_factor_group.is_visible();
         imp.two_factor_group.set_visible(health.two_factor_active);
+        if health.two_factor_active && !was_visible {
+            imp.two_factor_code_entry.grab_focus();
+        }
     }
 }
 
@@ -814,6 +854,9 @@ impl HesperSettingsDialog {
 
     pub fn set_strict_bit_perfect(&self, strict: bool) {
         let imp = self.imp();
+        if imp.strict_bit_perfect_row.is_active() == strict {
+            return;
+        }
         let prev = imp.suppress_signals.replace(true);
         imp.strict_bit_perfect_row.set_active(strict);
         imp.suppress_signals.set(prev);
@@ -821,13 +864,20 @@ impl HesperSettingsDialog {
 
     pub fn set_opaque_window(&self, opaque: bool) {
         let imp = self.imp();
+        let target = !opaque;
+        if imp.opaque_window_row.is_active() == target {
+            return;
+        }
         let prev = imp.suppress_signals.replace(true);
-        imp.opaque_window_row.set_active(!opaque);
+        imp.opaque_window_row.set_active(target);
         imp.suppress_signals.set(prev);
     }
 
     pub fn set_idle_inhibit_enabled(&self, enabled: bool) {
         let imp = self.imp();
+        if imp.idle_inhibit_row.is_active() == enabled {
+            return;
+        }
         let prev = imp.suppress_signals.replace(true);
         imp.idle_inhibit_row.set_active(enabled);
         imp.suppress_signals.set(prev);
@@ -835,8 +885,12 @@ impl HesperSettingsDialog {
 
     pub fn set_cache_summary(&self, summary: &str, can_clear: bool) {
         let imp = self.imp();
-        imp.cache_usage_row.set_subtitle(summary);
-        imp.clear_cache_btn.set_sensitive(can_clear);
+        if imp.cache_usage_row.subtitle().as_deref() != Some(summary) {
+            imp.cache_usage_row.set_subtitle(summary);
+        }
+        if imp.clear_cache_btn.is_sensitive() != can_clear {
+            imp.clear_cache_btn.set_sensitive(can_clear);
+        }
     }
 
     pub fn set_device_id(&self, device_id: &str) {
@@ -845,7 +899,10 @@ impl HesperSettingsDialog {
         } else {
             device_id
         };
-        self.imp().device_id_row.set_subtitle(label);
+        let row = &self.imp().device_id_row;
+        if row.subtitle().as_deref() != Some(label) {
+            row.set_subtitle(label);
+        }
     }
 
     pub fn apply_offset_state(&self, state: &OffsetState) {
@@ -858,11 +915,17 @@ impl HesperSettingsDialog {
         } else {
             state.sink_node_name.as_str()
         };
-        imp.offset_sink_row.set_subtitle(sink_label);
-        imp.offset_mode_row
-            .set_selected(route_mode_to_index(state.route_mode));
-        imp.offset_spin_row
-            .set_value(f64::from(clamp_offset_ms(state.offset_ms)));
+        if imp.offset_sink_row.subtitle().as_deref() != Some(sink_label) {
+            imp.offset_sink_row.set_subtitle(sink_label);
+        }
+        let target_idx = route_mode_to_index(state.route_mode);
+        if imp.offset_mode_row.selected() != target_idx {
+            imp.offset_mode_row.set_selected(target_idx);
+        }
+        let target_val = f64::from(clamp_offset_ms(state.offset_ms));
+        if (imp.offset_spin_row.value() - target_val).abs() > f64::EPSILON {
+            imp.offset_spin_row.set_value(target_val);
+        }
         imp.suppress_signals.set(prev);
     }
 }
@@ -996,12 +1059,13 @@ mod tests {
     fn validates_wrapper_loopback_urls_strictly() {
         // 允许的回环地址
         for valid in [
+            "http://127.0.0.1:8080",
             "http://127.0.0.1:10021",
-            "https://127.0.0.1:10021/",
+            "https://127.0.0.1:8080/",
             "http://127.0.1.5:8080",
-            "http://localhost:10021",
-            "http://LOCALHOST:10021",
-            "http://[::1]:10021",
+            "http://localhost:8080",
+            "http://LOCALHOST:8080",
+            "http://[::1]:8080",
         ] {
             assert!(
                 validate_wrapper_loopback_url(valid).is_ok(),

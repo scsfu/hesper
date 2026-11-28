@@ -35,7 +35,7 @@ pub struct HesperConfig {
     pub strict_bit_perfect: bool,
     /// 默认软件音量（0.0..=1.0）。
     pub volume: f32,
-    /// `Wrapper v2` 回环基址（默认 `http://127.0.0.1:10021`，仅允许回环）。
+    /// `Wrapper v2` 回环基址（默认 `http://127.0.0.1:8080`，仅允许回环）。
     pub wrapper_url: String,
     /// `developer-token` TOML 手动覆盖逃生口（优先级低于 `HESPER_DEV_TOKEN` 环境变量）。
     pub developer_token_override: Option<String>,
@@ -51,7 +51,7 @@ impl Default for HesperConfig {
             device_id: generate_random_device_id(),
             strict_bit_perfect: false,
             volume: 1.0,
-            wrapper_url: "http://127.0.0.1:10021".to_string(),
+            wrapper_url: "http://127.0.0.1:8080".to_string(),
             developer_token_override: None,
             lyrics_offsets: LyricsOffsetStore::default(),
             idle_inhibit_enabled: false,
@@ -179,6 +179,7 @@ mod tests {
         let cfg1 = HesperConfig::load_or_init_at(&path).expect("init config");
         assert_eq!(cfg1.device_id.len(), 16);
         assert!(cfg1.device_id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(cfg1.wrapper_url, "http://127.0.0.1:8080");
 
         #[cfg(unix)]
         {

@@ -4,7 +4,7 @@ using Adw 1;
 template $HesperAuthDialog: Adw.Dialog {
   title: "Account & Wrapper v2";
   content-width: 560;
-  content-height: 660;
+  content-height: 700;
 
   child: Adw.ToolbarView {
     [top]
@@ -30,6 +30,7 @@ template $HesperAuthDialog: Adw.Dialog {
             Adw.ActionRow account_status_row {
               title: "Session Status";
               subtitle: "Not signed in";
+              use-markup: false;
 
               [suffix]
               Gtk.Button refresh_account_btn {
@@ -41,6 +42,7 @@ template $HesperAuthDialog: Adw.Dialog {
             Adw.ActionRow preview_banner_row {
               title: "Playback Mode";
               subtitle: "Preview-only until Wrapper v2 (127.0.0.1) is connected";
+              use-markup: false;
             }
           }
 
@@ -107,7 +109,7 @@ template $HesperAuthDialog: Adw.Dialog {
 
             Adw.EntryRow wrapper_url_entry {
               title: "Wrapper v2 URL";
-              text: "http://127.0.0.1:10021";
+              text: "http://127.0.0.1:8080";
 
               [suffix]
               Gtk.Button wrapper_check_btn {
@@ -122,6 +124,28 @@ template $HesperAuthDialog: Adw.Dialog {
               subtitle: "Not checked";
               use-markup: false;
             }
+
+            Adw.EntryRow wrapper_apple_id_entry {
+              title: "Apple ID";
+              input-purpose: email;
+            }
+
+            Adw.PasswordEntryRow wrapper_password_entry {
+              title: "Password";
+            }
+
+            Adw.ActionRow wrapper_login_row {
+              title: "Wrapper v2 Session";
+              subtitle: "Sign in via loopback Wrapper v2 (credentials are never saved or logged)";
+              use-markup: false;
+
+              [suffix]
+              Gtk.Button wrapper_login_btn {
+                label: "Sign In";
+                valign: center;
+                styles ["suggested-action"]
+              }
+            }
           }
 
           Gtk.Label wrapper_validation_label {
@@ -133,11 +157,12 @@ template $HesperAuthDialog: Adw.Dialog {
 
           Adw.PreferencesGroup two_factor_group {
             title: "Two-Factor Authentication";
-            description: "Enter the Apple 2FA verification code when prompted by Wrapper v2, or cancel to release the worker lock.";
+            description: "Enter the 6-digit Apple 2FA verification code requested by Wrapper v2, or cancel to release the worker lock.";
             visible: false;
 
             Adw.EntryRow two_factor_code_entry {
-              title: "Verification Code";
+              title: "6-Digit 2FA Code";
+              input-purpose: digits;
             }
 
             Adw.ActionRow {
@@ -150,12 +175,12 @@ template $HesperAuthDialog: Adw.Dialog {
                 valign: center;
 
                 Gtk.Button cancel_2fa_btn {
-                  label: "Cancel 2FA";
+                  label: "Cancel";
                   styles ["destructive-action"]
                 }
 
                 Gtk.Button submit_2fa_btn {
-                  label: "Submit Code";
+                  label: "Submit 2FA";
                   styles ["suggested-action"]
                 }
               }
@@ -182,7 +207,7 @@ template $HesperAuthDialog: Adw.Dialog {
                   wrap: true;
                   selectable: true;
                   xalign: 0.0;
-                  label: "docker run -d --name hesper-wrapper \\\n  -p 127.0.0.1:10021:10021 \\\n  -v wrapper_data:/app/data \\\n  wrapper-v2:1.0.1";
+                  label: "docker run -d --name hesper-wrapper \\\n  -p 127.0.0.1:8080:8080 \\\n  -v wrapper_data:/app/data \\\n  wrapper-v2:1.0.1";
                   styles ["hesper-code-preview"]
                 }
 

@@ -22,6 +22,7 @@ template $HesperSettingsDialog: Adw.PreferencesDialog {
       Adw.ActionRow hires_conf_row {
         title: "PipeWire Hi-Res Config";
         subtitle: "~/.config/pipewire/pipewire.conf.d/99-hesper-hires.conf";
+        use-markup: false;
 
         [suffix]
         Gtk.Box {
@@ -62,6 +63,7 @@ template $HesperSettingsDialog: Adw.PreferencesDialog {
       Adw.ActionRow offset_sink_row {
         title: "Active Output Sink";
         subtitle: "Default PipeWire Sink";
+        use-markup: false;
       }
 
       Adw.ComboRow offset_mode_row {
@@ -136,6 +138,7 @@ template $HesperSettingsDialog: Adw.PreferencesDialog {
       Adw.ActionRow mpris_status_row {
         title: "MPRIS2 Media Controls";
         subtitle: "org.mpris.MediaPlayer2.hesper (playerctl / Waybar sync)";
+        use-markup: false;
       }
     }
 
@@ -146,6 +149,7 @@ template $HesperSettingsDialog: Adw.PreferencesDialog {
       Adw.ActionRow cache_usage_row {
         title: "Artwork &amp; Lyrics Disk Cache";
         subtitle: "Calculating…";
+        use-markup: false;
 
         [suffix]
         Gtk.Button clear_cache_btn {
@@ -163,6 +167,7 @@ template $HesperSettingsDialog: Adw.PreferencesDialog {
       Adw.ActionRow device_id_row {
         title: "Device ID";
         subtitle: "Not initialized";
+        use-markup: false;
 
         [suffix]
         Gtk.Button rotate_device_id_btn {

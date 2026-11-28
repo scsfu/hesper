@@ -1154,7 +1154,7 @@ pub fn wrapper_v2_onboarding_guide(wrapper_url: &str, song: Option<&CatalogSong>
         "当前未启用完整 FairPlay 解密环境（{wrapper_url} 不可达）；曲目音质标签: [{traits}]。\n\
          根据架构决策 D2/D3，Hesper 不集成 Widevine L3；未连接 Wrapper v2 时仅提供明文 `previews` 试听。\n\
          解锁完整 Hi-Res ALAC / AAC 256 解密步骤：\n\
-         1. 在外部通过 Docker/Podman 本地构建并启动 `glomatico/wrapper-v2` (1.0.1+)，仅映射回环端口 `-p 127.0.0.1:10021:10021`；\n\
+         1. 在外部通过 Docker/Podman 本地构建并启动 `glomatico/wrapper-v2` (1.0.1+)，仅映射回环端口 `-p 127.0.0.1:8080:8080`；\n\
          2. 确保挂载持久化 `wrapper_data` 卷（禁止使用 `docker compose down -v` 删除随机 device_id）；\n\
          3. 启动后运行 `hesper smoke play-online <adam_id>` 验证完整无损解码。"
     )

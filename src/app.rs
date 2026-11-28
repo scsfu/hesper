@@ -24,7 +24,7 @@ use am_api::stream::{
     locate_segment_for_ms, resolve_online_track_plan,
 };
 #[cfg(feature = "online")]
-use am_api::wrapper::{WrapperClient, WrapperPriority};
+use am_api::wrapper::{LoginOutcome, TwoFactorChallengeHandle, WrapperClient, WrapperPriority};
 
 use am_audio::{
     AudioDecoder, DecoderTrackSource, FfmpegDecoder, InteractiveTrackControl, LocalPlaybackEngine,
@@ -148,6 +148,11 @@ enum BackendAction {
     ImportManualToken(String),
     SaveWrapperUrl(String),
     CheckWrapperHealth(String),
+    WrapperLogin {
+        url: String,
+        apple_id: String,
+        password: String,
+    },
     SubmitTwoFactorCode(String),
     CancelTwoFactor,
     RefreshAccountStatus,
@@ -498,6 +503,17 @@ fn wire_glib_event_loops(
                 }
                 UiAction::CheckWrapperHealth(url) => {
                     let _ = backend_act.try_send(BackendAction::CheckWrapperHealth(url));
+                }
+                UiAction::WrapperLogin {
+                    url,
+                    apple_id,
+                    password,
+                } => {
+                    let _ = backend_act.try_send(BackendAction::WrapperLogin {
+                        url,
+                        apple_id,
+                        password,
+                    });
                 }
                 UiAction::SubmitTwoFactorCode(code) => {
                     let _ = backend_act.try_send(BackendAction::SubmitTwoFactorCode(code));
@@ -859,6 +875,8 @@ async fn run_backend_coordinator(
     #[cfg(feature = "online")]
     let mut active_challenge_id: Option<String>;
     #[cfg(feature = "online")]
+    let mut active_2fa_handle: Option<TwoFactorChallengeHandle> = None;
+    #[cfg(feature = "online")]
     let mut current_online_plan: Option<(String, Arc<ResolvedOnlineTrackPlan>)> = None;
 
     #[cfg(feature = "online")]
@@ -902,7 +920,7 @@ async fn run_backend_coordinator(
             &mut wrapper_client,
         )
         .await;
-        wrapper_online = health.state == WrapperHealthState::Online;
+        wrapper_online = health.state == WrapperHealthState::Online && health.session_authenticated;
         active_challenge_id = health.challenge_id.clone();
         let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
         if let Some(amp) = amp_client.as_ref() {
@@ -1895,7 +1913,8 @@ async fn run_backend_coordinator(
                                 &url,
                                 &mut wrapper_client,
                             ).await;
-                            wrapper_online = health.state == WrapperHealthState::Online;
+                            wrapper_online = health.state == WrapperHealthState::Online
+                                && health.session_authenticated;
                             active_challenge_id = health.challenge_id.clone();
                             let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                             if let Some(amp) = amp_client.as_ref() {
@@ -1906,16 +1925,118 @@ async fn run_backend_coordinator(
                         #[cfg(not(feature = "online"))]
                         let _ = url;
                     }
+                    BackendAction::WrapperLogin {
+                        url,
+                        apple_id,
+                        password,
+                    } => {
+                        #[cfg(feature = "online")]
+                        {
+                            if let Ok(validated) = validate_wrapper_loopback_url(&url) {
+                                let canonical = validated.as_str().trim_end_matches('/').to_string();
+                                if config.wrapper_url != canonical {
+                                    config.wrapper_url = canonical.clone();
+                                    persist_config_async(&config, &config_path);
+                                }
+                                if let Some(http) = http_client.as_ref()
+                                    && let Ok(c) = WrapperClient::new(&canonical, http.clone())
+                                {
+                                    wrapper_client = Some(c);
+                                }
+                            }
+                            if let Some(client) = wrapper_client.as_ref() {
+                                let _ = ui_tx
+                                    .send(UiUpdate::Status("Signing in to Wrapper v2…".to_string()))
+                                    .await;
+                                match client.login(&apple_id, &password).await {
+                                    Ok(LoginOutcome::Authenticated) => {
+                                        active_2fa_handle = None;
+                                        active_challenge_id = None;
+                                        let health = probe_wrapper_health(
+                                            http_client.as_ref(),
+                                            &config.wrapper_url,
+                                            &mut wrapper_client,
+                                        )
+                                        .await;
+                                        wrapper_online = health.state == WrapperHealthState::Online
+                                            && health.session_authenticated;
+                                        let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
+                                        if let Some(amp) = amp_client.as_ref() {
+                                            let (auth_st, _) =
+                                                probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                            let _ = ui_tx.send(UiUpdate::AuthStatus(auth_st)).await;
+                                        }
+                                        let _ = ui_tx
+                                            .send(UiUpdate::Toast("Signed in to Wrapper v2".to_string()))
+                                            .await;
+                                    }
+                                    Ok(LoginOutcome::TwoFactorRequired(handle)) => {
+                                        active_challenge_id = Some(handle.challenge_id.clone());
+                                        active_2fa_handle = Some(handle);
+                                        wrapper_online = false;
+                                        let health = WrapperHealth {
+                                            url: config.wrapper_url.clone(),
+                                            state: WrapperHealthState::Online,
+                                            session_authenticated: false,
+                                            detail: "Online — 2FA verification required".to_string(),
+                                            two_factor_active: true,
+                                            challenge_id: active_challenge_id.clone(),
+                                            ..WrapperHealth::default()
+                                        };
+                                        let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
+                                        let _ = ui_tx
+                                            .send(UiUpdate::Toast(
+                                                "2FA verification required — enter the 6-digit code".to_string(),
+                                            ))
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        let health = probe_wrapper_health(
+                                            http_client.as_ref(),
+                                            &config.wrapper_url,
+                                            &mut wrapper_client,
+                                        )
+                                        .await;
+                                        wrapper_online = health.state == WrapperHealthState::Online
+                                            && health.session_authenticated;
+                                        let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
+                                        let _ = ui_tx
+                                            .send(UiUpdate::Toast(format!("Wrapper login failed: {e}")))
+                                            .await;
+                                    }
+                                }
+                            } else {
+                                let _ = ui_tx
+                                    .send(UiUpdate::Toast("Wrapper v2 client unavailable (check loopback URL)".to_string()))
+                                    .await;
+                            }
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = (url, apple_id, password);
+                    }
                     BackendAction::SubmitTwoFactorCode(code) => {
                         #[cfg(feature = "online")]
-                        if let Some(client) = wrapper_client.as_ref() {
-                            let ch_id = active_challenge_id.clone().unwrap_or_default();
-                            match client.submit_challenge(&ch_id, &code).await {
+                        {
+                            let submit_res = if let Some(handle) = active_2fa_handle.take() {
+                                handle.submit_code(&code).await
+                            } else if let Some(client) = wrapper_client.as_ref() {
+                                let ch_id = active_challenge_id.clone().unwrap_or_default();
+                                client.submit_challenge(&ch_id, &code).await
+                            } else {
+                                Ok(())
+                            };
+                            match submit_res {
                                 Ok(()) => {
-                                    active_challenge_id = None;
                                     let health = probe_wrapper_health(http_client.as_ref(), &config.wrapper_url, &mut wrapper_client).await;
-                                    wrapper_online = health.state == WrapperHealthState::Online;
+                                    wrapper_online = health.state == WrapperHealthState::Online
+                                        && health.session_authenticated;
+                                    active_challenge_id = health.challenge_id.clone();
                                     let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
+                                    if let Some(amp) = amp_client.as_ref() {
+                                        let (auth_st, _) =
+                                            probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                        let _ = ui_tx.send(UiUpdate::AuthStatus(auth_st)).await;
+                                    }
                                     let _ = ui_tx.send(UiUpdate::Toast("Submitted 2FA verification code".to_string())).await;
                                 }
                                 Err(e) => {
@@ -1928,11 +2049,17 @@ async fn run_backend_coordinator(
                     }
                     BackendAction::CancelTwoFactor => {
                         #[cfg(feature = "online")]
-                        if let Some(client) = wrapper_client.as_ref() {
-                            let ch_id = active_challenge_id.take().unwrap_or_default();
-                            let _ = client.submit_challenge(&ch_id, "").await;
+                        {
+                            if let Some(handle) = active_2fa_handle.take() {
+                                let _ = handle.cancel().await;
+                            } else if let Some(client) = wrapper_client.as_ref() {
+                                let ch_id = active_challenge_id.take().unwrap_or_default();
+                                let _ = client.submit_challenge(&ch_id, "").await;
+                            }
                             let health = probe_wrapper_health(http_client.as_ref(), &config.wrapper_url, &mut wrapper_client).await;
-                            wrapper_online = health.state == WrapperHealthState::Online;
+                            wrapper_online = health.state == WrapperHealthState::Online
+                                && health.session_authenticated;
+                            active_challenge_id = health.challenge_id.clone();
                             let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                             let _ = ui_tx.send(UiUpdate::Toast("Cancelled 2FA challenge".to_string())).await;
                         }
@@ -1940,6 +2067,11 @@ async fn run_backend_coordinator(
                     BackendAction::RefreshAccountStatus => {
                         #[cfg(feature = "online")]
                         {
+                            let health = probe_wrapper_health(http_client.as_ref(), &config.wrapper_url, &mut wrapper_client).await;
+                            wrapper_online = health.state == WrapperHealthState::Online
+                                && health.session_authenticated;
+                            active_challenge_id = health.challenge_id.clone();
+                            let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                             if let Some(amp) = amp_client.as_ref() {
                                 let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
                                 if let Some(s) = sf {
@@ -1948,10 +2080,6 @@ async fn run_backend_coordinator(
                                 library_signed_in = st.has_media_user_token;
                                 let _ = ui_tx.send(UiUpdate::AuthStatus(st)).await;
                             }
-                            let health = probe_wrapper_health(http_client.as_ref(), &config.wrapper_url, &mut wrapper_client).await;
-                            wrapper_online = health.state == WrapperHealthState::Online;
-                            active_challenge_id = health.challenge_id.clone();
-                            let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                         }
                     }
                     BackendAction::SetIdleInhibitEnabled(enabled) => {
@@ -2910,25 +3038,22 @@ async fn probe_wrapper_health(
                 .session_status(WrapperPriority::P0Realtime)
                 .await
                 .ok();
-            let (two_factor_active, challenge_id, detail) = match session {
-                Some(ref s)
-                    if s.state.as_deref() == Some("two_factor") || s.challenge_id.is_some() =>
-                {
-                    (
-                        true,
-                        s.challenge_id.clone(),
-                        "2FA challenge required".to_string(),
-                    )
+            let (session_authenticated, two_factor_active, challenge_id, detail) = match session {
+                Some(ref s) if s.is_two_factor_pending() => (
+                    false,
+                    true,
+                    s.challenge_id.clone(),
+                    "Online — 2FA verification required".to_string(),
+                ),
+                Some(ref s) if s.is_authenticated() => {
+                    (true, false, None, "Online — Authenticated".to_string())
                 }
-                Some(ref s) if s.authenticated => {
-                    (false, None, "Connected · Authenticated".to_string())
-                }
-                Some(_) => (false, None, "Connected · Session idle".to_string()),
-                None => (false, None, "Connected · /info verified".to_string()),
+                Some(_) | None => (false, false, None, "Online — Not signed in".to_string()),
             };
             WrapperHealth {
                 url: raw_url.to_string(),
                 state: WrapperHealthState::Online,
+                session_authenticated,
                 version: Some(info.version),
                 protocol_version: Some(info.protocol_version),
                 profile: info.profile,

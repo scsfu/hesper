@@ -150,6 +150,11 @@ pub enum UiAction {
     ImportManualToken(String),
     SaveWrapperUrl(String),
     CheckWrapperHealth(String),
+    WrapperLogin {
+        url: String,
+        apple_id: String,
+        password: String,
+    },
     SubmitTwoFactorCode(String),
     CancelTwoFactor,
     RefreshAccountStatus,
@@ -232,6 +237,12 @@ impl fmt::Debug for UiAction {
             Self::CheckWrapperHealth(url) => {
                 f.debug_tuple("CheckWrapperHealth").field(url).finish()
             }
+            Self::WrapperLogin { url, .. } => f
+                .debug_struct("WrapperLogin")
+                .field("url", url)
+                .field("apple_id", &"<redacted>")
+                .field("password", &"<redacted>")
+                .finish(),
             Self::SubmitTwoFactorCode(_) => f.write_str("SubmitTwoFactorCode(<redacted>)"),
             Self::CancelTwoFactor => f.write_str("CancelTwoFactor"),
             Self::RefreshAccountStatus => f.write_str("RefreshAccountStatus"),
@@ -400,7 +411,8 @@ mod imp {
         pub suppress_library_tab_sync: Cell<bool>,
         pub device_id: RefCell<String>,
         pub active_auth_dialog: RefCell<Option<glib::WeakRef<HesperAuthDialog>>>,
-        pub active_settings_dialog: RefCell<Option<glib::WeakRef<HesperSettingsDialog>>>,
+        pub cached_settings_dialog: OnceCell<HesperSettingsDialog>,
+        pub settings_dialog_open: Cell<bool>,
         pub active_palette_pair: RefCell<Option<PalettePair>>,
         pub suppress_sheet_sync: Cell<bool>,
     }
@@ -480,7 +492,8 @@ mod imp {
                 suppress_library_tab_sync: Cell::new(false),
                 device_id: RefCell::new(String::new()),
                 active_auth_dialog: RefCell::new(None),
-                active_settings_dialog: RefCell::new(None),
+                cached_settings_dialog: OnceCell::new(),
+                settings_dialog_open: Cell::new(false),
                 active_palette_pair: RefCell::new(None),
                 suppress_sheet_sync: Cell::new(false),
             }
@@ -567,6 +580,15 @@ impl HesperWindow {
             .imp()
             .nav_list
             .select_row(Some(&*window.imp().nav_search_row));
+
+        // 空闲时预热可复用的 SettingsDialog，避免首次/多次打开时在 240Hz 主线程集中构造模板树
+        let win_weak_prewarm = window.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(win) = win_weak_prewarm.upgrade() {
+                let _ = win.get_or_create_settings_dialog();
+            }
+        });
+
         window
     }
 
@@ -823,9 +845,7 @@ impl HesperWindow {
         if let Some(lv) = self.lyrics_view() {
             lv.set_offset_ms(offset_ms);
         }
-        if let Some(weak) = self.imp().active_settings_dialog.borrow().as_ref()
-            && let Some(dlg) = weak.upgrade()
-        {
+        if let Some(dlg) = self.imp().cached_settings_dialog.get() {
             dlg.apply_offset_state(&self.imp().offset_state.borrow());
         }
     }
@@ -883,9 +903,7 @@ impl HesperWindow {
             lv.set_playing(matches!(snapshot.state, PlaybackState::Playing));
         }
 
-        if let Some(weak) = imp.active_settings_dialog.borrow().as_ref()
-            && let Some(dlg) = weak.upgrade()
-        {
+        if let Some(dlg) = imp.cached_settings_dialog.get() {
             dlg.set_strict_bit_perfect(snapshot.strict_bit_perfect);
         }
     }
@@ -1063,9 +1081,7 @@ impl HesperWindow {
     /// 设置当前展示的持久化随机 `device_id`。
     pub fn set_device_id(&self, device_id: &str) {
         *self.imp().device_id.borrow_mut() = device_id.to_string();
-        if let Some(weak) = self.imp().active_settings_dialog.borrow().as_ref()
-            && let Some(dlg) = weak.upgrade()
-        {
+        if let Some(dlg) = self.imp().cached_settings_dialog.get() {
             dlg.set_device_id(device_id);
         }
     }
@@ -1074,9 +1090,7 @@ impl HesperWindow {
     pub fn set_window_opaque(&self, opaque: bool) {
         self.imp().is_opaque.set(opaque);
         sync_window_opaque_class(self, opaque);
-        if let Some(weak) = self.imp().active_settings_dialog.borrow().as_ref()
-            && let Some(dlg) = weak.upgrade()
-        {
+        if let Some(dlg) = self.imp().cached_settings_dialog.get() {
             dlg.set_opaque_window(opaque);
         }
     }
@@ -1088,9 +1102,7 @@ impl HesperWindow {
     /// 同步 Wayland `zwp_idle_inhibit_manager_v1` 防休眠开关。
     pub fn set_idle_inhibit_enabled(&self, enabled: bool) {
         self.imp().idle_inhibit_enabled.set(enabled);
-        if let Some(weak) = self.imp().active_settings_dialog.borrow().as_ref()
-            && let Some(dlg) = weak.upgrade()
-        {
+        if let Some(dlg) = self.imp().cached_settings_dialog.get() {
             dlg.set_idle_inhibit_enabled(enabled);
         }
     }
@@ -1100,9 +1112,7 @@ impl HesperWindow {
         let imp = self.imp();
         *imp.cache_summary_text.borrow_mut() = summary.to_string();
         imp.cache_has_data.set(can_clear);
-        if let Some(weak) = imp.active_settings_dialog.borrow().as_ref()
-            && let Some(dlg) = weak.upgrade()
-        {
+        if let Some(dlg) = imp.cached_settings_dialog.get() {
             dlg.set_cache_summary(summary, can_clear);
         }
     }
@@ -1169,12 +1179,23 @@ impl HesperWindow {
 
     /// 是否存在已打开的设置对话框（用于防止从警报弹窗跳转设置时重入）。
     pub fn has_open_settings_dialog(&self) -> bool {
-        self.imp()
-            .active_settings_dialog
-            .borrow()
-            .as_ref()
-            .and_then(glib::WeakRef::upgrade)
-            .is_some()
+        self.imp().settings_dialog_open.get()
+    }
+
+    fn get_or_create_settings_dialog(&self) -> HesperSettingsDialog {
+        let imp = self.imp();
+        imp.cached_settings_dialog
+            .get_or_init(|| {
+                let dlg = HesperSettingsDialog::new(imp.action_tx.clone());
+                let win_weak = self.downgrade();
+                dlg.connect_closed(move |_| {
+                    if let Some(win) = win_weak.upgrade() {
+                        win.imp().settings_dialog_open.set(false);
+                    }
+                });
+                dlg
+            })
+            .clone()
     }
 
     /// 弹出账号认证与 Wrapper v2 设置对话框。
@@ -1191,23 +1212,33 @@ impl HesperWindow {
         self.emit_action(UiAction::OpenAuthDialog);
     }
 
-    /// 弹出音频、PipeWire Hi-Res、歌词偏移与外观设置对话框。
+    /// 弹出音频、PipeWire Hi-Res、歌词偏移与外观设置对话框（复用缓存实例并延迟磁盘统计，保持 240Hz 开合顺滑）。
     pub fn present_settings_dialog(&self) {
         if self.has_open_settings_dialog() {
             return;
         }
         let imp = self.imp();
-        let dialog = HesperSettingsDialog::new(imp.action_tx.clone());
+        let dialog = self.get_or_create_settings_dialog();
         dialog.set_strict_bit_perfect(imp.strict_bit_perfect.get());
         dialog.set_opaque_window(imp.is_opaque.get());
         dialog.set_idle_inhibit_enabled(imp.idle_inhibit_enabled.get());
         dialog.set_cache_summary(&imp.cache_summary_text.borrow(), imp.cache_has_data.get());
         dialog.set_device_id(&imp.device_id.borrow());
         dialog.apply_offset_state(&imp.offset_state.borrow());
-        *imp.active_settings_dialog.borrow_mut() = Some(dialog.downgrade());
+
+        imp.settings_dialog_open.set(true);
         dialog.present(Some(self));
         self.emit_action(UiAction::OpenSettingsDialog);
-        self.emit_action(UiAction::RefreshCacheStats);
+
+        // 将磁盘缓存扫描延后至 240Hz 弹窗打开弹簧动画落定之后，避免动画中段重排
+        let win_weak = self.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(320), move || {
+            if let Some(win) = win_weak.upgrade()
+                && win.has_open_settings_dialog()
+            {
+                win.emit_action(UiAction::RefreshCacheStats);
+            }
+        });
     }
 
     /// 弹出 Strict Bit-Perfect `ClockMismatch` 错误及 `99-hesper-hires.conf` 配置引导弹窗。
@@ -1262,12 +1293,12 @@ fn append_catalog_result_rows(
     make_action: fn(SearchResultItem) -> UiAction,
 ) {
     for item in items {
-        let row = adw::ActionRow::builder()
-            .title(&item.title)
-            .subtitle(&item.subtitle)
-            .use_markup(false)
-            .activatable(true)
-            .build();
+        // 必须先关闭 use_markup 再设置 title/subtitle，防止含 `&` 的艺人/曲目名触发 Pango 解析错误并变空白
+        let row = adw::ActionRow::new();
+        row.set_use_markup(false);
+        row.set_title(&item.title);
+        row.set_subtitle(&item.subtitle);
+        row.set_activatable(true);
 
         let icon_name = match item.kind {
             SearchResultKind::Song => "audio-x-generic-symbolic",
@@ -1341,12 +1372,12 @@ fn build_track_row(
     };
     let subtitle = format!("{} — {}{}", track.artist, track.album, rate_khz);
 
-    let row = adw::ActionRow::builder()
-        .title(&track.title)
-        .subtitle(&subtitle)
-        .use_markup(false)
-        .activatable(true)
-        .build();
+    // 必须先关闭 use_markup 再设置 title/subtitle，防止 `&` 被当作 Pango 实体解析
+    let row = adw::ActionRow::new();
+    row.set_use_markup(false);
+    row.set_title(&track.title);
+    row.set_subtitle(&subtitle);
+    row.set_activatable(true);
 
     if track.is_current {
         let playing_icon = gtk::Image::from_icon_name(if track.is_playing {
@@ -1399,17 +1430,26 @@ mod tests {
         let cookie_action = UiAction::ImportCookieText("secret-cookie-line".to_string());
         let token_action = UiAction::ImportManualToken("super-secret-mut".to_string());
         let two_fa_action = UiAction::SubmitTwoFactorCode("123456".to_string());
+        let login_action = UiAction::WrapperLogin {
+            url: "http://127.0.0.1:8080".to_string(),
+            apple_id: "user@example.com".to_string(),
+            password: "ultra-secret-password".to_string(),
+        };
 
         let cookie_dbg = format!("{cookie_action:?}");
         let token_dbg = format!("{token_action:?}");
         let two_fa_dbg = format!("{two_fa_action:?}");
+        let login_dbg = format!("{login_action:?}");
 
         assert!(!cookie_dbg.contains("secret-cookie-line"));
         assert!(!token_dbg.contains("super-secret-mut"));
         assert!(!two_fa_dbg.contains("123456"));
+        assert!(!login_dbg.contains("user@example.com"));
+        assert!(!login_dbg.contains("ultra-secret-password"));
         assert!(cookie_dbg.contains("<redacted>"));
         assert!(token_dbg.contains("<redacted>"));
         assert!(two_fa_dbg.contains("<redacted>"));
+        assert!(login_dbg.contains("<redacted>"));
     }
 
     #[test]
@@ -1499,25 +1539,51 @@ mod tests {
             win.set_lyrics_open(false);
             assert!(!win.is_lyrics_open());
 
-            // 4. 列表与对话框模板实例化校验
-            win.set_search_results(&[SearchResultItem {
-                id: "123".to_string(),
-                kind: SearchResultKind::Song,
-                title: "Test Track".to_string(),
-                subtitle: "Test Artist".to_string(),
-                artwork_url: None,
-                audio_traits: vec!["lossless".to_string()],
-                duration_ms: Some(180_000),
-                preview_only: false,
-            }]);
+            // 4. 列表（含 `&` 字符防腐）与对话框模板/复用实例化校验
+            win.set_search_results(&[
+                SearchResultItem {
+                    id: "123".to_string(),
+                    kind: SearchResultKind::Song,
+                    title: "Test Track & Echo".to_string(),
+                    subtitle: "HOYO-MiX & 黄霄雲 — Original".to_string(),
+                    artwork_url: None,
+                    audio_traits: vec!["lossless".to_string()],
+                    duration_ms: Some(180_000),
+                    preview_only: false,
+                },
+                SearchResultItem {
+                    id: "124".to_string(),
+                    kind: SearchResultKind::Album,
+                    title: "JANE DOE & Friends".to_string(),
+                    subtitle: "米津玄师 & Utada".to_string(),
+                    artwork_url: None,
+                    audio_traits: Vec::new(),
+                    duration_ms: None,
+                    preview_only: false,
+                },
+            ]);
+            let search_row = win
+                .imp()
+                .search_results_list
+                .row_at_index(0)
+                .expect("first search row")
+                .downcast::<adw::ActionRow>()
+                .expect("ActionRow");
+            assert!(!search_row.uses_markup());
+            assert_eq!(search_row.title(), "Test Track & Echo");
+            assert_eq!(
+                search_row.subtitle().as_deref(),
+                Some("HOYO-MiX & 黄霄雲 — Original")
+            );
+
             win.set_library(&LibraryViewModel {
                 tab: LibraryTab::Songs,
                 signed_in: true,
                 items: vec![SearchResultItem {
                     id: "456".to_string(),
                     kind: SearchResultKind::Song,
-                    title: "Library Track".to_string(),
-                    subtitle: "Library Artist".to_string(),
+                    title: "Library & Track".to_string(),
+                    subtitle: "Artist A & Artist B".to_string(),
                     artwork_url: None,
                     audio_traits: vec!["lossless".to_string()],
                     duration_ms: Some(200_000),
@@ -1528,11 +1594,21 @@ mod tests {
                 status_message: "Loaded 1 of 10".to_string(),
             });
             assert!(win.imp().library_load_more_btn.property::<bool>("visible"));
+            let lib_row = win
+                .imp()
+                .library_items_list
+                .row_at_index(0)
+                .expect("first library row")
+                .downcast::<adw::ActionRow>()
+                .expect("ActionRow");
+            assert!(!lib_row.uses_markup());
+            assert_eq!(lib_row.subtitle().as_deref(), Some("Artist A & Artist B"));
+
             win.set_queue(&[TrackListItem {
                 track_id: "123".to_string(),
-                title: "Test Track".to_string(),
-                artist: "Test Artist".to_string(),
-                album: "Test Album".to_string(),
+                title: "Test & Track".to_string(),
+                artist: "HOYO-MiX & 黄霄雲".to_string(),
+                album: "Test & Album".to_string(),
                 duration_ms: 180_000,
                 codec: "ALAC".to_string(),
                 sample_rate_hz: 96_000,
@@ -1540,6 +1616,15 @@ mod tests {
                 is_playing: true,
                 is_current: true,
             }]);
+            let queue_row = win
+                .imp()
+                .queue_tracks_list
+                .row_at_index(0)
+                .expect("first queue row")
+                .downcast::<adw::ActionRow>()
+                .expect("ActionRow");
+            assert!(!queue_row.uses_markup());
+            assert_eq!(queue_row.title(), "Test & Track");
 
             let auth_dlg = HesperAuthDialog::new(win.action_sender());
             auth_dlg.apply_auth_status(&AuthStatus::default());
@@ -1553,6 +1638,12 @@ mod tests {
             settings_dlg.set_cache_summary("1.20 MiB (12 files)", true);
             settings_dlg.set_device_id("0123456789abcdef");
             settings_dlg.apply_offset_state(&OffsetState::default());
+
+            // 测试可复用 SettingsDialog 弹出与关闭重入
+            assert!(!win.has_open_settings_dialog());
+            win.present_settings_dialog();
+            assert!(win.has_open_settings_dialog());
+            win.get_or_create_settings_dialog().close();
 
             ran_clone.set(true);
             win.close();

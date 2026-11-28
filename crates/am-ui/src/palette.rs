@@ -1,5 +1,6 @@
 //! `material-colors 0.5.0` 封面取色、动态 CSS Provider 管理与 `LyricsView` 色板同步。
 
+use std::cell::RefCell;
 use std::io::Cursor;
 
 use am_core::{DynamicPalette, RgbaColor};
@@ -211,6 +212,7 @@ pub fn generate_palette_css(palette: &DynamicPalette) -> String {
 #[derive(Clone)]
 pub struct DynamicCssManager {
     provider: gtk::CssProvider,
+    last_css: RefCell<String>,
 }
 
 impl Default for DynamicCssManager {
@@ -230,12 +232,21 @@ impl DynamicCssManager {
                 gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
             );
         }
-        Self { provider }
+        Self {
+            provider,
+            last_css: RefCell::new(String::new()),
+        }
     }
 
-    /// 原地刷新 CSS 变量字符串（不创建新的 `CssProvider` 实例）。
+    /// 原地刷新 CSS 变量字符串（相同内容跳过 `load_from_string`，避免全窗口多余 CSS 重计算）。
     pub fn apply_palette(&self, palette: &DynamicPalette) {
         let css = generate_palette_css(palette);
+        let mut prev = self.last_css.borrow_mut();
+        if *prev == css {
+            return;
+        }
+        *prev = css.clone();
+        drop(prev);
         self.provider.load_from_string(&css);
     }
 
