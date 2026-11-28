@@ -55,6 +55,7 @@ hesper/
 └── crates/
     ├── am-core/src/
     │   ├── lib.rs
+    │   ├── cache.rs            # XDG $XDG_CACHE_HOME/hesper/{artwork,lyrics} 磁盘缓存与体积统计/清理
     │   ├── playback.rs         # PlaybackController, PlaybackState, Command/Snapshot/Event
     │   ├── clock.rs            # AudioClockSnapshot (含 pw_base_ticks), AudioClockReader, i128 外推规则
     │   ├── offset.rs           # OutputRouteMode, DeviceOffsetKey, LyricsOffsetStore
@@ -263,7 +264,7 @@ pub enum PlaybackError {
 - **双通道 + 事件预留**：
   - 命令入口：`tokio::sync::mpsc::Sender<PlaybackCommand>`（`PlayTrack`、`Pause`、`Resume`、`SeekMs(u64)`、`SetVolume(f32)`、`SetStrictBitPerfect(bool)`、`Next`、`Previous`）。
   - 离散状态：`tokio::sync::watch::Receiver<PlaybackSnapshot>`（含 `state`、`current_track`、`badge`、`volume`、`strict_bit_perfect`、`route_mode`、`active_sink_name`）。
-  - 桌面事件预留（M2b MPRIS2 / `hypridle`）：`tokio::sync::broadcast::Sender<PlaybackEvent>`。
+  - 桌面事件（M2b MPRIS2 / `hypridle` / 音频热插拔）：`tokio::sync::broadcast::Sender<PlaybackEvent>`（含 `TrackChanged`、`StateChanged`、`Seeked`、`BadgeChanged`、`RateSwitched`、`AudioDeviceChanged { previous_sink, current_sink, reconnected }`）。
 
 ### 3.2 只读时钟查询接口（`crates/am-core/src/clock.rs`）
 
@@ -337,7 +338,8 @@ pub struct LyricsOffsetStore {
 ```
 
 - 持久化路径：`$XDG_CONFIG_HOME/hesper/config.toml`；查询顺序：`精确 (sink, mode)` → `同 sink 下 PcmStandard` → `0 ms`。
-- **持久化随机 `device_id`（`crates/am-core/src/config.rs`）**：首次启动时以 `0600` 权限原子生成并持久化独立随机 64-bit `device_id`（及设备上下文标识），仅在用户主动触发“忘记设备”时轮换，避免固定 ID 引发 Apple 风控或会话互踢。
+- **持久化随机 `device_id` 与桌面配置（`crates/am-core/src/config.rs`）**：首次启动时以 `0600` 权限原子生成并持久化独立随机 64-bit `device_id`（及设备上下文标识），仅在用户主动触发“忘记设备”时轮换，避免固定 ID 引发 Apple 风控或会话互踢；同时持久化 `idle_inhibit_enabled`（默认 `false`，避免影响 `hypridle` 默认休眠策略）。
+- **XDG 磁盘缓存（`crates/am-core/src/cache.rs`）**：`$XDG_CACHE_HOME/hesper/{artwork,lyrics}` 原子落盘封面图与 TTML 歌词，`clear_media_cache()` 仅清理媒体缓存并保留 `developer_token.json`。
 
 ### 3.4 M3 动态色板结构体（`crates/am-core/src/theme.rs`）
 

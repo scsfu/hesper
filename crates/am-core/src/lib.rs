@@ -1,11 +1,14 @@
 //! Hesper 核心契约、状态机、无锁时钟读接口与配置模型。
 
+pub mod cache;
 pub mod clock;
 pub mod config;
 pub mod fallback;
 pub mod offset;
 pub mod playback;
 pub mod theme;
+
+pub use cache::{CacheStats, XdgCacheStore, format_human_size};
 
 pub use clock::{
     AtomicClockStore, AudioClockReader, AudioClockSnapshot, ClockReading,

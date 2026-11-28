@@ -186,12 +186,44 @@ enum PwCmd {
 #[derive(Debug, Clone, Default)]
 struct PwRuntimeTelemetry {
     is_streaming: bool,
+    stream_error: bool,
+    stream_disconnected: bool,
     stream_graph_rate_hz: u32,
     driver_rate_hz: u32,
     allowed_rates_hz: Vec<u32>,
     active_sink_name: String,
     sink_supported_rates: Vec<u32>,
+    sink_count: usize,
+    topology_version: u64,
     now_pw_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotplugDecision {
+    NoAction,
+    ReconnectAndReverify,
+    DeviceUnavailable,
+}
+
+fn evaluate_hotplug_transition(
+    prev_sink: &str,
+    curr_sink: &str,
+    stream_error: bool,
+    stream_disconnected: bool,
+    is_streaming: bool,
+    is_paused: bool,
+    sink_count: usize,
+) -> HotplugDecision {
+    if sink_count == 0 {
+        return HotplugDecision::DeviceUnavailable;
+    }
+    let sink_switched = !curr_sink.is_empty() && !prev_sink.is_empty() && prev_sink != curr_sink;
+    let stream_lost = stream_error || stream_disconnected || (!is_paused && !is_streaming);
+    if sink_switched || stream_lost {
+        HotplugDecision::ReconnectAndReverify
+    } else {
+        HotplugDecision::NoAction
+    }
 }
 
 struct SinkInfoCache {
@@ -200,14 +232,20 @@ struct SinkInfoCache {
     supported_rates: Vec<u32>,
 }
 
+struct BoundSinkNode {
+    info: SinkInfoCache,
+    _proxy: Node,
+    _listener: Box<dyn Listener>,
+}
+
 struct RegistryState {
     default_sink_name: String,
     settings_clock_rate_hz: u32,
     allowed_rates_hz: Vec<u32>,
     force_rate_hz: u32,
-    sinks: HashMap<u32, SinkInfoCache>,
-    proxies: Vec<Box<dyn ProxyT>>,
-    listeners: Vec<Box<dyn Listener>>,
+    sink_nodes: HashMap<u32, BoundSinkNode>,
+    metadata_proxies: Vec<Box<dyn ProxyT>>,
+    metadata_listeners: Vec<Box<dyn Listener>>,
 }
 
 impl RegistryState {
@@ -217,22 +255,22 @@ impl RegistryState {
             settings_clock_rate_hz: 0,
             allowed_rates_hz: Vec::new(),
             force_rate_hz: 0,
-            sinks: HashMap::new(),
-            proxies: Vec::new(),
-            listeners: Vec::new(),
+            sink_nodes: HashMap::new(),
+            metadata_proxies: Vec::new(),
+            metadata_listeners: Vec::new(),
         }
     }
 
     fn active_sink(&self) -> Option<&SinkInfoCache> {
         if !self.default_sink_name.is_empty()
             && let Some(s) = self
-                .sinks
+                .sink_nodes
                 .values()
-                .find(|s| s.node_name == self.default_sink_name)
+                .find(|s| s.info.node_name == self.default_sink_name)
         {
-            return Some(s);
+            return Some(&s.info);
         }
-        self.sinks.values().next()
+        self.sink_nodes.values().next().map(|b| &b.info)
     }
 }
 
@@ -272,6 +310,9 @@ struct StreamUserData {
     is_playing: bool,
     drained_flag: Arc<AtomicBool>,
     is_streaming_flag: Arc<AtomicBool>,
+    stream_error_flag: Arc<AtomicBool>,
+    stream_disconnected_flag: Arc<AtomicBool>,
+    topology_version: Arc<AtomicU64>,
     stream_graph_rate: Arc<AtomicU64>,
     end_of_input: Arc<AtomicBool>,
 }
@@ -281,6 +322,8 @@ struct ActiveStream {
     _listener: StreamListener<StreamUserData>,
     channels: u16,
     is_streaming_flag: Arc<AtomicBool>,
+    stream_error_flag: Arc<AtomicBool>,
+    stream_disconnected_flag: Arc<AtomicBool>,
     drained_flag: Arc<AtomicBool>,
     stream_graph_rate: Arc<AtomicU64>,
     end_of_input: Arc<AtomicBool>,
@@ -290,6 +333,7 @@ struct ActiveStream {
 /// PipeWire 线程句柄。
 struct PipeWireThread {
     tx: pw::channel::Sender<PwCmd>,
+    topology_version: Arc<AtomicU64>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -297,17 +341,20 @@ impl PipeWireThread {
     fn spawn(clock_store: Arc<AtomicClockStore>) -> Result<Self, String> {
         let (pw_tx, pw_rx) = pw::channel::channel::<PwCmd>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let topology_version = Arc::new(AtomicU64::new(1));
+        let topo_loop = Arc::clone(&topology_version);
 
         let join = std::thread::Builder::new()
             .name("hesper-pipewire".to_string())
             .spawn(move || {
-                run_pipewire_loop(pw_rx, clock_store, ready_tx);
+                run_pipewire_loop(pw_rx, clock_store, topo_loop, ready_tx);
             })
             .map_err(|e| format!("启动 PipeWire 线程失败: {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self {
                 tx: pw_tx,
+                topology_version,
                 join: Some(join),
             }),
             Ok(Err(e)) => {
@@ -340,6 +387,7 @@ impl Drop for PipeWireThread {
 fn run_pipewire_loop(
     pw_rx: pw::channel::Receiver<PwCmd>,
     clock_store: Arc<AtomicClockStore>,
+    topology_version: Arc<AtomicU64>,
     ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     pw::init();
@@ -376,6 +424,9 @@ fn run_pipewire_loop(
     let reg_state = Rc::new(RefCell::new(RegistryState::new()));
     let reg_weak = registry.downgrade();
     let reg_state_cb = Rc::clone(&reg_state);
+    let reg_state_rm = Rc::clone(&reg_state);
+    let topo_global = Arc::clone(&topology_version);
+    let topo_rm = Arc::clone(&topology_version);
 
     let _reg_listener = registry
         .add_listener_local()
@@ -396,6 +447,7 @@ fn run_pipewire_loop(
                     if let Ok(meta) = reg.bind::<Metadata, _>(obj) {
                         let st = Rc::clone(&reg_state_cb);
                         let is_settings = meta_name == "settings";
+                        let topo_meta = Arc::clone(&topo_global);
                         let listener = meta
                             .add_listener_local()
                             .property(move |_subject, key, _ty, value| {
@@ -430,15 +482,17 @@ fn run_pipewire_loop(
                                     || k == "default.configured.audio.sink")
                                     && let Some(v) = value
                                     && let Some(name) = extract_json_name_field(v)
+                                    && guard.default_sink_name != name
                                 {
                                     guard.default_sink_name = name;
+                                    topo_meta.fetch_add(1, Ordering::Release);
                                 }
                                 0
                             })
                             .register();
                         let mut guard = reg_state_cb.borrow_mut();
-                        guard.proxies.push(Box::new(meta));
-                        guard.listeners.push(Box::new(listener));
+                        guard.metadata_proxies.push(Box::new(meta));
+                        guard.metadata_listeners.push(Box::new(listener));
                     }
                 }
                 ObjectType::Node => {
@@ -456,17 +510,6 @@ fn run_pipewire_loop(
                         .to_string();
                     let node_id = obj.id;
                     if let Ok(node) = reg.bind::<Node, _>(obj) {
-                        {
-                            let mut guard = reg_state_cb.borrow_mut();
-                            guard.sinks.insert(
-                                node_id,
-                                SinkInfoCache {
-                                    node_name,
-                                    active_rate_hz: 0,
-                                    supported_rates: Vec::new(),
-                                },
-                            );
-                        }
                         node.subscribe_params(&[
                             spa::param::ParamType::Format,
                             spa::param::ParamType::EnumFormat,
@@ -482,9 +525,9 @@ fn run_pipewire_loop(
                                 if let Some(props) = info.props()
                                     && let Some(name) = props.get("node.name")
                                     && let mut guard = st_info.borrow_mut()
-                                    && let Some(sink) = guard.sinks.get_mut(&node_id)
+                                    && let Some(bound) = guard.sink_nodes.get_mut(&node_id)
                                 {
-                                    sink.node_name = name.to_string();
+                                    bound.info.node_name = name.to_string();
                                 }
                             })
                             .param(move |_seq, id, _index, _next, param| {
@@ -492,25 +535,45 @@ fn run_pipewire_loop(
                                     return;
                                 };
                                 let mut guard = st_param.borrow_mut();
-                                let Some(sink) = guard.sinks.get_mut(&node_id) else {
+                                let Some(bound) = guard.sink_nodes.get_mut(&node_id) else {
                                     return;
                                 };
                                 if id == spa::param::ParamType::Format {
                                     let mut raw = spa::param::audio::AudioInfoRaw::new();
                                     if raw.parse(pod).is_ok() && raw.rate() > 0 {
-                                        sink.active_rate_hz = raw.rate();
+                                        bound.info.active_rate_hz = raw.rate();
                                     }
                                 } else if id == spa::param::ParamType::EnumFormat {
-                                    collect_rates_from_enum_pod(pod, &mut sink.supported_rates);
+                                    collect_rates_from_enum_pod(
+                                        pod,
+                                        &mut bound.info.supported_rates,
+                                    );
                                 }
                             })
                             .register();
                         let mut guard = reg_state_cb.borrow_mut();
-                        guard.proxies.push(Box::new(node));
-                        guard.listeners.push(Box::new(listener));
+                        guard.sink_nodes.insert(
+                            node_id,
+                            BoundSinkNode {
+                                info: SinkInfoCache {
+                                    node_name,
+                                    active_rate_hz: 0,
+                                    supported_rates: Vec::new(),
+                                },
+                                _proxy: node,
+                                _listener: Box::new(listener),
+                            },
+                        );
+                        topo_global.fetch_add(1, Ordering::Release);
                     }
                 }
                 _ => {}
+            }
+        })
+        .global_remove(move |id| {
+            let mut guard = reg_state_rm.borrow_mut();
+            if guard.sink_nodes.remove(&id).is_some() {
+                topo_rm.fetch_add(1, Ordering::Release);
             }
         })
         .register();
@@ -521,6 +584,7 @@ fn run_pipewire_loop(
     let mainloop_cb = mainloop.clone();
     let reg_state_cmd = Rc::clone(&reg_state);
     let clock_store_cb = Arc::clone(&clock_store);
+    let topo_cmd = Arc::clone(&topology_version);
 
     let _rx_guard = pw_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwCmd::OpenStream {
@@ -546,6 +610,7 @@ fn run_pipewire_loop(
                 generation_seq,
                 logical_base_pts_ns,
                 gapless_anchor,
+                Arc::clone(&topo_cmd),
             );
             match res {
                 Ok(stream) => {
@@ -617,24 +682,30 @@ fn run_pipewire_loop(
                 st.settings_clock_rate_hz
             };
 
-            let (is_streaming, stream_graph_rate_hz, now_pw_ns) =
+            let (is_streaming, stream_error, stream_disconnected, stream_graph_rate_hz, now_pw_ns) =
                 if let Some(active) = active_stream_cb.borrow().as_ref() {
                     (
                         active.is_streaming_flag.load(Ordering::Acquire),
+                        active.stream_error_flag.load(Ordering::Acquire),
+                        active.stream_disconnected_flag.load(Ordering::Acquire),
                         active.stream_graph_rate.load(Ordering::Acquire) as u32,
                         stream_get_nsec(&active.stream),
                     )
                 } else {
-                    (false, 0, 0)
+                    (false, false, false, 0, 0)
                 };
 
             let _ = reply.send(PwRuntimeTelemetry {
                 is_streaming,
+                stream_error,
+                stream_disconnected,
                 stream_graph_rate_hz,
                 driver_rate_hz,
                 allowed_rates_hz: st.allowed_rates_hz.clone(),
                 active_sink_name,
                 sink_supported_rates,
+                sink_count: st.sink_nodes.len(),
+                topology_version: topo_cmd.load(Ordering::Acquire),
                 now_pw_ns,
             });
         }
@@ -677,6 +748,7 @@ fn create_and_connect_stream(
     generation_seq: Arc<AtomicU64>,
     logical_base_pts_ns: u64,
     gapless_anchor: Arc<GaplessAnchor>,
+    topology_version: Arc<AtomicU64>,
 ) -> Result<ActiveStream, String> {
     let rate_prop = format!("1/{rate_hz}");
     let ch_prop = channels.to_string();
@@ -695,6 +767,8 @@ fn create_and_connect_stream(
 
     let drained_flag = Arc::new(AtomicBool::new(false));
     let is_streaming_flag = Arc::new(AtomicBool::new(false));
+    let stream_error_flag = Arc::new(AtomicBool::new(false));
+    let stream_disconnected_flag = Arc::new(AtomicBool::new(false));
     let stream_graph_rate = Arc::new(AtomicU64::new(0));
     let end_of_input = Arc::new(AtomicBool::new(false));
 
@@ -714,6 +788,9 @@ fn create_and_connect_stream(
         is_playing: true,
         drained_flag: Arc::clone(&drained_flag),
         is_streaming_flag: Arc::clone(&is_streaming_flag),
+        stream_error_flag: Arc::clone(&stream_error_flag),
+        stream_disconnected_flag: Arc::clone(&stream_disconnected_flag),
+        topology_version,
         stream_graph_rate: Arc::clone(&stream_graph_rate),
         end_of_input: Arc::clone(&end_of_input),
     };
@@ -724,6 +801,15 @@ fn create_and_connect_stream(
             let streaming = matches!(new, StreamState::Streaming);
             let is_paused = matches!(new, StreamState::Paused);
             let prev_streaming = data.is_streaming_flag.swap(streaming, Ordering::AcqRel);
+
+            if let StreamState::Error(ref err_msg) = new {
+                tracing::warn!(error = %err_msg, "PipeWire stream entered Error state");
+                data.stream_error_flag.store(true, Ordering::Release);
+                data.topology_version.fetch_add(1, Ordering::Release);
+            } else if matches!(new, StreamState::Unconnected) && data.was_ever_streaming {
+                data.stream_disconnected_flag.store(true, Ordering::Release);
+                data.topology_version.fetch_add(1, Ordering::Release);
+            }
 
             if streaming {
                 if data.was_ever_streaming && !prev_streaming {
@@ -941,6 +1027,8 @@ fn create_and_connect_stream(
         _listener: listener,
         channels,
         is_streaming_flag,
+        stream_error_flag,
+        stream_disconnected_flag,
         drained_flag,
         stream_graph_rate,
         end_of_input,
@@ -1007,6 +1095,10 @@ impl LocalPlaybackEngine {
             .ok()
             .map(|t| t.active_sink_name)
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn topology_version(&self) -> u64 {
+        self.pw.topology_version.load(Ordering::Acquire)
     }
 
     pub fn clock_reader(&self) -> Arc<dyn AudioClockReader> {
@@ -1213,6 +1305,10 @@ impl LocalPlaybackEngine {
         }
 
         let mut last_paused = ctrl.is_paused();
+        let mut last_topology_version = telemetry.topology_version;
+        let mut last_sink_name = telemetry.active_sink_name.clone();
+        let mut last_hotplug_check = Instant::now();
+        let mut pending_samples: Option<(Vec<i32>, usize, u64)> = None;
         loop {
             if ctrl.is_cancelled() {
                 decode_cancel.store(true, Ordering::Release);
@@ -1220,7 +1316,189 @@ impl LocalPlaybackEngine {
                 return Ok(TrackEndReason::Cancelled);
             }
 
+            let current_topo = self.pw.topology_version.load(Ordering::Acquire);
+            if current_topo != last_topology_version
+                || last_hotplug_check.elapsed() >= Duration::from_millis(300)
+            {
+                last_hotplug_check = Instant::now();
+                let mut check_tele = self.query_telemetry().unwrap_or_else(|_| telemetry.clone());
+                if current_topo != last_topology_version
+                    || check_tele.topology_version != last_topology_version
+                    || check_tele.stream_error
+                    || check_tele.stream_disconnected
+                {
+                    // 防抖 120ms 等待 WirePlumber 默认 Sink 与热拔出重绑定稳定
+                    for _ in 0..6 {
+                        if ctrl.is_cancelled() {
+                            decode_cancel.store(true, Ordering::Release);
+                            self.stop_and_drain();
+                            return Ok(TrackEndReason::Cancelled);
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    check_tele = self.query_telemetry().unwrap_or(check_tele);
+                    if check_tele.sink_count == 0 {
+                        std::thread::sleep(Duration::from_millis(200));
+                        check_tele = self.query_telemetry().unwrap_or(check_tele);
+                    }
+                    last_topology_version = check_tele.topology_version;
+
+                    match evaluate_hotplug_transition(
+                        &last_sink_name,
+                        &check_tele.active_sink_name,
+                        check_tele.stream_error,
+                        check_tele.stream_disconnected,
+                        check_tele.is_streaming,
+                        last_paused,
+                        check_tele.sink_count,
+                    ) {
+                        HotplugDecision::NoAction => {
+                            if !check_tele.active_sink_name.is_empty() {
+                                last_sink_name = check_tele.active_sink_name.clone();
+                            }
+                            telemetry = check_tele;
+                        }
+                        HotplugDecision::DeviceUnavailable => {
+                            let err = PlaybackError::AudioFailure(
+                                "音频输出设备已断开且无可用回退设备".to_string(),
+                            );
+                            self.stop_and_drain();
+                            self.update_snapshot(|s| {
+                                s.state = PlaybackState::Error(err.clone());
+                            });
+                            return Err(err);
+                        }
+                        HotplugDecision::ReconnectAndReverify => {
+                            let prev_sink = last_sink_name.clone();
+                            let resume_ms = self
+                                .clock_store
+                                .extrapolated_position_ms(check_tele.now_pw_ns, 0)
+                                .map(|r| r.position_ms)
+                                .unwrap_or(base_pts_ms);
+
+                            if supports_in_place_seek {
+                                decoder
+                                    .seek_ms(resume_ms)
+                                    .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+                                pending_samples = None;
+                                base_pts_ms = resume_ms;
+                                logical_base_pts_ns = base_pts_ms.saturating_mul(1_000_000);
+                                total_pushed_frames = 0;
+                            } else {
+                                let pushed_ns = (total_pushed_frames as u128)
+                                    .saturating_mul(1_000_000_000)
+                                    / (u128::from(info.sample_rate_hz.max(1)));
+                                logical_base_pts_ns =
+                                    logical_base_pts_ns.saturating_add(pushed_ns as u64);
+                                base_pts_ms = logical_base_pts_ns / 1_000_000;
+                                total_pushed_frames = 0;
+                            }
+
+                            let (d_tx, d_rx) = std::sync::mpsc::channel();
+                            let _ = self.pw.send(PwCmd::DiscardAndClose { reply: d_tx });
+                            let _ = d_rx.recv_timeout(Duration::from_millis(500));
+
+                            let mut reconnected_pair = None;
+                            let mut last_open_err = String::new();
+                            for attempt in 0..3 {
+                                if attempt > 0 {
+                                    std::thread::sleep(Duration::from_millis(200));
+                                }
+                                let new_gen =
+                                    self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                let anchor = Arc::new(GaplessAnchor::default());
+                                let ring_elems = (info.sample_rate_hz as usize)
+                                    * (info.channels as usize).min(SINK_MAX_CHANNELS)
+                                    * RING_BUFFER_SECONDS;
+                                let (prod, cons) = RingBuffer::<i32>::new(ring_elems.max(16_384));
+                                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                                if let Err(e) = self.pw.send(PwCmd::OpenStream {
+                                    rate_hz: info.sample_rate_hz,
+                                    channels: info.channels,
+                                    volume: current_volume,
+                                    consumer: cons,
+                                    generation: new_gen,
+                                    generation_seq: Arc::clone(&self.generation_seq),
+                                    logical_base_pts_ns,
+                                    gapless_anchor: Arc::clone(&anchor),
+                                    reply: reply_tx,
+                                }) {
+                                    last_open_err = e;
+                                    continue;
+                                }
+                                match reply_rx.recv_timeout(Duration::from_secs(3)) {
+                                    Ok(Ok(())) => {
+                                        if last_paused {
+                                            let _ = self.pw.send(PwCmd::SetPaused(true));
+                                        }
+                                        let tele_after = self
+                                            .wait_for_streaming_and_query(Duration::from_secs(2))?;
+                                        reconnected_pair = Some((prod, anchor, tele_after));
+                                        break;
+                                    }
+                                    Ok(Err(e)) => last_open_err = e,
+                                    Err(e) => last_open_err = format!("重连建流超时: {e}"),
+                                }
+                            }
+
+                            let Some((new_prod, new_anchor, new_tele)) = reconnected_pair else {
+                                let err = PlaybackError::AudioFailure(format!(
+                                    "热插拔重连 PipeWire 流失败: {last_open_err}"
+                                ));
+                                self.stop_and_drain();
+                                self.update_snapshot(|s| {
+                                    s.state = PlaybackState::Error(err.clone());
+                                });
+                                return Err(err);
+                            };
+
+                            producer = new_prod;
+                            active_anchor = Some(new_anchor);
+                            telemetry = new_tele;
+                            last_topology_version = telemetry.topology_version;
+                            if !telemetry.active_sink_name.is_empty() {
+                                last_sink_name = telemetry.active_sink_name.clone();
+                            }
+
+                            let updated_verdict =
+                                verify_now(&telemetry, current_volume, current_strict);
+                            self.update_snapshot(|s| {
+                                s.badge = updated_verdict.badge.clone();
+                                s.driver_rate_hz = telemetry.driver_rate_hz;
+                                s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                                s.active_sink_name = telemetry.active_sink_name.clone();
+                                s.route_mode = if matches!(
+                                    updated_verdict.badge,
+                                    BitPerfectBadge::BitPerfect { .. }
+                                ) {
+                                    OutputRouteMode::PcmBitPerfect
+                                } else {
+                                    OutputRouteMode::PcmStandard
+                                };
+                            });
+                            let _ = self.event_tx.send(PlaybackEvent::AudioDeviceChanged {
+                                previous_sink: prev_sink,
+                                current_sink: telemetry.active_sink_name.clone(),
+                                reconnected: true,
+                            });
+                            let _ = self
+                                .event_tx
+                                .send(PlaybackEvent::BadgeChanged(updated_verdict.badge.clone()));
+
+                            if let Err(err) = updated_verdict.strict_result {
+                                self.stop_and_drain();
+                                self.update_snapshot(|s| {
+                                    s.state = PlaybackState::Error(err.clone());
+                                });
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Some(target_ms) = ctrl.take_pending_seek_ms() {
+                pending_samples = None;
                 if !supports_in_place_seek {
                     decode_cancel.store(true, Ordering::Release);
                     let (d_tx, d_rx) = std::sync::mpsc::channel();
@@ -1351,21 +1629,44 @@ impl LocalPlaybackEngine {
                 continue;
             }
 
-            match decoder.read_next_chunk() {
-                Ok(Some(chunk)) => {
-                    if !push_all_blocking_with_pause_and_ctrl(
+            let next_chunk = if let Some((samples, offset, frames)) = pending_samples.take() {
+                Ok(Some((samples, offset, frames)))
+            } else {
+                decoder
+                    .read_next_chunk()
+                    .map(|opt| opt.map(|chunk| (chunk.samples_s32, 0usize, chunk.frames as u64)))
+            };
+
+            match next_chunk {
+                Ok(Some((samples, offset, frames))) => {
+                    match push_all_blocking_with_pause_and_ctrl(
                         &mut producer,
-                        &chunk.samples_s32,
+                        &samples[offset..],
                         &ctrl,
                         &decode_cancel,
+                        &self.pw.topology_version,
+                        last_topology_version,
                     ) {
-                        if ctrl.is_cancelled() {
+                        PushChunkOutcome::Completed => {
+                            total_pushed_frames = total_pushed_frames.saturating_add(frames);
+                        }
+                        PushChunkOutcome::TopologyChanged(written_rel) => {
+                            let next_off = offset.saturating_add(written_rel);
+                            if next_off < samples.len() {
+                                pending_samples = Some((samples, next_off, frames));
+                            } else {
+                                total_pushed_frames = total_pushed_frames.saturating_add(frames);
+                            }
+                            continue;
+                        }
+                        PushChunkOutcome::SeekOrPaused => {
+                            continue;
+                        }
+                        PushChunkOutcome::Cancelled => {
                             self.stop_and_drain();
                             return Ok(TrackEndReason::Cancelled);
                         }
-                        continue;
                     }
-                    total_pushed_frames = total_pushed_frames.saturating_add(chunk.frames as u64);
                 }
                 Ok(None) => {
                     if let Ok(mut st) = self.interactive.lock() {
@@ -1734,18 +2035,31 @@ pub fn format_strict_mismatch_advice(err: &PlaybackError) -> String {
     )
 }
 
+enum PushChunkOutcome {
+    Completed,
+    SeekOrPaused,
+    TopologyChanged(usize),
+    Cancelled,
+}
+
 fn push_all_blocking_with_pause_and_ctrl(
     producer: &mut Producer<i32>,
     mut samples: &[i32],
     ctrl: &InteractiveTrackControl,
     decode_cancel: &AtomicBool,
-) -> bool {
+    topology_version: &AtomicU64,
+    seen_topology: u64,
+) -> PushChunkOutcome {
+    let mut written_total = 0usize;
     while !samples.is_empty() {
         if ctrl.is_cancelled() || decode_cancel.load(Ordering::Acquire) {
-            return false;
+            return PushChunkOutcome::Cancelled;
         }
         if ctrl.has_pending_seek.load(Ordering::Acquire) {
-            return false;
+            return PushChunkOutcome::SeekOrPaused;
+        }
+        if topology_version.load(Ordering::Acquire) != seen_topology {
+            return PushChunkOutcome::TopologyChanged(written_total);
         }
         if ctrl.is_paused() {
             std::thread::sleep(Duration::from_millis(12));
@@ -1765,10 +2079,11 @@ fn push_all_blocking_with_pause_and_ctrl(
                 second.copy_from_slice(&samples[f_len..f_len + second.len()]);
             }
             chunk.commit_all();
+            written_total += n;
             samples = &samples[n..];
         }
     }
-    true
+    PushChunkOutcome::Completed
 }
 
 fn push_all_blocking(producer: &mut Producer<i32>, mut samples: &[i32], cancel: &AtomicBool) {
@@ -1880,5 +2195,69 @@ mod tests {
             ),
             Some("alsa_output.usb-Generic_USB_DAC-00.analog-stereo".to_string())
         );
+    }
+
+    #[test]
+    fn evaluates_hotplug_transitions_and_post_reconnect_strict_verification() {
+        assert_eq!(
+            evaluate_hotplug_transition("usb-dac", "usb-dac", false, false, true, false, 1),
+            HotplugDecision::NoAction
+        );
+        assert_eq!(
+            evaluate_hotplug_transition("usb-dac", "usb-dac", false, false, false, true, 1),
+            HotplugDecision::NoAction
+        );
+        assert_eq!(
+            evaluate_hotplug_transition("usb-dac", "builtin-spk", false, false, true, false, 1),
+            HotplugDecision::ReconnectAndReverify
+        );
+        assert_eq!(
+            evaluate_hotplug_transition("usb-dac", "usb-dac", false, true, false, true, 1),
+            HotplugDecision::ReconnectAndReverify
+        );
+        assert_eq!(
+            evaluate_hotplug_transition("usb-dac", "", true, false, false, false, 0),
+            HotplugDecision::DeviceUnavailable
+        );
+
+        // 重连至仅支持 48kHz 的内置声卡：Strict 必须停播报错，非 Strict 必须可见标黄
+        let strict_verdict = verify_driver_clock(&DriverClockObservation {
+            track_rate_hz: 96_000,
+            track_bit_depth: 24,
+            driver_rate_hz: 48_000,
+            stream_graph_rate_hz: 48_000,
+            allowed_rates_hz: vec![48_000],
+            sink_supports_rate: false,
+            volume: 1.0,
+            strict_bit_perfect: true,
+        });
+        assert!(matches!(
+            strict_verdict.strict_result,
+            Err(PlaybackError::ClockMismatch {
+                requested_hz: 96_000,
+                actual_hz: 48_000,
+                ..
+            })
+        ));
+
+        let non_strict_verdict = verify_driver_clock(&DriverClockObservation {
+            track_rate_hz: 96_000,
+            track_bit_depth: 24,
+            driver_rate_hz: 48_000,
+            stream_graph_rate_hz: 48_000,
+            allowed_rates_hz: vec![48_000],
+            sink_supports_rate: false,
+            volume: 1.0,
+            strict_bit_perfect: false,
+        });
+        assert!(non_strict_verdict.strict_result.is_ok());
+        assert!(matches!(
+            non_strict_verdict.badge,
+            BitPerfectBadge::NonBitPerfect {
+                track_hz: 96_000,
+                output_hz: 48_000,
+                ..
+            }
+        ));
     }
 }

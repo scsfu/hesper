@@ -139,14 +139,26 @@ impl Default for PlaybackSnapshot {
     }
 }
 
-/// 为 M2b MPRIS2 与 `hypridle` 防休眠预留的离散事件通道。
+/// 为 M2b MPRIS2、`hypridle` 防休眠与音频热插拔通知预留的离散事件通道。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybackEvent {
     TrackChanged(Option<TrackMetadata>),
-    StateChanged { is_playing: bool },
-    Seeked { position_ms: u64 },
+    StateChanged {
+        is_playing: bool,
+    },
+    Seeked {
+        position_ms: u64,
+    },
     BadgeChanged(BitPerfectBadge),
-    RateSwitched { from_hz: u32, to_hz: u32 },
+    RateSwitched {
+        from_hz: u32,
+        to_hz: u32,
+    },
+    AudioDeviceChanged {
+        previous_sink: String,
+        current_sink: String,
+        reconnected: bool,
+    },
 }
 
 /// 跨线程播放控制器句柄（命令走 `mpsc`，离散状态走 `watch`，事件走 `broadcast`）。

@@ -13,6 +13,7 @@ use gtk4::gsk;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
+use crate::fluid::FluidBackground;
 use crate::layout::{
     CachedMeasuredLine, ClockTracker, FrameLatencyStats, FrameLatencyTracker, LyricsLayoutCache,
     SpringScrollState, SyllableByteSpan, VisualLineFill, VisualLineMetrics, compute_active_lines,
@@ -23,7 +24,15 @@ use crate::ttml::{LyricsTimingMode, ParsedLyrics};
 const USER_SCROLL_COOLDOWN_US: i64 = 1_500_000;
 const WHEEL_SCROLL_STEP_PX: f64 = 56.0;
 const SWEEP_FEATHER_PX: f32 = 14.0;
-const FOCUS_BLUR_RADIUS: f64 = 1.25;
+
+fn depth_blur_params(distance_from_focus: usize) -> Option<(f64, f32)> {
+    match distance_from_focus {
+        0 | 1 => None,
+        2 => Some((1.2, 6.0)),
+        3 => Some((2.0, 8.0)),
+        _ => Some((2.8, 10.0)),
+    }
+}
 
 fn to_gdk_rgba(c: RgbaColor) -> gdk::RGBA {
     gdk::RGBA::new(c.r, c.g, c.b, c.a)
@@ -42,6 +51,7 @@ mod imp {
         pub(super) clock_reader: RefCell<Option<Arc<dyn AudioClockReader>>>,
         pub(super) lyrics: RefCell<Option<Arc<ParsedLyrics>>>,
         pub(super) palette: RefCell<DynamicPalette>,
+        pub(super) fluid_bg: RefCell<FluidBackground>,
         pub(super) offset_ms: Cell<i32>,
         pub(super) is_playing: Cell<bool>,
         pub(super) seek_callbacks: RefCell<Vec<SeekCallback>>,
@@ -62,6 +72,7 @@ mod imp {
                 clock_reader: RefCell::new(None),
                 lyrics: RefCell::new(None),
                 palette: RefCell::new(DynamicPalette::default_dark()),
+                fluid_bg: RefCell::new(FluidBackground::default()),
                 offset_ms: Cell::new(0),
                 is_playing: Cell::new(false),
                 seek_callbacks: RefCell::new(Vec::new()),
@@ -148,7 +159,12 @@ mod imp {
             }
 
             let palette = self.palette.borrow();
-            draw_m2a_gradient_background(snapshot, width, height, &palette);
+            {
+                let mut fluid = self.fluid_bg.borrow_mut();
+                let tex = fluid.ensure_texture();
+                let bounds = graphene::Rect::new(0.0, 0.0, width, height);
+                snapshot.append_scaled_texture(tex, gsk::ScalingFilter::Linear, &bounds);
+            }
 
             let lyrics_opt = self.lyrics.borrow().clone();
             let mut cache = self.layout_cache.borrow_mut();
@@ -213,16 +229,19 @@ mod imp {
                     active.active_indices.contains(&line.meta.line_index)
                 };
                 let distance_from_focus = line.meta.line_index.abs_diff(focus_idx);
-                let apply_blur = blur_allowed
+                let blur_params = if blur_allowed
                     && lyrics.timing_mode != LyricsTimingMode::Unsynced
                     && !is_active
-                    && distance_from_focus >= 3;
+                {
+                    depth_blur_params(distance_from_focus)
+                } else {
+                    None
+                };
 
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(h_pad, draw_y as f32));
 
-                if apply_blur {
-                    let clip_pad = 4.0f32;
+                if let Some((blur_radius, clip_pad)) = blur_params {
                     let blur_bounds = graphene::Rect::new(
                         -clip_pad,
                         -clip_pad,
@@ -230,7 +249,7 @@ mod imp {
                         (line.meta.height as f32) + clip_pad * 2.0,
                     );
                     snapshot.push_clip(&blur_bounds);
-                    snapshot.push_blur(FOCUS_BLUR_RADIUS);
+                    snapshot.push_blur(blur_radius);
                 }
 
                 draw_cached_line(
@@ -246,7 +265,7 @@ mod imp {
                     &sub_rgba,
                 );
 
-                if apply_blur {
+                if blur_params.is_some() {
                     snapshot.pop();
                     snapshot.pop();
                 }
@@ -266,27 +285,6 @@ mod imp {
             self.latency_tracker.borrow_mut().record(elapsed_ms);
         }
     }
-}
-
-fn draw_m2a_gradient_background(
-    snapshot: &gtk::Snapshot,
-    width: f32,
-    height: f32,
-    palette: &DynamicPalette,
-) {
-    let bounds = graphene::Rect::new(0.0, 0.0, width, height);
-    let stops = [
-        gsk::ColorStop::new(0.0, to_gdk_rgba(palette.fluid_stops[0])),
-        gsk::ColorStop::new(0.35, to_gdk_rgba(palette.fluid_stops[1])),
-        gsk::ColorStop::new(0.70, to_gdk_rgba(palette.fluid_stops[2])),
-        gsk::ColorStop::new(1.0, to_gdk_rgba(palette.fluid_stops[3])),
-    ];
-    snapshot.append_linear_gradient(
-        &bounds,
-        &graphene::Point::new(0.0, 0.0),
-        &graphene::Point::new(width, height),
-        &stops,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,6 +454,8 @@ impl LyricsView {
     /// 显式推送从封面/主题同步来的 [`DynamicPalette`]（替代 240Hz 热路径 CSS 查询）。
     pub fn set_palette(&self, palette: &DynamicPalette) {
         *self.imp().palette.borrow_mut() = palette.clone();
+        self.imp().fluid_bg.borrow_mut().set_palette(palette);
+        self.sync_tick_state();
         self.queue_draw();
     }
 
@@ -560,7 +560,9 @@ impl LyricsView {
         let now_us = glib::monotonic_time();
         let user_scroll_active = imp.user_scroll_until_us.get() > now_us;
         let spring_active = !imp.spring.borrow().is_settled();
-        let needs_tick = imp.is_playing.get() || spring_active || user_scroll_active;
+        let palette_animating = !imp.fluid_bg.borrow().is_palette_settled();
+        let needs_tick =
+            imp.is_playing.get() || spring_active || user_scroll_active || palette_animating;
 
         if needs_tick && imp.tick_id.borrow().is_none() {
             imp.last_frame_time_us.set(None);
@@ -636,6 +638,12 @@ impl LyricsView {
         let is_settled = spring.is_settled();
         drop(spring);
 
+        let fluid_updated =
+            imp.fluid_bg
+                .borrow_mut()
+                .step(dt_secs, frame_time_us, imp.is_playing.get());
+        let palette_settled = imp.fluid_bg.borrow().is_palette_settled();
+
         let has_animated_lyrics = lyrics_opt
             .as_deref()
             .is_some_and(|l| !l.lines.is_empty() && l.timing_mode != LyricsTimingMode::Unsynced);
@@ -643,13 +651,15 @@ impl LyricsView {
         let needs_redraw = !was_settled
             || !is_settled
             || gen_changed
+            || fluid_updated
             || (imp.is_playing.get() && has_animated_lyrics && effective_ms != prev_effective_ms);
 
         if needs_redraw {
             self.queue_draw();
         }
 
-        let still_needed = imp.is_playing.get() || !is_settled || user_scroll_active;
+        let still_needed =
+            imp.is_playing.get() || !is_settled || user_scroll_active || !palette_settled;
         if still_needed {
             glib::ControlFlow::Continue
         } else {

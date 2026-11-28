@@ -92,7 +92,7 @@ entry.hesper-search-entry > image:first-child {
 searchentry.hesper-search-entry > text,
 entry.hesper-search-entry > text {
   border-radius: 0px;
-  padding: 0px 2px;
+  padding: 1px 2px 0px 2px;
   min-height: 0px;
 }
 

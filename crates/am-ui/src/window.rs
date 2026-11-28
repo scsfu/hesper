@@ -32,10 +32,31 @@ use crate::player_bar::{HesperPlayerBar, format_duration_ms};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarPage {
     Search,
+    Library,
     Collection,
     Queue,
     Account,
     Settings,
+}
+
+/// 个人资料库分栏页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryTab {
+    #[default]
+    Songs,
+    Albums,
+    Playlists,
+}
+
+/// 个人资料库页面视图模型。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LibraryViewModel {
+    pub tab: LibraryTab,
+    pub signed_in: bool,
+    pub items: Vec<SearchResultItem>,
+    pub total: Option<u64>,
+    pub has_more: bool,
+    pub status_message: String,
 }
 
 /// 搜索结果条目类型。
@@ -116,6 +137,11 @@ pub enum UiAction {
         request_id: Uuid,
     },
     OpenSearchResult(SearchResultItem),
+    LoadLibrary {
+        tab: LibraryTab,
+        reset: bool,
+    },
+    OpenLibraryItem(SearchResultItem),
     OpenCollection {
         collection_id: String,
     },
@@ -136,6 +162,9 @@ pub enum UiAction {
         mode: OutputRouteMode,
     },
     SetWindowOpaque(bool),
+    SetIdleInhibitEnabled(bool),
+    RefreshCacheStats,
+    ClearDiskCache,
     RotateDeviceId,
     OpenAuthDialog,
     OpenSettingsDialog,
@@ -184,6 +213,14 @@ impl fmt::Debug for UiAction {
             Self::OpenSearchResult(item) => {
                 f.debug_tuple("OpenSearchResult").field(&item.id).finish()
             }
+            Self::LoadLibrary { tab, reset } => f
+                .debug_struct("LoadLibrary")
+                .field("tab", tab)
+                .field("reset", reset)
+                .finish(),
+            Self::OpenLibraryItem(item) => {
+                f.debug_tuple("OpenLibraryItem").field(&item.id).finish()
+            }
             Self::OpenCollection { collection_id } => f
                 .debug_struct("OpenCollection")
                 .field("collection_id", collection_id)
@@ -213,6 +250,11 @@ impl fmt::Debug for UiAction {
                 .field("mode", mode)
                 .finish(),
             Self::SetWindowOpaque(v) => f.debug_tuple("SetWindowOpaque").field(v).finish(),
+            Self::SetIdleInhibitEnabled(v) => {
+                f.debug_tuple("SetIdleInhibitEnabled").field(v).finish()
+            }
+            Self::RefreshCacheStats => f.write_str("RefreshCacheStats"),
+            Self::ClearDiskCache => f.write_str("ClearDiskCache"),
             Self::RotateDeviceId => f.write_str("RotateDeviceId"),
             Self::OpenAuthDialog => f.write_str("OpenAuthDialog"),
             Self::OpenSettingsDialog => f.write_str("OpenSettingsDialog"),
@@ -249,6 +291,8 @@ mod imp {
         #[template_child]
         pub nav_search_row: TemplateChild<gtk::ListBoxRow>,
         #[template_child]
+        pub nav_library_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
         pub nav_collection_row: TemplateChild<gtk::ListBoxRow>,
         #[template_child]
         pub nav_queue_row: TemplateChild<gtk::ListBoxRow>,
@@ -280,6 +324,24 @@ mod imp {
         pub search_results_stack: TemplateChild<gtk::Stack>,
         #[template_child]
         pub search_results_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub library_tab_songs: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub library_tab_albums: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub library_tab_playlists: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub library_summary_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub library_refresh_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub library_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub library_sign_in_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub library_items_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub library_load_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub collection_stack: TemplateChild<gtk::Stack>,
         #[template_child]
@@ -329,8 +391,13 @@ mod imp {
         pub wrapper_health: RefCell<WrapperHealth>,
         pub offset_state: RefCell<OffsetState>,
         pub current_collection_id: RefCell<Option<String>>,
+        pub active_library_tab: Cell<LibraryTab>,
         pub strict_bit_perfect: Cell<bool>,
         pub is_opaque: Cell<bool>,
+        pub idle_inhibit_enabled: Cell<bool>,
+        pub cache_summary_text: RefCell<String>,
+        pub cache_has_data: Cell<bool>,
+        pub suppress_library_tab_sync: Cell<bool>,
         pub device_id: RefCell<String>,
         pub active_auth_dialog: RefCell<Option<glib::WeakRef<HesperAuthDialog>>>,
         pub active_settings_dialog: RefCell<Option<glib::WeakRef<HesperSettingsDialog>>>,
@@ -349,6 +416,7 @@ mod imp {
                 split_view: Default::default(),
                 nav_list: Default::default(),
                 nav_search_row: Default::default(),
+                nav_library_row: Default::default(),
                 nav_collection_row: Default::default(),
                 nav_queue_row: Default::default(),
                 nav_account_row: Default::default(),
@@ -365,6 +433,15 @@ mod imp {
                 search_submit_button: Default::default(),
                 search_results_stack: Default::default(),
                 search_results_list: Default::default(),
+                library_tab_songs: Default::default(),
+                library_tab_albums: Default::default(),
+                library_tab_playlists: Default::default(),
+                library_summary_label: Default::default(),
+                library_refresh_btn: Default::default(),
+                library_stack: Default::default(),
+                library_sign_in_btn: Default::default(),
+                library_items_list: Default::default(),
+                library_load_more_btn: Default::default(),
                 collection_stack: Default::default(),
                 collection_title_label: Default::default(),
                 collection_subtitle_label: Default::default(),
@@ -394,8 +471,13 @@ mod imp {
                 wrapper_health: RefCell::new(WrapperHealth::default()),
                 offset_state: RefCell::new(OffsetState::default()),
                 current_collection_id: RefCell::new(None),
+                active_library_tab: Cell::new(LibraryTab::Songs),
                 strict_bit_perfect: Cell::new(false),
                 is_opaque: Cell::new(true),
+                idle_inhibit_enabled: Cell::new(false),
+                cache_summary_text: RefCell::new("0 B (0 files)".to_string()),
+                cache_has_data: Cell::new(false),
+                suppress_library_tab_sync: Cell::new(false),
                 device_id: RefCell::new(String::new()),
                 active_auth_dialog: RefCell::new(None),
                 active_settings_dialog: RefCell::new(None),
@@ -525,11 +607,55 @@ impl HesperWindow {
             };
             match row.widget_name().as_str() {
                 "search" => win.navigate_to(SidebarPage::Search),
+                "library" => {
+                    win.navigate_to(SidebarPage::Library);
+                    let tab = win.imp().active_library_tab.get();
+                    win.emit_action(UiAction::LoadLibrary { tab, reset: true });
+                }
                 "collection" => win.navigate_to(SidebarPage::Collection),
                 "queue" => win.navigate_to(SidebarPage::Queue),
                 "account" => win.present_auth_dialog(),
                 "settings" => win.present_settings_dialog(),
                 _ => {}
+            }
+        });
+
+        let wire_lib_tab = |btn: &gtk::ToggleButton, tab: LibraryTab| {
+            let win_weak = self.downgrade();
+            btn.connect_toggled(move |b| {
+                if let Some(win) = win_weak.upgrade()
+                    && b.is_active()
+                    && !win.imp().suppress_library_tab_sync.get()
+                {
+                    win.imp().active_library_tab.set(tab);
+                    win.emit_action(UiAction::LoadLibrary { tab, reset: true });
+                }
+            });
+        };
+        wire_lib_tab(&imp.library_tab_songs, LibraryTab::Songs);
+        wire_lib_tab(&imp.library_tab_albums, LibraryTab::Albums);
+        wire_lib_tab(&imp.library_tab_playlists, LibraryTab::Playlists);
+
+        let win_weak = self.downgrade();
+        imp.library_refresh_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                let tab = win.imp().active_library_tab.get();
+                win.emit_action(UiAction::LoadLibrary { tab, reset: true });
+            }
+        });
+
+        let win_weak = self.downgrade();
+        imp.library_load_more_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                let tab = win.imp().active_library_tab.get();
+                win.emit_action(UiAction::LoadLibrary { tab, reset: false });
+            }
+        });
+
+        let win_weak = self.downgrade();
+        imp.library_sign_in_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.present_auth_dialog();
             }
         });
 
@@ -808,62 +934,56 @@ impl HesperWindow {
             return;
         }
 
-        for item in items {
-            let row = adw::ActionRow::builder()
-                .title(&item.title)
-                .subtitle(&item.subtitle)
-                .use_markup(false)
-                .activatable(true)
-                .build();
+        append_catalog_result_rows(
+            &imp.search_results_list,
+            items,
+            &imp.action_tx,
+            UiAction::OpenSearchResult,
+        );
+        imp.search_results_stack.set_visible_child_name("list");
+    }
 
-            let icon_name = match item.kind {
-                SearchResultKind::Song => "audio-x-generic-symbolic",
-                SearchResultKind::Album => "media-optical-symbolic",
-                SearchResultKind::Playlist => "view-list-symbolic",
-                SearchResultKind::Artist => "avatar-default-symbolic",
-            };
-            row.add_prefix(&gtk::Image::from_icon_name(icon_name));
+    /// 更新个人资料库视图（支持未登录引导、三类分栏与分页加载）。
+    pub fn set_library(&self, vm: &LibraryViewModel) {
+        let imp = self.imp();
+        imp.active_library_tab.set(vm.tab);
+        let prev_sync = imp.suppress_library_tab_sync.replace(true);
+        match vm.tab {
+            LibraryTab::Songs => imp.library_tab_songs.set_active(true),
+            LibraryTab::Albums => imp.library_tab_albums.set_active(true),
+            LibraryTab::Playlists => imp.library_tab_playlists.set_active(true),
+        }
+        imp.suppress_library_tab_sync.set(prev_sync);
 
-            if let Some(dur) = item.duration_ms {
-                let dur_label = gtk::Label::new(Some(&format_duration_ms(dur)));
-                dur_label.add_css_class("caption");
-                dur_label.add_css_class("dim-label");
-                row.add_suffix(&dur_label);
-            }
-            if item.preview_only {
-                let badge = gtk::Label::new(Some("Preview"));
-                badge.add_css_class("hesper-badge-pill");
-                badge.add_css_class("hesper-badge-yellow");
-                row.add_suffix(&badge);
-            }
+        let summary = if !vm.status_message.is_empty() {
+            vm.status_message.clone()
+        } else if let Some(total) = vm.total {
+            format!("Loaded {} of {total}", vm.items.len())
+        } else {
+            format!("{} items", vm.items.len())
+        };
+        imp.library_summary_label.set_label(&summary);
 
-            let action_btn = gtk::Button::builder()
-                .icon_name(if item.kind == SearchResultKind::Song {
-                    "media-playback-start-symbolic"
-                } else {
-                    "go-next-symbolic"
-                })
-                .valign(gtk::Align::Center)
-                .build();
-            action_btn.add_css_class("flat");
-            row.add_suffix(&action_btn);
-
-            let tx = imp.action_tx.clone();
-            let item_clone = item.clone();
-            row.connect_activated(move |_| {
-                let _ = tx.try_send(UiAction::OpenSearchResult(item_clone.clone()));
-            });
-
-            let tx_btn = imp.action_tx.clone();
-            let item_btn = item.clone();
-            action_btn.connect_clicked(move |_| {
-                let _ = tx_btn.try_send(UiAction::OpenSearchResult(item_btn.clone()));
-            });
-
-            imp.search_results_list.append(&row);
+        clear_list_box(&imp.library_items_list);
+        if !vm.signed_in {
+            imp.library_load_more_btn.set_visible(false);
+            imp.library_stack.set_visible_child_name("signed_out");
+            return;
+        }
+        if vm.items.is_empty() {
+            imp.library_load_more_btn.set_visible(false);
+            imp.library_stack.set_visible_child_name("empty");
+            return;
         }
 
-        imp.search_results_stack.set_visible_child_name("list");
+        append_catalog_result_rows(
+            &imp.library_items_list,
+            &vm.items,
+            &imp.action_tx,
+            UiAction::OpenLibraryItem,
+        );
+        imp.library_load_more_btn.set_visible(vm.has_more);
+        imp.library_stack.set_visible_child_name("list");
     }
 
     /// 更新专辑/歌单详情视图。
@@ -965,6 +1085,28 @@ impl HesperWindow {
         self.imp().is_opaque.get()
     }
 
+    /// 同步 Wayland `zwp_idle_inhibit_manager_v1` 防休眠开关。
+    pub fn set_idle_inhibit_enabled(&self, enabled: bool) {
+        self.imp().idle_inhibit_enabled.set(enabled);
+        if let Some(weak) = self.imp().active_settings_dialog.borrow().as_ref()
+            && let Some(dlg) = weak.upgrade()
+        {
+            dlg.set_idle_inhibit_enabled(enabled);
+        }
+    }
+
+    /// 更新设置面板的磁盘缓存体积与可清理状态。
+    pub fn set_cache_summary(&self, summary: &str, can_clear: bool) {
+        let imp = self.imp();
+        *imp.cache_summary_text.borrow_mut() = summary.to_string();
+        imp.cache_has_data.set(can_clear);
+        if let Some(weak) = imp.active_settings_dialog.borrow().as_ref()
+            && let Some(dlg) = weak.upgrade()
+        {
+            dlg.set_cache_summary(summary, can_clear);
+        }
+    }
+
     /// 展开或收起底部歌词抽屉 (`AdwBottomSheet`)。
     pub fn set_lyrics_open(&self, open: bool) {
         let imp = self.imp();
@@ -987,6 +1129,13 @@ impl HesperWindow {
                 imp.content_nav_page.set_title("Search");
                 imp.header_title.set_subtitle("Search Catalog");
                 imp.nav_list.select_row(Some(&*imp.nav_search_row));
+                imp.split_view.set_show_content(true);
+            }
+            SidebarPage::Library => {
+                imp.content_stack.set_visible_child_name("library");
+                imp.content_nav_page.set_title("Library");
+                imp.header_title.set_subtitle("Personal Library");
+                imp.nav_list.select_row(Some(&*imp.nav_library_row));
                 imp.split_view.set_show_content(true);
             }
             SidebarPage::Collection => {
@@ -1051,11 +1200,14 @@ impl HesperWindow {
         let dialog = HesperSettingsDialog::new(imp.action_tx.clone());
         dialog.set_strict_bit_perfect(imp.strict_bit_perfect.get());
         dialog.set_opaque_window(imp.is_opaque.get());
+        dialog.set_idle_inhibit_enabled(imp.idle_inhibit_enabled.get());
+        dialog.set_cache_summary(&imp.cache_summary_text.borrow(), imp.cache_has_data.get());
         dialog.set_device_id(&imp.device_id.borrow());
         dialog.apply_offset_state(&imp.offset_state.borrow());
         *imp.active_settings_dialog.borrow_mut() = Some(dialog.downgrade());
         dialog.present(Some(self));
         self.emit_action(UiAction::OpenSettingsDialog);
+        self.emit_action(UiAction::RefreshCacheStats);
     }
 
     /// 弹出 Strict Bit-Perfect `ClockMismatch` 错误及 `99-hesper-hires.conf` 配置引导弹窗。
@@ -1100,6 +1252,68 @@ impl HesperWindow {
 fn clear_list_box(list: &gtk::ListBox) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
+    }
+}
+
+fn append_catalog_result_rows(
+    list: &gtk::ListBox,
+    items: &[SearchResultItem],
+    tx: &async_channel::Sender<UiAction>,
+    make_action: fn(SearchResultItem) -> UiAction,
+) {
+    for item in items {
+        let row = adw::ActionRow::builder()
+            .title(&item.title)
+            .subtitle(&item.subtitle)
+            .use_markup(false)
+            .activatable(true)
+            .build();
+
+        let icon_name = match item.kind {
+            SearchResultKind::Song => "audio-x-generic-symbolic",
+            SearchResultKind::Album => "media-optical-symbolic",
+            SearchResultKind::Playlist => "view-list-symbolic",
+            SearchResultKind::Artist => "avatar-default-symbolic",
+        };
+        row.add_prefix(&gtk::Image::from_icon_name(icon_name));
+
+        if let Some(dur) = item.duration_ms {
+            let dur_label = gtk::Label::new(Some(&format_duration_ms(dur)));
+            dur_label.add_css_class("caption");
+            dur_label.add_css_class("dim-label");
+            row.add_suffix(&dur_label);
+        }
+        if item.preview_only {
+            let badge = gtk::Label::new(Some("Preview"));
+            badge.add_css_class("hesper-badge-pill");
+            badge.add_css_class("hesper-badge-yellow");
+            row.add_suffix(&badge);
+        }
+
+        let action_btn = gtk::Button::builder()
+            .icon_name(if item.kind == SearchResultKind::Song {
+                "media-playback-start-symbolic"
+            } else {
+                "go-next-symbolic"
+            })
+            .valign(gtk::Align::Center)
+            .build();
+        action_btn.add_css_class("flat");
+        row.add_suffix(&action_btn);
+
+        let tx_row = tx.clone();
+        let item_row = item.clone();
+        row.connect_activated(move |_| {
+            let _ = tx_row.try_send(make_action(item_row.clone()));
+        });
+
+        let tx_btn = tx.clone();
+        let item_btn = item.clone();
+        action_btn.connect_clicked(move |_| {
+            let _ = tx_btn.try_send(make_action(item_btn.clone()));
+        });
+
+        list.append(&row);
     }
 }
 
@@ -1296,6 +1510,24 @@ mod tests {
                 duration_ms: Some(180_000),
                 preview_only: false,
             }]);
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::Songs,
+                signed_in: true,
+                items: vec![SearchResultItem {
+                    id: "456".to_string(),
+                    kind: SearchResultKind::Song,
+                    title: "Library Track".to_string(),
+                    subtitle: "Library Artist".to_string(),
+                    artwork_url: None,
+                    audio_traits: vec!["lossless".to_string()],
+                    duration_ms: Some(200_000),
+                    preview_only: false,
+                }],
+                total: Some(10),
+                has_more: true,
+                status_message: "Loaded 1 of 10".to_string(),
+            });
+            assert!(win.imp().library_load_more_btn.property::<bool>("visible"));
             win.set_queue(&[TrackListItem {
                 track_id: "123".to_string(),
                 title: "Test Track".to_string(),
@@ -1317,6 +1549,8 @@ mod tests {
             let settings_dlg = HesperSettingsDialog::new(win.action_sender());
             settings_dlg.set_strict_bit_perfect(true);
             settings_dlg.set_opaque_window(true);
+            settings_dlg.set_idle_inhibit_enabled(true);
+            settings_dlg.set_cache_summary("1.20 MiB (12 files)", true);
             settings_dlg.set_device_id("0123456789abcdef");
             settings_dlg.apply_offset_state(&OffsetState::default());
 

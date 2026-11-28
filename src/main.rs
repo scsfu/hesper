@@ -3,6 +3,10 @@
 #[cfg(feature = "gui")]
 mod app;
 mod cli;
+#[cfg(feature = "gui")]
+mod idle_inhibit;
+#[cfg(feature = "gui")]
+mod mpris;
 
 use clap::Parser;
 use cli::{Cli, RootCommand, run_smoke};

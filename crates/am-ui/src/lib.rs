@@ -30,8 +30,8 @@ pub use palette::{
 };
 pub use player_bar::{HesperPlayerBar, format_duration_ms};
 pub use window::{
-    CollectionViewModel, HesperWindow, SearchResultItem, SearchResultKind, SidebarPage,
-    TrackListItem, UiAction,
+    CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel, SearchResultItem,
+    SearchResultKind, SidebarPage, TrackListItem, UiAction,
 };
 
 pub const RESOURCE_PREFIX: &str = "/io/github/hesper/Hesper";
@@ -101,6 +101,7 @@ mod tests {
         assert!(css.contains("backdrop-filter: none"));
         assert!(css.contains("entry.hesper-search-entry"));
         assert!(css.contains("border-radius: 0px;"));
+        assert!(css.contains("padding: 1px 2px 0px 2px;"));
         assert!(css.contains(".hesper-nav-icon"));
         assert!(css.contains("hesper-play-paused"));
 
@@ -112,6 +113,8 @@ mod tests {
         .expect("lookup window.ui");
         let win_ui = std::str::from_utf8(&win_ui_bytes).expect("utf-8 window.ui");
         assert!(win_ui.contains("id=\"lyrics_slot\""));
+        assert!(win_ui.contains("id=\"nav_library_row\""));
+        assert!(win_ui.contains("user-bookmarks-symbolic"));
         assert!(win_ui.contains("AdwBottomSheet"));
         assert!(win_ui.contains("AdwNavigationSplitView"));
         assert!(win_ui.contains("AdwBreakpoint"));

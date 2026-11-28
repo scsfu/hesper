@@ -324,4 +324,95 @@ cargo run --locked -p am-lyrics --example demo -- /path/to/lyrics.ttml /path/to/
    - 在 **Settings → Lyrics Offset Calibration** 或歌词面板顶部 `-10ms` / `+10ms` 调整偏移（范围 `-2000..=2000 ms`），切换输出设备（Sink）或路由模式（`PCM Standard` / `PCM Bit-Perfect`）；
    - 核对 `$XDG_CONFIG_HOME/hesper/config.toml`（权限 `0600`）的 `[lyrics_offsets.entries]` 自动写入 `"<sink_node_name>::<mode>" = <offset_ms>`，重启 `cargo run --locked` 后自动恢复对应偏移并同步推送 `LyricsView::set_offset_ms`。
 
+---
+
+## M2b：个人资料库、XDG 磁盘缓存、MPRIS2、`hypridle` 防休眠、热插拔重连与 240Hz 流体背景
+
+> **实测环境**：Hyprland 0.57.2 / Wayland (`eDP-1 2560x1600@240.00Hz`, `vrr=false`, 硬预算 `4.167 ms/帧`)、`playerctl`、PipeWire 1.6.12。
+
+### 1. 全工作区 `--locked` 质量门禁与 Feature 矩阵回归
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo clippy --locked --no-default-features --features gui --all-targets -- -D warnings
+cargo check --no-default-features --locked
+cargo check --no-default-features --features online --locked
+cargo test --locked --workspace --all-features
+```
+
+- **实测覆盖**：共 **76 项测试通过，0 失败**（`am-core` 16、`am-audio` 7、`am-api` 23 + 2 `#[ignore]`、`am-lyrics` 12 单元 + 1 `widget_contract`、`am-ui` 15、`hesper` 2），覆盖 XDG 缓存隔离统计/清理、个人资料库三类分页解析、PipeWire 热插拔与 Strict 重验、64×64 流体纹理收敛、MPRIS2 路径净化与 `IdleInhibitPolicy`。
+
+### 2. 个人资料库浏览、分页与 `$XDG_CACHE_HOME/hesper/` 磁盘缓存
+
+1. **个人资料库（Library）**：
+   - 未导入 `media-user-token` 时，侧边栏点击 **Library** 展示明确未登录引导（**Sign In & Manage Account** 一键跳转认证弹窗）；
+   - 登录后切换 **Songs / Albums / Playlists** 分栏，每页 25 条，点击列表底部 **Load More** 触发 `offset` 增量分页；点击歌曲直接入队起播，点击资料库专辑/歌单拉取 `/v1/me/library/{albums|playlists}/{id}?include=tracks` 曲目列表。
+2. **XDG 磁盘缓存与设置页一键清理**：
+   - 播放带封面与歌词的曲目后，检查 `$XDG_CACHE_HOME/hesper/artwork/` 与 `$XDG_CACHE_HOME/hesper/lyrics/` 自动原子落盘（封面按魔数保留 `.jpg`/`.png`/`.webp` 扩展名供 MPRIS2 本地 `file://` 读取）；
+   - 打开 **Settings → Storage & Cache** 核对当前缓存体积与文件数，点击 **Clear Cache** 一键清空封面与歌词缓存并保留根目录 `developer_token.json`：
+
+```bash
+ls -la "${XDG_CACHE_HOME:-$HOME/.cache}/hesper/" \
+       "${XDG_CACHE_HOME:-$HOME/.cache}/hesper/artwork/" \
+       "${XDG_CACHE_HOME:-$HOME/.cache}/hesper/lyrics/"
+```
+
+### 3. MPRIS2 媒体控制验证（`playerctl` & Waybar）
+
+启动桌面客户端并在另一终端运行 `playerctl` 验证（实机冒烟可直接用 `HESPER_SMOKE_EXIT_MS=3000`）：
+
+```bash
+# 1. 启动 Hesper 并在退出前探测 MPRIS2 总线暴露
+HESPER_SMOKE_EXIT_MS=3000 cargo run --locked &
+sleep 1.5
+playerctl -l
+# 预期包含: hesper
+playerctl -p hesper status
+# 空闲预期: Stopped；播放中预期: Playing / Paused
+playerctl -p hesper volume
+# Strict 未生效且满音量时预期: 1.000000
+
+# 2. 交互播放期间控制与元数据/封面检查
+playerctl -p hesper metadata --format '{{status}} | {{artist}} - {{title}} ({{album}}) | art={{mpris:artUrl}}'
+playerctl -p hesper play-pause
+playerctl -p hesper next
+playerctl -p hesper position 30+
+```
+
+- Waybar `mpris` 模块无需额外配置，可自动拾取 `org.mpris.MediaPlayer2.hesper` 状态、曲目与本地缓存封面 `file://` URI。
+
+### 4. `hypridle` 与 Wayland `zwp_idle_inhibit_manager_v1` 防休眠开关验证
+
+- **默认安全策略**：`idle_inhibit_enabled` 默认 `false`（`$XDG_CONFIG_HOME/hesper/config.toml`），绝不在打开应用但未允许时异常阻断 `hypridle` 息屏或锁屏；
+- 打开 **Settings → Desktop Integration → Prevent Idle Sleep While Playing**：
+  - 仅在活跃播放（`PlaybackState::Playing`）期间通过独立 `wl_event_queue` 持锁 `zwp_idle_inhibitor_v1`；
+  - 暂停（`Paused`）、停播（`Idle`/`Stopped`）、关闭该开关或关闭主窗口瞬间立即 `destroy()` 并刷新 Wayland 连接。
+
+### 5. PipeWire 音频设备热插拔重连验证
+
+1. 在播放音频期间拔出 USB DAC（或通过 `wpctl set-default <sink_id>` 切换默认输出设备）；
+2. Hesper PipeWire 引擎经 `120 ms` 防抖后自动放弃旧流、保持逻辑播放位置重建流并重新运行 `verify_driver_clock`：
+   - **非 Strict 模式**：若回退设备仅支持 `48 kHz` 而曲目为 `96 kHz`，顶部状态与徽章实时翻黄（`NonBitPerfect`）并自动刷新新设备的 `LyricsOffsetStore` 偏移；
+   - **Strict 模式**：若回退设备时钟不匹配，立即停播并弹出 `ClockMismatch` 引导，绝不静默重采样。
+
+### 6. 240Hz AMLL 离屏流体背景（64×64）与景深模糊压测
+
+```bash
+# 2560x1600@240Hz 下实测 64x64 离屏 GdkMemoryTexture + GskTextureScaleNode + 分级裁剪 push_blur
+HESPER_SMOKE_EXIT_MS=2500 cargo run --locked -p am-lyrics --example demo
+
+# 主窗口桌面闭环冒烟（验证搜索框 1px 顶部微调、Library 页、MPRIS2 上线及零 Gtk-CRITICAL）
+HESPER_SMOKE_EXIT_MS=3000 cargo run --locked
+```
+
+**本机 `2560x1600@240Hz`（`vrr=false`）实测结果（Debug 未开 `--release`）**：
+
+```text
+[demo-final] fluid=64x64 frames=443 avg=0.262ms p95=0.364ms p99=0.501ms max=16.312ms (target<2.500ms, budget<4.167ms) over_target=2 over_budget=2 blur_downgraded=false
+```
+
+- 离屏 `64×64` RGBA8 流体纹理以 `~30 Hz` 节流合成并通过 Vulkan GSK `GskTextureScaleNode` 线性放大合成，零 `GskGLShader`、零热路径 CSS 解析；稳态 `avg = 0.262 ms`、`p95 = 0.364 ms`、`p99 = 0.501 ms` 远低于 `2.5 ms` 目标与 `4.167 ms` 硬预算；
+- 仅在首两帧 Pango 字体塑形冷启动触发超时，稳态连续 `> 3.5 ms` 自动降级（`blur_downgraded`）机制保持 `false`，距离焦点 2 / 3 / 4+ 行的分级裁剪 `push_blur` 景深流畅生效。
+
 

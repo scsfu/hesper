@@ -124,6 +124,38 @@ template $HesperSettingsDialog: Adw.PreferencesDialog {
       }
     }
 
+    Adw.PreferencesGroup desktop_group {
+      title: "Desktop Integration";
+      description: "MPRIS2 media controls and Wayland idle inhibition for hypridle.";
+
+      Adw.SwitchRow idle_inhibit_row {
+        title: "Prevent Idle Sleep While Playing";
+        subtitle: "Acquire zwp_idle_inhibit_manager_v1 only during active playback (off by default to respect hypridle)";
+      }
+
+      Adw.ActionRow mpris_status_row {
+        title: "MPRIS2 Media Controls";
+        subtitle: "org.mpris.MediaPlayer2.hesper (playerctl / Waybar sync)";
+      }
+    }
+
+    Adw.PreferencesGroup cache_group {
+      title: "Storage &amp; Cache";
+      description: "Cached artwork and TTML lyrics under $XDG_CACHE_HOME/hesper/ (auth tokens preserved).";
+
+      Adw.ActionRow cache_usage_row {
+        title: "Artwork &amp; Lyrics Disk Cache";
+        subtitle: "Calculating…";
+
+        [suffix]
+        Gtk.Button clear_cache_btn {
+          label: "Clear Cache";
+          valign: center;
+          styles ["destructive-action"]
+        }
+      }
+    }
+
     Adw.PreferencesGroup device_group {
       title: "Device Identity";
       description: "Persistent random 64-bit device_id stored with 0600 permissions.";

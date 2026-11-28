@@ -41,6 +41,8 @@ pub struct HesperConfig {
     pub developer_token_override: Option<String>,
     /// 按输出设备与路由模式记忆的毫秒级歌词延迟偏移。
     pub lyrics_offsets: LyricsOffsetStore,
+    /// 播放期间启用 Wayland `zwp_idle_inhibit_manager_v1` 防休眠（默认 false，以免意外阻断 `hypridle`）。
+    pub idle_inhibit_enabled: bool,
 }
 
 impl Default for HesperConfig {
@@ -52,6 +54,7 @@ impl Default for HesperConfig {
             wrapper_url: "http://127.0.0.1:10021".to_string(),
             developer_token_override: None,
             lyrics_offsets: LyricsOffsetStore::default(),
+            idle_inhibit_enabled: false,
         }
     }
 }
@@ -207,5 +210,30 @@ mod tests {
                 Some("toml.jwt.token")
             );
         }
+    }
+
+    #[test]
+    fn idle_inhibit_defaults_false_and_roundtrips_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "hesper-cfg-idle-{}-{}",
+            std::process::id(),
+            generate_random_device_id()
+        ));
+        let path = dir.join("config.toml");
+
+        let mut cfg = HesperConfig::load_or_init_at(&path).expect("init");
+        assert!(!cfg.idle_inhibit_enabled);
+
+        cfg.idle_inhibit_enabled = true;
+        cfg.save_at(&path).expect("save");
+        let reloaded = HesperConfig::load_or_init_at(&path).expect("reload");
+        assert!(reloaded.idle_inhibit_enabled);
+
+        // 向后兼容缺少 idle_inhibit_enabled 字段的旧配置
+        fs::write(&path, "device_id = \"0123456789abcdef\"\n").expect("write legacy");
+        let legacy = HesperConfig::load_or_init_at(&path).expect("legacy");
+        assert!(!legacy.idle_inhibit_enabled);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

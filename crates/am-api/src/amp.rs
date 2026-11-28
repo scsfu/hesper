@@ -56,6 +56,24 @@ pub enum CatalogCollectionKind {
     Playlist,
 }
 
+/// 个人资料库分栏枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySection {
+    Songs,
+    Albums,
+    Playlists,
+}
+
+/// 个人资料库分页结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryPage<T> {
+    pub items: Vec<T>,
+    pub offset: u32,
+    pub limit: u32,
+    pub total: Option<u64>,
+    pub has_more: bool,
+}
+
 /// 搜索结果中的专辑/歌单摘要条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogCollectionSummary {
@@ -250,6 +268,79 @@ impl<S: SecretStorage> AmpClient<S> {
         );
         let json = self.get_json_with_auth(&url, false).await?;
         parse_catalog_collection_json(&json, kind, collection_id)
+    }
+
+    /// 分页获取用户个人资料库歌曲（含可选 catalog 关系以便解析可播放 Catalog ID 与音质标签）。
+    pub async fn fetch_library_songs(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<LibraryPage<CatalogSong>, AmpError> {
+        let clamped_limit = limit.clamp(1, 100);
+        let url = format!(
+            "{}/v1/me/library/songs?limit={clamped_limit}&offset={offset}&include=catalog&extend=extendedAssetUrls",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, true).await?;
+        parse_library_songs_page_json(&json, offset, clamped_limit)
+    }
+
+    /// 分页获取用户个人资料库专辑。
+    pub async fn fetch_library_albums(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<LibraryPage<CatalogCollectionSummary>, AmpError> {
+        let clamped_limit = limit.clamp(1, 100);
+        let url = format!(
+            "{}/v1/me/library/albums?limit={clamped_limit}&offset={offset}",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, true).await?;
+        parse_library_collections_page_json(
+            &json,
+            CatalogCollectionKind::Album,
+            offset,
+            clamped_limit,
+        )
+    }
+
+    /// 分页获取用户个人资料库歌单。
+    pub async fn fetch_library_playlists(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<LibraryPage<CatalogCollectionSummary>, AmpError> {
+        let clamped_limit = limit.clamp(1, 100);
+        let url = format!(
+            "{}/v1/me/library/playlists?limit={clamped_limit}&offset={offset}",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, true).await?;
+        parse_library_collections_page_json(
+            &json,
+            CatalogCollectionKind::Playlist,
+            offset,
+            clamped_limit,
+        )
+    }
+
+    /// 获取个人资料库专辑或歌单详情及曲目列表。
+    pub async fn fetch_library_collection(
+        &self,
+        kind: CatalogCollectionKind,
+        collection_id: &str,
+    ) -> Result<CatalogCollection, AmpError> {
+        let resource = match kind {
+            CatalogCollectionKind::Album => "albums",
+            CatalogCollectionKind::Playlist => "playlists",
+        };
+        let url = format!(
+            "{}/v1/me/library/{resource}/{collection_id}?include=tracks&extend=extendedAssetUrls",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, true).await?;
+        parse_library_collection_json(&json, kind, collection_id)
     }
 
     /// 拉取曲目 Apple Music TTML 歌词（优先逐字 `syllable-lyrics`，不存在时回退逐行 `lyrics`）。
@@ -683,6 +774,271 @@ fn parse_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
     })
 }
 
+/// 解析个人资料库单曲节点，优先将 `playParams.catalogId` / `relationships.catalog` 归一化为可播放 Catalog ID。
+fn parse_library_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
+    let attrs = item
+        .get("attributes")
+        .ok_or_else(|| AmpError::Parse("资料库曲目节点缺少 attributes".to_string()))?;
+    let catalog_node = item.pointer("/relationships/catalog/data/0");
+
+    let playable_id = attrs
+        .pointer("/playParams/catalogId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            catalog_node
+                .and_then(|c| c.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| item.get("id").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+
+    let catalog_attrs = catalog_node.and_then(|c| c.get("attributes"));
+
+    let name = attrs
+        .get("name")
+        .or_else(|| catalog_attrs.and_then(|a| a.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown")
+        .to_string();
+    let artist_name = attrs
+        .get("artistName")
+        .or_else(|| catalog_attrs.and_then(|a| a.get("artistName")))
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown Artist")
+        .to_string();
+    let album_name = attrs
+        .get("albumName")
+        .or_else(|| catalog_attrs.and_then(|a| a.get("albumName")))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let duration_ms = attrs
+        .get("durationInMillis")
+        .or_else(|| catalog_attrs.and_then(|a| a.get("durationInMillis")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let artwork_url = attrs
+        .pointer("/artwork/url")
+        .or_else(|| catalog_attrs.and_then(|a| a.pointer("/artwork/url")))
+        .and_then(Value::as_str)
+        .and_then(|u| format_artwork_url(u, 512));
+
+    let audio_traits = catalog_attrs
+        .and_then(|a| a.get("audioTraits"))
+        .or_else(|| attrs.get("audioTraits"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let enhanced_hls_url = catalog_attrs
+        .and_then(|a| a.pointer("/extendedAssetUrls/enhancedHls"))
+        .or_else(|| attrs.pointer("/extendedAssetUrls/enhancedHls"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let previews = catalog_attrs
+        .and_then(|a| a.get("previews"))
+        .or_else(|| attrs.get("previews"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let url = p.get("url").and_then(Value::as_str)?.to_string();
+                    let hls_url = p
+                        .get("hlsUrl")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    Some(PreviewAsset { url, hls_url })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(CatalogSong {
+        id: playable_id,
+        name,
+        artist_name,
+        album_name,
+        duration_ms,
+        artwork_url,
+        audio_traits,
+        enhanced_hls_url,
+        previews,
+    })
+}
+
+fn compute_pagination_flags(v: &Value, offset: u32, count: usize) -> (Option<u64>, bool) {
+    let total = v.pointer("/meta/total").and_then(Value::as_u64);
+    let next_present = v
+        .get("next")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_more =
+        next_present || total.is_some_and(|t| (u64::from(offset).saturating_add(count as u64)) < t);
+    (total, has_more)
+}
+
+pub fn parse_library_songs_page_json(
+    v: &Value,
+    offset: u32,
+    limit: u32,
+) -> Result<LibraryPage<CatalogSong>, AmpError> {
+    let items: Vec<CatalogSong> = v
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|node| parse_library_song_node(node).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let (total, has_more) = compute_pagination_flags(v, offset, items.len());
+    Ok(LibraryPage {
+        items,
+        offset,
+        limit,
+        total,
+        has_more,
+    })
+}
+
+pub fn parse_library_collections_page_json(
+    v: &Value,
+    kind: CatalogCollectionKind,
+    offset: u32,
+    limit: u32,
+) -> Result<LibraryPage<CatalogCollectionSummary>, AmpError> {
+    let default_sub = match kind {
+        CatalogCollectionKind::Album => "Library Album",
+        CatalogCollectionKind::Playlist => "Library Playlist",
+    };
+    let items: Vec<CatalogCollectionSummary> = v
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(Value::as_str)?.to_string();
+                    let attrs = item.get("attributes")?;
+                    let name = attrs
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled")
+                        .to_string();
+                    let subtitle = match kind {
+                        CatalogCollectionKind::Album => attrs
+                            .get("artistName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(default_sub)
+                            .to_string(),
+                        CatalogCollectionKind::Playlist => attrs
+                            .get("curatorName")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                attrs
+                                    .pointer("/description/standard")
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or(default_sub)
+                            .to_string(),
+                    };
+                    let artwork_url = attrs
+                        .pointer("/artwork/url")
+                        .and_then(Value::as_str)
+                        .and_then(|u| format_artwork_url(u, 512));
+                    Some(CatalogCollectionSummary {
+                        id,
+                        kind,
+                        name,
+                        subtitle,
+                        artwork_url,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (total, has_more) = compute_pagination_flags(v, offset, items.len());
+    Ok(LibraryPage {
+        items,
+        offset,
+        limit,
+        total,
+        has_more,
+    })
+}
+
+pub fn parse_library_collection_json(
+    v: &Value,
+    kind: CatalogCollectionKind,
+    fallback_id: &str,
+) -> Result<CatalogCollection, AmpError> {
+    let item = v
+        .pointer("/data/0")
+        .ok_or_else(|| AmpError::NotFound(fallback_id.to_string()))?;
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_id)
+        .to_string();
+    let attrs = item
+        .get("attributes")
+        .ok_or_else(|| AmpError::Parse("资料库合集节点缺少 attributes".to_string()))?;
+    let name = attrs
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Untitled")
+        .to_string();
+    let subtitle = match kind {
+        CatalogCollectionKind::Album => attrs
+            .get("artistName")
+            .and_then(Value::as_str)
+            .unwrap_or("Library Album")
+            .to_string(),
+        CatalogCollectionKind::Playlist => attrs
+            .get("curatorName")
+            .and_then(Value::as_str)
+            .unwrap_or("Library Playlist")
+            .to_string(),
+    };
+    let description = attrs
+        .pointer("/description/standard")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let artwork_url = attrs
+        .pointer("/artwork/url")
+        .and_then(Value::as_str)
+        .and_then(|u| format_artwork_url(u, 512));
+
+    let tracks = item
+        .pointer("/relationships/tracks/data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|node| parse_library_song_node(node).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(CatalogCollection {
+        id,
+        kind,
+        name,
+        subtitle,
+        description,
+        artwork_url,
+        tracks,
+    })
+}
+
 /// 解析 Apple Music Enhanced HLS Master Playlist 中的 `AUDIO` 变体列表。
 pub fn parse_enhanced_hls_master(m3u8: &str, base_url: &str) -> Vec<HlsAudioVariant> {
     let base = url::Url::parse(base_url).ok();
@@ -1054,5 +1410,127 @@ mod tests {
         .unwrap();
         assert!(parse_lyrics_ttml_json(&ttml_json).is_some());
         assert_eq!(parse_lyrics_ttml_json(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn parses_library_songs_albums_playlists_pagination_and_collection() {
+        let songs_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "i.abc123",
+                    "attributes": {
+                        "name": "Saved Track",
+                        "artistName": "Library Artist",
+                        "albumName": "Library Album",
+                        "durationInMillis": 210000,
+                        "playParams": {"id": "i.abc123", "catalogId": "1440857781"},
+                        "artwork": {"url": "https://is1-ssl.mzstatic.com/image/thumb/{w}x{h}bb.jpg"}
+                    },
+                    "relationships": {
+                        "catalog": {
+                            "data": [{
+                                "id": "1440857781",
+                                "attributes": {
+                                    "audioTraits": ["lossless", "hi-res-lossless"],
+                                    "previews": [{"url": "https://audio-ssl.itunes.apple.com/saved.m4a"}],
+                                    "extendedAssetUrls": {"enhancedHls": "https://play.itunes.apple.com/saved.m3u8"}
+                                }
+                            }]
+                        }
+                    }
+                }],
+                "next": "/v1/me/library/songs?offset=25",
+                "meta": {"total": 42}
+            }"#,
+        )
+        .unwrap();
+        let songs_page = parse_library_songs_page_json(&songs_json, 0, 25).expect("songs page");
+        assert_eq!(songs_page.items.len(), 1);
+        assert_eq!(songs_page.items[0].id, "1440857781");
+        assert_eq!(songs_page.items[0].name, "Saved Track");
+        assert!(
+            songs_page.items[0]
+                .audio_traits
+                .contains(&"hi-res-lossless".to_string())
+        );
+        assert_eq!(songs_page.items[0].previews.len(), 1);
+        assert_eq!(songs_page.total, Some(42));
+        assert!(songs_page.has_more);
+
+        let albums_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "l.alb1",
+                    "attributes": {
+                        "name": "Saved Album",
+                        "artistName": "Album Artist",
+                        "artwork": {"url": "https://is1-ssl.mzstatic.com/image/thumb/{w}x{h}bb.jpg"}
+                    }
+                }],
+                "meta": {"total": 1}
+            }"#,
+        )
+        .unwrap();
+        let albums_page =
+            parse_library_collections_page_json(&albums_json, CatalogCollectionKind::Album, 0, 25)
+                .expect("albums page");
+        assert_eq!(albums_page.items.len(), 1);
+        assert_eq!(albums_page.items[0].id, "l.alb1");
+        assert_eq!(albums_page.items[0].subtitle, "Album Artist");
+        assert!(!albums_page.has_more);
+
+        let playlists_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "p.pl1",
+                    "attributes": {
+                        "name": "My Playlist"
+                    }
+                }],
+                "meta": {"total": 10}
+            }"#,
+        )
+        .unwrap();
+        let playlists_page = parse_library_collections_page_json(
+            &playlists_json,
+            CatalogCollectionKind::Playlist,
+            0,
+            1,
+        )
+        .expect("playlists page");
+        assert_eq!(playlists_page.items[0].subtitle, "Library Playlist");
+        assert!(playlists_page.has_more);
+
+        let lib_col_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "p.pl1",
+                    "attributes": {
+                        "name": "My Playlist",
+                        "description": {"standard": "Late night hi-res rotation"}
+                    },
+                    "relationships": {
+                        "tracks": {
+                            "data": [{
+                                "id": "i.trk1",
+                                "attributes": {
+                                    "name": "Track One",
+                                    "artistName": "Artist",
+                                    "albumName": "Album",
+                                    "durationInMillis": 180000,
+                                    "playParams": {"catalogId": "9990001"}
+                                }
+                            }]
+                        }
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let lib_col =
+            parse_library_collection_json(&lib_col_json, CatalogCollectionKind::Playlist, "p.pl1")
+                .expect("lib collection");
+        assert_eq!(lib_col.tracks.len(), 1);
+        assert_eq!(lib_col.tracks[0].id, "9990001");
     }
 }

@@ -579,6 +579,14 @@ mod settings_imp {
         #[template_child]
         pub opaque_window_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub idle_inhibit_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub mpris_status_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub cache_usage_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub clear_cache_btn: TemplateChild<gtk::Button>,
+        #[template_child]
         pub device_id_row: TemplateChild<adw::ActionRow>,
         #[template_child]
         pub rotate_device_id_btn: TemplateChild<gtk::Button>,
@@ -750,6 +758,22 @@ impl HesperSettingsDialog {
         });
 
         let dlg_weak = self.downgrade();
+        imp.idle_inhibit_row.connect_active_notify(move |row| {
+            if let Some(dlg) = dlg_weak.upgrade()
+                && !dlg.imp().suppress_signals.get()
+            {
+                dlg.emit_action(UiAction::SetIdleInhibitEnabled(row.is_active()));
+            }
+        });
+
+        let dlg_weak = self.downgrade();
+        imp.clear_cache_btn.connect_clicked(move |_| {
+            if let Some(dlg) = dlg_weak.upgrade() {
+                dlg.emit_action(UiAction::ClearDiskCache);
+            }
+        });
+
+        let dlg_weak = self.downgrade();
         imp.rotate_device_id_btn.connect_clicked(move |_| {
             if let Some(dlg) = dlg_weak.upgrade() {
                 dlg.emit_action(UiAction::RotateDeviceId);
@@ -800,6 +824,19 @@ impl HesperSettingsDialog {
         let prev = imp.suppress_signals.replace(true);
         imp.opaque_window_row.set_active(!opaque);
         imp.suppress_signals.set(prev);
+    }
+
+    pub fn set_idle_inhibit_enabled(&self, enabled: bool) {
+        let imp = self.imp();
+        let prev = imp.suppress_signals.replace(true);
+        imp.idle_inhibit_row.set_active(enabled);
+        imp.suppress_signals.set(prev);
+    }
+
+    pub fn set_cache_summary(&self, summary: &str, can_clear: bool) {
+        let imp = self.imp();
+        imp.cache_usage_row.set_subtitle(summary);
+        imp.clear_cache_btn.set_sensitive(can_clear);
     }
 
     pub fn set_device_id(&self, device_id: &str) {

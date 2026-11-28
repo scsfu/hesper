@@ -331,9 +331,12 @@ impl FrameLatencyTracker {
             self.over_target_count += 1;
         }
         if ms > BLUR_DOWNGRADE_THRESHOLD_MS {
-            self.consecutive_blur_overruns += 1;
-            if self.consecutive_blur_overruns >= 3 {
-                self.blur_downgraded = true;
+            // 首 3 帧为 Pango 字体冷启动塑形期，不触发持久景深降级；稳态连续 3 帧 >3.5ms 立即降级
+            if self.total_count > 3 {
+                self.consecutive_blur_overruns += 1;
+                if self.consecutive_blur_overruns >= 3 {
+                    self.blur_downgraded = true;
+                }
             }
         } else {
             self.consecutive_blur_overruns = 0;
