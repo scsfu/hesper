@@ -263,4 +263,65 @@ cargo run --locked -- smoke play-online --help
 - 冒烟窗口带 `.hesper-window` + `.hesper-dark`/`.hesper-light` 类并随系统 `AdwStyleManager` 自动切换，窗口通过 `backdrop-filter: blur(1px)` 申报 Hyprland `ext-background-effect-v1` 背景模糊区域且不修改合成器强度；
 - 底部状态栏采用 M3 Tonal 半透明表面（无内部 `backdrop-filter`），中央 `LyricsView` 默认启用 `hexpand`/`vexpand` 与 `Overflow::Hidden`。
 
+---
+
+## M2a：240Hz 原生 GTK4 界面、TTML 逐字歌词与三域闭环实机验证
+
+> **实测环境**：Hyprland 0.57.2 / Wayland (`eDP-1 2560x1600@240.00Hz`, `vrr=false`, 硬预算 `4.167 ms/帧`)、GTK 4.24.2、libadwaita 1.10.0。
+
+### 1. 全工作区 `--locked` 质量门禁与 Feature 矩阵回归
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo clippy --locked --no-default-features --features gui --all-targets -- -D warnings
+cargo test --locked --workspace --all-features
+cargo check --no-default-features --locked
+cargo check --no-default-features --features online --locked
+cargo run --locked -- smoke play-local --help
+cargo run --locked -- smoke play-online --help
+cargo run --locked -- smoke auth-check --help
+```
+
+- **实测覆盖**：共 **67 项测试通过，0 失败**（`am-core` 13、`am-audio` 6、`am-api` 22 + 2 `#[ignore]`、`am-lyrics` 11 单元 + 1 `widget_contract`、`am-ui` 14），`Cargo.toml` 无未使用依赖警告。
+
+### 2. 启动完整 GTK4 + M3 桌面主窗口（`src/app.rs` 三域闭环）
+
+```bash
+# 交互式启动完整桌面客户端（Tokio ↔ GLib async-channel ↔ PipeWire RT）
+cargo run --locked
+
+# 自动化定时退出冒烟（1500ms 后优雅退出，验证零 Gtk-CRITICAL）
+HESPER_SMOKE_EXIT_MS=1500 cargo run --locked
+```
+
+**交互核验要点**：
+- **搜索 / 专辑与歌单点播 / 队列**：在侧边栏进入 **Search**，搜索曲目/专辑/歌单；点击曲目直接播放或加入队列，点击专辑/歌单加载完整曲目表；点击底部播放栏进度条与歌词行均可触发 `SeekMs`。
+- **封面 `material-colors` 动态取色**：切歌后后台线程解码专辑封面并通过 `material-colors 0.5.0` 提取暗/亮双色板，原地更新单一 `GtkCssProvider` 变量并推送 `LyricsView::set_palette`，随系统明暗模式切换即时同步且不产生重复 Provider。
+- **认证与回环 Wrapper v2**：点击 **Account & Wrapper** 打开认证弹窗，可通过异步 `Gtk.FileDialog` 导入 Netscape `cookies.txt` 或裸 `media-user-token` 写入 `oo7` 密钥环；输入非回环地址时立即拦截并红字提示，仅允许 `127.0.0.1` / `::1` / `localhost`；无 Wrapper 时显式 Toast 提示走 `previews` 试听。
+- **Bit-Perfect 徽章与 Strict 引导**：点击底部徽章查看实时 PipeWire 时钟与重采样状态；开启 **Strict** 时音量自动锁定 100%，遇到时钟不匹配立即停流弹出 `ClockMismatch` 弹窗并提供一键复制 `99-hesper-hires.conf`。
+
+### 3. `am-lyrics` 240Hz 帧预算实测（独立压测二进制）
+
+```bash
+# 使用内置丰富 Apple Music Word/Duet/x-bg/翻译/音译示例 TTML 压测 2.5 秒
+HESPER_SMOKE_EXIT_MS=2500 cargo run --locked -p am-lyrics --example demo
+
+# 加载自定义本地 TTML 与封面图长期压测
+cargo run --locked -p am-lyrics --example demo -- /path/to/lyrics.ttml /path/to/cover.jpg
+```
+
+**本机 2560x1600@240Hz 实测预期统计**：
+```text
+[demo-final] frames=588 avg=0.166ms p95=0.164ms p99=0.225ms max=13.246ms (target<2.500ms, budget<4.167ms) over_target=2 over_budget=2 blur_downgraded=false
+```
+- 除首两帧冷启动 Pango 字体塑形外，稳态 `avg` / `p95` / `p99` 均稳定在 **< 0.25 ms**（远低于 `< 2.5 ms` 目标与 `4.167 ms` 硬预算），且静止/暂停时自动注销 `GdkFrameClock` Tick。
+
+### 4. Hyprland 窗后模糊与多设备/模式歌词偏移持久化验证
+
+1. **Hyprland 模糊边界检查**：在 Hyprland 桌面下对比默认透明模式与 **Settings → Appearance → Opaque Window Surface**（`.hesper-opaque`）：默认通过窗口级 `backdrop-filter: blur(1px)` 声明区域、模糊强度由 Hyprland 合成器全权接管，底部悬浮播放栏与抽屉栏采用 M3 Tonal 表面（无内部 `backdrop-filter`），拖动/滚动不掉帧。
+2. **多设备/模式毫秒级偏移持久化验证**：
+   - 在 **Settings → Lyrics Offset Calibration** 或歌词面板顶部 `-10ms` / `+10ms` 调整偏移（范围 `-2000..=2000 ms`），切换输出设备（Sink）或路由模式（`PCM Standard` / `PCM Bit-Perfect`）；
+   - 核对 `$XDG_CONFIG_HOME/hesper/config.toml`（权限 `0600`）的 `[lyrics_offsets.entries]` 自动写入 `"<sink_node_name>::<mode>" = <offset_ms>`，重启 `cargo run --locked` 后自动恢复对应偏移并同步推送 `LyricsView::set_offset_ms`。
+
 

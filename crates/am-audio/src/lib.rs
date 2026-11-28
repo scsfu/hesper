@@ -7,6 +7,7 @@ pub mod rate_switch;
 
 pub use decoder::{AudioDecoder, AudioStreamInfo, DecodedPcmChunk, DecoderError, FfmpegDecoder};
 pub use pipewire_engine::{
-    DecoderTrackSource, LocalPlaybackEngine, OpenDecoderFn, PlayLocalOutcome, TrackPlaybackReport,
+    DecoderTrackSource, InteractiveTrackControl, LocalPlaybackEngine, OpenDecoderFn,
+    PlayLocalOutcome, TrackEndReason, TrackPlaybackReport,
 };
 pub use rate_switch::{ClockVerdict, RateSwitchAction, RateSwitchPlanner};

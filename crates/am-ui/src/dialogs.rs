@@ -830,6 +830,29 @@ impl HesperSettingsDialog {
     }
 }
 
+/// 弹出 PipeWire Hi-Res (`99-hesper-hires.conf`) 一键配置引导弹窗。
+pub fn present_hires_guide_dialog(
+    parent: &impl IsA<gtk::Widget>,
+    action_tx: Option<async_channel::Sender<UiAction>>,
+) {
+    let guide = format_hires_pipewire_guide();
+    let details = BadgeDetails {
+        tone: crate::badges::BadgeTone::Neutral,
+        pill_text: "PipeWire Hi-Res Guide".to_string(),
+        headline: "Enable PipeWire Hi-Res Sample Rate Switching".to_string(),
+        explanation: format!(
+            "Create `{}` with the allowed sample rates below and restart PipeWire/WirePlumber so DAC clocks follow 44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz natively.",
+            guide.conf_path
+        ),
+        action_hint: Some(
+            "After restarting PipeWire, retry playback or enable Strict Bit-Perfect mode."
+                .to_string(),
+        ),
+        recommends_hires_guide: true,
+    };
+    present_badge_details_alert(parent, &details, action_tx);
+}
+
 /// 弹出 Strict `ClockMismatch` 错误及 `99-hesper-hires.conf` 配置引导弹窗。
 pub fn present_clock_mismatch_dialog(
     parent: &impl IsA<gtk::Widget>,

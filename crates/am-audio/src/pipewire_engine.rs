@@ -11,13 +11,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use am_core::{
     AtomicClockStore, AudioClockReader, AudioClockSnapshot, BitPerfectBadge,
     HiresPipewireConfigGuide, OutputRouteMode, PlaybackController, PlaybackError, PlaybackEvent,
-    PlaybackSnapshot, PlaybackState, TrackMetadata,
+    PlaybackSnapshot, PlaybackState, TrackMetadata, compute_extrapolated_position,
 };
 use libspa_sys as spa_sys;
 use pipewire as pw;
@@ -75,6 +75,87 @@ pub struct DecoderTrackSource {
     pub open_decoder: OpenDecoderFn,
 }
 
+/// 交互式单曲解码循环结束原因（区分自然结束、外部取消、需要分片重开的新位置 Seek）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackEndReason {
+    Completed,
+    Cancelled,
+    SeekRestartRequired(u64),
+}
+
+/// 跨线程实时控制交互式播放（暂停/恢复、音量、Strict 校验、进度 Seek、取消）。
+pub struct InteractiveTrackControl {
+    paused: AtomicBool,
+    volume_bits: AtomicU32,
+    strict: AtomicBool,
+    pending_seek_ms: AtomicU64,
+    has_pending_seek: AtomicBool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl InteractiveTrackControl {
+    pub fn new(strict: bool, volume: f32) -> Self {
+        Self {
+            paused: AtomicBool::new(false),
+            volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
+            strict: AtomicBool::new(strict),
+            pending_seek_ms: AtomicU64::new(0),
+            has_pending_seek: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        self.volume_bits
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume_bits.load(Ordering::Acquire))
+    }
+
+    pub fn set_strict(&self, strict: bool) {
+        self.strict.store(strict, Ordering::Release);
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.strict.load(Ordering::Acquire)
+    }
+
+    pub fn request_seek_ms(&self, ms: u64) {
+        self.pending_seek_ms.store(ms, Ordering::Release);
+        self.has_pending_seek.store(true, Ordering::Release);
+    }
+
+    pub fn take_pending_seek_ms(&self) -> Option<u64> {
+        if self.has_pending_seek.swap(false, Ordering::AcqRel) {
+            Some(self.pending_seek_ms.load(Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+}
+
 /// 通过 `rtrb` 与同步命令驱动 PipeWire 线程的内部消息。
 enum PwCmd {
     OpenStream {
@@ -83,11 +164,15 @@ enum PwCmd {
         volume: f32,
         consumer: Consumer<i32>,
         generation: u64,
+        generation_seq: Arc<AtomicU64>,
         logical_base_pts_ns: u64,
         gapless_anchor: Arc<GaplessAnchor>,
         reply: std::sync::mpsc::Sender<Result<(), String>>,
     },
     DrainAndClose {
+        reply: std::sync::mpsc::Sender<()>,
+    },
+    DiscardAndClose {
         reply: std::sync::mpsc::Sender<()>,
     },
     SetVolume(f32),
@@ -177,7 +262,10 @@ struct StreamUserData {
     sample_rate_hz: u32,
     clock_store: Arc<AtomicClockStore>,
     generation: u64,
+    generation_seq: Arc<AtomicU64>,
     logical_base_pts_ns: u64,
+    paused_pts_ns: u64,
+    was_ever_streaming: bool,
     pw_base_ticks: Option<u64>,
     consumed_frames: u64,
     gapless_anchor: Arc<GaplessAnchor>,
@@ -441,6 +529,7 @@ fn run_pipewire_loop(
             volume,
             consumer,
             generation,
+            generation_seq,
             logical_base_pts_ns,
             gapless_anchor,
             reply,
@@ -454,6 +543,7 @@ fn run_pipewire_loop(
                 consumer,
                 Arc::clone(&clock_store_cb),
                 generation,
+                generation_seq,
                 logical_base_pts_ns,
                 gapless_anchor,
             );
@@ -481,6 +571,14 @@ fn run_pipewire_loop(
             } else {
                 let _ = reply.send(());
             }
+        }
+        PwCmd::DiscardAndClose { reply } => {
+            let mut slot = active_stream_cb.borrow_mut();
+            if let Some(active) = slot.take() {
+                active.end_of_input.store(true, Ordering::Release);
+                let _ = active.stream.flush(false);
+            }
+            let _ = reply.send(());
         }
         PwCmd::SetVolume(vol) => {
             if let Some(active) = active_stream_cb.borrow().as_ref() {
@@ -576,6 +674,7 @@ fn create_and_connect_stream(
     consumer: Consumer<i32>,
     clock_store: Arc<AtomicClockStore>,
     generation: u64,
+    generation_seq: Arc<AtomicU64>,
     logical_base_pts_ns: u64,
     gapless_anchor: Arc<GaplessAnchor>,
 ) -> Result<ActiveStream, String> {
@@ -605,7 +704,10 @@ fn create_and_connect_stream(
         sample_rate_hz: rate_hz,
         clock_store,
         generation,
+        generation_seq,
         logical_base_pts_ns,
+        paused_pts_ns: logical_base_pts_ns,
+        was_ever_streaming: false,
         pw_base_ticks: None,
         consumed_frames: 0,
         gapless_anchor,
@@ -620,14 +722,96 @@ fn create_and_connect_stream(
         .add_local_listener_with_user_data(user_data)
         .state_changed(|stream, data, _old, new| {
             let streaming = matches!(new, StreamState::Streaming);
-            data.is_streaming_flag.store(streaming, Ordering::Release);
-            data.is_playing = streaming;
-            if streaming && let Ok(t) = stream.time() {
-                if data.pw_base_ticks.is_none() {
-                    data.pw_base_ticks = Some(t.ticks());
+            let is_paused = matches!(new, StreamState::Paused);
+            let prev_streaming = data.is_streaming_flag.swap(streaming, Ordering::AcqRel);
+
+            if streaming {
+                if data.was_ever_streaming && !prev_streaming {
+                    // 暂停恢复：递增 generation 并从冻结断点重新锚定时钟
+                    data.generation = data.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    data.logical_base_pts_ns = data.paused_pts_ns;
+                    data.pw_base_ticks = stream.time().ok().map(|t| t.ticks());
                 }
-                data.stream_graph_rate
-                    .store(t.rate().denom as u64, Ordering::Release);
+                data.was_ever_streaming = true;
+                data.is_playing = true;
+                if let Ok(t) = stream.time() {
+                    if data.pw_base_ticks.is_none() {
+                        data.pw_base_ticks = Some(t.ticks());
+                    }
+                    let rate = t.rate();
+                    if rate.denom > 0 {
+                        data.stream_graph_rate
+                            .store(rate.denom as u64, Ordering::Release);
+                    }
+                    let delay_ns = if rate.denom > 0 {
+                        ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
+                            / (rate.denom as i128)) as i64
+                    } else {
+                        0
+                    };
+                    data.clock_store.publish(AudioClockSnapshot {
+                        generation: data.generation,
+                        logical_base_pts_ns: data.logical_base_pts_ns,
+                        pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
+                        pw_now_ns: t.now(),
+                        pw_delay_ns: delay_ns,
+                        pw_ticks: t.ticks(),
+                        pw_rate_num: rate.num.max(1),
+                        pw_rate_denom: rate.denom,
+                        pw_buffered_frames: t.buffered(),
+                        sample_rate_hz: data.sample_rate_hz,
+                        is_playing: true,
+                    });
+                }
+            } else if is_paused && prev_streaming {
+                // 暂停冻结：按当前流时基锁存逻辑位置并停用外推
+                if let Ok(t) = stream.time() {
+                    let rate = t.rate();
+                    let delay_ns = if rate.denom > 0 {
+                        ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
+                            / (rate.denom as i128)) as i64
+                    } else {
+                        0
+                    };
+                    let pre_snap = AudioClockSnapshot {
+                        generation: data.generation,
+                        logical_base_pts_ns: data.logical_base_pts_ns,
+                        pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
+                        pw_now_ns: t.now(),
+                        pw_delay_ns: delay_ns,
+                        pw_ticks: t.ticks(),
+                        pw_rate_num: rate.num.max(1),
+                        pw_rate_denom: rate.denom,
+                        pw_buffered_frames: t.buffered(),
+                        sample_rate_hz: data.sample_rate_hz,
+                        is_playing: true,
+                    };
+                    let now_ns = stream_get_nsec(stream);
+                    let frozen_ns = compute_extrapolated_position(&pre_snap, now_ns, 0)
+                        .map(|r| r.position_ms.saturating_mul(1_000_000))
+                        .unwrap_or(data.logical_base_pts_ns);
+                    data.paused_pts_ns = frozen_ns;
+                    data.logical_base_pts_ns = frozen_ns;
+                    data.pw_base_ticks = Some(t.ticks());
+                    data.is_playing = false;
+                    data.clock_store.publish(AudioClockSnapshot {
+                        generation: data.generation,
+                        logical_base_pts_ns: frozen_ns,
+                        pw_base_ticks: t.ticks(),
+                        pw_now_ns: t.now(),
+                        pw_delay_ns: 0,
+                        pw_ticks: t.ticks(),
+                        pw_rate_num: rate.num.max(1),
+                        pw_rate_denom: rate.denom.max(data.sample_rate_hz).max(1),
+                        pw_buffered_frames: 0,
+                        sample_rate_hz: data.sample_rate_hz,
+                        is_playing: false,
+                    });
+                } else {
+                    data.is_playing = false;
+                }
+            } else {
+                data.is_playing = false;
             }
         })
         .drained(|_stream, data| {
@@ -764,15 +948,24 @@ fn create_and_connect_stream(
     })
 }
 
-/// 高层本地无损播放引擎（供 M1a CLI 与后续 M2+ 桌面前端复用）。
+#[derive(Default)]
+struct InteractiveAudioState {
+    planner: RateSwitchPlanner,
+    active_producer: Option<Producer<i32>>,
+    active_anchor: Option<Arc<GaplessAnchor>>,
+    total_pushed_frames: u64,
+}
+
+/// 高层本地无损播放引擎（供 M1a CLI 与 M2+ 桌面前端复用）。
 pub struct LocalPlaybackEngine {
     pw: PipeWireThread,
     clock_store: Arc<AtomicClockStore>,
     controller: PlaybackController,
-    _cmd_rx: mpsc::Receiver<am_core::PlaybackCommand>,
+    cmd_rx: Option<mpsc::Receiver<am_core::PlaybackCommand>>,
     snap_tx: watch::Sender<PlaybackSnapshot>,
     event_tx: broadcast::Sender<PlaybackEvent>,
-    generation_seq: AtomicU64,
+    generation_seq: Arc<AtomicU64>,
+    interactive: std::sync::Mutex<InteractiveAudioState>,
 }
 
 impl LocalPlaybackEngine {
@@ -789,11 +982,31 @@ impl LocalPlaybackEngine {
             pw,
             clock_store,
             controller,
-            _cmd_rx: cmd_rx,
+            cmd_rx: Some(cmd_rx),
             snap_tx,
             event_tx,
-            generation_seq: AtomicU64::new(0),
+            generation_seq: Arc::new(AtomicU64::new(0)),
+            interactive: std::sync::Mutex::new(InteractiveAudioState::default()),
         })
+    }
+
+    pub fn take_command_receiver(&mut self) -> Option<mpsc::Receiver<am_core::PlaybackCommand>> {
+        self.cmd_rx.take()
+    }
+
+    pub fn snapshot_sender(&self) -> watch::Sender<PlaybackSnapshot> {
+        self.snap_tx.clone()
+    }
+
+    pub fn event_sender(&self) -> broadcast::Sender<PlaybackEvent> {
+        self.event_tx.clone()
+    }
+
+    pub fn query_active_sink_name(&self) -> Option<String> {
+        self.query_telemetry()
+            .ok()
+            .map(|t| t.active_sink_name)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn clock_reader(&self) -> Arc<dyn AudioClockReader> {
@@ -802,6 +1015,376 @@ impl LocalPlaybackEngine {
 
     pub fn controller(&self) -> PlaybackController {
         self.controller.clone()
+    }
+
+    /// 排空并复位当前交互式音频流（停止播放时调用）。
+    pub fn stop_and_drain(&self) {
+        if let Ok(mut st) = self.interactive.lock() {
+            drop(st.active_producer.take());
+            st.active_anchor = None;
+            st.total_pushed_frames = 0;
+            st.planner = RateSwitchPlanner::default();
+        }
+        let (d_tx, d_rx) = std::sync::mpsc::channel();
+        let _ = self.pw.send(PwCmd::DiscardAndClose { reply: d_tx });
+        let _ = d_rx.recv_timeout(Duration::from_millis(500));
+
+        let mut frozen = self.clock_store.read_snapshot();
+        frozen.is_playing = false;
+        self.clock_store.publish(frozen);
+
+        self.update_snapshot(|s| {
+            s.state = PlaybackState::Idle;
+            s.badge = BitPerfectBadge::Inactive;
+        });
+        let _ = self
+            .event_tx
+            .send(PlaybackEvent::StateChanged { is_playing: false });
+    }
+
+    /// 交互式单曲播放（供 M2a 桌面端使用：支持同率 Gapless、跨率切率、实时暂停/音量/Strict 验钟与 Seek）。
+    pub fn play_interactive_source(
+        &self,
+        source: DecoderTrackSource,
+        ctrl: Arc<InteractiveTrackControl>,
+        supports_in_place_seek: bool,
+    ) -> Result<TrackEndReason, PlaybackError> {
+        let decode_cancel = ctrl.cancel_token();
+        let mut decoder = (source.open_decoder)(Arc::clone(&decode_cancel))?;
+        if let Some(seek_ms) = source.post_open_seek_ms
+            && seek_ms > 0
+        {
+            decoder
+                .seek_ms(seek_ms)
+                .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+        }
+        let mut base_pts_ms = source
+            .post_open_seek_ms
+            .filter(|&ms| ms > source.start_pts_ms)
+            .unwrap_or(source.start_pts_ms);
+        let mut logical_base_pts_ns = base_pts_ms.saturating_mul(1_000_000);
+
+        let info = decoder.info().clone();
+        let track = TrackMetadata {
+            track_id: source.track_id,
+            title: source.title,
+            artist: source.artist,
+            album: source.album,
+            codec: info.codec_name.clone(),
+            sample_rate_hz: info.sample_rate_hz,
+            bit_depth: info.bit_depth,
+            channels: info.channels,
+            duration_ms: info.duration_ms,
+        };
+
+        let mut prev_state = self
+            .interactive
+            .lock()
+            .map_err(|_| PlaybackError::AudioFailure("播放引擎状态锁已损坏".to_string()))?;
+
+        let action = prev_state
+            .planner
+            .plan_next(info.sample_rate_hz, info.channels);
+        if let RateSwitchAction::DrainAndRecreate { from_hz, to_hz } = action {
+            self.update_snapshot(|s| {
+                s.state = PlaybackState::DrainingForRateSwitch {
+                    from_hz,
+                    to_hz,
+                    next_track_id: track.track_id.clone(),
+                };
+            });
+            drop(prev_state.active_producer.take());
+            let (d_tx, d_rx) = std::sync::mpsc::channel();
+            self.pw
+                .send(PwCmd::DrainAndClose { reply: d_tx })
+                .map_err(PlaybackError::AudioFailure)?;
+            let _ = d_rx.recv_timeout(Duration::from_secs(3));
+            let _ = self
+                .event_tx
+                .send(PlaybackEvent::RateSwitched { from_hz, to_hz });
+        }
+
+        let mut current_volume = ctrl.volume();
+        let mut current_strict = ctrl.is_strict();
+        let generation = self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let (mut producer, mut active_anchor, mut total_pushed_frames) = match action {
+            RateSwitchAction::ReuseGapless if prev_state.active_producer.is_some() => {
+                if let Some(anchor) = prev_state.active_anchor.as_ref() {
+                    anchor.schedule(
+                        prev_state.total_pushed_frames,
+                        generation,
+                        logical_base_pts_ns,
+                    );
+                }
+                (
+                    prev_state.active_producer.take().expect("checked"),
+                    prev_state.active_anchor.take(),
+                    prev_state.total_pushed_frames,
+                )
+            }
+            _ => {
+                let anchor = Arc::new(GaplessAnchor::default());
+                let ring_elems = (info.sample_rate_hz as usize)
+                    * (info.channels as usize).min(SINK_MAX_CHANNELS)
+                    * RING_BUFFER_SECONDS;
+                let (prod, cons) = RingBuffer::<i32>::new(ring_elems.max(16_384));
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                self.pw
+                    .send(PwCmd::OpenStream {
+                        rate_hz: info.sample_rate_hz,
+                        channels: info.channels,
+                        volume: current_volume,
+                        consumer: cons,
+                        generation,
+                        generation_seq: Arc::clone(&self.generation_seq),
+                        logical_base_pts_ns,
+                        gapless_anchor: Arc::clone(&anchor),
+                        reply: reply_tx,
+                    })
+                    .map_err(PlaybackError::AudioFailure)?;
+                reply_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|e| PlaybackError::AudioFailure(format!("建流超时: {e}")))?
+                    .map_err(PlaybackError::AudioFailure)?;
+                prev_state
+                    .planner
+                    .record_active(info.sample_rate_hz, info.channels);
+                (prod, Some(anchor), 0u64)
+            }
+        };
+        drop(prev_state);
+
+        self.update_snapshot(|s| {
+            s.current_track = Some(track.clone());
+            s.state = if ctrl.is_paused() {
+                PlaybackState::Paused
+            } else {
+                PlaybackState::Playing
+            };
+            s.volume = current_volume;
+            s.strict_bit_perfect = current_strict;
+        });
+        if ctrl.is_paused() {
+            let _ = self.pw.send(PwCmd::SetPaused(true));
+        }
+        let _ = self
+            .event_tx
+            .send(PlaybackEvent::TrackChanged(Some(track.clone())));
+
+        let mut telemetry = self.wait_for_streaming_and_query(Duration::from_secs(2))?;
+        let verify_now = |tele: &PwRuntimeTelemetry, vol: f32, strict_flag: bool| {
+            let sink_supports_rate = tele.sink_supported_rates.is_empty()
+                || tele.sink_supported_rates.contains(&info.sample_rate_hz);
+            verify_driver_clock(&DriverClockObservation {
+                track_rate_hz: info.sample_rate_hz,
+                track_bit_depth: info.bit_depth,
+                driver_rate_hz: tele.driver_rate_hz,
+                stream_graph_rate_hz: tele.stream_graph_rate_hz,
+                allowed_rates_hz: tele.allowed_rates_hz.clone(),
+                sink_supports_rate,
+                volume: vol,
+                strict_bit_perfect: strict_flag,
+            })
+        };
+
+        let verdict = verify_now(&telemetry, current_volume, current_strict);
+        self.update_snapshot(|s| {
+            s.badge = verdict.badge.clone();
+            s.driver_rate_hz = telemetry.driver_rate_hz;
+            s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+            s.active_sink_name = telemetry.active_sink_name.clone();
+            s.route_mode = if matches!(verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
+                OutputRouteMode::PcmBitPerfect
+            } else {
+                OutputRouteMode::PcmStandard
+            };
+        });
+        let _ = self
+            .event_tx
+            .send(PlaybackEvent::BadgeChanged(verdict.badge.clone()));
+
+        if let Err(err) = verdict.strict_result {
+            self.stop_and_drain();
+            self.update_snapshot(|s| {
+                s.state = PlaybackState::Error(err.clone());
+            });
+            return Err(err);
+        }
+
+        let mut last_paused = ctrl.is_paused();
+        loop {
+            if ctrl.is_cancelled() {
+                decode_cancel.store(true, Ordering::Release);
+                self.stop_and_drain();
+                return Ok(TrackEndReason::Cancelled);
+            }
+
+            if let Some(target_ms) = ctrl.take_pending_seek_ms() {
+                if !supports_in_place_seek {
+                    decode_cancel.store(true, Ordering::Release);
+                    let (d_tx, d_rx) = std::sync::mpsc::channel();
+                    let _ = self.pw.send(PwCmd::DiscardAndClose { reply: d_tx });
+                    let _ = d_rx.recv_timeout(Duration::from_millis(500));
+                    if let Ok(mut st) = self.interactive.lock() {
+                        drop(st.active_producer.take());
+                        st.active_anchor = None;
+                        st.total_pushed_frames = 0;
+                        st.planner = RateSwitchPlanner::default();
+                    }
+                    self.update_snapshot(|s| {
+                        s.state = PlaybackState::Seeking { target_ms };
+                    });
+                    return Ok(TrackEndReason::SeekRestartRequired(target_ms));
+                }
+
+                // 本地/试听支持原地精细 Seek：丢弃旧 PipeWire 队列并重锚定流时钟
+                self.update_snapshot(|s| {
+                    s.state = PlaybackState::Seeking { target_ms };
+                });
+                decoder
+                    .seek_ms(target_ms)
+                    .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+                base_pts_ms = target_ms;
+                logical_base_pts_ns = base_pts_ms.saturating_mul(1_000_000);
+                total_pushed_frames = 0;
+
+                let (d_tx, d_rx) = std::sync::mpsc::channel();
+                let _ = self.pw.send(PwCmd::DiscardAndClose { reply: d_tx });
+                let _ = d_rx.recv_timeout(Duration::from_millis(500));
+
+                let new_gen = self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let anchor = Arc::new(GaplessAnchor::default());
+                let ring_elems = (info.sample_rate_hz as usize)
+                    * (info.channels as usize).min(SINK_MAX_CHANNELS)
+                    * RING_BUFFER_SECONDS;
+                let (prod, cons) = RingBuffer::<i32>::new(ring_elems.max(16_384));
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                self.pw
+                    .send(PwCmd::OpenStream {
+                        rate_hz: info.sample_rate_hz,
+                        channels: info.channels,
+                        volume: current_volume,
+                        consumer: cons,
+                        generation: new_gen,
+                        generation_seq: Arc::clone(&self.generation_seq),
+                        logical_base_pts_ns,
+                        gapless_anchor: Arc::clone(&anchor),
+                        reply: reply_tx,
+                    })
+                    .map_err(PlaybackError::AudioFailure)?;
+                reply_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|e| PlaybackError::AudioFailure(format!("Seek 重建流超时: {e}")))?
+                    .map_err(PlaybackError::AudioFailure)?;
+
+                producer = prod;
+                active_anchor = Some(anchor);
+                if last_paused {
+                    let _ = self.pw.send(PwCmd::SetPaused(true));
+                }
+                self.update_snapshot(|s| {
+                    s.state = if last_paused {
+                        PlaybackState::Paused
+                    } else {
+                        PlaybackState::Playing
+                    };
+                });
+                let _ = self.event_tx.send(PlaybackEvent::Seeked {
+                    position_ms: target_ms,
+                });
+            }
+
+            let want_vol = ctrl.volume();
+            let want_strict = ctrl.is_strict();
+            if (want_vol - current_volume).abs() > 1e-4 || want_strict != current_strict {
+                if (want_vol - current_volume).abs() > 1e-4 {
+                    let _ = self.pw.send(PwCmd::SetVolume(want_vol));
+                    current_volume = want_vol;
+                }
+                current_strict = want_strict;
+                if let Ok(fresh_tele) = self.query_telemetry() {
+                    telemetry = fresh_tele;
+                }
+                let updated_verdict = verify_now(&telemetry, current_volume, current_strict);
+                self.update_snapshot(|s| {
+                    s.volume = current_volume;
+                    s.strict_bit_perfect = current_strict;
+                    s.badge = updated_verdict.badge.clone();
+                    s.route_mode =
+                        if matches!(updated_verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
+                            OutputRouteMode::PcmBitPerfect
+                        } else {
+                            OutputRouteMode::PcmStandard
+                        };
+                });
+                let _ = self
+                    .event_tx
+                    .send(PlaybackEvent::BadgeChanged(updated_verdict.badge.clone()));
+                if let Err(err) = updated_verdict.strict_result {
+                    self.stop_and_drain();
+                    self.update_snapshot(|s| {
+                        s.state = PlaybackState::Error(err.clone());
+                    });
+                    return Err(err);
+                }
+            }
+
+            let want_paused = ctrl.is_paused();
+            if want_paused != last_paused {
+                let _ = self.pw.send(PwCmd::SetPaused(want_paused));
+                last_paused = want_paused;
+                self.update_snapshot(|s| {
+                    s.state = if want_paused {
+                        PlaybackState::Paused
+                    } else {
+                        PlaybackState::Playing
+                    };
+                });
+                let _ = self.event_tx.send(PlaybackEvent::StateChanged {
+                    is_playing: !want_paused,
+                });
+            }
+
+            if want_paused {
+                std::thread::sleep(Duration::from_millis(12));
+                continue;
+            }
+
+            match decoder.read_next_chunk() {
+                Ok(Some(chunk)) => {
+                    if !push_all_blocking_with_pause_and_ctrl(
+                        &mut producer,
+                        &chunk.samples_s32,
+                        &ctrl,
+                        &decode_cancel,
+                    ) {
+                        if ctrl.is_cancelled() {
+                            self.stop_and_drain();
+                            return Ok(TrackEndReason::Cancelled);
+                        }
+                        continue;
+                    }
+                    total_pushed_frames = total_pushed_frames.saturating_add(chunk.frames as u64);
+                }
+                Ok(None) => {
+                    if let Ok(mut st) = self.interactive.lock() {
+                        st.active_producer = Some(producer);
+                        st.active_anchor = active_anchor;
+                        st.total_pushed_frames = total_pushed_frames;
+                    }
+                    return Ok(TrackEndReason::Completed);
+                }
+                Err(crate::decoder::DecoderError::Cancelled) => {
+                    self.stop_and_drain();
+                    return Ok(TrackEndReason::Cancelled);
+                }
+                Err(e) => {
+                    self.stop_and_drain();
+                    return Err(PlaybackError::AudioFailure(e.to_string()));
+                }
+            }
+        }
     }
 
     /// 依次播放本地文件列表（自动执行同率 Gapless 复用与跨率 `DrainingForRateSwitch`）。
@@ -965,6 +1548,7 @@ impl LocalPlaybackEngine {
                             volume,
                             consumer: cons,
                             generation,
+                            generation_seq: Arc::clone(&self.generation_seq),
                             logical_base_pts_ns,
                             gapless_anchor: anchor,
                             reply: reply_tx,
@@ -1148,6 +1732,43 @@ pub fn format_strict_mismatch_advice(err: &PlaybackError) -> String {
         HiresPipewireConfigGuide::RELATIVE_CONF_PATH,
         HiresPipewireConfigGuide::recommended_conf_content()
     )
+}
+
+fn push_all_blocking_with_pause_and_ctrl(
+    producer: &mut Producer<i32>,
+    mut samples: &[i32],
+    ctrl: &InteractiveTrackControl,
+    decode_cancel: &AtomicBool,
+) -> bool {
+    while !samples.is_empty() {
+        if ctrl.is_cancelled() || decode_cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        if ctrl.has_pending_seek.load(Ordering::Acquire) {
+            return false;
+        }
+        if ctrl.is_paused() {
+            std::thread::sleep(Duration::from_millis(12));
+            continue;
+        }
+        let avail = producer.slots();
+        if avail == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let n = avail.min(samples.len());
+        if let Ok(mut chunk) = producer.write_chunk(n) {
+            let (first, second) = chunk.as_mut_slices();
+            let f_len = first.len();
+            first.copy_from_slice(&samples[..f_len]);
+            if !second.is_empty() {
+                second.copy_from_slice(&samples[f_len..f_len + second.len()]);
+            }
+            chunk.commit_all();
+            samples = &samples[n..];
+        }
+    }
+    true
 }
 
 fn push_all_blocking(producer: &mut Producer<i32>, mut samples: &[i32], cancel: &AtomicBool) {

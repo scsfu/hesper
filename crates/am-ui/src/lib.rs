@@ -19,7 +19,7 @@ pub use dialogs::{
     ALL_OUTPUT_ROUTE_MODES, AuthStatus, AuthTokenState, DialogKind, HesperAuthDialog,
     HesperSettingsDialog, OFFSET_MAX_MS, OFFSET_MIN_MS, OFFSET_STEP_MS, OffsetState, WrapperHealth,
     WrapperHealthState, WrapperUrlError, clamp_offset_ms, present_badge_details_dialog,
-    present_clock_mismatch_dialog, validate_wrapper_loopback_url,
+    present_clock_mismatch_dialog, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
 pub use palette::{
     DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK, THEME_CLASS_LIGHT,

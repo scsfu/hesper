@@ -23,7 +23,7 @@ use crate::dialogs::{
     present_badge_details_dialog, present_clock_mismatch_dialog,
 };
 use crate::palette::{
-    DynamicCssManager, default_palette_for_scheme, sync_window_opaque_class,
+    DynamicCssManager, PalettePair, default_palette_for_scheme, sync_window_opaque_class,
     sync_window_theme_class,
 };
 use crate::player_bar::{HesperPlayerBar, format_duration_ms};
@@ -328,6 +328,7 @@ mod imp {
         pub device_id: RefCell<String>,
         pub active_auth_dialog: RefCell<Option<glib::WeakRef<HesperAuthDialog>>>,
         pub active_settings_dialog: RefCell<Option<glib::WeakRef<HesperSettingsDialog>>>,
+        pub active_palette_pair: RefCell<Option<PalettePair>>,
         pub suppress_sheet_sync: Cell<bool>,
     }
 
@@ -389,6 +390,7 @@ mod imp {
                 device_id: RefCell::new(String::new()),
                 active_auth_dialog: RefCell::new(None),
                 active_settings_dialog: RefCell::new(None),
+                active_palette_pair: RefCell::new(None),
                 suppress_sheet_sync: Cell::new(false),
             }
         }
@@ -447,7 +449,13 @@ impl HesperWindow {
         let apply_scheme =
             |win: &Self, mgr_css: &DynamicCssManager, lv: &LyricsView, is_dark: bool| {
                 sync_window_theme_class(win, is_dark);
-                let palette = default_palette_for_scheme(is_dark);
+                let palette = win
+                    .imp()
+                    .active_palette_pair
+                    .borrow()
+                    .as_ref()
+                    .map(|pair| pair.for_scheme(is_dark).clone())
+                    .unwrap_or_else(|| default_palette_for_scheme(is_dark));
                 mgr_css.apply_to_window_and_lyrics(win, Some(lv), &palette);
             };
 
@@ -751,6 +759,17 @@ impl HesperWindow {
         }
     }
 
+    /// 缓存暗/亮双模式封面取色对，按当前系统主题应用并在系统明暗切换时自动保持一致。
+    pub fn set_palette_pair(&self, pair: Option<PalettePair>) {
+        let is_dark = adw::StyleManager::default().is_dark();
+        let palette = pair
+            .as_ref()
+            .map(|p| p.for_scheme(is_dark).clone())
+            .unwrap_or_else(|| default_palette_for_scheme(is_dark));
+        *self.imp().active_palette_pair.borrow_mut() = pair;
+        self.set_palette(&palette);
+    }
+
     /// 设置封面纹理预览。
     pub fn set_artwork_texture(&self, texture: Option<&gdk::Texture>) {
         self.imp().player_bar.set_artwork_texture(texture);
@@ -962,8 +981,31 @@ impl HesperWindow {
         }
     }
 
+    /// 是否存在已打开的认证对话框（用于防止重复弹出）。
+    pub fn has_open_auth_dialog(&self) -> bool {
+        self.imp()
+            .active_auth_dialog
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
+            .is_some()
+    }
+
+    /// 是否存在已打开的设置对话框（用于防止从警报弹窗跳转设置时重入）。
+    pub fn has_open_settings_dialog(&self) -> bool {
+        self.imp()
+            .active_settings_dialog
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
+            .is_some()
+    }
+
     /// 弹出账号认证与 Wrapper v2 设置对话框。
     pub fn present_auth_dialog(&self) {
+        if self.has_open_auth_dialog() {
+            return;
+        }
         let imp = self.imp();
         let dialog = HesperAuthDialog::new(imp.action_tx.clone());
         dialog.apply_auth_status(&imp.auth_status.borrow());
@@ -975,6 +1017,9 @@ impl HesperWindow {
 
     /// 弹出音频、PipeWire Hi-Res、歌词偏移与外观设置对话框。
     pub fn present_settings_dialog(&self) {
+        if self.has_open_settings_dialog() {
+            return;
+        }
         let imp = self.imp();
         let dialog = HesperSettingsDialog::new(imp.action_tx.clone());
         dialog.set_strict_bit_perfect(imp.strict_bit_perfect.get());

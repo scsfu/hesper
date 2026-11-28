@@ -554,6 +554,15 @@ impl WrapperClient {
         Ok(LoginOutcome::Authenticated)
     }
 
+    /// 显式提交或取消挂起的 2FA 挑战（`code = ""` 表示取消并释放 C++ worker 锁）。
+    pub async fn submit_challenge(
+        &self,
+        challenge_id: &str,
+        code: &str,
+    ) -> Result<(), WrapperError> {
+        self.post_challenge(challenge_id, code.trim()).await
+    }
+
     async fn post_challenge(&self, challenge_id: &str, code: &str) -> Result<(), WrapperError> {
         #[derive(Serialize)]
         struct ChallengeBody<'a> {

@@ -222,6 +222,14 @@ mod imp {
                 snapshot.translate(&graphene::Point::new(h_pad, draw_y as f32));
 
                 if apply_blur {
+                    let clip_pad = 4.0f32;
+                    let blur_bounds = graphene::Rect::new(
+                        -clip_pad,
+                        -clip_pad,
+                        cache.content_width + clip_pad * 2.0,
+                        (line.meta.height as f32) + clip_pad * 2.0,
+                    );
+                    snapshot.push_clip(&blur_bounds);
                     snapshot.push_blur(FOCUS_BLUR_RADIUS);
                 }
 
@@ -239,6 +247,7 @@ mod imp {
                 );
 
                 if apply_blur {
+                    snapshot.pop();
                     snapshot.pop();
                 }
 

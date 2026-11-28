@@ -32,7 +32,6 @@ glib = "0.22.11"
 glib-build-tools = "0.22.8"
 material-colors = { version = "0.5.0", features = ["quantize", "std"] }
 roxmltree = "0.21.2"
-quick-xml = "0.42.0"
 
 # 音频解码与 PipeWire（D1 选定 ffmpeg-next 9.1.0，pipewire 启用 v0_3_50）
 ffmpeg-next = "9.1.0"
