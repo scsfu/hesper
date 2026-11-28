@@ -17,7 +17,7 @@ pub use badges::{
     format_hires_pipewire_guide,
 };
 pub use dialogs::{
-    ALL_OUTPUT_ROUTE_MODES, AuthStatus, AuthTokenState, DialogKind, HesperAuthDialog,
+    ALL_OUTPUT_ROUTE_MODES, AuthStatus, AuthTokenState, DialogKind, HesperAccountPage,
     HesperSettingsPage, OFFSET_MAX_MS, OFFSET_MIN_MS, OFFSET_STEP_MS, OffsetState, WrapperHealth,
     WrapperHealthState, WrapperUrlError, clamp_offset_ms, present_badge_details_dialog,
     present_clock_mismatch_dialog, present_hires_guide_dialog, validate_wrapper_loopback_url,
@@ -74,7 +74,7 @@ mod tests {
         let expected_paths = [
             "/io/github/hesper/Hesper/ui/window.ui",
             "/io/github/hesper/Hesper/ui/player_bar.ui",
-            "/io/github/hesper/Hesper/ui/auth_dialog.ui",
+            "/io/github/hesper/Hesper/ui/account_page.ui",
             "/io/github/hesper/Hesper/ui/settings_page.ui",
             "/io/github/hesper/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
             "/io/github/hesper/Hesper/style.css",
@@ -114,10 +114,21 @@ mod tests {
         let win_ui = std::str::from_utf8(&win_ui_bytes).expect("utf-8 window.ui");
         assert!(win_ui.contains("id=\"lyrics_slot\""));
         assert!(win_ui.contains("id=\"nav_library_row\""));
+        assert!(!win_ui.contains("id=\"nav_collection_row\""));
+        assert!(!win_ui.contains("id=\"nav_account_row\""));
+        assert!(!win_ui.contains("id=\"sidebar_status_card\""));
         assert!(win_ui.contains("user-bookmarks-symbolic"));
         assert!(win_ui.contains("AdwBottomSheet"));
         assert!(win_ui.contains("AdwNavigationSplitView"));
         assert!(win_ui.contains("AdwBreakpoint"));
+
+        let settings_ui_bytes = gio::resources_lookup_data(
+            "/io/github/hesper/Hesper/ui/settings_page.ui",
+            gio::ResourceLookupFlags::NONE,
+        )
+        .expect("lookup settings_page.ui");
+        let settings_ui = std::str::from_utf8(&settings_ui_bytes).expect("utf-8 settings_page.ui");
+        assert!(settings_ui.contains("AdwNavigationView"));
         assert!(win_ui.contains("HesperPlayerBar"));
         assert!(win_ui.contains("HesperSettingsPage"));
         assert!(win_ui.contains("id=\"settings_page\""));

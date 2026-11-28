@@ -44,9 +44,9 @@ use am_ui::{
 use am_ui::{AuthTokenState, WrapperHealthState, extract_palette_pair_from_image_bytes};
 use gtk4::{gdk, glib, prelude::*};
 use libadwaita as adw;
-use tracing::warn;
 #[cfg(feature = "online")]
-use tracing::{debug, info};
+use tracing::info;
+use tracing::warn;
 
 use crate::idle_inhibit::WaylandIdleInhibitor;
 use crate::mpris::{MprisUiControl, MprisUpdate, run_mpris_service};
@@ -175,6 +175,10 @@ enum BackendAction {
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
 enum UiUpdate {
     PlaybackSnapshot(PlaybackSnapshot),
+    TrackSelected {
+        track_id: String,
+        duration_ms: u64,
+    },
     SearchResults {
         request_id: [u8; 16],
         items: Vec<SearchResultItem>,
@@ -556,12 +560,8 @@ fn wire_glib_event_loops(
                     let _ = backend_act.try_send(BackendAction::RotateDeviceId);
                     win.show_toast("Requested device_id rotation");
                 }
-                UiAction::OpenAuthDialog => {
-                    if !win.has_open_auth_dialog() {
-                        win.present_auth_dialog();
-                    } else {
-                        let _ = backend_act.try_send(BackendAction::RefreshAccountStatus);
-                    }
+                UiAction::OpenAccountPage => {
+                    let _ = backend_act.try_send(BackendAction::RefreshAccountStatus);
                 }
                 UiAction::OpenSettings => {
                     win.set_lyrics_open(false);
@@ -652,6 +652,18 @@ fn wire_glib_event_loops(
                         }
                     }
                 }
+                UiUpdate::TrackSelected {
+                    track_id,
+                    duration_ms,
+                } => {
+                    let mut st = state_upd.borrow_mut();
+                    st.active_track_id = Some(track_id);
+                    st.active_duration_ms = duration_ms;
+                    if let Some(lv) = win.lyrics_view() {
+                        lv.set_lyrics(None);
+                    }
+                    win.set_artwork_texture(None);
+                }
                 UiUpdate::SearchResults {
                     request_id,
                     items,
@@ -692,8 +704,11 @@ fn wire_glib_event_loops(
                 } => {
                     if state_upd.borrow().active_track_id.as_deref() == Some(&track_id) {
                         let gbytes = glib::Bytes::from_owned(bytes);
-                        if let Ok(tex) = gdk::Texture::from_bytes(&gbytes) {
-                            win.set_artwork_texture(Some(&tex));
+                        match gdk::Texture::from_bytes(&gbytes) {
+                            Ok(tex) => win.set_artwork_texture(Some(&tex)),
+                            Err(e) => {
+                                warn!(track_id = %track_id, error = %e, "封面解码为 gdk::Texture 失败");
+                            }
                         }
                         win.set_palette_pair(Some(palette_pair));
                     }
@@ -927,7 +942,12 @@ async fn run_backend_coordinator(
         active_challenge_id = health.challenge_id.clone();
         let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
         if let Some(amp) = amp_client.as_ref() {
-            let (auth_st, _) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
+            sync_wrapper_credentials_if_needed(amp, wrapper_client.as_ref(), wrapper_online).await;
+            let (auth_st, detected_sf) =
+                probe_auth_status(amp, &config.device_id, wrapper_online).await;
+            if let Some(sf) = detected_sf {
+                storefront = sf;
+            }
             library_signed_in = auth_st.has_media_user_token;
             let _ = ui_tx.send(UiUpdate::AuthStatus(auth_st)).await;
         }
@@ -1027,11 +1047,13 @@ async fn run_backend_coordinator(
                     PlaybackCommand::Pause => {
                         if let Some(ctrl) = active_ctrl.as_ref() {
                             ctrl.set_paused(true);
+                            let _ = engine.set_paused(true);
                         }
                     }
                     PlaybackCommand::Resume => {
                         if let Some(ctrl) = active_ctrl.as_ref() {
                             ctrl.set_paused(false);
+                            let _ = engine.set_paused(false);
                         } else if let Some(idx) = current_index
                             && let Some(track) = queue.get(idx).cloned()
                         {
@@ -1921,8 +1943,25 @@ async fn run_backend_coordinator(
                             active_challenge_id = health.challenge_id.clone();
                             let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                             if let Some(amp) = amp_client.as_ref() {
-                                let (auth_st, _) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                sync_wrapper_credentials_if_needed(
+                                    amp,
+                                    wrapper_client.as_ref(),
+                                    wrapper_online,
+                                )
+                                .await;
+                                let (auth_st, detected_sf) =
+                                    probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                if let Some(sf) = detected_sf {
+                                    storefront = sf;
+                                }
+                                library_signed_in = auth_st.has_media_user_token;
                                 let _ = ui_tx.send(UiUpdate::AuthStatus(auth_st)).await;
+                                let _ = ui_tx
+                                    .send(UiUpdate::LibraryLoaded(
+                                        library_pages[library_tab_index(active_library_tab)]
+                                            .to_view_model(active_library_tab, library_signed_in),
+                                    ))
+                                    .await;
                             }
                         }
                         #[cfg(not(feature = "online"))]
@@ -1965,9 +2004,29 @@ async fn run_backend_coordinator(
                                             && health.session_authenticated;
                                         let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                                         if let Some(amp) = amp_client.as_ref() {
-                                            let (auth_st, _) =
+                                            sync_wrapper_credentials_if_needed(
+                                                amp,
+                                                wrapper_client.as_ref(),
+                                                wrapper_online,
+                                            )
+                                            .await;
+                                            let (auth_st, detected_sf) =
                                                 probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                            if let Some(sf) = detected_sf {
+                                                storefront = sf;
+                                            }
+                                            library_signed_in = auth_st.has_media_user_token;
                                             let _ = ui_tx.send(UiUpdate::AuthStatus(auth_st)).await;
+                                            let _ = ui_tx
+                                                .send(UiUpdate::LibraryLoaded(
+                                                    library_pages
+                                                        [library_tab_index(active_library_tab)]
+                                                    .to_view_model(
+                                                        active_library_tab,
+                                                        library_signed_in,
+                                                    ),
+                                                ))
+                                                .await;
                                         }
                                         let _ = ui_tx
                                             .send(UiUpdate::Toast("Signed in to Wrapper v2".to_string()))
@@ -2036,9 +2095,29 @@ async fn run_backend_coordinator(
                                     active_challenge_id = health.challenge_id.clone();
                                     let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                                     if let Some(amp) = amp_client.as_ref() {
-                                        let (auth_st, _) =
+                                        sync_wrapper_credentials_if_needed(
+                                            amp,
+                                            wrapper_client.as_ref(),
+                                            wrapper_online,
+                                        )
+                                        .await;
+                                        let (auth_st, detected_sf) =
                                             probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                        if let Some(sf) = detected_sf {
+                                            storefront = sf;
+                                        }
+                                        library_signed_in = auth_st.has_media_user_token;
                                         let _ = ui_tx.send(UiUpdate::AuthStatus(auth_st)).await;
+                                        let _ = ui_tx
+                                            .send(UiUpdate::LibraryLoaded(
+                                                library_pages
+                                                    [library_tab_index(active_library_tab)]
+                                                .to_view_model(
+                                                    active_library_tab,
+                                                    library_signed_in,
+                                                ),
+                                            ))
+                                            .await;
                                     }
                                     let _ = ui_tx.send(UiUpdate::Toast("Submitted 2FA verification code".to_string())).await;
                                 }
@@ -2076,12 +2155,24 @@ async fn run_backend_coordinator(
                             active_challenge_id = health.challenge_id.clone();
                             let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                             if let Some(amp) = amp_client.as_ref() {
+                                sync_wrapper_credentials_if_needed(
+                                    amp,
+                                    wrapper_client.as_ref(),
+                                    wrapper_online,
+                                )
+                                .await;
                                 let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
                                 if let Some(s) = sf {
                                     storefront = s;
                                 }
                                 library_signed_in = st.has_media_user_token;
                                 let _ = ui_tx.send(UiUpdate::AuthStatus(st)).await;
+                                let _ = ui_tx
+                                    .send(UiUpdate::LibraryLoaded(
+                                        library_pages[library_tab_index(active_library_tab)]
+                                            .to_view_model(active_library_tab, library_signed_in),
+                                    ))
+                                    .await;
                             }
                         }
                     }
@@ -2431,6 +2522,14 @@ async fn start_track_session(
         prev.request_cancel();
     }
 
+    // 在异步封面/歌词与音频流解析启动前先写入 active_track_id，防止快返回的封面/歌词被 UI 主循环丢弃
+    let _ = ui_tx
+        .send(UiUpdate::TrackSelected {
+            track_id: track.id.clone(),
+            duration_ms: track.duration_ms,
+        })
+        .await;
+
     // 异步并行拉取歌词 TTML 与封面动态色板（优先命中 $XDG_CACHE_HOME/hesper/ 磁盘缓存）
     if let Some(amp) = amp_client {
         spawn_lyrics_and_artwork_tasks(
@@ -2696,7 +2795,7 @@ fn spawn_lyrics_and_artwork_tasks(
                 }
                 Ok(None) => None,
                 Err(e) => {
-                    debug!(track_id = %tid_lyrics, error = %e, "未获取到在线歌词（可能未登录或纯音乐）");
+                    warn!(track_id = %tid_lyrics, error = %e, "未获取到在线歌词（可能未登录、无授权或纯音乐）");
                     None
                 }
             }
@@ -2705,7 +2804,7 @@ fn spawn_lyrics_and_artwork_tasks(
         let parsed = ttml_opt.and_then(|ttml| match am_lyrics::parse_ttml(&ttml) {
             Ok(p) => Some(Arc::new(p)),
             Err(e) => {
-                debug!(track_id = %tid_lyrics, error = %e, "TTML 解析失败，回退纯音乐占位");
+                warn!(track_id = %tid_lyrics, error = %e, "TTML 解析失败，回退纯音乐占位");
                 None
             }
         });
@@ -2721,9 +2820,20 @@ fn spawn_lyrics_and_artwork_tasks(
     });
 
     let tid_art = track.id.clone();
+    let sf_art = storefront.clone();
     let ui_art = ui_tx;
     tokio::spawn(async move {
-        let Some(url) = track.artwork_url else {
+        let resolved_url = match track.artwork_url {
+            Some(url) if !url.trim().is_empty() => Some(url),
+            _ => match amp.fetch_catalog_song(&sf_art, &tid_art).await {
+                Ok(song) => song.artwork_url,
+                Err(e) => {
+                    warn!(track_id = %tid_art, error = %e, "补查曲目目录封面 URL 失败");
+                    None
+                }
+            },
+        };
+        let Some(url) = resolved_url else {
             let _ = ui_art
                 .send(UiUpdate::ArtworkCleared { track_id: tid_art })
                 .await;
@@ -2766,7 +2876,7 @@ fn spawn_lyrics_and_artwork_tasks(
                     Some((bytes, local_path))
                 }
                 Err(e) => {
-                    debug!(track_id = %tid_art, error = %e, "封面下载失败");
+                    warn!(track_id = %tid_art, error = %e, "封面下载失败");
                     None
                 }
             }
@@ -2896,6 +3006,29 @@ fn collection_to_ui(
                 }
             })
             .collect(),
+    }
+}
+
+#[cfg(feature = "online")]
+async fn sync_wrapper_credentials_if_needed(
+    amp: &AmpClient<KeyringStore>,
+    wrapper: Option<&WrapperClient>,
+    wrapper_online: bool,
+) {
+    if !wrapper_online {
+        return;
+    }
+    let Some(client) = wrapper else {
+        return;
+    };
+    if matches!(amp.auth().media_user_token().await, Ok(None))
+        && let Ok(creds) = client.credentials().await
+        && let Err(e) = amp
+            .auth()
+            .import_media_user_token(creds.music_user_token)
+            .await
+    {
+        warn!(error = %e, "自动同步 Wrapper v2 media-user-token 至 keyring 失败");
     }
 }
 
@@ -3071,5 +3204,71 @@ async fn probe_wrapper_health(
             detail: e.to_string(),
             ..WrapperHealth::default()
         },
+    }
+}
+
+#[cfg(all(test, feature = "online"))]
+mod live_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "需要本地回环已登录的 Wrapper v2 1.0.1 服务与实时网络"]
+    async fn live_fetches_track_artwork_palette_and_word_lyrics() {
+        let cfg = HesperConfig::default();
+        let http = default_http_client().expect("http client");
+        let wrapper = WrapperClient::new(&cfg.wrapper_url, http.clone()).expect("wrapper url");
+        let health = wrapper.health().await.expect("wrapper health");
+        assert_eq!(health.status, "ok");
+
+        let dev = Arc::new(DeveloperTokenProvider::from_config(http.clone(), &cfg));
+        let keyring = Arc::new(KeyringStore::new());
+        let auth = Arc::new(AuthSessionManager::new(dev, keyring));
+        let amp = AmpClient::new(http, auth);
+
+        sync_wrapper_credentials_if_needed(&amp, Some(&wrapper), true).await;
+        let acc = amp.fetch_account_status().await.expect("account status");
+        assert!(!acc.storefront.is_empty());
+
+        let track_id = "1800580288";
+        let song = amp
+            .fetch_catalog_song(&acc.storefront, track_id)
+            .await
+            .expect("catalog song");
+        let artwork_url = song.artwork_url.expect("song artwork_url");
+        let artwork_bytes = amp
+            .download_bytes(&artwork_url)
+            .await
+            .expect("artwork bytes");
+        assert!(!artwork_bytes.is_empty());
+
+        let pair = extract_palette_pair_from_image_bytes(&artwork_bytes)
+            .expect("palette extraction from artwork");
+        assert!(pair.dark.is_dark && !pair.light.is_dark);
+        assert_ne!(pair.dark.surface_tint, pair.light.surface_tint);
+
+        let gbytes = glib::Bytes::from_owned(artwork_bytes.clone());
+        let tex = gdk::Texture::from_bytes(&gbytes).expect("gdk::Texture::from_bytes");
+        assert!(tex.width() > 0 && tex.height() > 0);
+
+        let ttml = amp
+            .fetch_song_lyrics_ttml(&acc.storefront, track_id)
+            .await
+            .expect("lyrics request")
+            .expect("syllable-lyrics TTML");
+        let parsed = am_lyrics::parse_ttml(&ttml).expect("parse word-level TTML");
+        assert_eq!(parsed.timing_mode, am_lyrics::LyricsTimingMode::Word);
+        assert!(!parsed.lines.is_empty());
+        assert!(parsed.lines.iter().any(|l| !l.syllables.is_empty()));
+
+        println!(
+            "[live artwork+lyrics] track_id={} storefront={} artwork_bytes={} texture={}x{} timing={:?} lines={}",
+            track_id,
+            acc.storefront,
+            artwork_bytes.len(),
+            tex.width(),
+            tex.height(),
+            parsed.timing_mode,
+            parsed.lines.len()
+        );
     }
 }

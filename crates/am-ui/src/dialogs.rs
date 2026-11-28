@@ -1,6 +1,6 @@
 //! 认证/Wrapper 2FA 对话框、设置/偏移校准面板与 `ClockMismatch` 错误引导弹窗。
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::net::IpAddr;
 
 use adw::prelude::*;
@@ -256,12 +256,12 @@ pub fn validate_wrapper_loopback_url(raw: &str) -> Result<Url, WrapperUrlError> 
     Ok(parsed)
 }
 
-mod auth_imp {
+mod account_imp {
     use super::*;
 
     #[derive(Default, CompositeTemplate)]
-    #[template(resource = "/io/github/hesper/Hesper/ui/auth_dialog.ui")]
-    pub struct HesperAuthDialog {
+    #[template(resource = "/io/github/hesper/Hesper/ui/account_page.ui")]
+    pub struct HesperAccountPage {
         #[template_child]
         pub account_status_row: TemplateChild<adw::ActionRow>,
         #[template_child]
@@ -310,10 +310,10 @@ mod auth_imp {
     }
 
     #[glib::object_subclass]
-    impl ObjectSubclass for HesperAuthDialog {
-        const NAME: &'static str = "HesperAuthDialog";
-        type Type = super::HesperAuthDialog;
-        type ParentType = adw::Dialog;
+    impl ObjectSubclass for HesperAccountPage {
+        const NAME: &'static str = "HesperAccountPage";
+        type Type = super::HesperAccountPage;
+        type ParentType = adw::NavigationPage;
 
         fn class_init(klass: &mut Self::Class) {
             klass.bind_template();
@@ -324,29 +324,33 @@ mod auth_imp {
         }
     }
 
-    impl ObjectImpl for HesperAuthDialog {
+    impl ObjectImpl for HesperAccountPage {
         fn constructed(&self) {
             self.parent_constructed();
             self.obj().wire_signals();
         }
     }
 
-    impl WidgetImpl for HesperAuthDialog {}
-    impl AdwDialogImpl for HesperAuthDialog {}
+    impl WidgetImpl for HesperAccountPage {}
+    impl NavigationPageImpl for HesperAccountPage {}
 }
 
 glib::wrapper! {
-    /// 账号认证、Cookie/Token 导入与 Wrapper v2 回环/2FA 对话框。
-    pub struct HesperAuthDialog(ObjectSubclass<auth_imp::HesperAuthDialog>)
-        @extends adw::Dialog, gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
+    /// 嵌入设置 `AdwNavigationView` 子页面的账号认证、Cookie/Token 导入与 Wrapper v2 回环/2FA 面板。
+    pub struct HesperAccountPage(ObjectSubclass<account_imp::HesperAccountPage>)
+        @extends adw::NavigationPage, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
-impl HesperAuthDialog {
+impl HesperAccountPage {
     pub fn new(action_tx: async_channel::Sender<UiAction>) -> Self {
-        let dialog: Self = glib::Object::new();
-        *dialog.imp().action_tx.borrow_mut() = Some(action_tx);
-        dialog
+        let page: Self = glib::Object::new();
+        page.set_action_sender(action_tx);
+        page
+    }
+
+    pub fn set_action_sender(&self, action_tx: async_channel::Sender<UiAction>) {
+        *self.imp().action_tx.borrow_mut() = Some(action_tx);
     }
 
     fn emit_action(&self, action: UiAction) {
@@ -358,17 +362,17 @@ impl HesperAuthDialog {
     fn wire_signals(&self) {
         let imp = self.imp();
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.refresh_account_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
-                dlg.emit_action(UiAction::RefreshAccountStatus);
+            if let Some(page) = page_weak.upgrade() {
+                page.emit_action(UiAction::RefreshAccountStatus);
             }
         });
 
         // 异步文件选择（绝不在 GTK 主线程做同步磁盘读取）
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.choose_cookie_file_btn.connect_clicked(move |_| {
-            let Some(dlg) = dlg_weak.upgrade() else {
+            let Some(page) = page_weak.upgrade() else {
                 return;
             };
             let file_dialog = gtk::FileDialog::builder()
@@ -382,82 +386,82 @@ impl HesperAuthDialog {
             filters.append(&filter);
             file_dialog.set_filters(Some(&filters));
 
-            let parent_win = dlg.root().and_then(|r| r.downcast::<gtk::Window>().ok());
-            let dlg_weak_inner = dlg.downgrade();
+            let parent_win = page.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+            let page_weak_inner = page.downgrade();
             file_dialog.open(parent_win.as_ref(), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(path) = file.path()
-                    && let Some(dlg_inner) = dlg_weak_inner.upgrade()
+                    && let Some(page_inner) = page_weak_inner.upgrade()
                 {
-                    dlg_inner.emit_action(UiAction::ImportCookieFile(path));
+                    page_inner.emit_action(UiAction::ImportCookieFile(path));
                 }
             });
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.import_cookie_text_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
-                let buf = dlg.imp().cookie_text_view.buffer();
+            if let Some(page) = page_weak.upgrade() {
+                let buf = page.imp().cookie_text_view.buffer();
                 let (start, end) = buf.bounds();
                 let text = buf.text(&start, &end, false).to_string();
                 if !text.trim().is_empty() {
                     buf.set_text("");
-                    dlg.emit_action(UiAction::ImportCookieText(text));
+                    page.emit_action(UiAction::ImportCookieText(text));
                 }
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.import_token_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
-                let entry = &dlg.imp().manual_token_entry;
+            if let Some(page) = page_weak.upgrade() {
+                let entry = &page.imp().manual_token_entry;
                 let token = entry.text().trim().to_string();
                 if !token.is_empty() {
                     entry.set_text("");
-                    dlg.emit_action(UiAction::ImportManualToken(token));
+                    page.emit_action(UiAction::ImportManualToken(token));
                 }
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.wrapper_url_entry.connect_changed(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade()
-                && !dlg.imp().suppress_signals.get()
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
             {
-                let _ = dlg.validate_current_wrapper_url();
+                let _ = page.validate_current_wrapper_url();
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.wrapper_check_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade()
-                && let Ok(valid_url) = dlg.validate_current_wrapper_url()
+            if let Some(page) = page_weak.upgrade()
+                && let Ok(valid_url) = page.validate_current_wrapper_url()
             {
                 let canonical = valid_url.as_str().trim_end_matches('/').to_string();
-                dlg.emit_action(UiAction::SaveWrapperUrl(canonical.clone()));
-                dlg.emit_action(UiAction::CheckWrapperHealth(canonical));
+                page.emit_action(UiAction::SaveWrapperUrl(canonical.clone()));
+                page.emit_action(UiAction::CheckWrapperHealth(canonical));
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.wrapper_login_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade()
-                && let Ok(valid_url) = dlg.validate_current_wrapper_url()
+            if let Some(page) = page_weak.upgrade()
+                && let Ok(valid_url) = page.validate_current_wrapper_url()
             {
-                let apple_id = dlg.imp().wrapper_apple_id_entry.text().trim().to_string();
-                let password = dlg.imp().wrapper_password_entry.text().to_string();
+                let apple_id = page.imp().wrapper_apple_id_entry.text().trim().to_string();
+                let password = page.imp().wrapper_password_entry.text().to_string();
                 if apple_id.is_empty() || password.is_empty() {
-                    dlg.imp()
+                    page.imp()
                         .wrapper_validation_label
                         .set_label("Enter both Apple ID and Password to sign in via Wrapper v2");
-                    dlg.imp().wrapper_validation_label.set_visible(true);
+                    page.imp().wrapper_validation_label.set_visible(true);
                     return;
                 }
                 // 立即清空密码输入框避免明文滞留 UI 缓冲
-                dlg.imp().wrapper_password_entry.set_text("");
-                dlg.imp().wrapper_validation_label.set_visible(false);
+                page.imp().wrapper_password_entry.set_text("");
+                page.imp().wrapper_validation_label.set_visible(false);
                 let canonical = valid_url.as_str().trim_end_matches('/').to_string();
-                dlg.emit_action(UiAction::WrapperLogin {
+                page.emit_action(UiAction::WrapperLogin {
                     url: canonical,
                     apple_id,
                     password,
@@ -465,33 +469,33 @@ impl HesperAuthDialog {
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.submit_2fa_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
-                let code = dlg.imp().two_factor_code_entry.text().trim().to_string();
+            if let Some(page) = page_weak.upgrade() {
+                let code = page.imp().two_factor_code_entry.text().trim().to_string();
                 if !code.is_empty() {
-                    dlg.imp().two_factor_code_entry.set_text("");
-                    dlg.emit_action(UiAction::SubmitTwoFactorCode(code));
+                    page.imp().two_factor_code_entry.set_text("");
+                    page.emit_action(UiAction::SubmitTwoFactorCode(code));
                 }
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.cancel_2fa_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
-                dlg.imp().two_factor_code_entry.set_text("");
-                dlg.emit_action(UiAction::CancelTwoFactor);
+            if let Some(page) = page_weak.upgrade() {
+                page.imp().two_factor_code_entry.set_text("");
+                page.emit_action(UiAction::CancelTwoFactor);
             }
         });
 
-        let dlg_weak = self.downgrade();
+        let page_weak = self.downgrade();
         imp.copy_wrapper_cmd_btn.connect_clicked(move |_| {
-            if let Some(dlg) = dlg_weak.upgrade() {
-                let text = dlg.imp().wrapper_guide_label.label().to_string();
+            if let Some(page) = page_weak.upgrade() {
+                let text = page.imp().wrapper_guide_label.label().to_string();
                 if let Some(display) = gdk::Display::default() {
                     display.clipboard().set_text(&text);
                 }
-                dlg.emit_action(UiAction::CopyTextToClipboard {
+                page.emit_action(UiAction::CopyTextToClipboard {
                     label: "Wrapper v2 docker command".to_string(),
                     text,
                 });
@@ -593,9 +597,9 @@ mod settings_imp {
     #[template(resource = "/io/github/hesper/Hesper/ui/settings_page.ui")]
     pub struct HesperSettingsPage {
         #[template_child]
-        pub account_wrapper_row: TemplateChild<adw::ActionRow>,
+        pub settings_nav_view: TemplateChild<adw::NavigationView>,
         #[template_child]
-        pub open_auth_btn: TemplateChild<gtk::Button>,
+        pub account_wrapper_row: TemplateChild<adw::ActionRow>,
         #[template_child]
         pub strict_bit_perfect_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
@@ -635,6 +639,7 @@ mod settings_imp {
         #[template_child]
         pub rotate_device_id_btn: TemplateChild<gtk::Button>,
 
+        pub account_page: OnceCell<HesperAccountPage>,
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub offset_state: RefCell<OffsetState>,
         pub suppress_signals: Cell<bool>,
@@ -658,6 +663,10 @@ mod settings_imp {
     impl ObjectImpl for HesperSettingsPage {
         fn constructed(&self) {
             self.parent_constructed();
+            let account_page: HesperAccountPage = glib::Object::new();
+            self.settings_nav_view.add(&account_page);
+            let _ = self.account_page.set(account_page);
+
             let guide = format_hires_pipewire_guide();
             self.hires_conf_row.set_subtitle(guide.conf_path);
             self.hires_conf_preview_label
@@ -671,7 +680,7 @@ mod settings_imp {
 }
 
 glib::wrapper! {
-    /// 内嵌于主内容栈的音频、歌词偏移、外观、桌面集成与存储设置页（替代全窗弹出框，保持 240Hz 无遮罩切换）。
+    /// 内嵌于主内容栈的音频、歌词偏移、外观、桌面集成与存储设置页（以 `AdwNavigationView` 承接 Account & Wrapper 子页面，保持 240Hz 无遮罩切换）。
     pub struct HesperSettingsPage(ObjectSubclass<settings_imp::HesperSettingsPage>)
         @extends adw::Bin, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
@@ -685,7 +694,52 @@ impl HesperSettingsPage {
     }
 
     pub fn set_action_sender(&self, action_tx: async_channel::Sender<UiAction>) {
-        *self.imp().action_tx.borrow_mut() = Some(action_tx);
+        *self.imp().action_tx.borrow_mut() = Some(action_tx.clone());
+        if let Some(account_page) = self.imp().account_page.get() {
+            account_page.set_action_sender(action_tx);
+        }
+    }
+
+    pub fn account_page(&self) -> Option<&HesperAccountPage> {
+        self.imp().account_page.get()
+    }
+
+    pub fn open_account_subpage(&self) {
+        let nav = &self.imp().settings_nav_view;
+        let visible_tag = nav.visible_page().and_then(|p| p.tag());
+        if visible_tag.as_deref() != Some("account") {
+            nav.push_by_tag("account");
+        }
+        self.emit_action(UiAction::OpenAccountPage);
+    }
+
+    pub fn pop_to_root(&self) {
+        let nav = &self.imp().settings_nav_view;
+        let visible_tag = nav.visible_page().and_then(|p| p.tag());
+        if visible_tag.as_deref() != Some("root") {
+            nav.pop_to_tag("root");
+        }
+    }
+
+    pub fn is_account_subpage_visible(&self) -> bool {
+        self.imp()
+            .settings_nav_view
+            .visible_page()
+            .and_then(|p| p.tag())
+            .as_deref()
+            == Some("account")
+    }
+
+    pub fn apply_auth_status(&self, status: &AuthStatus) {
+        if let Some(account_page) = self.imp().account_page.get() {
+            account_page.apply_auth_status(status);
+        }
+    }
+
+    pub fn apply_wrapper_health(&self, health: &WrapperHealth) {
+        if let Some(account_page) = self.imp().account_page.get() {
+            account_page.apply_wrapper_health(health);
+        }
     }
 
     fn emit_action(&self, action: UiAction) {
@@ -698,9 +752,9 @@ impl HesperSettingsPage {
         let imp = self.imp();
 
         let page_weak = self.downgrade();
-        imp.open_auth_btn.connect_clicked(move |_| {
+        imp.account_wrapper_row.connect_activated(move |_| {
             if let Some(page) = page_weak.upgrade() {
-                page.emit_action(UiAction::OpenAuthDialog);
+                page.open_account_subpage();
             }
         });
 

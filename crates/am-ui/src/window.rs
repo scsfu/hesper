@@ -19,7 +19,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::dialogs::{
-    AuthStatus, HesperAuthDialog, HesperSettingsPage, OFFSET_STEP_MS, OffsetState, WrapperHealth,
+    AuthStatus, HesperSettingsPage, OFFSET_STEP_MS, OffsetState, WrapperHealth,
     present_badge_details_dialog, present_clock_mismatch_dialog,
 };
 use crate::palette::{
@@ -35,7 +35,6 @@ pub enum SidebarPage {
     Library,
     Collection,
     Queue,
-    Account,
     Settings,
 }
 
@@ -171,7 +170,7 @@ pub enum UiAction {
     RefreshCacheStats,
     ClearDiskCache,
     RotateDeviceId,
-    OpenAuthDialog,
+    OpenAccountPage,
     OpenSettings,
     OpenHiresGuide,
     CopyTextToClipboard {
@@ -267,7 +266,7 @@ impl fmt::Debug for UiAction {
             Self::RefreshCacheStats => f.write_str("RefreshCacheStats"),
             Self::ClearDiskCache => f.write_str("ClearDiskCache"),
             Self::RotateDeviceId => f.write_str("RotateDeviceId"),
-            Self::OpenAuthDialog => f.write_str("OpenAuthDialog"),
+            Self::OpenAccountPage => f.write_str("OpenAccountPage"),
             Self::OpenSettings => f.write_str("OpenSettings"),
             Self::OpenHiresGuide => f.write_str("OpenHiresGuide"),
             Self::CopyTextToClipboard { label, .. } => f
@@ -304,19 +303,9 @@ mod imp {
         #[template_child]
         pub nav_library_row: TemplateChild<gtk::ListBoxRow>,
         #[template_child]
-        pub nav_collection_row: TemplateChild<gtk::ListBoxRow>,
-        #[template_child]
         pub nav_queue_row: TemplateChild<gtk::ListBoxRow>,
         #[template_child]
-        pub nav_account_row: TemplateChild<gtk::ListBoxRow>,
-        #[template_child]
         pub nav_settings_row: TemplateChild<gtk::ListBoxRow>,
-        #[template_child]
-        pub sidebar_account_label: TemplateChild<gtk::Label>,
-        #[template_child]
-        pub sidebar_wrapper_label: TemplateChild<gtk::Label>,
-        #[template_child]
-        pub sidebar_auth_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub content_nav_page: TemplateChild<adw::NavigationPage>,
         #[template_child]
@@ -355,6 +344,8 @@ mod imp {
         pub library_load_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub collection_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub collection_back_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub collection_title_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -405,9 +396,9 @@ mod imp {
         pub offset_state: RefCell<OffsetState>,
         pub current_collection_id: RefCell<Option<String>>,
         pub active_library_tab: Cell<LibraryTab>,
+        pub last_browse_page: Cell<SidebarPage>,
         pub is_opaque: Cell<bool>,
         pub suppress_library_tab_sync: Cell<bool>,
-        pub active_auth_dialog: RefCell<Option<glib::WeakRef<HesperAuthDialog>>>,
         pub active_palette_pair: RefCell<Option<PalettePair>>,
         pub suppress_sheet_sync: Cell<bool>,
     }
@@ -424,13 +415,8 @@ mod imp {
                 nav_list: Default::default(),
                 nav_search_row: Default::default(),
                 nav_library_row: Default::default(),
-                nav_collection_row: Default::default(),
                 nav_queue_row: Default::default(),
-                nav_account_row: Default::default(),
                 nav_settings_row: Default::default(),
-                sidebar_account_label: Default::default(),
-                sidebar_wrapper_label: Default::default(),
-                sidebar_auth_button: Default::default(),
                 content_nav_page: Default::default(),
                 header_title: Default::default(),
                 open_settings_button: Default::default(),
@@ -450,6 +436,7 @@ mod imp {
                 library_items_list: Default::default(),
                 library_load_more_btn: Default::default(),
                 collection_stack: Default::default(),
+                collection_back_btn: Default::default(),
                 collection_title_label: Default::default(),
                 collection_subtitle_label: Default::default(),
                 collection_play_all_btn: Default::default(),
@@ -480,9 +467,9 @@ mod imp {
                 offset_state: RefCell::new(OffsetState::default()),
                 current_collection_id: RefCell::new(None),
                 active_library_tab: Cell::new(LibraryTab::Songs),
+                last_browse_page: Cell::new(SidebarPage::Search),
                 is_opaque: Cell::new(true),
                 suppress_library_tab_sync: Cell::new(false),
-                active_auth_dialog: RefCell::new(None),
                 active_palette_pair: RefCell::new(None),
                 suppress_sheet_sync: Cell::new(false),
             }
@@ -636,11 +623,17 @@ impl HesperWindow {
                     let tab = win.imp().active_library_tab.get();
                     win.emit_action(UiAction::LoadLibrary { tab, reset: true });
                 }
-                "collection" => win.navigate_to(SidebarPage::Collection),
                 "queue" => win.navigate_to(SidebarPage::Queue),
-                "account" => win.present_auth_dialog(),
                 "settings" => win.navigate_to(SidebarPage::Settings),
                 _ => {}
+            }
+        });
+
+        let win_weak = self.downgrade();
+        imp.collection_back_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                let back = win.imp().last_browse_page.get();
+                win.navigate_to(back);
             }
         });
 
@@ -679,21 +672,14 @@ impl HesperWindow {
         let win_weak = self.downgrade();
         imp.library_sign_in_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                win.present_auth_dialog();
-            }
-        });
-
-        let win_weak = self.downgrade();
-        imp.sidebar_auth_button.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.present_auth_dialog();
+                win.navigate_to_account_settings();
             }
         });
 
         let win_weak = self.downgrade();
         imp.open_auth_button.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                win.present_auth_dialog();
+                win.navigate_to_account_settings();
             }
         });
 
@@ -1057,32 +1043,20 @@ impl HesperWindow {
         imp.settings_page.set_account_summary(&summary);
     }
 
-    /// 绑定账号认证状态到侧边栏卡片、设置页与已打开的 AuthDialog。
+    /// 绑定账号认证状态到内置设置页与 Account & Wrapper 子页面。
     pub fn set_auth_status(&self, status: &AuthStatus) {
         let imp = self.imp();
         *imp.auth_status.borrow_mut() = status.clone();
-        imp.sidebar_account_label
-            .set_label(&format!("Account: {}", status.status_summary));
         self.sync_settings_account_summary();
-        if let Some(weak) = imp.active_auth_dialog.borrow().as_ref()
-            && let Some(dlg) = weak.upgrade()
-        {
-            dlg.apply_auth_status(status);
-        }
+        imp.settings_page.apply_auth_status(status);
     }
 
-    /// 绑定 Wrapper v2 健康状态到侧边栏卡片、设置页与已打开的 AuthDialog。
+    /// 绑定 Wrapper v2 健康状态到内置设置页与 Account & Wrapper 子页面。
     pub fn set_wrapper_health(&self, health: &WrapperHealth) {
         let imp = self.imp();
         *imp.wrapper_health.borrow_mut() = health.clone();
-        imp.sidebar_wrapper_label
-            .set_label(&format!("Wrapper v2: {}", health.detail));
         self.sync_settings_account_summary();
-        if let Some(weak) = imp.active_auth_dialog.borrow().as_ref()
-            && let Some(dlg) = weak.upgrade()
-        {
-            dlg.apply_wrapper_health(health);
-        }
+        imp.settings_page.apply_wrapper_health(health);
     }
 
     /// 绑定当前输出设备与模式的歌词延迟偏移。
@@ -1138,6 +1112,7 @@ impl HesperWindow {
         let imp = self.imp();
         match page {
             SidebarPage::Search => {
+                imp.last_browse_page.set(SidebarPage::Search);
                 imp.content_stack.set_visible_child_name("search");
                 imp.content_nav_page.set_title("Search");
                 imp.header_title.set_subtitle("Search Catalog");
@@ -1145,6 +1120,7 @@ impl HesperWindow {
                 imp.split_view.set_show_content(true);
             }
             SidebarPage::Library => {
+                imp.last_browse_page.set(SidebarPage::Library);
                 imp.content_stack.set_visible_child_name("library");
                 imp.content_nav_page.set_title("Library");
                 imp.header_title.set_subtitle("Personal Library");
@@ -1155,7 +1131,6 @@ impl HesperWindow {
                 imp.content_stack.set_visible_child_name("collection");
                 imp.content_nav_page.set_title("Album / Playlist");
                 imp.header_title.set_subtitle("Collection");
-                imp.nav_list.select_row(Some(&*imp.nav_collection_row));
                 imp.split_view.set_show_content(true);
             }
             SidebarPage::Queue => {
@@ -1165,8 +1140,8 @@ impl HesperWindow {
                 imp.nav_list.select_row(Some(&*imp.nav_queue_row));
                 imp.split_view.set_show_content(true);
             }
-            SidebarPage::Account => self.present_auth_dialog(),
             SidebarPage::Settings => {
+                imp.settings_page.pop_to_root();
                 imp.content_stack.set_visible_child_name("settings");
                 imp.content_nav_page.set_title("Settings");
                 imp.header_title.set_subtitle("Preferences");
@@ -1177,28 +1152,16 @@ impl HesperWindow {
         }
     }
 
-    /// 是否存在已打开的认证对话框（用于防止重复弹出）。
-    pub fn has_open_auth_dialog(&self) -> bool {
-        self.imp()
-            .active_auth_dialog
-            .borrow()
-            .as_ref()
-            .and_then(glib::WeakRef::upgrade)
-            .is_some()
-    }
-
-    /// 弹出账号认证与 Wrapper v2 设置对话框。
-    pub fn present_auth_dialog(&self) {
-        if self.has_open_auth_dialog() {
-            return;
-        }
+    /// 切换至主内容区 Settings 页并压入内置 `Account & Wrapper v2` 子页面（零全窗对话框遮罩）。
+    pub fn navigate_to_account_settings(&self) {
         let imp = self.imp();
-        let dialog = HesperAuthDialog::new(imp.action_tx.clone());
-        dialog.apply_auth_status(&imp.auth_status.borrow());
-        dialog.apply_wrapper_health(&imp.wrapper_health.borrow());
-        *imp.active_auth_dialog.borrow_mut() = Some(dialog.downgrade());
-        dialog.present(Some(self));
-        self.emit_action(UiAction::OpenAuthDialog);
+        self.set_lyrics_open(false);
+        imp.content_stack.set_visible_child_name("settings");
+        imp.content_nav_page.set_title("Settings");
+        imp.header_title.set_subtitle("Account & Wrapper v2");
+        imp.nav_list.select_row(Some(&*imp.nav_settings_row));
+        imp.split_view.set_show_content(true);
+        imp.settings_page.open_account_subpage();
     }
 
     /// 弹出 Strict Bit-Perfect `ClockMismatch` 错误及 `99-hesper-hires.conf` 配置引导弹窗。
@@ -1586,10 +1549,38 @@ mod tests {
             assert!(!queue_row.uses_markup());
             assert_eq!(queue_row.title(), "Test & Track");
 
-            let auth_dlg = HesperAuthDialog::new(win.action_sender());
-            auth_dlg.apply_auth_status(&AuthStatus::default());
-            auth_dlg.apply_wrapper_health(&WrapperHealth::default());
-            assert!(auth_dlg.validate_current_wrapper_url().is_ok());
+            // 验证侧边栏精简为 4 个核心入口（无空占位的 Album/Playlist 或独立 Account 入口）
+            let mut nav_rows = 0usize;
+            while win.imp().nav_list.row_at_index(nav_rows as i32).is_some() {
+                nav_rows += 1;
+            }
+            assert_eq!(nav_rows, 4);
+
+            // 验证内置 Account & Wrapper v2 子页面（AdwNavigationView 内嵌切换，无全窗 AdwDialog）
+            assert!(!win.imp().settings_page.is_account_subpage_visible());
+            win.set_auth_status(&AuthStatus::default());
+            win.set_wrapper_health(&WrapperHealth::default());
+            let account_page = win
+                .imp()
+                .settings_page
+                .account_page()
+                .expect("embedded account subpage");
+            assert!(account_page.validate_current_wrapper_url().is_ok());
+
+            win.navigate_to_account_settings();
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("settings")
+            );
+            assert!(win.imp().settings_page.is_account_subpage_visible());
+
+            let mut saw_open_account = false;
+            while let Ok(act) = win.action_receiver().try_recv() {
+                if matches!(act, UiAction::OpenAccountPage) {
+                    saw_open_account = true;
+                }
+            }
+            assert!(saw_open_account);
 
             let settings_page = HesperSettingsPage::new(win.action_sender());
             settings_page.set_strict_bit_perfect(true);
@@ -1600,12 +1591,13 @@ mod tests {
             settings_page.set_account_summary("Ready · Wrapper v2: Online");
             settings_page.apply_offset_state(&OffsetState::default());
 
-            // 测试主内容栈内置设置页切换并异步触发缓存刷新（零弹窗遮罩）
+            // 切回 Settings 根页时自动退回 root 子页面并异步触发缓存刷新
             win.navigate_to(SidebarPage::Settings);
             assert_eq!(
                 win.imp().content_stack.visible_child_name().as_deref(),
                 Some("settings")
             );
+            assert!(!win.imp().settings_page.is_account_subpage_visible());
             let mut saw_refresh_cache = false;
             while let Ok(act) = win.action_receiver().try_recv() {
                 if matches!(act, UiAction::RefreshCacheStats) {

@@ -5,27 +5,33 @@ template $HesperSettingsPage: Adw.Bin {
   hexpand: true;
   vexpand: true;
 
-  child: Adw.PreferencesPage settings_page {
-    title: "Preferences";
-    icon-name: "emblem-system-symbolic";
+  child: Adw.NavigationView settings_nav_view {
+    Adw.NavigationPage settings_root_page {
+      title: "Settings";
+      tag: "root";
 
-    Adw.PreferencesGroup account_group {
-      title: "Account &amp; Wrapper";
-      description: "Apple Music credentials and loopback Wrapper v2 FairPlay session.";
+      child: Adw.PreferencesPage settings_page {
+        title: "Preferences";
+        icon-name: "emblem-system-symbolic";
 
-      Adw.ActionRow account_wrapper_row {
-        title: "Account &amp; Wrapper v2";
-        subtitle: "Manage cookies, media-user-token, and loopback Wrapper v2 login";
-        use-markup: false;
+        Adw.PreferencesGroup account_group {
+          title: "Account &amp; Wrapper";
+          description: "Apple Music credentials and loopback Wrapper v2 FairPlay session.";
 
-        [suffix]
-        Gtk.Button open_auth_btn {
-          label: "Manage Auth & Wrapper";
-          valign: center;
-          styles ["pill"]
+          Adw.ActionRow account_wrapper_row {
+            title: "Account &amp; Wrapper v2";
+            subtitle: "Manage cookies, media-user-token, and loopback Wrapper v2 login";
+            use-markup: false;
+            activatable: true;
+
+            [suffix]
+            Gtk.Image {
+              icon-name: "go-next-symbolic";
+              valign: center;
+              styles ["dim-label"]
+            }
+          }
         }
-      }
-    }
 
     Adw.PreferencesGroup audio_group {
       title: "Audio &amp; Bit-Perfect";
@@ -193,6 +199,8 @@ template $HesperSettingsPage: Adw.Bin {
           styles ["destructive-action"]
         }
       }
+    }
+      };
     }
   };
 }

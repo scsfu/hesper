@@ -103,27 +103,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                     }
                   }
 
-                  Gtk.ListBoxRow nav_collection_row {
-                    name: "collection";
-                    Gtk.Box {
-                      orientation: horizontal;
-                      spacing: 12;
-                      valign: center;
-                      Gtk.Image {
-                        icon-name: "folder-music-symbolic";
-                        pixel-size: 16;
-                        valign: center;
-                        styles ["hesper-nav-icon"]
-                      }
-                      Gtk.Label {
-                        label: "Album / Playlist";
-                        xalign: 0.0;
-                        valign: center;
-                        styles ["hesper-nav-label"]
-                      }
-                    }
-                  }
-
                   Gtk.ListBoxRow nav_queue_row {
                     name: "queue";
                     Gtk.Box {
@@ -138,27 +117,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                       }
                       Gtk.Label {
                         label: "Queue";
-                        xalign: 0.0;
-                        valign: center;
-                        styles ["hesper-nav-label"]
-                      }
-                    }
-                  }
-
-                  Gtk.ListBoxRow nav_account_row {
-                    name: "account";
-                    Gtk.Box {
-                      orientation: horizontal;
-                      spacing: 12;
-                      valign: center;
-                      Gtk.Image {
-                        icon-name: "avatar-default-symbolic";
-                        pixel-size: 16;
-                        valign: center;
-                        styles ["hesper-nav-icon"]
-                      }
-                      Gtk.Label {
-                        label: "Account & Wrapper";
                         xalign: 0.0;
                         valign: center;
                         styles ["hesper-nav-label"]
@@ -185,34 +143,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                         styles ["hesper-nav-label"]
                       }
                     }
-                  }
-                }
-
-                Gtk.Box sidebar_status_card {
-                  orientation: vertical;
-                  spacing: 4;
-                  margin-start: 10;
-                  margin-end: 10;
-                  styles ["hesper-tonal-card"]
-
-                  Gtk.Label sidebar_account_label {
-                    label: "Account: Not Signed In";
-                    xalign: 0.0;
-                    ellipsize: end;
-                    styles ["caption-heading"]
-                  }
-
-                  Gtk.Label sidebar_wrapper_label {
-                    label: "Wrapper v2: Unconfigured";
-                    xalign: 0.0;
-                    ellipsize: end;
-                    styles ["caption", "dim-label"]
-                  }
-
-                  Gtk.Button sidebar_auth_button {
-                    label: "Manage Auth & Wrapper";
-                    margin-top: 4;
-                    styles ["pill"]
                   }
                 }
               };
@@ -438,6 +368,13 @@ template $HesperWindow: Adw.ApplicationWindow {
                               orientation: horizontal;
                               spacing: 12;
                               styles ["hesper-tonal-card"]
+
+                              Gtk.Button collection_back_btn {
+                                icon-name: "go-previous-symbolic";
+                                tooltip-text: "Back";
+                                valign: center;
+                                styles ["flat", "circular"]
+                              }
 
                               Gtk.Box collection_info_box {
                                 orientation: vertical;

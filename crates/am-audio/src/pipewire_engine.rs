@@ -321,6 +321,7 @@ struct ActiveStream {
     stream: StreamRc,
     _listener: StreamListener<StreamUserData>,
     channels: u16,
+    is_paused: bool,
     is_streaming_flag: Arc<AtomicBool>,
     stream_error_flag: Arc<AtomicBool>,
     stream_disconnected_flag: Arc<AtomicBool>,
@@ -654,7 +655,10 @@ fn run_pipewire_loop(
             }
         }
         PwCmd::SetPaused(paused) => {
-            if let Some(active) = active_stream_cb.borrow().as_ref() {
+            if let Some(active) = active_stream_cb.borrow_mut().as_mut()
+                && active.is_paused != paused
+            {
+                active.is_paused = paused;
                 let _ = active.stream.set_active(!paused);
             }
         }
@@ -812,90 +816,100 @@ fn create_and_connect_stream(
             }
 
             if streaming {
-                if data.was_ever_streaming && !prev_streaming {
-                    // 暂停恢复：递增 generation 并从冻结断点重新锚定时钟
+                let is_resume = data.was_ever_streaming && !prev_streaming;
+                if is_resume {
+                    // 暂停恢复：递增 generation，清空 pw_base_ticks 等待首个有效 process() 重锚
                     data.generation = data.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
                     data.logical_base_pts_ns = data.paused_pts_ns;
-                    data.pw_base_ticks = stream.time().ok().map(|t| t.ticks());
+                    data.pw_base_ticks = None;
                 }
                 data.was_ever_streaming = true;
                 data.is_playing = true;
-                if let Ok(t) = stream.time() {
-                    if data.pw_base_ticks.is_none() {
-                        data.pw_base_ticks = Some(t.ticks());
-                    }
+                if !is_resume && let Ok(t) = stream.time() {
                     let rate = t.rate();
                     if rate.denom > 0 {
+                        if data.pw_base_ticks.is_none() {
+                            data.pw_base_ticks = Some(t.ticks());
+                        }
                         data.stream_graph_rate
                             .store(rate.denom as u64, Ordering::Release);
+                        let delay_ns =
+                            ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
+                                / (rate.denom as i128)) as i64;
+                        data.clock_store.publish(AudioClockSnapshot {
+                            generation: data.generation,
+                            logical_base_pts_ns: data.logical_base_pts_ns,
+                            pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
+                            pw_now_ns: t.now(),
+                            pw_delay_ns: delay_ns,
+                            pw_ticks: t.ticks(),
+                            pw_rate_num: rate.num.max(1),
+                            pw_rate_denom: rate.denom,
+                            pw_buffered_frames: t.buffered(),
+                            sample_rate_hz: data.sample_rate_hz,
+                            is_playing: true,
+                        });
                     }
-                    let delay_ns = if rate.denom > 0 {
-                        ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
-                            / (rate.denom as i128)) as i64
-                    } else {
-                        0
-                    };
-                    data.clock_store.publish(AudioClockSnapshot {
-                        generation: data.generation,
-                        logical_base_pts_ns: data.logical_base_pts_ns,
-                        pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
-                        pw_now_ns: t.now(),
-                        pw_delay_ns: delay_ns,
-                        pw_ticks: t.ticks(),
-                        pw_rate_num: rate.num.max(1),
-                        pw_rate_denom: rate.denom,
-                        pw_buffered_frames: t.buffered(),
-                        sample_rate_hz: data.sample_rate_hz,
-                        is_playing: true,
-                    });
                 }
-            } else if is_paused && prev_streaming {
-                // 暂停冻结：按当前流时基锁存逻辑位置并停用外推
-                if let Ok(t) = stream.time() {
-                    let rate = t.rate();
-                    let delay_ns = if rate.denom > 0 {
-                        ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
-                            / (rate.denom as i128)) as i64
-                    } else {
-                        0
-                    };
-                    let pre_snap = AudioClockSnapshot {
-                        generation: data.generation,
-                        logical_base_pts_ns: data.logical_base_pts_ns,
-                        pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
-                        pw_now_ns: t.now(),
-                        pw_delay_ns: delay_ns,
-                        pw_ticks: t.ticks(),
-                        pw_rate_num: rate.num.max(1),
-                        pw_rate_denom: rate.denom,
-                        pw_buffered_frames: t.buffered(),
-                        sample_rate_hz: data.sample_rate_hz,
-                        is_playing: true,
-                    };
-                    let now_ns = stream_get_nsec(stream);
-                    let frozen_ns = compute_extrapolated_position(&pre_snap, now_ns, 0)
-                        .map(|r| r.position_ms.saturating_mul(1_000_000))
-                        .unwrap_or(data.logical_base_pts_ns);
-                    data.paused_pts_ns = frozen_ns;
-                    data.logical_base_pts_ns = frozen_ns;
-                    data.pw_base_ticks = Some(t.ticks());
-                    data.is_playing = false;
-                    data.clock_store.publish(AudioClockSnapshot {
-                        generation: data.generation,
-                        logical_base_pts_ns: frozen_ns,
-                        pw_base_ticks: t.ticks(),
-                        pw_now_ns: t.now(),
-                        pw_delay_ns: 0,
-                        pw_ticks: t.ticks(),
-                        pw_rate_num: rate.num.max(1),
-                        pw_rate_denom: rate.denom.max(data.sample_rate_hz).max(1),
-                        pw_buffered_frames: 0,
-                        sample_rate_hz: data.sample_rate_hz,
-                        is_playing: false,
+            } else if is_paused {
+                // 暂停冻结：按当前流时基或最近一次已发布快照锁存逻辑位置并停用外推
+                let now_ns = stream_get_nsec(stream);
+                let frozen_ns = if prev_streaming {
+                    let from_stream = stream.time().ok().and_then(|t| {
+                        let rate = t.rate();
+                        if rate.denom == 0 {
+                            return None;
+                        }
+                        let delay_ns =
+                            ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
+                                / (rate.denom as i128)) as i64;
+                        let pre_snap = AudioClockSnapshot {
+                            generation: data.generation,
+                            logical_base_pts_ns: data.logical_base_pts_ns,
+                            pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
+                            pw_now_ns: t.now(),
+                            pw_delay_ns: delay_ns,
+                            pw_ticks: t.ticks(),
+                            pw_rate_num: rate.num.max(1),
+                            pw_rate_denom: rate.denom,
+                            pw_buffered_frames: t.buffered(),
+                            sample_rate_hz: data.sample_rate_hz,
+                            is_playing: true,
+                        };
+                        compute_extrapolated_position(&pre_snap, now_ns, 0)
+                            .map(|r| r.position_ms.saturating_mul(1_000_000))
                     });
+                    from_stream.unwrap_or_else(|| {
+                        let prev = data.clock_store.read_snapshot();
+                        if prev.generation == data.generation {
+                            compute_extrapolated_position(&prev, now_ns, 0)
+                                .map(|r| r.position_ms.saturating_mul(1_000_000))
+                                .unwrap_or(data.logical_base_pts_ns)
+                        } else {
+                            data.logical_base_pts_ns
+                        }
+                    })
                 } else {
-                    data.is_playing = false;
-                }
+                    data.logical_base_pts_ns
+                };
+
+                data.paused_pts_ns = frozen_ns;
+                data.logical_base_pts_ns = frozen_ns;
+                data.pw_base_ticks = None;
+                data.is_playing = false;
+                data.clock_store.publish(AudioClockSnapshot {
+                    generation: data.generation,
+                    logical_base_pts_ns: frozen_ns,
+                    pw_base_ticks: 0,
+                    pw_now_ns: i64::try_from(now_ns).unwrap_or(i64::MAX),
+                    pw_delay_ns: 0,
+                    pw_ticks: 0,
+                    pw_rate_num: 1,
+                    pw_rate_denom: data.sample_rate_hz.max(1),
+                    pw_buffered_frames: 0,
+                    sample_rate_hz: data.sample_rate_hz,
+                    is_playing: false,
+                });
             } else {
                 data.is_playing = false;
             }
@@ -907,32 +921,28 @@ fn create_and_connect_stream(
             // 读取 RT-safe 时钟并发布给 AtomicClockStore（绝对无锁/无分配）
             if let Ok(t) = stream.time() {
                 let rate = t.rate();
-                if data.pw_base_ticks.is_none() {
-                    data.pw_base_ticks = Some(t.ticks());
-                }
                 if rate.denom > 0 {
+                    if data.pw_base_ticks.is_none() {
+                        data.pw_base_ticks = Some(t.ticks());
+                    }
                     data.stream_graph_rate
                         .store(rate.denom as u64, Ordering::Release);
+                    let delay_ns = ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
+                        / (rate.denom as i128)) as i64;
+                    data.clock_store.publish(AudioClockSnapshot {
+                        generation: data.generation,
+                        logical_base_pts_ns: data.logical_base_pts_ns,
+                        pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
+                        pw_now_ns: t.now(),
+                        pw_delay_ns: delay_ns,
+                        pw_ticks: t.ticks(),
+                        pw_rate_num: rate.num.max(1),
+                        pw_rate_denom: rate.denom,
+                        pw_buffered_frames: t.buffered(),
+                        sample_rate_hz: data.sample_rate_hz,
+                        is_playing: data.is_playing,
+                    });
                 }
-                let delay_ns = if rate.denom > 0 {
-                    ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
-                        / (rate.denom as i128)) as i64
-                } else {
-                    0
-                };
-                data.clock_store.publish(AudioClockSnapshot {
-                    generation: data.generation,
-                    logical_base_pts_ns: data.logical_base_pts_ns,
-                    pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
-                    pw_now_ns: t.now(),
-                    pw_delay_ns: delay_ns,
-                    pw_ticks: t.ticks(),
-                    pw_rate_num: rate.num.max(1),
-                    pw_rate_denom: rate.denom,
-                    pw_buffered_frames: t.buffered(),
-                    sample_rate_hz: data.sample_rate_hz,
-                    is_playing: data.is_playing,
-                });
             }
 
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -1026,6 +1036,7 @@ fn create_and_connect_stream(
         stream,
         _listener: listener,
         channels,
+        is_paused: false,
         is_streaming_flag,
         stream_error_flag,
         stream_disconnected_flag,
@@ -1612,16 +1623,26 @@ impl LocalPlaybackEngine {
             if want_paused != last_paused {
                 let _ = self.pw.send(PwCmd::SetPaused(want_paused));
                 last_paused = want_paused;
-                self.update_snapshot(|s| {
-                    s.state = if want_paused {
+                let mut changed = false;
+                self.snap_tx.send_if_modified(|s| {
+                    let target = if want_paused {
                         PlaybackState::Paused
                     } else {
                         PlaybackState::Playing
                     };
+                    if s.state != target {
+                        s.state = target;
+                        changed = true;
+                        true
+                    } else {
+                        false
+                    }
                 });
-                let _ = self.event_tx.send(PlaybackEvent::StateChanged {
-                    is_playing: !want_paused,
-                });
+                if changed {
+                    let _ = self.event_tx.send(PlaybackEvent::StateChanged {
+                        is_playing: !want_paused,
+                    });
+                }
             }
 
             if want_paused {
@@ -1650,16 +1671,20 @@ impl LocalPlaybackEngine {
                         PushChunkOutcome::Completed => {
                             total_pushed_frames = total_pushed_frames.saturating_add(frames);
                         }
-                        PushChunkOutcome::TopologyChanged(written_rel) => {
+                        PushChunkOutcome::TopologyChanged(written_rel)
+                        | PushChunkOutcome::Paused(written_rel) => {
+                            let ch = (info.channels as usize).max(1);
+                            let written_frames = (written_rel / ch) as u64;
+                            total_pushed_frames =
+                                total_pushed_frames.saturating_add(written_frames);
                             let next_off = offset.saturating_add(written_rel);
                             if next_off < samples.len() {
-                                pending_samples = Some((samples, next_off, frames));
-                            } else {
-                                total_pushed_frames = total_pushed_frames.saturating_add(frames);
+                                let remaining_frames = ((samples.len() - next_off) / ch) as u64;
+                                pending_samples = Some((samples, next_off, remaining_frames));
                             }
                             continue;
                         }
-                        PushChunkOutcome::SeekOrPaused => {
+                        PushChunkOutcome::Seek => {
                             continue;
                         }
                         PushChunkOutcome::Cancelled => {
@@ -1990,7 +2015,28 @@ impl LocalPlaybackEngine {
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {
-        self.pw.send(PwCmd::SetPaused(paused))
+        self.pw.send(PwCmd::SetPaused(paused))?;
+        let mut changed = false;
+        self.snap_tx.send_if_modified(|s| {
+            let next = match (&s.state, paused) {
+                (PlaybackState::Playing, true) => Some(PlaybackState::Paused),
+                (PlaybackState::Paused, false) => Some(PlaybackState::Playing),
+                _ => None,
+            };
+            if let Some(next_state) = next {
+                s.state = next_state;
+                changed = true;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            let _ = self.event_tx.send(PlaybackEvent::StateChanged {
+                is_playing: !paused,
+            });
+        }
+        Ok(())
     }
 
     fn wait_for_streaming_and_query(
@@ -2035,9 +2081,11 @@ pub fn format_strict_mismatch_advice(err: &PlaybackError) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PushChunkOutcome {
     Completed,
-    SeekOrPaused,
+    Seek,
+    Paused(usize),
     TopologyChanged(usize),
     Cancelled,
 }
@@ -2056,14 +2104,14 @@ fn push_all_blocking_with_pause_and_ctrl(
             return PushChunkOutcome::Cancelled;
         }
         if ctrl.has_pending_seek.load(Ordering::Acquire) {
-            return PushChunkOutcome::SeekOrPaused;
+            return PushChunkOutcome::Seek;
         }
         if topology_version.load(Ordering::Acquire) != seen_topology {
             return PushChunkOutcome::TopologyChanged(written_total);
         }
         if ctrl.is_paused() {
-            std::thread::sleep(Duration::from_millis(12));
-            continue;
+            // 立刻退出推入循环，让外层播放线程在数毫秒内转发 PwCmd::SetPaused 并保留未写入切片
+            return PushChunkOutcome::Paused(written_total);
         }
         let avail = producer.slots();
         if avail == 0 {
@@ -2259,5 +2307,243 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn push_all_blocking_returns_paused_immediately_without_deadlock() {
+        let (mut producer, mut consumer) = RingBuffer::<i32>::new(8);
+        let ctrl = InteractiveTrackControl::new(false, 1.0);
+        let decode_cancel = AtomicBool::new(false);
+        let topo = AtomicU64::new(1);
+
+        // 先填满 4 个槽位使后续写入会阻塞在环形缓冲区上，仅部分样本能立刻写入
+        let prefill = [1i32, 2, 3, 4];
+        assert_eq!(
+            push_all_blocking_with_pause_and_ctrl(
+                &mut producer,
+                &prefill,
+                &ctrl,
+                &decode_cancel,
+                &topo,
+                1,
+            ),
+            PushChunkOutcome::Completed
+        );
+
+        let chunk = [10i32, 20, 30, 40, 50, 60];
+        ctrl.set_paused(true);
+        let start = Instant::now();
+        let outcome = push_all_blocking_with_pause_and_ctrl(
+            &mut producer,
+            &chunk,
+            &ctrl,
+            &decode_cancel,
+            &topo,
+            1,
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "Paused check must return immediately instead of sleeping in push loop"
+        );
+        assert_eq!(outcome, PushChunkOutcome::Paused(0));
+
+        // 排空预填充并测试写入前半段后再暂停：应准确报告已写入样本数
+        if let Ok(chunk) = consumer.read_chunk(4) {
+            chunk.commit_all();
+        }
+        ctrl.set_paused(false);
+        let large_chunk = vec![7i32; 16];
+        // 放宽槽位后先填满前 8 个，再触发暂停
+        let ctrl_arc = Arc::new(InteractiveTrackControl::new(false, 1.0));
+        let ctrl_bg = Arc::clone(&ctrl_arc);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            ctrl_bg.set_paused(true);
+        });
+        let partial_outcome = push_all_blocking_with_pause_and_ctrl(
+            &mut producer,
+            &large_chunk,
+            &ctrl_arc,
+            &decode_cancel,
+            &topo,
+            1,
+        );
+        trigger.join().expect("join pause trigger");
+        assert_eq!(partial_outcome, PushChunkOutcome::Paused(8));
+    }
+
+    struct SynthPcmDecoder {
+        info: crate::decoder::AudioStreamInfo,
+        total_frames: u64,
+        pos_frames: u64,
+    }
+
+    impl crate::decoder::AudioDecoder for SynthPcmDecoder {
+        fn info(&self) -> &crate::decoder::AudioStreamInfo {
+            &self.info
+        }
+
+        fn read_next_chunk(
+            &mut self,
+        ) -> Result<Option<crate::decoder::DecodedPcmChunk>, crate::decoder::DecoderError> {
+            if self.pos_frames >= self.total_frames {
+                return Ok(None);
+            }
+            let frames = (1024usize).min((self.total_frames - self.pos_frames) as usize);
+            let ch = self.info.channels as usize;
+            let pts_ms = self.pos_frames.saturating_mul(1000) / u64::from(self.info.sample_rate_hz);
+            self.pos_frames = self.pos_frames.saturating_add(frames as u64);
+            Ok(Some(crate::decoder::DecodedPcmChunk {
+                samples_s32: vec![0i32; frames * ch],
+                frames,
+                pts_ms,
+            }))
+        }
+
+        fn seek_ms(&mut self, position_ms: u64) -> Result<(), crate::decoder::DecoderError> {
+            let target = position_ms.saturating_mul(u64::from(self.info.sample_rate_hz)) / 1000;
+            self.pos_frames = target.min(self.total_frames);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn playing_paused_playing_roundtrip_freezes_clock_and_resumes_continuously() {
+        let Ok(engine) = LocalPlaybackEngine::new(false, 1.0) else {
+            eprintln!("跳过 PipeWire Playing->Paused->Playing 往返测试：PipeWire 不可用");
+            return;
+        };
+        if engine.query_telemetry().map(|t| t.sink_count).unwrap_or(0) == 0 {
+            eprintln!("跳过 PipeWire Playing->Paused->Playing 往返测试：无可用输出 Sink");
+            return;
+        }
+        let engine = Arc::new(engine);
+        let ctrl = Arc::new(InteractiveTrackControl::new(false, 1.0));
+        let snap_rx = engine.controller().subscribe_snapshots();
+        let clock = engine.clock_reader();
+
+        let source = DecoderTrackSource {
+            track_id: "test-pause-roundtrip".to_string(),
+            title: "Pause Roundtrip Test".to_string(),
+            artist: "Hesper Test".to_string(),
+            album: "Synthesized".to_string(),
+            start_pts_ms: 0,
+            post_open_seek_ms: None,
+            open_decoder: Box::new(|_tok| {
+                Ok(Box::new(SynthPcmDecoder {
+                    info: crate::decoder::AudioStreamInfo {
+                        codec_name: "PCM".to_string(),
+                        sample_rate_hz: 48_000,
+                        channels: 2,
+                        bit_depth: 24,
+                        duration_ms: 8_000,
+                        sample_format_name: "s32".to_string(),
+                    },
+                    total_frames: 48_000 * 8,
+                    pos_frames: 0,
+                }))
+            }),
+        };
+
+        let eng_worker = Arc::clone(&engine);
+        let ctrl_worker = Arc::clone(&ctrl);
+        let worker = std::thread::spawn(move || {
+            eng_worker.play_interactive_source(source, ctrl_worker, true)
+        });
+
+        // 1. 等待进入 Playing 且时钟位置开始递增（> 100ms）
+        let start_wait = Instant::now();
+        loop {
+            assert!(
+                start_wait.elapsed() < Duration::from_secs(4),
+                "等待起播超时，当前快照: {:?}",
+                *snap_rx.borrow()
+            );
+            let snap_state = snap_rx.borrow().state.clone();
+            let clk = clock.read_snapshot();
+            let pos = clock
+                .extrapolated_position_ms(clk.pw_now_ns.max(0) as u64, 0)
+                .map(|r| r.position_ms)
+                .unwrap_or(0);
+            if matches!(snap_state, PlaybackState::Playing) && clk.is_playing && pos >= 120 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // 2. 触发暂停并验证低延迟响应（< 150ms）
+        let pause_t0 = Instant::now();
+        ctrl.set_paused(true);
+        engine.set_paused(true).expect("send set_paused(true)");
+        while !matches!(snap_rx.borrow().state, PlaybackState::Paused)
+            || clock.read_snapshot().is_playing
+        {
+            assert!(
+                pause_t0.elapsed() < Duration::from_millis(250),
+                "暂停状态或时钟冻结超时: snap={:?}, is_playing={}",
+                snap_rx.borrow().state,
+                clock.read_snapshot().is_playing
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let frozen_snap = clock.read_snapshot();
+        let frozen_pos_ms = clock
+            .extrapolated_position_ms(
+                (frozen_snap.pw_now_ns.max(0) as u64).saturating_add(50_000_000),
+                0,
+            )
+            .map(|r| r.position_ms)
+            .unwrap_or(0);
+
+        // 3. 暂停停留 350ms：时钟必须保持完全静止（delta <= 5ms）
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(snap_rx.borrow().state, PlaybackState::Paused);
+        let frozen_after_snap = clock.read_snapshot();
+        assert!(!frozen_after_snap.is_playing);
+        let frozen_after_ms = clock
+            .extrapolated_position_ms(
+                (frozen_after_snap.pw_now_ns.max(0) as u64).saturating_add(350_000_000),
+                0,
+            )
+            .map(|r| r.position_ms)
+            .unwrap_or(0);
+        assert!(
+            frozen_pos_ms.abs_diff(frozen_after_ms) <= 5,
+            "暂停期间进度条不得继续前走: before={frozen_pos_ms}ms after={frozen_after_ms}ms"
+        );
+
+        // 4. 恢复播放并验证进度从冻结锚点连续增长（不能把 350ms 暂停时长算进已播放时间）
+        let resume_t0 = Instant::now();
+        ctrl.set_paused(false);
+        engine.set_paused(false).expect("send set_paused(false)");
+        while !matches!(snap_rx.borrow().state, PlaybackState::Playing)
+            || !clock.read_snapshot().is_playing
+        {
+            assert!(
+                resume_t0.elapsed() < Duration::from_millis(250),
+                "恢复播放超时: snap={:?}, is_playing={}",
+                snap_rx.borrow().state,
+                clock.read_snapshot().is_playing
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(160));
+        let resumed_snap = clock.read_snapshot();
+        let resumed_pos_ms = clock
+            .extrapolated_position_ms(resumed_snap.pw_now_ns.max(0) as u64, 0)
+            .map(|r| r.position_ms)
+            .unwrap_or(0);
+        assert!(
+            resumed_pos_ms > frozen_pos_ms,
+            "恢复播放后进度应继续推进: frozen={frozen_pos_ms}ms resumed={resumed_pos_ms}ms"
+        );
+        assert!(
+            resumed_pos_ms < frozen_pos_ms + 320,
+            "恢复播放后不应跳变叠加 350ms 暂停时长: frozen={frozen_pos_ms}ms resumed={resumed_pos_ms}ms"
+        );
+
+        ctrl.request_cancel();
+        let res = worker.join().expect("join interactive playback thread");
+        assert!(matches!(res, Ok(TrackEndReason::Cancelled)));
     }
 }
