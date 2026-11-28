@@ -105,15 +105,13 @@ mod imp {
         #[template_child]
         pub badge_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub volume_menu_button: TemplateChild<gtk::MenuButton>,
+        pub volume_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub mute_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub volume_scale: TemplateChild<gtk::Scale>,
         #[template_child]
         pub volume_adjustment: TemplateChild<gtk::Adjustment>,
-        #[template_child]
-        pub volume_value_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub lyrics_toggle_button: TemplateChild<gtk::ToggleButton>,
 
@@ -145,11 +143,10 @@ mod imp {
                 quality_explanation_label: Default::default(),
                 strict_switch: Default::default(),
                 badge_button: Default::default(),
-                volume_menu_button: Default::default(),
+                volume_box: Default::default(),
                 mute_button: Default::default(),
                 volume_scale: Default::default(),
                 volume_adjustment: Default::default(),
-                volume_value_label: Default::default(),
                 lyrics_toggle_button: Default::default(),
                 action_tx: RefCell::new(None),
                 suppress_signals: Cell::new(false),
@@ -290,7 +287,7 @@ impl HesperPlayerBar {
             bar.imp().volume_adjustment.set_value(f64::from(next));
         });
 
-        // 在音量按钮上直接滚轮微调音量（±5%）
+        // 在内联音量区上直接滚轮微调音量（±5%）
         let scroll_ctrl =
             gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let bar_weak = self.downgrade();
@@ -306,7 +303,7 @@ impl HesperPlayerBar {
             bar.imp().volume_adjustment.set_value(next);
             glib::Propagation::Stop
         });
-        imp.volume_menu_button.add_controller(scroll_ctrl);
+        imp.volume_box.add_controller(scroll_ctrl);
 
         let bar_weak = self.downgrade();
         imp.seek_scale
@@ -329,15 +326,14 @@ impl HesperPlayerBar {
         let imp = self.imp();
         let pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
         if locked {
-            imp.volume_value_label.set_label("Lock");
-            imp.volume_menu_button
-                .set_icon_name("audio-volume-high-symbolic");
             imp.mute_button.set_icon_name("audio-volume-high-symbolic");
+            imp.mute_button
+                .set_tooltip_text(Some("Volume locked at 100% (Strict Bit-Perfect)"));
         } else {
-            imp.volume_value_label.set_label(&format!("{pct}%"));
             let icon = volume_icon_name(volume);
-            imp.volume_menu_button.set_icon_name(icon);
             imp.mute_button.set_icon_name(icon);
+            imp.mute_button
+                .set_tooltip_text(Some(&format!("Volume {pct}% (click to mute)")));
         }
     }
 

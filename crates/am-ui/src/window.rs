@@ -1213,7 +1213,7 @@ mod tests {
             assert!(win.player_bar().strict_switch().is_active());
             assert_eq!(win.player_bar().compact_badge_text(), "24/96");
             assert!(win.player_bar().seek_scale().hexpands());
-            assert!(win.player_bar().seek_scale().width_request() >= 200);
+            assert!(win.player_bar().seek_scale().width_request() >= 360);
             assert!(win.imp().lyrics_bottom_sheet.bottom_bar().is_none());
 
             // 3. 窗口透明切换与歌词 BottomSheet 切换

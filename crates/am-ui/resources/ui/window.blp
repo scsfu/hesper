@@ -46,19 +46,20 @@ template $HesperWindow: Adw.ApplicationWindow {
                 Gtk.ListBox nav_list {
                   selection-mode: single;
                   vexpand: true;
-                  styles ["navigation-sidebar"]
+                  styles ["navigation-sidebar", "hesper-nav-list"]
 
                   Gtk.ListBoxRow nav_search_row {
                     name: "search";
                     Gtk.Box {
                       orientation: horizontal;
-                      spacing: 10;
-                      margin-top: 8;
-                      margin-bottom: 8;
-                      margin-start: 6;
-                      margin-end: 6;
-                      Gtk.Image { icon-name: "system-search-symbolic"; }
-                      Gtk.Label { label: "Search"; xalign: 0.0; }
+                      spacing: 12;
+                      valign: center;
+                      margin-top: 6;
+                      margin-bottom: 6;
+                      margin-start: 12;
+                      margin-end: 12;
+                      Gtk.Image { icon-name: "system-search-symbolic"; pixel-size: 16; valign: center; }
+                      Gtk.Label { label: "Search"; xalign: 0.0; valign: center; }
                     }
                   }
 
@@ -66,13 +67,14 @@ template $HesperWindow: Adw.ApplicationWindow {
                     name: "collection";
                     Gtk.Box {
                       orientation: horizontal;
-                      spacing: 10;
-                      margin-top: 8;
-                      margin-bottom: 8;
-                      margin-start: 6;
-                      margin-end: 6;
-                      Gtk.Image { icon-name: "library-music-symbolic"; }
-                      Gtk.Label { label: "Album / Playlist"; xalign: 0.0; }
+                      spacing: 12;
+                      valign: center;
+                      margin-top: 6;
+                      margin-bottom: 6;
+                      margin-start: 12;
+                      margin-end: 12;
+                      Gtk.Image { icon-name: "library-music-symbolic"; pixel-size: 16; valign: center; }
+                      Gtk.Label { label: "Album / Playlist"; xalign: 0.0; valign: center; }
                     }
                   }
 
@@ -80,13 +82,14 @@ template $HesperWindow: Adw.ApplicationWindow {
                     name: "queue";
                     Gtk.Box {
                       orientation: horizontal;
-                      spacing: 10;
-                      margin-top: 8;
-                      margin-bottom: 8;
-                      margin-start: 6;
-                      margin-end: 6;
-                      Gtk.Image { icon-name: "view-list-symbolic"; }
-                      Gtk.Label { label: "Queue"; xalign: 0.0; }
+                      spacing: 12;
+                      valign: center;
+                      margin-top: 6;
+                      margin-bottom: 6;
+                      margin-start: 12;
+                      margin-end: 12;
+                      Gtk.Image { icon-name: "view-list-symbolic"; pixel-size: 16; valign: center; }
+                      Gtk.Label { label: "Queue"; xalign: 0.0; valign: center; }
                     }
                   }
 
@@ -94,13 +97,14 @@ template $HesperWindow: Adw.ApplicationWindow {
                     name: "account";
                     Gtk.Box {
                       orientation: horizontal;
-                      spacing: 10;
-                      margin-top: 8;
-                      margin-bottom: 8;
-                      margin-start: 6;
-                      margin-end: 6;
-                      Gtk.Image { icon-name: "avatar-default-symbolic"; }
-                      Gtk.Label { label: "Account & Wrapper"; xalign: 0.0; }
+                      spacing: 12;
+                      valign: center;
+                      margin-top: 6;
+                      margin-bottom: 6;
+                      margin-start: 12;
+                      margin-end: 12;
+                      Gtk.Image { icon-name: "avatar-default-symbolic"; pixel-size: 16; valign: center; }
+                      Gtk.Label { label: "Account & Wrapper"; xalign: 0.0; valign: center; }
                     }
                   }
 
@@ -108,13 +112,14 @@ template $HesperWindow: Adw.ApplicationWindow {
                     name: "settings";
                     Gtk.Box {
                       orientation: horizontal;
-                      spacing: 10;
-                      margin-top: 8;
-                      margin-bottom: 8;
-                      margin-start: 6;
-                      margin-end: 6;
-                      Gtk.Image { icon-name: "emblem-system-symbolic"; }
-                      Gtk.Label { label: "Settings"; xalign: 0.0; }
+                      spacing: 12;
+                      valign: center;
+                      margin-top: 6;
+                      margin-bottom: 6;
+                      margin-start: 12;
+                      margin-end: 12;
+                      Gtk.Image { icon-name: "emblem-system-symbolic"; pixel-size: 16; valign: center; }
+                      Gtk.Label { label: "Settings"; xalign: 0.0; valign: center; }
                     }
                   }
                 }
@@ -197,12 +202,15 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                         Gtk.SearchEntry search_entry {
                           hexpand: true;
+                          valign: center;
                           placeholder-text: "Search Apple Music catalog (songs, albums, playlists)...";
+                          styles ["hesper-search-entry"]
                         }
 
                         Gtk.Button search_submit_button {
                           label: "Search";
-                          styles ["suggested-action"]
+                          valign: center;
+                          styles ["suggested-action", "pill", "hesper-search-btn"]
                         }
                       }
 
