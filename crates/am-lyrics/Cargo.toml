@@ -1,0 +1,20 @@
+[package]
+name = "am-lyrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+am-core.workspace = true
+gtk4.workspace = true
+glib.workspace = true
+roxmltree.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+clap.workspace = true
+image.workspace = true
+tracing-subscriber.workspace = true

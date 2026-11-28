@@ -1,0 +1,67 @@
+/*
+ * Hesper GTK 4.24 / libadwaita 1.10 / Hyprland 0.57.2 基础样式表
+ *
+ * 规则约束：
+ * 1. 窗口级 ext-background-effect-v1 仅通过 `backdrop-filter: blur(1px)` 申报透明模糊区域，
+ *    实际模糊强度与算法完全交由合成器控制（Hyprland 配置保持用户主权，绝不篡改）。
+ * 2. 内部悬浮栏禁止启用内部 `backdrop-filter`，默认采用 M3 Tonal 半透明/实色表面以守住 240Hz 4.167ms 预算。
+ * 3. `.hesper-dark` / `.hesper-light` 由顶层窗口同步，am-lyrics 240Hz 热路径不读取 CSS。
+ */
+
+.hesper-window {
+  --hesper-surface-container: rgba(28, 28, 34, 0.92);
+}
+
+.hesper-window.hesper-dark {
+  background-color: rgba(18, 18, 24, 0.72);
+  color: rgba(245, 245, 250, 0.94);
+  backdrop-filter: blur(1px);
+  --hesper-surface-container: rgba(34, 34, 42, 0.92);
+}
+
+.hesper-window.hesper-light {
+  background-color: rgba(246, 245, 250, 0.76);
+  color: rgba(22, 22, 28, 0.94);
+  backdrop-filter: blur(1px);
+  --hesper-surface-container: rgba(238, 236, 244, 0.94);
+}
+
+.hesper-window.hesper-opaque.hesper-dark {
+  background-color: rgb(18, 18, 24);
+  backdrop-filter: none;
+}
+
+.hesper-window.hesper-opaque.hesper-light {
+  background-color: rgb(246, 245, 250);
+  backdrop-filter: none;
+}
+
+/* 内部悬浮状态栏：M3 Tonal 表面，零内部 backdrop-filter */
+.hesper-floating-bar {
+  background-color: var(--hesper-surface-container);
+  border-radius: 14px;
+  padding: 10px 16px;
+  border: 1px solid alpha(currentColor, 0.12);
+}
+
+.hesper-badge-pill {
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-weight: 600;
+  font-size: 0.85em;
+}
+
+.hesper-badge-green {
+  background-color: rgba(46, 160, 67, 0.24);
+  color: rgb(110, 231, 135);
+}
+
+.hesper-badge-yellow {
+  background-color: rgba(210, 153, 34, 0.26);
+  color: rgb(246, 200, 92);
+}
+
+.hesper-badge-error {
+  background-color: rgba(248, 81, 73, 0.24);
+  color: rgb(255, 139, 133);
+}

@@ -1,0 +1,52 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $HesperWindow: Adw.ApplicationWindow {
+  title: "Hesper";
+  default-width: 960;
+  default-height: 640;
+  styles ["hesper-window"]
+
+  content: Adw.ToolbarView {
+    [top]
+    Adw.HeaderBar {
+      title-widget: Adw.WindowTitle {
+        title: "Hesper";
+        subtitle: "Lossless Apple Music";
+      };
+    }
+
+    content: Gtk.Box root_box {
+      orientation: vertical;
+      spacing: 12;
+      margin-top: 12;
+      margin-bottom: 12;
+      margin-start: 16;
+      margin-end: 16;
+
+      // 冻结契约：直接在此容器内挂载 am_lyrics::LyricsView，严禁外套 Gtk.ScrolledWindow
+      Gtk.Box lyrics_slot {
+        orientation: vertical;
+        hexpand: true;
+        vexpand: true;
+      }
+
+      Gtk.Box status_bar {
+        orientation: horizontal;
+        spacing: 12;
+        styles ["hesper-floating-bar"]
+
+        Gtk.Label status_label {
+          label: "Ready · M2 Skeleton Lock";
+          hexpand: true;
+          xalign: 0.0;
+        }
+
+        Gtk.Label badge_label {
+          label: "Idle";
+          styles ["hesper-badge-pill"]
+        }
+      }
+    };
+  };
+}

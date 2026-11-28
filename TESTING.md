@@ -225,3 +225,42 @@ cargo run -- smoke play-online --max-secs 10 <aac_only_adam_id>
   * <song_2> | alac 24bit/44100Hz | action=DrainingForRateSwitch(96000->44100) | ... | driver=44100Hz | badge=GREEN:BitPerfect(44100Hz/24bit)
 ```
 
+---
+
+## M2 骨架锁定（Blueprint 构建链、契约校验与 GTK4 冒烟窗口）
+
+### 1. 工作区全量门禁与 `--locked` 冻结校验
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo check --workspace --all-features --locked
+# 无头 CLI feature 回归门禁：
+cargo check --no-default-features --locked
+cargo check --no-default-features --features online --locked
+```
+
+### 2. Blueprint 构建产物与冒烟窗口实机启动
+
+```bash
+# 1. 交互式弹出 Hesper GTK4 + libadwaita + Blueprint 冒烟窗口（Hyprland 0.57.2）
+cargo run --locked
+
+# 2. 自动化定时关闭冒烟校验（800ms 后优雅退出，零 GTK critical 警告）
+HESPER_SMOKE_EXIT_MS=800 cargo run --locked
+
+# 3. 独立运行 am-lyrics 240Hz 压测二进制占位入口（禁止外套 GtkScrolledWindow）
+HESPER_SMOKE_EXIT_MS=800 cargo run --locked -p am-lyrics --example demo
+
+# 4. 确认 M1a/M1b 无头验收子命令零破坏
+cargo run --locked -- smoke play-local --help
+cargo run --locked -- smoke play-online --help
+```
+
+**本机（Hyprland 0.57.2 / GTK 4.24.2 / libadwaita 1.10.0）预期表现**：
+- `am-ui/build.rs` 自动调用 `blueprint-compiler 0.22.2 batch-compile` 生成 `ui/window.ui`，并由 `glib-compile-resources 2.90.2` 打包为内嵌 `hesper.gresource`；
+- 冒烟窗口带 `.hesper-window` + `.hesper-dark`/`.hesper-light` 类并随系统 `AdwStyleManager` 自动切换，窗口通过 `backdrop-filter: blur(1px)` 申报 Hyprland `ext-background-effect-v1` 背景模糊区域且不修改合成器强度；
+- 底部状态栏采用 M3 Tonal 半透明表面（无内部 `backdrop-filter`），中央 `LyricsView` 默认启用 `hexpand`/`vexpand` 与 `Overflow::Hidden`。
+
+

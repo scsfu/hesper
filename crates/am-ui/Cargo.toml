@@ -1,0 +1,23 @@
+[package]
+name = "am-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+am-core.workspace = true
+am-lyrics.workspace = true
+gtk4.workspace = true
+libadwaita.workspace = true
+glib.workspace = true
+material-colors.workspace = true
+image.workspace = true
+async-channel.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+glib-build-tools.workspace = true
