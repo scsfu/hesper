@@ -6,6 +6,7 @@ pub mod config;
 pub mod fallback;
 pub mod offset;
 pub mod playback;
+pub mod queue;
 pub mod theme;
 
 pub use cache::{CacheStats, XdgCacheStore, format_human_size};
@@ -21,5 +22,8 @@ pub use playback::{
     BitPerfectBadge, NonBitPerfectReason, PlaybackCommand, PlaybackController, PlaybackError,
     PlaybackEvent, PlaybackSnapshot, PlaybackState, TrackMetadata, check_strict_bit_perfect,
     evaluate_bit_perfect_badge,
+};
+pub use queue::{
+    PlaybackMode, PlaybackQueueEngine, QueueAdvance, QueueTrackId, RemoveQueueOutcome,
 };
 pub use theme::{DynamicPalette, RgbaColor};

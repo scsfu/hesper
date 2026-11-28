@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use am_core::{
-    AudioClockReader, PlaybackCommand, PlaybackController, PlaybackEvent, PlaybackSnapshot,
-    PlaybackState, TrackMetadata,
+    AudioClockReader, PlaybackCommand, PlaybackController, PlaybackEvent, PlaybackMode,
+    PlaybackSnapshot, PlaybackState, TrackMetadata,
 };
 use tracing::{debug, info, warn};
 use zbus::fdo;
@@ -24,6 +24,7 @@ pub struct MprisSharedData {
     pub snapshot: PlaybackSnapshot,
     pub track: Option<TrackMetadata>,
     pub artwork_uri: Option<String>,
+    pub playback_mode: PlaybackMode,
     pub can_go_next: bool,
     pub can_go_previous: bool,
     pub can_seek: bool,
@@ -34,6 +35,7 @@ pub enum MprisUiControl {
     RaiseWindow,
     QuitApp,
     ResumeOrStartQueue,
+    SetPlaybackMode(PlaybackMode),
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +52,7 @@ pub enum MprisUpdate {
         can_go_previous: bool,
         can_seek: bool,
     },
+    PlaybackMode(PlaybackMode),
 }
 
 struct MprisRoot {
@@ -221,7 +224,28 @@ impl MprisPlayer {
 
     #[zbus(property)]
     async fn loop_status(&self) -> String {
-        "None".to_string()
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .playback_mode
+            .mpris_loop_status()
+            .to_string()
+    }
+
+    #[zbus(property)]
+    async fn set_loop_status(&self, status: String) -> fdo::Result<()> {
+        let current = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .playback_mode;
+        let next = PlaybackMode::from_mpris_loop_status(current, status.trim());
+        if next != current {
+            let _ = self
+                .ui_ctrl_tx
+                .try_send(MprisUiControl::SetPlaybackMode(next));
+        }
+        Ok(())
     }
 
     #[zbus(property)]
@@ -231,7 +255,27 @@ impl MprisPlayer {
 
     #[zbus(property)]
     async fn shuffle(&self) -> bool {
-        false
+        self.shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .playback_mode
+            .mpris_shuffle()
+    }
+
+    #[zbus(property)]
+    async fn set_shuffle(&self, shuffle: bool) -> fdo::Result<()> {
+        let current = self
+            .shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .playback_mode;
+        let next = PlaybackMode::from_mpris_shuffle(current, shuffle);
+        if next != current {
+            let _ = self
+                .ui_ctrl_tx
+                .try_send(MprisUiControl::SetPlaybackMode(next));
+        }
+        Ok(())
     }
 
     #[zbus(property)]
@@ -508,6 +552,24 @@ async fn handle_mpris_update(
                 let _ = iface.can_seek_changed(emitter).await;
             }
         }
+        MprisUpdate::PlaybackMode(mode) => {
+            let (loop_ch, shuf_ch) = {
+                let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
+                let prev = guard.playback_mode;
+                guard.playback_mode = mode;
+                (
+                    prev.mpris_loop_status() != mode.mpris_loop_status(),
+                    prev.mpris_shuffle() != mode.mpris_shuffle(),
+                )
+            };
+            let iface = iface_ref.get().await;
+            if loop_ch {
+                let _ = iface.loop_status_changed(emitter).await;
+            }
+            if shuf_ch {
+                let _ = iface.shuffle_changed(emitter).await;
+            }
+        }
     }
 }
 
@@ -659,5 +721,12 @@ mod tests {
         assert!(meta.contains_key("xesam:artist"));
         assert!(meta.contains_key("xesam:album"));
         assert!(meta.contains_key("mpris:artUrl"));
+
+        assert_eq!(PlaybackMode::Sequential.mpris_loop_status(), "None");
+        assert!(!PlaybackMode::Sequential.mpris_shuffle());
+        assert_eq!(PlaybackMode::RepeatAll.mpris_loop_status(), "Playlist");
+        assert_eq!(PlaybackMode::RepeatOne.mpris_loop_status(), "Track");
+        assert!(PlaybackMode::Shuffle.mpris_shuffle());
+        assert_eq!(PlaybackMode::Autoplay.mpris_loop_status(), "None");
     }
 }

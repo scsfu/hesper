@@ -9,6 +9,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::offset::LyricsOffsetStore;
+use crate::queue::PlaybackMode;
 
 /// 环境变量覆盖 `developer-token` 的逃生口名称。
 pub const ENV_HESPER_DEV_TOKEN: &str = "HESPER_DEV_TOKEN";
@@ -43,6 +44,8 @@ pub struct HesperConfig {
     pub lyrics_offsets: LyricsOffsetStore,
     /// 播放期间启用 Wayland `zwp_idle_inhibit_manager_v1` 防休眠（默认 false，以免意外阻断 `hypridle`）。
     pub idle_inhibit_enabled: bool,
+    /// 队列播放模式（默认顺序播放 `sequential`）。
+    pub playback_mode: PlaybackMode,
 }
 
 impl Default for HesperConfig {
@@ -55,6 +58,7 @@ impl Default for HesperConfig {
             developer_token_override: None,
             lyrics_offsets: LyricsOffsetStore::default(),
             idle_inhibit_enabled: false,
+            playback_mode: PlaybackMode::default(),
         }
     }
 }
@@ -230,10 +234,16 @@ mod tests {
         let reloaded = HesperConfig::load_or_init_at(&path).expect("reload");
         assert!(reloaded.idle_inhibit_enabled);
 
-        // 向后兼容缺少 idle_inhibit_enabled 字段的旧配置
+        // 向后兼容缺少 idle_inhibit_enabled / playback_mode 字段的旧配置
         fs::write(&path, "device_id = \"0123456789abcdef\"\n").expect("write legacy");
         let legacy = HesperConfig::load_or_init_at(&path).expect("legacy");
         assert!(!legacy.idle_inhibit_enabled);
+        assert_eq!(legacy.playback_mode, PlaybackMode::Sequential);
+
+        cfg.playback_mode = PlaybackMode::Autoplay;
+        cfg.save_at(&path).expect("save autoplay");
+        let reloaded_mode = HesperConfig::load_or_init_at(&path).expect("reload autoplay");
+        assert_eq!(reloaded_mode.playback_mode, PlaybackMode::Autoplay);
 
         let _ = fs::remove_dir_all(&dir);
     }

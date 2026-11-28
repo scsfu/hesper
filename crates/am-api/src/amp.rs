@@ -373,6 +373,116 @@ impl<S: SecretStorage> AmpClient<S> {
         }
     }
 
+    /// 为 `∞` 自动播放拉取相关推荐/电台曲目（Station Next-Tracks -> Artist Top Songs + Similar Artists -> 搜索兜底）。
+    pub async fn fetch_autoplay_tracks(
+        &self,
+        storefront: &str,
+        seed_song_id: &str,
+        seed_artist_name: &str,
+        exclude_ids: &HashSet<String>,
+        limit: usize,
+    ) -> Result<Vec<CatalogSong>, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let max_items = limit.clamp(1, 20);
+        let mut collected: Vec<CatalogSong> = Vec::new();
+        let mut seen: HashSet<String> = exclude_ids.clone();
+        if !seed_song_id.trim().is_empty() {
+            seen.insert(seed_song_id.trim().to_string());
+        }
+
+        let push_unique = |candidates: Vec<CatalogSong>,
+                           out: &mut Vec<CatalogSong>,
+                           seen_set: &mut HashSet<String>| {
+            for song in candidates {
+                if out.len() >= max_items {
+                    break;
+                }
+                if !song.id.is_empty() && seen_set.insert(song.id.clone()) {
+                    out.push(song);
+                }
+            }
+        };
+
+        // 1. 若已持有 media-user-token，优先尝试 Apple Music Song Station / next-tracks 电台流
+        let has_user_token = matches!(self.auth.media_user_token().await, Ok(Some(_)));
+        if has_user_token && !seed_song_id.trim().is_empty() {
+            let station_url = format!(
+                "{}/v1/catalog/{sf}/songs/{seed_song_id}/station",
+                self.base_url
+            );
+            if let Ok(station_json) = self.get_json_with_auth(&station_url, true).await
+                && let Some(station_id) = parse_station_id_json(&station_json)
+            {
+                let next_url = format!(
+                    "{}/v1/me/stations/next-tracks/{station_id}?limit={max_items}&extend=extendedAssetUrls",
+                    self.base_url
+                );
+                if let Ok(next_json) = self.post_json_with_auth(&next_url, true).await {
+                    let list = parse_song_list_data_json(&next_json);
+                    push_unique(list, &mut collected, &mut seen);
+                }
+            }
+        }
+
+        // 2. 回退到主唱艺人 Top Songs 与 Similar Artists
+        if collected.len() < max_items && !seed_song_id.trim().is_empty() {
+            let song_artists_url = format!(
+                "{}/v1/catalog/{sf}/songs/{seed_song_id}?include=artists",
+                self.base_url
+            );
+            if let Ok(song_json) = self.get_json_with_auth(&song_artists_url, false).await
+                && let Some(artist_id) = parse_song_primary_artist_id(&song_json)
+            {
+                let top_url = format!(
+                    "{}/v1/catalog/{sf}/artists/{artist_id}/view/top-songs?limit=15&extend=extendedAssetUrls",
+                    self.base_url
+                );
+                if let Ok(top_json) = self.get_json_with_auth(&top_url, false).await {
+                    push_unique(
+                        parse_song_list_data_json(&top_json),
+                        &mut collected,
+                        &mut seen,
+                    );
+                }
+
+                if collected.len() < max_items {
+                    let sim_url = format!(
+                        "{}/v1/catalog/{sf}/artists/{artist_id}/view/similar-artists?limit=4",
+                        self.base_url
+                    );
+                    if let Ok(sim_json) = self.get_json_with_auth(&sim_url, false).await
+                        && let Some(sim_id) = parse_first_data_id(&sim_json)
+                    {
+                        let sim_top_url = format!(
+                            "{}/v1/catalog/{sf}/artists/{sim_id}/view/top-songs?limit=10&extend=extendedAssetUrls",
+                            self.base_url
+                        );
+                        if let Ok(sim_top_json) = self.get_json_with_auth(&sim_top_url, false).await
+                        {
+                            push_unique(
+                                parse_song_list_data_json(&sim_top_json),
+                                &mut collected,
+                                &mut seen,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 最终兜底：使用艺人名目录搜索
+        if collected.len() < max_items
+            && !seed_artist_name.trim().is_empty()
+            && let Ok(songs) = self
+                .search_catalog_songs(sf, seed_artist_name.trim(), 15)
+                .await
+        {
+            push_unique(songs, &mut collected, &mut seen);
+        }
+
+        Ok(collected)
+    }
+
     /// 下载任意公开静态资源字节（如专辑封面图）。
     pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>, AmpError> {
         let resp = self.http.get(url).send().await?.error_for_status()?;
@@ -395,11 +505,31 @@ impl<S: SecretStorage> AmpClient<S> {
         url: &str,
         require_user_token: bool,
     ) -> Result<Value, AmpError> {
+        self.request_json_with_auth(reqwest::Method::GET, url, require_user_token)
+            .await
+    }
+
+    async fn post_json_with_auth(
+        &self,
+        url: &str,
+        require_user_token: bool,
+    ) -> Result<Value, AmpError> {
+        self.request_json_with_auth(reqwest::Method::POST, url, require_user_token)
+            .await
+    }
+
+    async fn request_json_with_auth(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        require_user_token: bool,
+    ) -> Result<Value, AmpError> {
         let url_owned = url.to_string();
         self.auth
             .execute_with_auth_recovery(true, require_user_token, |dev_tok, user_tok| {
                 let client = self.http.clone();
                 let u = url_owned.clone();
+                let m = method.clone();
                 async move {
                     let mut headers = HeaderMap::new();
                     let bearer = format!("Bearer {}", dev_tok.expose());
@@ -425,7 +555,7 @@ impl<S: SecretStorage> AmpClient<S> {
                         }
                     }
 
-                    send_get_json_with_backoff(&client, &u, headers).await
+                    send_json_with_backoff(&client, m, &u, headers).await
                 }
             })
             .await
@@ -433,8 +563,9 @@ impl<S: SecretStorage> AmpClient<S> {
     }
 }
 
-async fn send_get_json_with_backoff(
+async fn send_json_with_backoff(
     client: &Client,
+    method: reqwest::Method,
     url: &str,
     headers: HeaderMap,
 ) -> Result<Value, AuthCallError<AmpError>> {
@@ -445,7 +576,12 @@ async fn send_get_json_with_backoff(
         if *delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
         }
-        let resp = match client.get(url).headers(headers.clone()).send().await {
+        let req = if method == reqwest::Method::POST {
+            client.post(url).headers(headers.clone()).body("")
+        } else {
+            client.request(method.clone(), url).headers(headers.clone())
+        };
+        let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
                 if attempt + 1 < BACKOFFS_MS.len() {
@@ -555,6 +691,37 @@ fn normalize_storefront(storefront: &str) -> &str {
 
 pub fn parse_lyrics_ttml_json(v: &Value) -> Option<String> {
     v.pointer("/data/0/attributes/ttml")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub fn parse_station_id_json(v: &Value) -> Option<String> {
+    parse_first_data_id(v)
+}
+
+pub fn parse_song_list_data_json(v: &Value) -> Vec<CatalogSong> {
+    v.get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|node| parse_song_node(node).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_first_data_id(v: &Value) -> Option<String> {
+    v.pointer("/data/0/id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_song_primary_artist_id(v: &Value) -> Option<String> {
+    v.pointer("/data/0/relationships/artists/data/0/id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1808,5 +1975,61 @@ track_gr128.m3u8
                 .expect("lib collection");
         assert_eq!(lib_col.tracks.len(), 1);
         assert_eq!(lib_col.tracks[0].id, "9990001");
+    }
+
+    #[test]
+    fn parses_autoplay_station_artist_and_song_list() {
+        let station_json: Value = serde_json::from_str(r#"{"data":[{"id":"ra.123456"}]}"#).unwrap();
+        assert_eq!(
+            parse_station_id_json(&station_json).as_deref(),
+            Some("ra.123456")
+        );
+
+        let song_artists_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "101",
+                    "relationships": {
+                        "artists": { "data": [{ "id": "artist-99", "type": "artists" }] }
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_song_primary_artist_id(&song_artists_json).as_deref(),
+            Some("artist-99")
+        );
+
+        let next_tracks_json: Value = serde_json::from_str(
+            r#"{
+                "data": [
+                    {
+                        "id": "501",
+                        "attributes": {
+                            "name": "Recommended One",
+                            "artistName": "Artist",
+                            "albumName": "Album",
+                            "durationInMillis": 195000,
+                            "audioTraits": ["lossless"]
+                        }
+                    },
+                    {
+                        "id": "502",
+                        "attributes": {
+                            "name": "Recommended Two",
+                            "artistName": "Artist",
+                            "albumName": "Album",
+                            "durationInMillis": 210000
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let parsed = parse_song_list_data_json(&next_tracks_json);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "501");
+        assert_eq!(parsed[1].id, "502");
     }
 }

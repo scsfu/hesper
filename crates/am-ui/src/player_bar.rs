@@ -1,17 +1,13 @@
-//! 模块化底部两层式 M3 Tonal 播放控制栏 (`resources/ui/player_bar.blp`)。
-//!
-//! 布局设计与视觉参考：
-//! - Euphonica (`bar.ui` / `seekbar.ui`)：顶部全宽进度条 + 底部三栏对称停靠底栏；
-//! - High Tide (`window.blp`)：紧凑音频质量入口；
-//! - Amberol (`playback-control.blp` / `volume-control.blp`)：弹出式音量控制、静音切换与圆角阴影封面。
+//! 模块化底部 M3 Tonal 播放控制栏 (`resources/ui/player_bar.blp`)。
 
 use std::cell::{Cell, RefCell};
 
-use am_core::{BitPerfectBadge, PlaybackError, PlaybackSnapshot, PlaybackState};
+use am_core::{BitPerfectBadge, PlaybackError, PlaybackMode, PlaybackSnapshot, PlaybackState};
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
 use gtk4::{CompositeTemplate, gdk, glib, prelude::*};
 
+use crate::artwork::HesperArtworkFrame;
 use crate::badges::{
     BadgeDetails, BadgeTone, describe_badge, describe_playback_error, format_compact_badge_label,
 };
@@ -30,7 +26,27 @@ pub fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-fn volume_icon_name(volume: f32) -> &'static str {
+pub fn playback_mode_icon_name(mode: PlaybackMode) -> &'static str {
+    match mode {
+        PlaybackMode::Sequential => "media-playlist-consecutive-symbolic",
+        PlaybackMode::RepeatAll => "media-playlist-repeat-symbolic",
+        PlaybackMode::RepeatOne => "media-playlist-repeat-song-symbolic",
+        PlaybackMode::Shuffle => "media-playlist-shuffle-symbolic",
+        PlaybackMode::Autoplay => "hesper-autoplay-symbolic",
+    }
+}
+
+pub fn playback_mode_tooltip(mode: PlaybackMode) -> &'static str {
+    match mode {
+        PlaybackMode::Sequential => "Playback Mode: Sequential (click to cycle)",
+        PlaybackMode::RepeatAll => "Playback Mode: Repeat All (click to cycle)",
+        PlaybackMode::RepeatOne => "Playback Mode: Repeat One (click to cycle)",
+        PlaybackMode::Shuffle => "Playback Mode: Shuffle (click to cycle)",
+        PlaybackMode::Autoplay => "Playback Mode: ∞ Autoplay (click to cycle)",
+    }
+}
+
+pub(crate) fn volume_icon_name(volume: f32) -> &'static str {
     if volume <= 0.005 {
         "audio-volume-muted-symbolic"
     } else if volume < 0.34 {
@@ -42,7 +58,7 @@ fn volume_icon_name(volume: f32) -> &'static str {
     }
 }
 
-fn dot_css_class(tone: BadgeTone) -> &'static str {
+pub(crate) fn dot_css_class(tone: BadgeTone) -> &'static str {
     match tone {
         BadgeTone::Green => "hesper-dot-green",
         BadgeTone::Yellow => "hesper-dot-yellow",
@@ -51,7 +67,7 @@ fn dot_css_class(tone: BadgeTone) -> &'static str {
     }
 }
 
-fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
+pub(crate) fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
     match tone {
         BadgeTone::Green => "hesper-quality-green",
         BadgeTone::Yellow => "hesper-quality-yellow",
@@ -71,13 +87,15 @@ mod imp {
         #[template_child]
         pub controls_right_box: TemplateChild<gtk::Box>,
         #[template_child]
-        pub artwork_stack: TemplateChild<gtk::Stack>,
+        pub open_lyrics_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub cover_picture: TemplateChild<gtk::Picture>,
+        pub artwork_frame: TemplateChild<HesperArtworkFrame>,
         #[template_child]
         pub track_title_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub track_subtitle_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub mode_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub prev_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -109,6 +127,8 @@ mod imp {
         #[template_child]
         pub badge_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub queue_drawer_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
         pub volume_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub mute_button: TemplateChild<gtk::Button>,
@@ -116,8 +136,6 @@ mod imp {
         pub volume_scale: TemplateChild<gtk::Scale>,
         #[template_child]
         pub volume_adjustment: TemplateChild<gtk::Adjustment>,
-        #[template_child]
-        pub lyrics_toggle_button: TemplateChild<gtk::ToggleButton>,
 
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub suppress_signals: Cell<bool>,
@@ -130,10 +148,11 @@ mod imp {
             Self {
                 main_row_box: Default::default(),
                 controls_right_box: Default::default(),
-                artwork_stack: Default::default(),
-                cover_picture: Default::default(),
+                open_lyrics_button: Default::default(),
+                artwork_frame: Default::default(),
                 track_title_label: Default::default(),
                 track_subtitle_label: Default::default(),
+                mode_button: Default::default(),
                 prev_button: Default::default(),
                 play_pause_button: Default::default(),
                 next_button: Default::default(),
@@ -149,11 +168,11 @@ mod imp {
                 quality_explanation_label: Default::default(),
                 strict_switch: Default::default(),
                 badge_button: Default::default(),
+                queue_drawer_button: Default::default(),
                 volume_box: Default::default(),
                 mute_button: Default::default(),
                 volume_scale: Default::default(),
                 volume_adjustment: Default::default(),
-                lyrics_toggle_button: Default::default(),
                 action_tx: RefCell::new(None),
                 suppress_signals: Cell::new(false),
                 duration_ms: Cell::new(0),
@@ -169,6 +188,7 @@ mod imp {
         type ParentType = gtk::Box;
 
         fn class_init(klass: &mut Self::Class) {
+            HesperArtworkFrame::ensure_type();
             klass.bind_template();
         }
 
@@ -180,6 +200,7 @@ mod imp {
     impl ObjectImpl for HesperPlayerBar {
         fn constructed(&self) {
             self.parent_constructed();
+            self.artwork_frame.set_fixed_size(52);
             self.obj().wire_signals();
         }
     }
@@ -189,7 +210,7 @@ mod imp {
 }
 
 glib::wrapper! {
-    /// 底部两层式 M3 Tonal 播放控制栏组件。
+    /// 底部三栏紧凑 M3 Tonal 播放控制栏组件。
     pub struct HesperPlayerBar(ObjectSubclass<imp::HesperPlayerBar>)
         @extends gtk::Box, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
@@ -221,6 +242,20 @@ impl HesperPlayerBar {
         let imp = self.imp();
 
         let bar_weak = self.downgrade();
+        imp.open_lyrics_button.connect_clicked(move |_| {
+            if let Some(bar) = bar_weak.upgrade() {
+                bar.emit_action(UiAction::ToggleLyricsPage);
+            }
+        });
+
+        let bar_weak = self.downgrade();
+        imp.mode_button.connect_clicked(move |_| {
+            if let Some(bar) = bar_weak.upgrade() {
+                bar.emit_action(UiAction::CyclePlaybackMode);
+            }
+        });
+
+        let bar_weak = self.downgrade();
         imp.play_pause_button.connect_clicked(move |_| {
             if let Some(bar) = bar_weak.upgrade() {
                 bar.emit_action(UiAction::PlayPause);
@@ -241,7 +276,15 @@ impl HesperPlayerBar {
             }
         });
 
-        // Strict Bit-Perfect 开关收拢至音质 Popover
+        let bar_weak = self.downgrade();
+        imp.queue_drawer_button.connect_toggled(move |btn| {
+            if let Some(bar) = bar_weak.upgrade()
+                && !bar.imp().suppress_signals.get()
+            {
+                bar.emit_action(UiAction::ToggleQueueDrawer(btn.is_active()));
+            }
+        });
+
         let bar_weak = self.downgrade();
         imp.strict_switch.connect_active_notify(move |sw| {
             if let Some(bar) = bar_weak.upgrade() {
@@ -253,7 +296,6 @@ impl HesperPlayerBar {
             }
         });
 
-        // 点击音质详情按钮先关闭 Popover 再弹出 AlertDialog
         let pop_weak = imp.quality_popover.downgrade();
         imp.badge_button.connect_clicked(move |_| {
             if let Some(pop) = pop_weak.upgrade() {
@@ -293,7 +335,6 @@ impl HesperPlayerBar {
             bar.imp().volume_adjustment.set_value(f64::from(next));
         });
 
-        // 在内联音量区上直接滚轮微调音量（±5%）
         let scroll_ctrl =
             gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let bar_weak = self.downgrade();
@@ -463,6 +504,19 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
+    /// 同步播放模式图标与激活态。
+    pub fn set_playback_mode(&self, mode: PlaybackMode) {
+        let imp = self.imp();
+        imp.mode_button.set_icon_name(playback_mode_icon_name(mode));
+        imp.mode_button
+            .set_tooltip_text(Some(playback_mode_tooltip(mode)));
+        if mode == PlaybackMode::Sequential {
+            imp.mode_button.remove_css_class("hesper-mode-active");
+        } else {
+            imp.mode_button.add_css_class("hesper-mode-active");
+        }
+    }
+
     /// 刷新当前播放进度条与时间标签（由 UI 时钟周期调用，不触发 Seek 回环）。
     pub fn set_position_ms(&self, position_ms: u64, duration_ms: u64) {
         let imp = self.imp();
@@ -478,30 +532,24 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 更新封面纹理预览（在后台解码完成后由主线程传入 `Option<&gdk::Texture>`）。
+    /// 更新锁死 52×52 封面缩略图预览。
     pub fn set_artwork_texture(&self, texture: Option<&gdk::Texture>) {
-        let imp = self.imp();
-        if let Some(tex) = texture {
-            imp.cover_picture.set_paintable(Some(tex));
-            imp.artwork_stack.set_visible_child_name("image");
-        } else {
-            imp.cover_picture.set_paintable(gdk::Paintable::NONE);
-            imp.artwork_stack.set_visible_child_name("fallback");
-        }
+        self.imp().artwork_frame.set_texture(texture);
     }
 
-    /// 同步歌词展开按钮状态。
-    pub fn set_lyrics_open(&self, open: bool) {
+    /// 同步右侧播放列表抽屉开关按钮状态。
+    pub fn set_queue_drawer_open(&self, open: bool) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
-        imp.lyrics_toggle_button.set_active(open);
+        imp.queue_drawer_button.set_active(open);
         imp.suppress_signals.set(prev);
     }
 
-    /// 窄屏（半屏平铺）紧凑模式切换：收起内联音量滑块（保留静音键与滚轮微调）并适度收紧间距。
+    /// 窄屏（半屏平铺）紧凑模式切换：收起内联音量滑块与模式键并收紧左右边距。
     pub fn set_compact(&self, compact: bool) {
         let imp = self.imp();
         imp.volume_scale.set_visible(!compact);
+        imp.mode_button.set_visible(!compact);
         let margin = if compact { 8 } else { 14 };
         imp.main_row_box.set_margin_start(margin);
         imp.main_row_box.set_margin_end(margin);
@@ -517,8 +565,20 @@ impl HesperPlayerBar {
         &self.imp().play_pause_button
     }
 
-    pub fn lyrics_toggle_button(&self) -> &gtk::ToggleButton {
-        &self.imp().lyrics_toggle_button
+    pub fn open_lyrics_button(&self) -> &gtk::Button {
+        &self.imp().open_lyrics_button
+    }
+
+    pub fn artwork_frame(&self) -> &HesperArtworkFrame {
+        &self.imp().artwork_frame
+    }
+
+    pub fn mode_button(&self) -> &gtk::Button {
+        &self.imp().mode_button
+    }
+
+    pub fn queue_drawer_button(&self) -> &gtk::ToggleButton {
+        &self.imp().queue_drawer_button
     }
 
     pub fn seek_scale(&self) -> &gtk::Scale {
@@ -559,5 +619,19 @@ mod tests {
         assert_eq!(format_duration_ms(0), "0:00");
         assert_eq!(format_duration_ms(65_000), "1:05");
         assert_eq!(format_duration_ms(3_661_000), "1:01:01");
+    }
+
+    #[test]
+    fn maps_all_playback_modes_to_icons_and_tooltips() {
+        for mode in [
+            PlaybackMode::Sequential,
+            PlaybackMode::RepeatAll,
+            PlaybackMode::RepeatOne,
+            PlaybackMode::Shuffle,
+            PlaybackMode::Autoplay,
+        ] {
+            assert!(!playback_mode_icon_name(mode).is_empty());
+            assert!(!playback_mode_tooltip(mode).is_empty());
+        }
     }
 }

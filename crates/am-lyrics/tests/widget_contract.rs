@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use am_core::{AtomicClockStore, DynamicPalette};
-use am_lyrics::{LyricsTimingMode, LyricsView, ParsedLyrics};
+use am_lyrics::{FluidBackgroundView, LyricsTimingMode, LyricsView, ParsedLyrics};
 use gtk4 as gtk;
 use gtk4::prelude::*;
 
@@ -55,4 +55,13 @@ fn lyrics_view_preserves_frozen_mount_contract() {
     });
     view.emit_seek_requested(42_500);
     assert_eq!(seeked.get(), Some(42_500));
+
+    view.set_render_background(false);
+    view.set_immersive_style(true);
+    let bg = FluidBackgroundView::new();
+    bg.set_palette(&light);
+    bg.set_playing(true);
+    assert!(bg.hexpands());
+    assert!(bg.vexpands());
+    assert_eq!(bg.overflow(), gtk::Overflow::Hidden);
 }

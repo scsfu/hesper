@@ -1,7 +1,9 @@
 //! `am-ui`: Blueprint 视图、动态主题与 Hesper 原生 GTK4/libadwaita 界面层。
 
+pub mod artwork;
 pub mod badges;
 pub mod dialogs;
+pub mod lyrics_page;
 pub mod palette;
 pub mod player_bar;
 pub mod window;
@@ -11,6 +13,7 @@ use std::sync::Once;
 use gtk4::gdk;
 use gtk4::gio;
 
+pub use artwork::HesperArtworkFrame;
 pub use badges::{
     BadgeDetails, BadgeTone, HiresGuidePresentation, describe_badge, describe_clock_mismatch,
     describe_playback_error, format_badge_presentation, format_compact_badge_label,
@@ -22,13 +25,16 @@ pub use dialogs::{
     WrapperHealthState, WrapperUrlError, clamp_offset_ms, present_badge_details_dialog,
     present_clock_mismatch_dialog, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
+pub use lyrics_page::HesperLyricsPage;
 pub use palette::{
     DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK, THEME_CLASS_LIGHT,
     THEME_CLASS_OPAQUE, default_palette_for_scheme, extract_palette_from_image_bytes,
     extract_palette_pair_from_image_bytes, generate_palette_css, palette_pair_from_seed,
     sync_window_opaque_class, sync_window_theme_class,
 };
-pub use player_bar::{HesperPlayerBar, format_duration_ms};
+pub use player_bar::{
+    HesperPlayerBar, format_duration_ms, playback_mode_icon_name, playback_mode_tooltip,
+};
 pub use window::{
     CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel, SearchResultItem,
     SearchResultKind, SidebarPage, TrackListItem, UiAction,
@@ -74,9 +80,11 @@ mod tests {
         let expected_paths = [
             "/io/github/hesper/Hesper/ui/window.ui",
             "/io/github/hesper/Hesper/ui/player_bar.ui",
+            "/io/github/hesper/Hesper/ui/lyrics_page.ui",
             "/io/github/hesper/Hesper/ui/account_page.ui",
             "/io/github/hesper/Hesper/ui/settings_page.ui",
             "/io/github/hesper/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
+            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-autoplay-symbolic.svg",
             "/io/github/hesper/Hesper/style.css",
         ];
 
@@ -104,23 +112,37 @@ mod tests {
         assert!(css.contains("padding: 1px 2px 0px 2px;"));
         assert!(css.contains(".hesper-nav-icon"));
         assert!(css.contains("hesper-play-paused"));
+        assert!(css.contains(".hesper-queue-drawer"));
+        assert!(css.contains(".hesper-lyrics-page-fg"));
 
-        // 校验 window.ui 中不包含 GtkScrolledWindow 包裹 lyrics_slot
+        // 校验 window.ui 与 lyrics_page.ui 契约：主窗顶层 GtkStack + AdwOverlaySplitView，严禁外套 GtkScrolledWindow 包裹 lyrics_slot
         let win_ui_bytes = gio::resources_lookup_data(
             "/io/github/hesper/Hesper/ui/window.ui",
             gio::ResourceLookupFlags::NONE,
         )
         .expect("lookup window.ui");
         let win_ui = std::str::from_utf8(&win_ui_bytes).expect("utf-8 window.ui");
-        assert!(win_ui.contains("id=\"lyrics_slot\""));
+        assert!(win_ui.contains("id=\"root_view_stack\""));
+        assert!(win_ui.contains("id=\"lyrics_page\""));
         assert!(win_ui.contains("id=\"nav_library_row\""));
+        assert!(win_ui.contains("id=\"library_tabs_stack\""));
         assert!(!win_ui.contains("id=\"nav_collection_row\""));
         assert!(!win_ui.contains("id=\"nav_account_row\""));
         assert!(!win_ui.contains("id=\"sidebar_status_card\""));
+        assert!(!win_ui.contains("AdwBottomSheet"));
+        assert!(win_ui.contains("AdwOverlaySplitView"));
         assert!(win_ui.contains("user-bookmarks-symbolic"));
-        assert!(win_ui.contains("AdwBottomSheet"));
         assert!(win_ui.contains("AdwNavigationSplitView"));
         assert!(win_ui.contains("AdwBreakpoint"));
+
+        let lyrics_ui_bytes = gio::resources_lookup_data(
+            "/io/github/hesper/Hesper/ui/lyrics_page.ui",
+            gio::ResourceLookupFlags::NONE,
+        )
+        .expect("lookup lyrics_page.ui");
+        let lyrics_ui = std::str::from_utf8(&lyrics_ui_bytes).expect("utf-8 lyrics_page.ui");
+        assert!(lyrics_ui.contains("id=\"lyrics_slot\""));
+        assert!(lyrics_ui.contains("HesperArtworkFrame"));
 
         let settings_ui_bytes = gio::resources_lookup_data(
             "/io/github/hesper/Hesper/ui/settings_page.ui",
@@ -130,6 +152,7 @@ mod tests {
         let settings_ui = std::str::from_utf8(&settings_ui_bytes).expect("utf-8 settings_page.ui");
         assert!(settings_ui.contains("AdwNavigationView"));
         assert!(win_ui.contains("HesperPlayerBar"));
+        assert!(win_ui.contains("HesperLyricsPage"));
         assert!(win_ui.contains("HesperSettingsPage"));
         assert!(win_ui.contains("id=\"settings_page\""));
         assert!(win_ui.contains("folder-music-symbolic"));

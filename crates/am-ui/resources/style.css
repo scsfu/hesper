@@ -337,6 +337,85 @@ scale.hesper-volume-scale:active trough slider {
   color: var(--accent-bg-color);
 }
 
+button.hesper-track-trigger-btn {
+  padding: 4px 6px;
+  border-radius: 10px;
+}
+
+button.hesper-track-trigger-btn:hover {
+  background-color: alpha(currentColor, 0.07);
+}
+
+button.hesper-mode-btn.hesper-mode-active {
+  background-color: alpha(var(--accent-bg-color), 0.18);
+  color: var(--accent-bg-color);
+}
+
+togglebutton.hesper-drawer-toggle:checked {
+  background-color: alpha(var(--accent-bg-color), 0.18);
+  color: var(--accent-bg-color);
+}
+
+/* SPlayer-Next 风格全屏沉浸歌词页前景（底层为 FluidBackgroundView 纹理，零内部 backdrop-filter） */
+.hesper-lyrics-page {
+  background-color: transparent;
+  backdrop-filter: none;
+}
+
+.hesper-lyrics-page-fg {
+  background-color: transparent;
+  backdrop-filter: none;
+}
+
+.hesper-lyrics-artwork-frame {
+  border-radius: 18px;
+  background-color: alpha(currentColor, 0.08);
+  box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.36);
+}
+
+.hesper-lyrics-artwork-compact {
+  border-radius: 10px;
+  background-color: alpha(currentColor, 0.08);
+  box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.24);
+}
+
+.hesper-lyrics-offset-pill {
+  background-color: alpha(currentColor, 0.08);
+  border-radius: 9999px;
+  padding: 2px 4px;
+}
+
+button.hesper-lyrics-top-btn,
+togglebutton.hesper-lyrics-top-btn {
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 9999px;
+}
+
+button.hesper-lyrics-top-btn:hover,
+togglebutton.hesper-lyrics-top-btn:hover {
+  background-color: alpha(currentColor, 0.12);
+}
+
+button.hesper-lyrics-play-button {
+  min-width: 48px;
+  min-height: 48px;
+}
+
+.hesper-lyrics-quality-badge {
+  border-radius: 9999px;
+  padding: 4px 10px;
+  min-height: 24px;
+  background-color: alpha(currentColor, 0.08);
+}
+
+/* 右侧轻量播放列表与历史抽屉（AdwOverlaySplitView 边栏，零全窗暗色遮罩与零内部模糊） */
+.hesper-queue-drawer {
+  background-color: var(--hesper-surface-container);
+  border-left: 1px solid alpha(currentColor, 0.08);
+  backdrop-filter: none;
+}
+
 /* 对话框/列表内保留的通用徽章药丸 */
 .hesper-badge-pill {
   border-radius: 9999px;

@@ -54,6 +54,8 @@ mod imp {
         pub(super) fluid_bg: RefCell<FluidBackground>,
         pub(super) offset_ms: Cell<i32>,
         pub(super) is_playing: Cell<bool>,
+        pub(super) render_background: Cell<bool>,
+        pub(super) immersive_style: Cell<bool>,
         pub(super) seek_callbacks: RefCell<Vec<SeekCallback>>,
         pub(super) spring: RefCell<SpringScrollState>,
         pub(super) layout_cache: RefCell<LyricsLayoutCache>,
@@ -75,6 +77,8 @@ mod imp {
                 fluid_bg: RefCell::new(FluidBackground::default()),
                 offset_ms: Cell::new(0),
                 is_playing: Cell::new(false),
+                render_background: Cell::new(true),
+                immersive_style: Cell::new(false),
                 seek_callbacks: RefCell::new(Vec::new()),
                 spring: RefCell::new(SpringScrollState::default()),
                 layout_cache: RefCell::new(LyricsLayoutCache::default()),
@@ -159,7 +163,7 @@ mod imp {
             }
 
             let palette = self.palette.borrow();
-            {
+            if self.render_background.get() {
                 let mut fluid = self.fluid_bg.borrow_mut();
                 let tex = fluid.ensure_texture();
                 let bounds = graphene::Rect::new(0.0, 0.0, width, height);
@@ -185,8 +189,13 @@ mod imp {
                 return;
             };
 
-            let remeasured =
-                cache.ensure_measured(&widget.pango_context(), width_i, height_i, Some(lyrics));
+            let remeasured = cache.ensure_measured(
+                &widget.pango_context(),
+                width_i,
+                height_i,
+                Some(lyrics),
+                self.immersive_style.get(),
+            );
             if remeasured {
                 // 窗口缩放后立即对齐目标滚动位置，避免闪烁
                 let metas = cache.metadata_slice();
@@ -472,6 +481,22 @@ impl LyricsView {
         self.queue_draw();
     }
 
+    /// 控制是否在 `LyricsView::snapshot` 内部绘制 64×64 流体渐变背景（当由外层 `FluidBackgroundView` 承担全页背景时可关闭以消除重复绘制）。
+    pub fn set_render_background(&self, enabled: bool) {
+        self.imp().render_background.set(enabled);
+        self.sync_tick_state();
+        self.queue_draw();
+    }
+
+    /// 切换 SPlayer-Next 沉浸大字号排版模式。
+    pub fn set_immersive_style(&self, enabled: bool) {
+        if self.imp().immersive_style.replace(enabled) != enabled {
+            self.imp().layout_cache.borrow_mut().invalidate();
+            self.queue_resize();
+            self.queue_draw();
+        }
+    }
+
     /// 注册点击歌词行触发 Seek 的回调（参数为目标曲目毫秒位置）。
     pub fn connect_seek_requested<F: Fn(u64) + 'static>(&self, f: F) {
         self.imp().seek_callbacks.borrow_mut().push(Box::new(f));
@@ -560,7 +585,8 @@ impl LyricsView {
         let now_us = glib::monotonic_time();
         let user_scroll_active = imp.user_scroll_until_us.get() > now_us;
         let spring_active = !imp.spring.borrow().is_settled();
-        let palette_animating = !imp.fluid_bg.borrow().is_palette_settled();
+        let palette_animating =
+            imp.render_background.get() && !imp.fluid_bg.borrow().is_palette_settled();
         let needs_tick =
             imp.is_playing.get() || spring_active || user_scroll_active || palette_animating;
 
@@ -606,7 +632,13 @@ impl LyricsView {
             let width_i = self.width();
             let height_i = self.height();
             if width_i > 0 && height_i > 0 {
-                cache.ensure_measured(&self.pango_context(), width_i, height_i, Some(lyrics));
+                cache.ensure_measured(
+                    &self.pango_context(),
+                    width_i,
+                    height_i,
+                    Some(lyrics),
+                    imp.immersive_style.get(),
+                );
                 let active = compute_active_lines(&lyrics.lines, effective_ms);
                 if !user_scroll_active && let Some(focus_idx) = active.focus_index {
                     let focus_changed =
@@ -638,11 +670,16 @@ impl LyricsView {
         let is_settled = spring.is_settled();
         drop(spring);
 
-        let fluid_updated =
-            imp.fluid_bg
-                .borrow_mut()
-                .step(dt_secs, frame_time_us, imp.is_playing.get());
-        let palette_settled = imp.fluid_bg.borrow().is_palette_settled();
+        let (fluid_updated, palette_settled) = if imp.render_background.get() {
+            let updated =
+                imp.fluid_bg
+                    .borrow_mut()
+                    .step(dt_secs, frame_time_us, imp.is_playing.get());
+            let settled = imp.fluid_bg.borrow().is_palette_settled();
+            (updated, settled)
+        } else {
+            (false, true)
+        };
 
         let has_animated_lyrics = lyrics_opt
             .as_deref()

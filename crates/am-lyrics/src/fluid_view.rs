@@ -1,0 +1,172 @@
+//! 全屏沉浸歌词页底层共享的 240Hz 流体渐变背景控件（`GdkMemoryTexture` + `GskTextureScaleNode`）。
+//!
+//! 仅在 `mapped`（歌词页展开可见）且处于播放或色板缓动阶段时挂载 `GdkFrameClock` Tick 回调；
+//! 歌词页收起或窗口隐藏时自动卸载 Tick，实现零空闲 CPU/GPU 开销。
+
+use std::cell::{Cell, RefCell};
+
+use am_core::DynamicPalette;
+use gtk4 as gtk;
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::graphene;
+use gtk4::gsk;
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+
+use crate::fluid::FluidBackground;
+
+mod imp {
+    use super::*;
+
+    pub struct FluidBackgroundView {
+        pub(super) fluid_bg: RefCell<FluidBackground>,
+        pub(super) is_playing: Cell<bool>,
+        pub(super) tick_id: RefCell<Option<gtk::TickCallbackId>>,
+        pub(super) last_frame_time_us: Cell<Option<i64>>,
+    }
+
+    impl Default for FluidBackgroundView {
+        fn default() -> Self {
+            Self {
+                fluid_bg: RefCell::new(FluidBackground::default()),
+                is_playing: Cell::new(false),
+                tick_id: RefCell::new(None),
+                last_frame_time_us: Cell::new(None),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for FluidBackgroundView {
+        const NAME: &'static str = "HesperFluidBackgroundView";
+        type Type = super::FluidBackgroundView;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for FluidBackgroundView {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_hexpand(true);
+            obj.set_vexpand(true);
+            obj.set_overflow(gtk::Overflow::Hidden);
+            obj.set_can_target(false);
+        }
+
+        fn dispose(&self) {
+            if let Some(id) = self.tick_id.borrow_mut().take() {
+                id.remove();
+            }
+        }
+    }
+
+    impl WidgetImpl for FluidBackgroundView {
+        fn map(&self) {
+            self.parent_map();
+            self.obj().sync_tick_state();
+        }
+
+        fn unmap(&self) {
+            if let Some(id) = self.tick_id.borrow_mut().take() {
+                id.remove();
+            }
+            self.last_frame_time_us.set(None);
+            self.parent_unmap();
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let widget = self.obj();
+            let w = widget.width() as f32;
+            let h = widget.height() as f32;
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            let mut fluid = self.fluid_bg.borrow_mut();
+            let tex = fluid.ensure_texture();
+            let bounds = graphene::Rect::new(0.0, 0.0, w, h);
+            snapshot.append_scaled_texture(tex, gsk::ScalingFilter::Linear, &bounds);
+        }
+    }
+}
+
+glib::wrapper! {
+    /// 全屏歌词页底层 64×64 离屏线性放大流体渐变背景控件（严禁使用 `GskGLShader` 或热路径 CSS 查询）。
+    pub struct FluidBackgroundView(ObjectSubclass<imp::FluidBackgroundView>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Default for FluidBackgroundView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FluidBackgroundView {
+    pub fn new() -> Self {
+        glib::Object::new()
+    }
+
+    /// 推送封面提取或主题切换生成的 [`DynamicPalette`]。
+    pub fn set_palette(&self, palette: &DynamicPalette) {
+        self.imp().fluid_bg.borrow_mut().set_palette(palette);
+        self.sync_tick_state();
+        self.queue_draw();
+    }
+
+    /// 更新播放状态以驱动或暂停流体相位漂移。
+    pub fn set_playing(&self, playing: bool) {
+        self.imp().is_playing.set(playing);
+        self.sync_tick_state();
+        self.queue_draw();
+    }
+
+    fn sync_tick_state(&self) {
+        let imp = self.imp();
+        let palette_animating = !imp.fluid_bg.borrow().is_palette_settled();
+        let needs_tick = self.is_mapped() && (imp.is_playing.get() || palette_animating);
+
+        if needs_tick && imp.tick_id.borrow().is_none() {
+            imp.last_frame_time_us.set(None);
+            let tick_id =
+                self.add_tick_callback(|widget, frame_clock| widget.on_frame_tick(frame_clock));
+            *imp.tick_id.borrow_mut() = Some(tick_id);
+        } else if !needs_tick && let Some(id) = imp.tick_id.borrow_mut().take() {
+            id.remove();
+            imp.last_frame_time_us.set(None);
+        }
+    }
+
+    fn on_frame_tick(&self, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
+        if !self.is_mapped() {
+            *self.imp().tick_id.borrow_mut() = None;
+            self.imp().last_frame_time_us.set(None);
+            return glib::ControlFlow::Break;
+        }
+        let imp = self.imp();
+        let frame_time_us = frame_clock.frame_time();
+        let dt_secs = match imp.last_frame_time_us.replace(Some(frame_time_us)) {
+            Some(prev) => ((frame_time_us - prev).max(0) as f64) / 1_000_000.0,
+            None => 1.0 / 240.0,
+        };
+
+        let updated = imp
+            .fluid_bg
+            .borrow_mut()
+            .step(dt_secs, frame_time_us, imp.is_playing.get());
+        let settled = imp.fluid_bg.borrow().is_palette_settled();
+
+        if updated {
+            self.queue_draw();
+        }
+
+        if imp.is_playing.get() || !settled {
+            glib::ControlFlow::Continue
+        } else {
+            *imp.tick_id.borrow_mut() = None;
+            imp.last_frame_time_us.set(None);
+            glib::ControlFlow::Break
+        }
+    }
+}

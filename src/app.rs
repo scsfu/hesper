@@ -1,9 +1,11 @@
 //! Hesper GTK4 + libadwaita 桌面总装入口：Tokio ↔ GLib `async-channel` ↔ PipeWire RT 三域闭环。
 
 use std::collections::HashMap;
+#[cfg(feature = "online")]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "online")]
 use std::io::Cursor;
@@ -32,7 +34,8 @@ use am_audio::{
 };
 use am_core::{
     AudioClockReader, HesperConfig, OutputRouteMode, PlaybackCommand, PlaybackError, PlaybackEvent,
-    PlaybackSnapshot, PlaybackState, XdgCacheStore, format_human_size,
+    PlaybackMode, PlaybackQueueEngine, PlaybackSnapshot, PlaybackState, QueueAdvance, QueueTrackId,
+    RemoveQueueOutcome, XdgCacheStore, format_human_size,
 };
 use am_lyrics::ParsedLyrics;
 use am_ui::{
@@ -64,6 +67,12 @@ struct QueueTrack {
     audio_traits: Vec<String>,
     #[cfg(feature = "online")]
     preview_url: Option<String>,
+}
+
+impl QueueTrackId for QueueTrack {
+    fn track_id(&self) -> &str {
+        &self.id
+    }
 }
 
 impl QueueTrack {
@@ -142,6 +151,19 @@ enum BackendAction {
         collection_id: String,
     },
     ClearQueue,
+    CyclePlaybackMode,
+    SetPlaybackMode(PlaybackMode),
+    PlayQueueIndex(usize),
+    RemoveQueueIndex(usize),
+    ReplayHistoryTrack {
+        track_id: String,
+    },
+    RemoveHistoryIndex(usize),
+    ClearHistory,
+    PrefetchLibrary,
+    LoadLibraryMore {
+        tab: LibraryTab,
+    },
     ResumeOrStartQueue,
     ImportCookieFile(PathBuf),
     ImportCookieText(String),
@@ -187,6 +209,8 @@ enum UiUpdate {
     LibraryLoaded(LibraryViewModel),
     CollectionLoaded(CollectionViewModel),
     QueueUpdated(Vec<TrackListItem>),
+    HistoryUpdated(Vec<TrackListItem>),
+    PlaybackMode(PlaybackMode),
     LyricsLoaded {
         track_id: String,
         lyrics: Option<Arc<ParsedLyrics>>,
@@ -295,6 +319,11 @@ pub fn run_gui() -> anyhow::Result<()> {
                 MprisUiControl::ResumeOrStartQueue => {
                     let _ = backend_tx_mpris
                         .send(BackendAction::ResumeOrStartQueue)
+                        .await;
+                }
+                MprisUiControl::SetPlaybackMode(mode) => {
+                    let _ = backend_tx_mpris
+                        .send(BackendAction::SetPlaybackMode(mode))
                         .await;
                 }
             }
@@ -573,7 +602,42 @@ fn wire_glib_event_loops(
                 UiAction::CopyTextToClipboard { label, .. } => {
                     win.show_toast(&format!("Copied {label}"));
                 }
-                UiAction::ToggleLyricsSheet(_) => {}
+                UiAction::ToggleLyricsPage => {
+                    win.set_lyrics_open(!win.is_lyrics_open());
+                }
+                UiAction::SetLyricsOpen(open) => {
+                    win.set_lyrics_open(open);
+                }
+                UiAction::ToggleQueueDrawer(open) => {
+                    win.set_queue_drawer_open(open);
+                }
+                UiAction::CyclePlaybackMode => {
+                    let _ = backend_act.try_send(BackendAction::CyclePlaybackMode);
+                }
+                UiAction::SetPlaybackMode(mode) => {
+                    let _ = backend_act.try_send(BackendAction::SetPlaybackMode(mode));
+                }
+                UiAction::PlayQueueIndex(idx) => {
+                    let _ = backend_act.try_send(BackendAction::PlayQueueIndex(idx));
+                }
+                UiAction::RemoveQueueIndex(idx) => {
+                    let _ = backend_act.try_send(BackendAction::RemoveQueueIndex(idx));
+                }
+                UiAction::ReplayHistoryTrack { track_id } => {
+                    let _ = backend_act.try_send(BackendAction::ReplayHistoryTrack { track_id });
+                }
+                UiAction::RemoveHistoryIndex(idx) => {
+                    let _ = backend_act.try_send(BackendAction::RemoveHistoryIndex(idx));
+                }
+                UiAction::ClearHistory => {
+                    let _ = backend_act.try_send(BackendAction::ClearHistory);
+                }
+                UiAction::PrefetchLibrary => {
+                    let _ = backend_act.try_send(BackendAction::PrefetchLibrary);
+                }
+                UiAction::LoadLibraryMore { tab } => {
+                    let _ = backend_act.try_send(BackendAction::LoadLibraryMore { tab });
+                }
             }
         }
     });
@@ -689,6 +753,12 @@ fn wire_glib_event_loops(
                 }
                 UiUpdate::QueueUpdated(tracks) => {
                     win.set_queue(&tracks);
+                }
+                UiUpdate::HistoryUpdated(tracks) => {
+                    win.set_history(&tracks);
+                }
+                UiUpdate::PlaybackMode(mode) => {
+                    win.set_playback_mode(mode);
                 }
                 UiUpdate::LyricsLoaded { track_id, lyrics } => {
                     if state_upd.borrow().active_track_id.as_deref() == Some(&track_id)
@@ -857,6 +927,12 @@ async fn run_backend_coordinator(
             idle_inhibit: config.idle_inhibit_enabled,
         })
         .await;
+    let _ = ui_tx
+        .send(UiUpdate::PlaybackMode(config.playback_mode))
+        .await;
+    let _ = mpris_upd_tx
+        .send(MprisUpdate::PlaybackMode(config.playback_mode))
+        .await;
     push_cache_summary(cache_store.as_ref(), &ui_tx).await;
     let _ = ui_tx
         .send(UiUpdate::DeviceId(config.device_id.clone()))
@@ -868,8 +944,8 @@ async fn run_backend_coordinator(
     );
     let _ = ui_tx.send(UiUpdate::OffsetState(initial_offset)).await;
 
-    let mut queue: Vec<QueueTrack> = Vec::new();
-    let mut current_index: Option<usize> = None;
+    let mut queue_engine: PlaybackQueueEngine<QueueTrack> =
+        PlaybackQueueEngine::new(config.playback_mode);
     #[cfg_attr(not(feature = "online"), allow(unused_mut))]
     let mut search_song_cache: HashMap<String, QueueTrack> = HashMap::new();
     #[cfg_attr(not(feature = "online"), allow(unused_mut))]
@@ -885,6 +961,13 @@ async fn run_backend_coordinator(
     let mut active_library_tab = LibraryTab::Songs;
     #[cfg_attr(not(feature = "online"), allow(unused_mut, unused_variables))]
     let mut library_collection_kinds: HashMap<String, SearchResultKind> = HashMap::new();
+    #[cfg_attr(
+        not(feature = "online"),
+        allow(unused_mut, unused_variables, unused_assignments)
+    )]
+    let mut autoplay_in_flight = false;
+    #[cfg_attr(not(feature = "online"), allow(unused_mut, unused_variables))]
+    let mut autoplay_play_when_ready = false;
 
     #[cfg(feature = "online")]
     let mut storefront = "us".to_string();
@@ -961,8 +1044,17 @@ async fn run_backend_coordinator(
 
     let (worker_done_tx, mut worker_done_rx) =
         tokio::sync::mpsc::channel::<PlaybackWorkerOutcome>(8);
+    #[cfg_attr(not(feature = "online"), allow(unused_variables, unused_mut))]
+    let (lib_fetch_tx, mut lib_fetch_rx) = tokio::sync::mpsc::channel::<LibraryFetchOutcome>(16);
+    #[cfg_attr(not(feature = "online"), allow(unused_variables, unused_mut))]
+    let (autoplay_tx, mut autoplay_rx) = tokio::sync::mpsc::channel::<AutoplayFetchOutcome>(8);
     let mut active_session_id: u64 = 0;
     let mut active_ctrl: Option<Arc<InteractiveTrackControl>> = None;
+
+    #[cfg(feature = "online")]
+    if library_signed_in && let Some(amp) = amp_client.as_ref() {
+        spawn_library_prefetch_all(amp, !wrapper_online, &mut library_pages, &lib_fetch_tx);
+    }
 
     let mut snap_watch = engine.controller().subscribe_snapshots();
     let mut event_rx = engine.controller().subscribe_events();
@@ -1042,23 +1134,91 @@ async fn run_backend_coordinator(
                 }
             }
 
-            Some(cmd) = cmd_rx.recv() => {
-                match cmd {
-                    PlaybackCommand::Pause => {
-                        if let Some(ctrl) = active_ctrl.as_ref() {
-                            ctrl.set_paused(true);
-                            let _ = engine.set_paused(true);
+            Some(lib_outcome) = lib_fetch_rx.recv() => {
+                #[cfg(feature = "online")]
+                {
+                    let tab = lib_outcome.tab;
+                    let tab_idx = library_tab_index(tab);
+                    library_pages[tab_idx].in_flight = false;
+                    match lib_outcome.result {
+                        Ok(fetched) => {
+                            for (sid, qt) in fetched.songs {
+                                search_song_cache.insert(sid, qt);
+                            }
+                            for (cid, kind) in fetched.collection_kinds {
+                                library_collection_kinds.insert(cid, kind);
+                            }
+                            if lib_outcome.reset {
+                                library_pages[tab_idx].reset_keep_in_flight();
+                            }
+                            library_pages[tab_idx].append_page(
+                                fetched.items,
+                                fetched.next_offset,
+                                fetched.total,
+                                fetched.has_more,
+                            );
+                            library_pages[tab_idx].loaded_once = true;
+                            library_pages[tab_idx].last_fetched_at = Some(Instant::now());
+                            let vm = library_pages[tab_idx].to_view_model(tab, true);
+                            let count = vm.items.len();
+                            let _ = ui_tx.send(UiUpdate::LibraryLoaded(vm)).await;
+                            if active_library_tab == tab {
+                                let _ = ui_tx.send(UiUpdate::Status(format!("Library synced ({count} items)"))).await;
+                            }
+                        }
+                        Err(e) => {
+                            if matches!(e, am_api::amp::AmpError::Auth(_)) {
+                                library_signed_in = false;
+                            }
+                            if active_library_tab == tab || !library_pages[tab_idx].loaded_once {
+                                let mut vm = library_pages[tab_idx].to_view_model(tab, library_signed_in);
+                                if !library_pages[tab_idx].loaded_once {
+                                    vm.status_message = format!("Load failed: {e}");
+                                }
+                                let _ = ui_tx.send(UiUpdate::LibraryLoaded(vm)).await;
+                            }
+                            if active_library_tab == tab {
+                                let _ = ui_tx.send(UiUpdate::Toast(format!("Library sync failed: {e}"))).await;
+                            }
                         }
                     }
-                    PlaybackCommand::Resume => {
-                        if let Some(ctrl) = active_ctrl.as_ref() {
-                            ctrl.set_paused(false);
-                            let _ = engine.set_paused(false);
-                        } else if let Some(idx) = current_index
-                            && let Some(track) = queue.get(idx).cloned()
-                        {
-                            #[cfg(feature = "online")]
+                }
+                #[cfg(not(feature = "online"))]
+                let _ = lib_outcome;
+            }
+
+            Some(ap_outcome) = autoplay_rx.recv() => {
+                #[cfg_attr(not(feature = "online"), allow(unused_assignments))]
+                {
+                    autoplay_in_flight = false;
+                }
+                let play_now = autoplay_play_when_ready;
+                autoplay_play_when_ready = false;
+
+                #[cfg(feature = "online")]
+                match ap_outcome.result {
+                    Ok(songs) => {
+                        let existing: HashSet<String> = queue_engine
+                            .queue()
+                            .iter()
+                            .map(|t| t.id.clone())
+                            .collect();
+                        let mut new_tracks = Vec::new();
+                        for song in songs {
+                            if !existing.contains(&song.id) {
+                                let qt = QueueTrack::from_catalog_song(&song);
+                                search_song_cache.insert(qt.id.clone(), qt.clone());
+                                new_tracks.push(qt);
+                            }
+                        }
+                        let first_new_idx = queue_engine.len();
+                        let added = queue_engine.extend(new_tracks);
+                        if added > 0 {
+                            if play_now
+                                && let Some(track) = queue_engine.select_index(first_new_idx).cloned()
                             {
+                                queue_engine.record_history(track.clone());
+                                push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                                 active_session_id = active_session_id.wrapping_add(1);
                                 start_track_session(
                                     active_session_id,
@@ -1075,8 +1235,79 @@ async fn run_backend_coordinator(
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
                                     wrapper_online,
-                                    &queue,
-                                    idx,
+                                    &queue_engine,
+                                    cache_store.as_ref(),
+                                    &ui_tx,
+                                    &mpris_upd_tx,
+                                    &worker_done_tx,
+                                ).await;
+                            } else {
+                                push_queue_and_history(
+                                    &ui_tx,
+                                    &mpris_upd_tx,
+                                    &queue_engine,
+                                    active_ctrl.is_some(),
+                                ).await;
+                            }
+                            let _ = ui_tx
+                                .send(UiUpdate::Status(format!(
+                                    "∞ Autoplay added {added} related tracks"
+                                )))
+                                .await;
+                        } else if play_now {
+                            let eng = Arc::clone(&engine);
+                            let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
+                            let _ = ui_tx.send(UiUpdate::Status("∞ Autoplay found no more related tracks".to_string())).await;
+                        }
+                    }
+                    Err(e) => {
+                        if play_now {
+                            let eng = Arc::clone(&engine);
+                            let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
+                            let _ = ui_tx.send(UiUpdate::Toast(format!("∞ Autoplay failed: {e}"))).await;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "online"))]
+                let _ = (ap_outcome, play_now);
+            }
+
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    PlaybackCommand::Pause => {
+                        if let Some(ctrl) = active_ctrl.as_ref() {
+                            ctrl.set_paused(true);
+                            let _ = engine.set_paused(true);
+                        }
+                    }
+                    PlaybackCommand::Resume => {
+                        if let Some(ctrl) = active_ctrl.as_ref() {
+                            ctrl.set_paused(false);
+                            let _ = engine.set_paused(false);
+                        } else if let Some(track) = queue_engine.current_track().cloned() {
+                            #[cfg(feature = "online")]
+                            {
+                                queue_engine.record_history(track.clone());
+                                push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
+                                active_session_id = active_session_id.wrapping_add(1);
+                                start_track_session(
+                                    active_session_id,
+                                    track,
+                                    0,
+                                    strict,
+                                    volume,
+                                    Arc::clone(&engine),
+                                    &mut active_ctrl,
+                                    &mut current_online_plan,
+                                    &storefront,
+                                    amp_client.as_ref(),
+                                    http_client.as_ref(),
+                                    wrapper_client.as_ref(),
+                                    prefetch_coord.as_ref(),
+                                    wrapper_online,
+                                    &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
                                     &mpris_upd_tx,
@@ -1133,84 +1364,123 @@ async fn run_backend_coordinator(
                         }
                     }
                     PlaybackCommand::Next => {
-                        if !queue.is_empty() {
-                            let next_idx = current_index.map(|i| i + 1).unwrap_or(0);
-                            if next_idx < queue.len() {
-                                current_index = Some(next_idx);
-                                let track = queue[next_idx].clone();
-                                push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, true).await;
+                        match queue_engine.step_next() {
+                            QueueAdvance::PlayIndex(next_idx) => {
+                                if let Some(track) = queue_engine.queue().get(next_idx).cloned() {
+                                    queue_engine.record_history(track.clone());
+                                    push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
+                                    #[cfg(feature = "online")]
+                                    {
+                                        active_session_id = active_session_id.wrapping_add(1);
+                                        start_track_session(
+                                            active_session_id,
+                                            track.clone(),
+                                            0,
+                                            strict,
+                                            volume,
+                                            Arc::clone(&engine),
+                                            &mut active_ctrl,
+                                            &mut current_online_plan,
+                                            &storefront,
+                                            amp_client.as_ref(),
+                                            http_client.as_ref(),
+                                            wrapper_client.as_ref(),
+                                            prefetch_coord.as_ref(),
+                                            wrapper_online,
+                                            &queue_engine,
+                                            cache_store.as_ref(),
+                                            &ui_tx,
+                                            &mpris_upd_tx,
+                                            &worker_done_tx,
+                                        ).await;
+                                        maybe_spawn_autoplay_prefetch(
+                                            &queue_engine,
+                                            &mut autoplay_in_flight,
+                                            false,
+                                            &mut autoplay_play_when_ready,
+                                            amp_client.as_ref(),
+                                            &storefront,
+                                            Some(&track),
+                                            &autoplay_tx,
+                                        );
+                                    }
+                                    #[cfg(not(feature = "online"))]
+                                    let _ = track;
+                                }
+                            }
+                            QueueAdvance::NeedAutoplay { seed_track_id } => {
                                 #[cfg(feature = "online")]
                                 {
-                                    active_session_id = active_session_id.wrapping_add(1);
-                                    start_track_session(
-                                        active_session_id,
-                                        track,
-                                        0,
-                                        strict,
-                                        volume,
-                                        Arc::clone(&engine),
-                                        &mut active_ctrl,
-                                        &mut current_online_plan,
-                                        &storefront,
+                                    let seed_track = seed_track_id
+                                        .as_deref()
+                                        .and_then(|id| search_song_cache.get(id))
+                                        .or_else(|| queue_engine.current_track())
+                                        .or_else(|| queue_engine.history().first());
+                                    if !maybe_spawn_autoplay_prefetch(
+                                        &queue_engine,
+                                        &mut autoplay_in_flight,
+                                        true,
+                                        &mut autoplay_play_when_ready,
                                         amp_client.as_ref(),
-                                        http_client.as_ref(),
-                                        wrapper_client.as_ref(),
-                                        prefetch_coord.as_ref(),
-                                        wrapper_online,
-                                        &queue,
-                                        next_idx,
-                                        cache_store.as_ref(),
-                                        &ui_tx,
-                                        &mpris_upd_tx,
-                                        &worker_done_tx,
-                                    ).await;
+                                        &storefront,
+                                        seed_track,
+                                        &autoplay_tx,
+                                    ) && !autoplay_in_flight {
+                                        let _ = ui_tx.send(UiUpdate::Status("Reached end of queue".to_string())).await;
+                                    } else {
+                                        let _ = ui_tx.send(UiUpdate::Status("∞ Autoplay fetching related tracks…".to_string())).await;
+                                    }
                                 }
                                 #[cfg(not(feature = "online"))]
-                                let _ = track;
-                            } else {
+                                let _ = seed_track_id;
+                            }
+                            QueueAdvance::Stop => {
                                 if let Some(ctrl) = active_ctrl.take() {
                                     ctrl.request_cancel();
                                 }
                                 let eng = Arc::clone(&engine);
                                 let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                                push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
                                 let _ = ui_tx.send(UiUpdate::Status("Reached end of queue".to_string())).await;
                             }
                         }
                     }
                     PlaybackCommand::Previous => {
-                        if !queue.is_empty() {
-                            let prev_idx = current_index.map(|i| i.saturating_sub(1)).unwrap_or(0);
-                            current_index = Some(prev_idx);
-                            let track = queue[prev_idx].clone();
-                            push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, true).await;
-                            #[cfg(feature = "online")]
-                            {
-                                active_session_id = active_session_id.wrapping_add(1);
-                                start_track_session(
-                                    active_session_id,
-                                    track,
-                                    0,
-                                    strict,
-                                    volume,
-                                    Arc::clone(&engine),
-                                    &mut active_ctrl,
-                                    &mut current_online_plan,
-                                    &storefront,
-                                    amp_client.as_ref(),
-                                    http_client.as_ref(),
-                                    wrapper_client.as_ref(),
-                                    prefetch_coord.as_ref(),
-                                    wrapper_online,
-                                    &queue,
-                                    prev_idx,
-                                    cache_store.as_ref(),
-                                    &ui_tx,
-                                    &mpris_upd_tx,
-                                    &worker_done_tx,
-                                ).await;
+                        match queue_engine.step_previous() {
+                            QueueAdvance::PlayIndex(prev_idx) => {
+                                if let Some(track) = queue_engine.queue().get(prev_idx).cloned() {
+                                    queue_engine.record_history(track.clone());
+                                    push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
+                                    #[cfg(feature = "online")]
+                                    {
+                                        active_session_id = active_session_id.wrapping_add(1);
+                                        start_track_session(
+                                            active_session_id,
+                                            track,
+                                            0,
+                                            strict,
+                                            volume,
+                                            Arc::clone(&engine),
+                                            &mut active_ctrl,
+                                            &mut current_online_plan,
+                                            &storefront,
+                                            amp_client.as_ref(),
+                                            http_client.as_ref(),
+                                            wrapper_client.as_ref(),
+                                            prefetch_coord.as_ref(),
+                                            wrapper_online,
+                                            &queue_engine,
+                                            cache_store.as_ref(),
+                                            &ui_tx,
+                                            &mpris_upd_tx,
+                                            &worker_done_tx,
+                                        ).await;
+                                    }
+                                    #[cfg(not(feature = "online"))]
+                                    let _ = track;
+                                }
                             }
-                            #[cfg(not(feature = "online"))]
-                            let _ = track;
+                            QueueAdvance::NeedAutoplay { .. } | QueueAdvance::Stop => {}
                         }
                     }
                     PlaybackCommand::Stop => {
@@ -1269,52 +1539,97 @@ async fn run_backend_coordinator(
                         active_ctrl = None;
                         match result {
                             Ok(TrackEndReason::Completed) => {
-                                let next_idx = current_index.map(|i| i + 1).unwrap_or(0);
-                                if next_idx < queue.len() {
-                                    current_index = Some(next_idx);
-                                    let track = queue[next_idx].clone();
-                                    push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, true).await;
-                                    #[cfg(feature = "online")]
-                                    {
-                                        active_session_id = active_session_id.wrapping_add(1);
-                                        start_track_session(
-                                            active_session_id,
-                                            track,
-                                            0,
-                                            strict,
-                                            volume,
-                                            Arc::clone(&engine),
-                                            &mut active_ctrl,
-                                            &mut current_online_plan,
-                                            &storefront,
-                                            amp_client.as_ref(),
-                                            http_client.as_ref(),
-                                            wrapper_client.as_ref(),
-                                            prefetch_coord.as_ref(),
-                                            wrapper_online,
-                                            &queue,
-                                            next_idx,
-                                            cache_store.as_ref(),
-                                            &ui_tx,
-                                            &mpris_upd_tx,
-                                            &worker_done_tx,
-                                        ).await;
+                                match queue_engine.advance_on_complete() {
+                                    QueueAdvance::PlayIndex(next_idx) => {
+                                        if let Some(track) = queue_engine.queue().get(next_idx).cloned() {
+                                            queue_engine.record_history(track.clone());
+                                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
+                                            #[cfg(feature = "online")]
+                                            {
+                                                active_session_id = active_session_id.wrapping_add(1);
+                                                start_track_session(
+                                                    active_session_id,
+                                                    track.clone(),
+                                                    0,
+                                                    strict,
+                                                    volume,
+                                                    Arc::clone(&engine),
+                                                    &mut active_ctrl,
+                                                    &mut current_online_plan,
+                                                    &storefront,
+                                                    amp_client.as_ref(),
+                                                    http_client.as_ref(),
+                                                    wrapper_client.as_ref(),
+                                                    prefetch_coord.as_ref(),
+                                                    wrapper_online,
+                                                    &queue_engine,
+                                                    cache_store.as_ref(),
+                                                    &ui_tx,
+                                                    &mpris_upd_tx,
+                                                    &worker_done_tx,
+                                                ).await;
+                                                maybe_spawn_autoplay_prefetch(
+                                                    &queue_engine,
+                                                    &mut autoplay_in_flight,
+                                                    false,
+                                                    &mut autoplay_play_when_ready,
+                                                    amp_client.as_ref(),
+                                                    &storefront,
+                                                    Some(&track),
+                                                    &autoplay_tx,
+                                                );
+                                            }
+                                            #[cfg(not(feature = "online"))]
+                                            let _ = track;
+                                        }
                                     }
-                                    #[cfg(not(feature = "online"))]
-                                    let _ = track;
-                                } else {
-                                    let eng = Arc::clone(&engine);
-                                    let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
-                                    push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, false).await;
-                                    let _ = ui_tx.send(UiUpdate::Status("Playback completed".to_string())).await;
+                                    QueueAdvance::NeedAutoplay { seed_track_id } => {
+                                        #[cfg(feature = "online")]
+                                        {
+                                            let seed_track = seed_track_id
+                                                .as_deref()
+                                                .and_then(|id| search_song_cache.get(id))
+                                                .or_else(|| queue_engine.current_track())
+                                                .or_else(|| queue_engine.history().first());
+                                            if maybe_spawn_autoplay_prefetch(
+                                                &queue_engine,
+                                                &mut autoplay_in_flight,
+                                                true,
+                                                &mut autoplay_play_when_ready,
+                                                amp_client.as_ref(),
+                                                &storefront,
+                                                seed_track,
+                                                &autoplay_tx,
+                                            ) || autoplay_in_flight {
+                                                let _ = ui_tx.send(UiUpdate::Status("∞ Autoplay fetching related tracks…".to_string())).await;
+                                            } else {
+                                                let eng = Arc::clone(&engine);
+                                                let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                                                push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
+                                                let _ = ui_tx.send(UiUpdate::Status("Playback completed".to_string())).await;
+                                            }
+                                        }
+                                        #[cfg(not(feature = "online"))]
+                                        {
+                                            let _ = seed_track_id;
+                                            let eng = Arc::clone(&engine);
+                                            let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
+                                            let _ = ui_tx.send(UiUpdate::Status("Playback completed".to_string())).await;
+                                        }
+                                    }
+                                    QueueAdvance::Stop => {
+                                        let eng = Arc::clone(&engine);
+                                        let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                                        push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
+                                        let _ = ui_tx.send(UiUpdate::Status("Playback completed".to_string())).await;
+                                    }
                                 }
                             }
                             Ok(TrackEndReason::SeekRestartRequired(target_ms)) => {
                                 #[cfg(feature = "online")]
                                 {
-                                    if let Some(idx) = current_index
-                                        && let Some(track) = queue.get(idx).cloned()
-                                    {
+                                    if let Some(track) = queue_engine.current_track().cloned() {
                                         active_session_id = active_session_id.wrapping_add(1);
                                         start_track_session(
                                             active_session_id,
@@ -1331,8 +1646,7 @@ async fn run_backend_coordinator(
                                             wrapper_client.as_ref(),
                                             prefetch_coord.as_ref(),
                                             wrapper_online,
-                                            &queue,
-                                            idx,
+                                            &queue_engine,
                                             cache_store.as_ref(),
                                             &ui_tx,
                                             &mpris_upd_tx,
@@ -1407,15 +1721,15 @@ async fn run_backend_coordinator(
                         match item.kind {
                             SearchResultKind::Song => {
                                 if let Some(track) = search_song_cache.get(&item.id).cloned() {
-                                    let pos = enqueue_or_focus(&mut queue, track.clone());
-                                    current_index = Some(pos);
-                                    push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, true).await;
+                                    queue_engine.enqueue_or_focus(track.clone());
+                                    queue_engine.record_history(track.clone());
+                                    push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                                     #[cfg(feature = "online")]
                                     {
                                         active_session_id = active_session_id.wrapping_add(1);
                                         start_track_session(
                                             active_session_id,
-                                            track,
+                                            track.clone(),
                                             0,
                                             strict,
                                             volume,
@@ -1428,13 +1742,22 @@ async fn run_backend_coordinator(
                                             wrapper_client.as_ref(),
                                             prefetch_coord.as_ref(),
                                             wrapper_online,
-                                            &queue,
-                                            pos,
+                                            &queue_engine,
                                             cache_store.as_ref(),
                                             &ui_tx,
                                             &mpris_upd_tx,
                                             &worker_done_tx,
                                         ).await;
+                                        maybe_spawn_autoplay_prefetch(
+                                            &queue_engine,
+                                            &mut autoplay_in_flight,
+                                            false,
+                                            &mut autoplay_play_when_ready,
+                                            amp_client.as_ref(),
+                                            &storefront,
+                                            Some(&track),
+                                            &autoplay_tx,
+                                        );
                                     }
                                 }
                             }
@@ -1451,7 +1774,7 @@ async fn run_backend_coordinator(
                                             for s in &col.tracks {
                                                 search_song_cache.insert(s.id.clone(), QueueTrack::from_catalog_song(s));
                                             }
-                                            let vm = collection_to_ui(&col, queue.get(current_index.unwrap_or(usize::MAX)).map(|t| t.id.as_str()));
+                                            let vm = collection_to_ui(&col, queue_engine.current_track().map(|t| t.id.as_str()));
                                             collection_cache.insert(col.id.clone(), col);
                                             let _ = ui_tx.send(UiUpdate::CollectionLoaded(vm)).await;
                                         }
@@ -1464,14 +1787,37 @@ async fn run_backend_coordinator(
                             SearchResultKind::Artist => {}
                         }
                     }
+                    BackendAction::PrefetchLibrary => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref() {
+                            if !library_signed_in {
+                                let (auth_st, detected_sf) =
+                                    probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                if let Some(sf) = detected_sf {
+                                    storefront = sf;
+                                }
+                                library_signed_in = auth_st.has_media_user_token;
+                                let _ = ui_tx.send(UiUpdate::AuthStatus(auth_st)).await;
+                            }
+                            if library_signed_in {
+                                spawn_library_prefetch_all(
+                                    amp,
+                                    !wrapper_online,
+                                    &mut library_pages,
+                                    &lib_fetch_tx,
+                                );
+                            } else {
+                                let vm = library_pages[library_tab_index(active_library_tab)]
+                                    .to_view_model(active_library_tab, false);
+                                let _ = ui_tx.send(UiUpdate::LibraryLoaded(vm)).await;
+                            }
+                        }
+                    }
                     BackendAction::LoadLibrary { tab, reset } => {
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref() {
                             active_library_tab = tab;
                             let tab_idx = library_tab_index(tab);
-                            if reset {
-                                library_pages[tab_idx].reset();
-                            }
                             if !library_signed_in {
                                 let (auth_st, detected_sf) =
                                     probe_auth_status(amp, &config.device_id, wrapper_online).await;
@@ -1484,42 +1830,43 @@ async fn run_backend_coordinator(
                             if !library_signed_in {
                                 let vm = library_pages[tab_idx].to_view_model(tab, false);
                                 let _ = ui_tx.send(UiUpdate::LibraryLoaded(vm)).await;
+                            } else if reset {
+                                // 手动刷新：不先清空旧列表，后台拉取完成后直接原地替换
+                                spawn_library_tab_fetch(
+                                    amp,
+                                    tab,
+                                    0,
+                                    true,
+                                    !wrapper_online,
+                                    &mut library_pages[tab_idx],
+                                    &lib_fetch_tx,
+                                );
                             } else {
-                                let offset = if reset {
-                                    0
+                                let st = &library_pages[tab_idx];
+                                let cache_fresh = st.is_fresh(LIBRARY_CACHE_TTL);
+                                if st.loaded_once {
+                                    // 已有内存缓存：前端已 0ms 切页；仅缓存过期时后台静默刷新，绝不误触发分页加载
+                                    if !cache_fresh && !st.in_flight {
+                                        spawn_library_tab_fetch(
+                                            amp,
+                                            tab,
+                                            0,
+                                            true,
+                                            !wrapper_online,
+                                            &mut library_pages[tab_idx],
+                                            &lib_fetch_tx,
+                                        );
+                                    }
                                 } else {
-                                    library_pages[tab_idx].next_offset
-                                };
-                                if !reset && !library_pages[tab_idx].has_more && !library_pages[tab_idx].items.is_empty() {
-                                    let vm = library_pages[tab_idx].to_view_model(tab, true);
-                                    let _ = ui_tx.send(UiUpdate::LibraryLoaded(vm)).await;
-                                } else {
-                                    let _ = ui_tx.send(UiUpdate::Status("Loading personal library…".to_string())).await;
-                                    match load_library_page_for_tab(
+                                    spawn_library_tab_fetch(
                                         amp,
                                         tab,
-                                        offset,
+                                        0,
+                                        true,
                                         !wrapper_online,
-                                        &mut search_song_cache,
-                                        &mut library_collection_kinds,
-                                    ).await {
-                                        Ok((new_items, next_off, total, has_more)) => {
-                                            library_pages[tab_idx].append_page(new_items, next_off, total, has_more);
-                                            let vm = library_pages[tab_idx].to_view_model(tab, true);
-                                            let count = vm.items.len();
-                                            let _ = ui_tx.send(UiUpdate::LibraryLoaded(vm)).await;
-                                            let _ = ui_tx.send(UiUpdate::Status(format!("Library loaded ({count} items)"))).await;
-                                        }
-                                        Err(e) => {
-                                            if matches!(e, am_api::amp::AmpError::Auth(_)) {
-                                                library_signed_in = false;
-                                            }
-                                            let _ = ui_tx.send(UiUpdate::Toast(format!("Library load failed: {e}"))).await;
-                                            let mut vm = library_pages[tab_idx].to_view_model(tab, library_signed_in);
-                                            vm.status_message = format!("Load failed: {e}");
-                                            let _ = ui_tx.send(UiUpdate::LibraryLoaded(vm)).await;
-                                        }
-                                    }
+                                        &mut library_pages[tab_idx],
+                                        &lib_fetch_tx,
+                                    );
                                 }
                             }
                         }
@@ -1533,6 +1880,30 @@ async fn run_backend_coordinator(
                                 ..LibraryViewModel::default()
                             })).await;
                         }
+                    }
+                    BackendAction::LoadLibraryMore { tab } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref() {
+                            active_library_tab = tab;
+                            let tab_idx = library_tab_index(tab);
+                            if library_signed_in {
+                                let st = &library_pages[tab_idx];
+                                if st.has_more && !st.in_flight {
+                                    let offset = st.next_offset;
+                                    spawn_library_tab_fetch(
+                                        amp,
+                                        tab,
+                                        offset,
+                                        false,
+                                        !wrapper_online,
+                                        &mut library_pages[tab_idx],
+                                        &lib_fetch_tx,
+                                    );
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = tab;
                     }
                     BackendAction::OpenLibraryItem(item) => {
                         match item.kind {
@@ -1569,15 +1940,15 @@ async fn run_backend_coordinator(
                                 let resolved_track = search_song_cache.get(&item.id).cloned();
 
                                 if let Some(track) = resolved_track {
-                                    let pos = enqueue_or_focus(&mut queue, track.clone());
-                                    current_index = Some(pos);
-                                    push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, true).await;
+                                    queue_engine.enqueue_or_focus(track.clone());
+                                    queue_engine.record_history(track.clone());
+                                    push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                                     #[cfg(feature = "online")]
                                     {
                                         active_session_id = active_session_id.wrapping_add(1);
                                         start_track_session(
                                             active_session_id,
-                                            track,
+                                            track.clone(),
                                             0,
                                             strict,
                                             volume,
@@ -1590,13 +1961,22 @@ async fn run_backend_coordinator(
                                             wrapper_client.as_ref(),
                                             prefetch_coord.as_ref(),
                                             wrapper_online,
-                                            &queue,
-                                            pos,
+                                            &queue_engine,
                                             cache_store.as_ref(),
                                             &ui_tx,
                                             &mpris_upd_tx,
                                             &worker_done_tx,
                                         ).await;
+                                        maybe_spawn_autoplay_prefetch(
+                                            &queue_engine,
+                                            &mut autoplay_in_flight,
+                                            false,
+                                            &mut autoplay_play_when_ready,
+                                            amp_client.as_ref(),
+                                            &storefront,
+                                            Some(&track),
+                                            &autoplay_tx,
+                                        );
                                     }
                                 }
                             }
@@ -1621,7 +2001,7 @@ async fn run_backend_coordinator(
                                             for s in &col.tracks {
                                                 search_song_cache.insert(s.id.clone(), QueueTrack::from_catalog_song(s));
                                             }
-                                            let vm = collection_to_ui(&col, queue.get(current_index.unwrap_or(usize::MAX)).map(|t| t.id.as_str()));
+                                            let vm = collection_to_ui(&col, queue_engine.current_track().map(|t| t.id.as_str()));
                                             collection_cache.insert(col.id.clone(), col);
                                             let _ = ui_tx.send(UiUpdate::CollectionLoaded(vm)).await;
                                         }
@@ -1637,7 +2017,7 @@ async fn run_backend_coordinator(
                     BackendAction::OpenCollection { collection_id } => {
                         #[cfg(feature = "online")]
                         if let Some(col) = collection_cache.get(&collection_id) {
-                            let vm = collection_to_ui(col, current_index.and_then(|i| queue.get(i)).map(|t| t.id.as_str()));
+                            let vm = collection_to_ui(col, queue_engine.current_track().map(|t| t.id.as_str()));
                             let _ = ui_tx.send(UiUpdate::CollectionLoaded(vm)).await;
                         } else if let Some(amp) = amp_client.as_ref() {
                             let kind = match search_kind_cache.get(&collection_id) {
@@ -1654,16 +2034,16 @@ async fn run_backend_coordinator(
                         let _ = (collection_id, &search_kind_cache);
                     }
                     BackendAction::PlayTrack { track_id } => {
-                        if let Some(existing_idx) = queue.iter().position(|t| t.id == track_id) {
-                            current_index = Some(existing_idx);
-                            let track = queue[existing_idx].clone();
-                            push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, true).await;
+                        if let Some(existing_idx) = queue_engine.queue().iter().position(|t| t.id == track_id) {
+                            let track = queue_engine.select_index(existing_idx).cloned().expect("valid idx");
+                            queue_engine.record_history(track.clone());
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                             #[cfg(feature = "online")]
                             {
                                 active_session_id = active_session_id.wrapping_add(1);
                                 start_track_session(
                                     active_session_id,
-                                    track,
+                                    track.clone(),
                                     0,
                                     strict,
                                     volume,
@@ -1676,26 +2056,35 @@ async fn run_backend_coordinator(
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
                                     wrapper_online,
-                                    &queue,
-                                    existing_idx,
+                                    &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
                                     &mpris_upd_tx,
                                     &worker_done_tx,
                                 ).await;
+                                maybe_spawn_autoplay_prefetch(
+                                    &queue_engine,
+                                    &mut autoplay_in_flight,
+                                    false,
+                                    &mut autoplay_play_when_ready,
+                                    amp_client.as_ref(),
+                                    &storefront,
+                                    Some(&track),
+                                    &autoplay_tx,
+                                );
                             }
                             #[cfg(not(feature = "online"))]
                             let _ = track;
                         } else if let Some(track) = search_song_cache.get(&track_id).cloned() {
-                            let pos = enqueue_or_focus(&mut queue, track.clone());
-                            current_index = Some(pos);
-                            push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, true).await;
+                            queue_engine.enqueue_or_focus(track.clone());
+                            queue_engine.record_history(track.clone());
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                             #[cfg(feature = "online")]
                             {
                                 active_session_id = active_session_id.wrapping_add(1);
                                 start_track_session(
                                     active_session_id,
-                                    track,
+                                    track.clone(),
                                     0,
                                     strict,
                                     volume,
@@ -1708,21 +2097,30 @@ async fn run_backend_coordinator(
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
                                     wrapper_online,
-                                    &queue,
-                                    pos,
+                                    &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
                                     &mpris_upd_tx,
                                     &worker_done_tx,
                                 ).await;
+                                maybe_spawn_autoplay_prefetch(
+                                    &queue_engine,
+                                    &mut autoplay_in_flight,
+                                    false,
+                                    &mut autoplay_play_when_ready,
+                                    amp_client.as_ref(),
+                                    &storefront,
+                                    Some(&track),
+                                    &autoplay_tx,
+                                );
                             }
                         }
                     }
                     BackendAction::EnqueueTrack { track_id } => {
                         if let Some(track) = search_song_cache.get(&track_id).cloned() {
                             let title = track.title.clone();
-                            queue.push(track);
-                            push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, active_ctrl.is_some()).await;
+                            queue_engine.push(track);
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, active_ctrl.is_some()).await;
                             let _ = ui_tx.send(UiUpdate::Toast(format!("Added \"{title}\" to queue"))).await;
                         }
                     }
@@ -1731,14 +2129,16 @@ async fn run_backend_coordinator(
                         if let Some(col) = collection_cache.get(&collection_id)
                             && !col.tracks.is_empty()
                         {
-                            queue = col.tracks.iter().map(QueueTrack::from_catalog_song).collect();
-                            current_index = Some(0);
-                            let first = queue[0].clone();
-                            push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, true).await;
+                            let tracks: Vec<QueueTrack> =
+                                col.tracks.iter().map(QueueTrack::from_catalog_song).collect();
+                            queue_engine.replace_queue(tracks, Some(0));
+                            let first = queue_engine.current_track().cloned().expect("non-empty");
+                            queue_engine.record_history(first.clone());
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                             active_session_id = active_session_id.wrapping_add(1);
                             start_track_session(
                                 active_session_id,
-                                first,
+                                first.clone(),
                                 0,
                                 strict,
                                 volume,
@@ -1751,13 +2151,22 @@ async fn run_backend_coordinator(
                                 wrapper_client.as_ref(),
                                 prefetch_coord.as_ref(),
                                 wrapper_online,
-                                &queue,
-                                0,
+                                &queue_engine,
                                 cache_store.as_ref(),
                                 &ui_tx,
                                 &mpris_upd_tx,
                                 &worker_done_tx,
                             ).await;
+                            maybe_spawn_autoplay_prefetch(
+                                &queue_engine,
+                                &mut autoplay_in_flight,
+                                false,
+                                &mut autoplay_play_when_ready,
+                                amp_client.as_ref(),
+                                &storefront,
+                                Some(&first),
+                                &autoplay_tx,
+                            );
                         }
                         #[cfg(not(feature = "online"))]
                         let _ = collection_id;
@@ -1765,33 +2174,173 @@ async fn run_backend_coordinator(
                     BackendAction::EnqueueCollection { collection_id } => {
                         #[cfg(feature = "online")]
                         if let Some(col) = collection_cache.get(&collection_id) {
-                            let added = col.tracks.len();
-                            for t in &col.tracks {
-                                queue.push(QueueTrack::from_catalog_song(t));
-                            }
-                            push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, active_ctrl.is_some()).await;
+                            let added = queue_engine.extend(col.tracks.iter().map(QueueTrack::from_catalog_song));
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, active_ctrl.is_some()).await;
                             let _ = ui_tx.send(UiUpdate::Toast(format!("Queued {added} tracks"))).await;
                         }
                         #[cfg(not(feature = "online"))]
                         let _ = collection_id;
                     }
                     BackendAction::ClearQueue => {
-                        queue.clear();
-                        current_index = None;
+                        queue_engine.clear();
                         active_session_id = active_session_id.wrapping_add(1);
                         if let Some(ctrl) = active_ctrl.take() {
                             ctrl.request_cancel();
                         }
                         let eng = Arc::clone(&engine);
                         let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
-                        push_queue_update(&ui_tx, &mpris_upd_tx, &queue, current_index, false).await;
+                        push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
                         let _ = ui_tx.send(UiUpdate::Toast("Cleared queue".to_string())).await;
                     }
-                    BackendAction::ResumeOrStartQueue => {
-                        if let Some(idx) = current_index.or_else(|| (!queue.is_empty()).then_some(0))
-                            && let Some(track) = queue.get(idx).cloned()
-                        {
-                            current_index = Some(idx);
+                    BackendAction::CyclePlaybackMode | BackendAction::SetPlaybackMode(_) => {
+                        let next_mode = match action {
+                            BackendAction::CyclePlaybackMode => queue_engine.mode().next_mode(),
+                            BackendAction::SetPlaybackMode(m) => m,
+                            _ => unreachable!(),
+                        };
+                        queue_engine.set_mode(next_mode);
+                        config.playback_mode = next_mode;
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx.send(UiUpdate::PlaybackMode(next_mode)).await;
+                        let _ = mpris_upd_tx.send(MprisUpdate::PlaybackMode(next_mode)).await;
+                        push_queue_and_history(
+                            &ui_tx,
+                            &mpris_upd_tx,
+                            &queue_engine,
+                            active_ctrl.is_some(),
+                        )
+                        .await;
+                        let _ = ui_tx
+                            .send(UiUpdate::Status(format!(
+                                "Playback mode: {}",
+                                next_mode.display_label()
+                            )))
+                            .await;
+                        #[cfg(feature = "online")]
+                        if let Some(cur) = queue_engine.current_track().cloned() {
+                            maybe_spawn_autoplay_prefetch(
+                                &queue_engine,
+                                &mut autoplay_in_flight,
+                                false,
+                                &mut autoplay_play_when_ready,
+                                amp_client.as_ref(),
+                                &storefront,
+                                Some(&cur),
+                                &autoplay_tx,
+                            );
+                        }
+                    }
+                    BackendAction::PlayQueueIndex(idx) => {
+                        if let Some(track) = queue_engine.select_index(idx).cloned() {
+                            queue_engine.record_history(track.clone());
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
+                            #[cfg(feature = "online")]
+                            {
+                                active_session_id = active_session_id.wrapping_add(1);
+                                start_track_session(
+                                    active_session_id,
+                                    track.clone(),
+                                    0,
+                                    strict,
+                                    volume,
+                                    Arc::clone(&engine),
+                                    &mut active_ctrl,
+                                    &mut current_online_plan,
+                                    &storefront,
+                                    amp_client.as_ref(),
+                                    http_client.as_ref(),
+                                    wrapper_client.as_ref(),
+                                    prefetch_coord.as_ref(),
+                                    wrapper_online,
+                                    &queue_engine,
+                                    cache_store.as_ref(),
+                                    &ui_tx,
+                                    &mpris_upd_tx,
+                                    &worker_done_tx,
+                                ).await;
+                                maybe_spawn_autoplay_prefetch(
+                                    &queue_engine,
+                                    &mut autoplay_in_flight,
+                                    false,
+                                    &mut autoplay_play_when_ready,
+                                    amp_client.as_ref(),
+                                    &storefront,
+                                    Some(&track),
+                                    &autoplay_tx,
+                                );
+                            }
+                            #[cfg(not(feature = "online"))]
+                            let _ = track;
+                        }
+                    }
+                    BackendAction::RemoveQueueIndex(idx) => {
+                        match queue_engine.remove_at(idx) {
+                            RemoveQueueOutcome::RemovedCurrentAdvance(_) => {
+                                if let Some(track) = queue_engine.current_track().cloned() {
+                                    queue_engine.record_history(track.clone());
+                                    push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
+                                    #[cfg(feature = "online")]
+                                    {
+                                        active_session_id = active_session_id.wrapping_add(1);
+                                        start_track_session(
+                                            active_session_id,
+                                            track,
+                                            0,
+                                            strict,
+                                            volume,
+                                            Arc::clone(&engine),
+                                            &mut active_ctrl,
+                                            &mut current_online_plan,
+                                            &storefront,
+                                            amp_client.as_ref(),
+                                            http_client.as_ref(),
+                                            wrapper_client.as_ref(),
+                                            prefetch_coord.as_ref(),
+                                            wrapper_online,
+                                            &queue_engine,
+                                            cache_store.as_ref(),
+                                            &ui_tx,
+                                            &mpris_upd_tx,
+                                            &worker_done_tx,
+                                        ).await;
+                                    }
+                                    #[cfg(not(feature = "online"))]
+                                    let _ = track;
+                                }
+                            }
+                            RemoveQueueOutcome::RemovedCurrentEmpty => {
+                                active_session_id = active_session_id.wrapping_add(1);
+                                if let Some(ctrl) = active_ctrl.take() {
+                                    ctrl.request_cancel();
+                                }
+                                let eng = Arc::clone(&engine);
+                                let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                                push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
+                            }
+                            RemoveQueueOutcome::RemovedOther => {
+                                push_queue_and_history(
+                                    &ui_tx,
+                                    &mpris_upd_tx,
+                                    &queue_engine,
+                                    active_ctrl.is_some(),
+                                )
+                                .await;
+                            }
+                            RemoveQueueOutcome::OutOfBounds => {}
+                        }
+                    }
+                    BackendAction::ReplayHistoryTrack { track_id } => {
+                        let track_opt = queue_engine
+                            .history()
+                            .iter()
+                            .find(|t| t.id == track_id)
+                            .cloned()
+                            .or_else(|| search_song_cache.get(&track_id).cloned());
+                        if let Some(track) = track_opt {
+                            search_song_cache.insert(track.id.clone(), track.clone());
+                            queue_engine.enqueue_or_focus(track.clone());
+                            queue_engine.record_history(track.clone());
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                             #[cfg(feature = "online")]
                             {
                                 active_session_id = active_session_id.wrapping_add(1);
@@ -1810,8 +2359,65 @@ async fn run_backend_coordinator(
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
                                     wrapper_online,
-                                    &queue,
-                                    idx,
+                                    &queue_engine,
+                                    cache_store.as_ref(),
+                                    &ui_tx,
+                                    &mpris_upd_tx,
+                                    &worker_done_tx,
+                                ).await;
+                            }
+                        }
+                    }
+                    BackendAction::RemoveHistoryIndex(idx) => {
+                        if queue_engine.remove_history_at(idx).is_some() {
+                            push_queue_and_history(
+                                &ui_tx,
+                                &mpris_upd_tx,
+                                &queue_engine,
+                                active_ctrl.is_some(),
+                            )
+                            .await;
+                        }
+                    }
+                    BackendAction::ClearHistory => {
+                        queue_engine.clear_history();
+                        push_queue_and_history(
+                            &ui_tx,
+                            &mpris_upd_tx,
+                            &queue_engine,
+                            active_ctrl.is_some(),
+                        )
+                        .await;
+                        let _ = ui_tx.send(UiUpdate::Toast("Cleared playback history".to_string())).await;
+                    }
+                    BackendAction::ResumeOrStartQueue => {
+                        let start_idx = queue_engine
+                            .current_index()
+                            .or_else(|| (!queue_engine.is_empty()).then_some(0));
+                        if let Some(idx) = start_idx
+                            && let Some(track) = queue_engine.select_index(idx).cloned()
+                        {
+                            queue_engine.record_history(track.clone());
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
+                            #[cfg(feature = "online")]
+                            {
+                                active_session_id = active_session_id.wrapping_add(1);
+                                start_track_session(
+                                    active_session_id,
+                                    track,
+                                    0,
+                                    strict,
+                                    volume,
+                                    Arc::clone(&engine),
+                                    &mut active_ctrl,
+                                    &mut current_online_plan,
+                                    &storefront,
+                                    amp_client.as_ref(),
+                                    http_client.as_ref(),
+                                    wrapper_client.as_ref(),
+                                    prefetch_coord.as_ref(),
+                                    wrapper_online,
+                                    &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
                                     &mpris_upd_tx,
@@ -1839,6 +2445,14 @@ async fn run_backend_coordinator(
                                                 }
                                                 library_signed_in = st.has_media_user_token;
                                                 let _ = ui_tx.send(UiUpdate::AuthStatus(st)).await;
+                                                if library_signed_in {
+                                                    spawn_library_prefetch_all(
+                                                        amp,
+                                                        !wrapper_online,
+                                                        &mut library_pages,
+                                                        &lib_fetch_tx,
+                                                    );
+                                                }
                                                 let _ = ui_tx
                                                     .send(UiUpdate::LibraryLoaded(
                                                         library_pages[library_tab_index(active_library_tab)]
@@ -1876,6 +2490,14 @@ async fn run_backend_coordinator(
                                         }
                                         library_signed_in = st.has_media_user_token;
                                         let _ = ui_tx.send(UiUpdate::AuthStatus(st)).await;
+                                        if library_signed_in {
+                                            spawn_library_prefetch_all(
+                                                amp,
+                                                !wrapper_online,
+                                                &mut library_pages,
+                                                &lib_fetch_tx,
+                                            );
+                                        }
                                         let _ = ui_tx
                                             .send(UiUpdate::LibraryLoaded(
                                                 library_pages[library_tab_index(active_library_tab)]
@@ -1907,6 +2529,14 @@ async fn run_backend_coordinator(
                                         }
                                         library_signed_in = st.has_media_user_token;
                                         let _ = ui_tx.send(UiUpdate::AuthStatus(st)).await;
+                                        if library_signed_in {
+                                            spawn_library_prefetch_all(
+                                                amp,
+                                                !wrapper_online,
+                                                &mut library_pages,
+                                                &lib_fetch_tx,
+                                            );
+                                        }
                                         let _ = ui_tx
                                             .send(UiUpdate::LibraryLoaded(
                                                 library_pages[library_tab_index(active_library_tab)]
@@ -2017,6 +2647,14 @@ async fn run_backend_coordinator(
                                             }
                                             library_signed_in = auth_st.has_media_user_token;
                                             let _ = ui_tx.send(UiUpdate::AuthStatus(auth_st)).await;
+                                            if library_signed_in {
+                                                spawn_library_prefetch_all(
+                                                    amp,
+                                                    !wrapper_online,
+                                                    &mut library_pages,
+                                                    &lib_fetch_tx,
+                                                );
+                                            }
                                             let _ = ui_tx
                                                 .send(UiUpdate::LibraryLoaded(
                                                     library_pages
@@ -2108,6 +2746,14 @@ async fn run_backend_coordinator(
                                         }
                                         library_signed_in = auth_st.has_media_user_token;
                                         let _ = ui_tx.send(UiUpdate::AuthStatus(auth_st)).await;
+                                        if library_signed_in {
+                                            spawn_library_prefetch_all(
+                                                amp,
+                                                !wrapper_online,
+                                                &mut library_pages,
+                                                &lib_fetch_tx,
+                                            );
+                                        }
                                         let _ = ui_tx
                                             .send(UiUpdate::LibraryLoaded(
                                                 library_pages
@@ -2167,6 +2813,14 @@ async fn run_backend_coordinator(
                                 }
                                 library_signed_in = st.has_media_user_token;
                                 let _ = ui_tx.send(UiUpdate::AuthStatus(st)).await;
+                                if library_signed_in {
+                                    spawn_library_prefetch_all(
+                                        amp,
+                                        !wrapper_online,
+                                        &mut library_pages,
+                                        &lib_fetch_tx,
+                                    );
+                                }
                                 let _ = ui_tx
                                     .send(UiUpdate::LibraryLoaded(
                                         library_pages[library_tab_index(active_library_tab)]
@@ -2249,6 +2903,37 @@ async fn run_backend_coordinator(
     }
 }
 
+#[cfg(feature = "online")]
+const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(120);
+
+#[cfg_attr(not(feature = "online"), allow(dead_code))]
+struct LibraryFetchResultData {
+    items: Vec<SearchResultItem>,
+    songs: Vec<(String, QueueTrack)>,
+    collection_kinds: Vec<(String, SearchResultKind)>,
+    next_offset: u32,
+    total: Option<u64>,
+    has_more: bool,
+}
+
+#[cfg_attr(not(feature = "online"), allow(dead_code))]
+struct LibraryFetchOutcome {
+    tab: LibraryTab,
+    reset: bool,
+    #[cfg(feature = "online")]
+    result: Result<LibraryFetchResultData, am_api::amp::AmpError>,
+    #[cfg(not(feature = "online"))]
+    result: Result<LibraryFetchResultData, String>,
+}
+
+#[cfg_attr(not(feature = "online"), allow(dead_code))]
+struct AutoplayFetchOutcome {
+    #[cfg(feature = "online")]
+    result: Result<Vec<CatalogSong>, am_api::amp::AmpError>,
+    #[cfg(not(feature = "online"))]
+    result: Result<Vec<()>, String>,
+}
+
 #[derive(Default)]
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
 struct LibraryPageState {
@@ -2256,15 +2941,23 @@ struct LibraryPageState {
     next_offset: u32,
     total: Option<u64>,
     has_more: bool,
+    loaded_once: bool,
+    in_flight: bool,
+    last_fetched_at: Option<Instant>,
 }
 
 impl LibraryPageState {
     #[cfg(feature = "online")]
-    fn reset(&mut self) {
+    fn reset_keep_in_flight(&mut self) {
         self.items.clear();
         self.next_offset = 0;
         self.total = None;
         self.has_more = false;
+    }
+
+    #[cfg(feature = "online")]
+    fn is_fresh(&self, ttl: Duration) -> bool {
+        self.loaded_once && self.last_fetched_at.is_some_and(|t| t.elapsed() < ttl)
     }
 
     #[cfg(feature = "online")]
@@ -2299,6 +2992,129 @@ impl LibraryPageState {
             status_message,
         }
     }
+}
+
+#[cfg(feature = "online")]
+fn spawn_library_tab_fetch(
+    amp: &Arc<AmpClient<KeyringStore>>,
+    tab: LibraryTab,
+    offset: u32,
+    reset: bool,
+    preview_mode: bool,
+    state: &mut LibraryPageState,
+    tx: &tokio::sync::mpsc::Sender<LibraryFetchOutcome>,
+) {
+    if state.in_flight && !reset {
+        return;
+    }
+    state.in_flight = true;
+    let amp_bg = Arc::clone(amp);
+    let tx_bg = tx.clone();
+    tokio::spawn(async move {
+        let mut local_songs = HashMap::new();
+        let mut local_kinds = HashMap::new();
+        let res = load_library_page_for_tab(
+            &amp_bg,
+            tab,
+            offset,
+            preview_mode,
+            &mut local_songs,
+            &mut local_kinds,
+        )
+        .await
+        .map(
+            |(items, next_offset, total, has_more)| LibraryFetchResultData {
+                items,
+                songs: local_songs.into_iter().collect(),
+                collection_kinds: local_kinds.into_iter().collect(),
+                next_offset,
+                total,
+                has_more,
+            },
+        );
+        let _ = tx_bg
+            .send(LibraryFetchOutcome {
+                tab,
+                reset,
+                result: res,
+            })
+            .await;
+    });
+}
+
+#[cfg(feature = "online")]
+fn spawn_library_prefetch_all(
+    amp: &Arc<AmpClient<KeyringStore>>,
+    preview_mode: bool,
+    pages: &mut [LibraryPageState; 3],
+    tx: &tokio::sync::mpsc::Sender<LibraryFetchOutcome>,
+) {
+    for (idx, tab) in [LibraryTab::Songs, LibraryTab::Albums, LibraryTab::Playlists]
+        .into_iter()
+        .enumerate()
+    {
+        if !pages[idx].is_fresh(LIBRARY_CACHE_TTL) && !pages[idx].in_flight {
+            spawn_library_tab_fetch(amp, tab, 0, true, preview_mode, &mut pages[idx], tx);
+        }
+    }
+}
+
+#[cfg(feature = "online")]
+#[allow(clippy::too_many_arguments)]
+fn maybe_spawn_autoplay_prefetch(
+    queue_engine: &PlaybackQueueEngine<QueueTrack>,
+    in_flight: &mut bool,
+    play_when_ready: bool,
+    play_flag_slot: &mut bool,
+    amp_client: Option<&Arc<AmpClient<KeyringStore>>>,
+    storefront: &str,
+    seed_track: Option<&QueueTrack>,
+    tx: &tokio::sync::mpsc::Sender<AutoplayFetchOutcome>,
+) -> bool {
+    let should_trigger = if play_when_ready {
+        queue_engine.mode() == PlaybackMode::Autoplay
+    } else {
+        queue_engine.is_at_tail_for_autoplay()
+    };
+    if !should_trigger {
+        return false;
+    }
+    if play_when_ready {
+        *play_flag_slot = true;
+    }
+    if *in_flight {
+        return true;
+    }
+    let Some(amp) = amp_client else {
+        *play_flag_slot = false;
+        return false;
+    };
+    let seed = seed_track
+        .or_else(|| queue_engine.current_track())
+        .or_else(|| queue_engine.queue().last())
+        .or_else(|| queue_engine.history().first());
+    let Some(seed) = seed else {
+        *play_flag_slot = false;
+        return false;
+    };
+
+    *in_flight = true;
+    let amp_bg = Arc::clone(amp);
+    let sf_bg = storefront.to_string();
+    let seed_id = seed.id.clone();
+    let seed_artist = seed.artist.clone();
+    let mut exclude: HashSet<String> = queue_engine.queue().iter().map(|t| t.id.clone()).collect();
+    for h in queue_engine.history().iter().take(30) {
+        exclude.insert(h.id.clone());
+    }
+    let tx_bg = tx.clone();
+    tokio::spawn(async move {
+        let result = amp_bg
+            .fetch_autoplay_tracks(&sf_bg, &seed_id, &seed_artist, &exclude, 8)
+            .await;
+        let _ = tx_bg.send(AutoplayFetchOutcome { result }).await;
+    });
+    true
 }
 
 #[cfg(feature = "online")]
@@ -2431,53 +3247,49 @@ fn persist_config_async(config: &HesperConfig, path: &Path) {
     });
 }
 
-fn enqueue_or_focus(queue: &mut Vec<QueueTrack>, track: QueueTrack) -> usize {
-    if let Some(pos) = queue.iter().position(|t| t.id == track.id) {
-        pos
-    } else {
-        queue.push(track);
-        queue.len() - 1
+fn track_to_list_item(t: &QueueTrack, is_current: bool, is_playing: bool) -> TrackListItem {
+    TrackListItem {
+        track_id: t.id.clone(),
+        title: t.title.clone(),
+        artist: t.artist.clone(),
+        album: t.album.clone(),
+        duration_ms: t.duration_ms,
+        codec: t.codec_display(),
+        sample_rate_hz: t.estimated_rate_hz(),
+        bit_depth: t.estimated_bit_depth(),
+        is_playing: is_current && is_playing,
+        is_current,
     }
 }
 
-async fn push_queue_update(
+async fn push_queue_and_history(
     ui_tx: &async_channel::Sender<UiUpdate>,
     mpris_upd_tx: &async_channel::Sender<MprisUpdate>,
-    queue: &[QueueTrack],
-    current_index: Option<usize>,
+    queue_engine: &PlaybackQueueEngine<QueueTrack>,
     is_playing: bool,
 ) {
-    let items: Vec<TrackListItem> = queue
+    let cur = queue_engine.current_index();
+    let queue_items: Vec<TrackListItem> = queue_engine
+        .queue()
         .iter()
         .enumerate()
-        .map(|(idx, t)| {
-            let is_current = current_index == Some(idx);
-            TrackListItem {
-                track_id: t.id.clone(),
-                title: t.title.clone(),
-                artist: t.artist.clone(),
-                album: t.album.clone(),
-                duration_ms: t.duration_ms,
-                codec: t.codec_display(),
-                sample_rate_hz: t.estimated_rate_hz(),
-                bit_depth: t.estimated_bit_depth(),
-                is_playing: is_current && is_playing,
-                is_current,
-            }
-        })
+        .map(|(idx, t)| track_to_list_item(t, cur == Some(idx), is_playing))
         .collect();
-    let can_go_previous = current_index.is_some_and(|i| i > 0);
-    let can_go_next = current_index
-        .map(|i| i + 1 < queue.len())
-        .unwrap_or_else(|| !queue.is_empty());
+    let history_items: Vec<TrackListItem> = queue_engine
+        .history()
+        .iter()
+        .map(|t| track_to_list_item(t, false, false))
+        .collect();
+
     let _ = mpris_upd_tx
         .send(MprisUpdate::QueueCapabilities {
-            can_go_next,
-            can_go_previous,
-            can_seek: !queue.is_empty(),
+            can_go_next: queue_engine.can_go_next(),
+            can_go_previous: queue_engine.can_go_previous(),
+            can_seek: !queue_engine.is_empty(),
         })
         .await;
-    let _ = ui_tx.send(UiUpdate::QueueUpdated(items)).await;
+    let _ = ui_tx.send(UiUpdate::QueueUpdated(queue_items)).await;
+    let _ = ui_tx.send(UiUpdate::HistoryUpdated(history_items)).await;
 }
 
 fn spawn_interactive_worker(
@@ -2511,13 +3323,15 @@ async fn start_track_session(
     wrapper_client: Option<&WrapperClient>,
     prefetch_coord: Option<&Arc<PrefetchCoordinator>>,
     wrapper_online: bool,
-    queue: &[QueueTrack],
-    queue_idx: usize,
+    queue_engine: &PlaybackQueueEngine<QueueTrack>,
     cache_store: Option<&Arc<XdgCacheStore>>,
     ui_tx: &async_channel::Sender<UiUpdate>,
     mpris_upd_tx: &async_channel::Sender<MprisUpdate>,
     done_tx: &tokio::sync::mpsc::Sender<PlaybackWorkerOutcome>,
 ) {
+    let next_track = queue_engine
+        .peek_next_index()
+        .and_then(|i| queue_engine.queue().get(i));
     if let Some(prev) = active_ctrl.take() {
         prev.request_cancel();
     }
@@ -2601,7 +3415,7 @@ async fn start_track_session(
                     .await;
 
                 // 后台安全预热下一首（严守 awaitPlaybackIdle + 256 MiB 限额，不抢 P0）
-                if let (Some(next_track), Some(amp)) = (queue.get(queue_idx + 1), amp_client) {
+                if let (Some(next_track), Some(amp)) = (next_track, amp_client) {
                     let next_id = next_track.id.clone();
                     let sf_bg = storefront.to_string();
                     let http_bg = http.clone();

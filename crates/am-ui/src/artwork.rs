@@ -1,0 +1,167 @@
+//! 严格锁定正方形测量尺寸与圆角裁剪的专辑封面控件 (`$HesperArtworkFrame`)。
+//!
+//! 根治 `600×600` 高清 `gdk::Texture` 注入 `GtkPicture` 时因自然尺寸传递撑爆底栏的问题：
+//! 通过自管 `measure()` 强制上报 `[min_size_px, target_size_px]`，底栏锁定 `52×52`，
+//! 同时允许全屏沉浸歌词页传入同一张原始 `600×600` 高清纹理并以响应式大尺寸展示。
+
+use std::cell::{Cell, OnceCell};
+
+use gtk4 as gtk;
+use gtk4::subclass::prelude::*;
+use gtk4::{gdk, glib, prelude::*};
+
+mod imp {
+    use super::*;
+
+    pub struct HesperArtworkFrame {
+        pub stack: OnceCell<gtk::Stack>,
+        pub fallback_image: OnceCell<gtk::Image>,
+        pub picture: OnceCell<gtk::Picture>,
+        pub min_size_px: Cell<i32>,
+        pub target_size_px: Cell<i32>,
+    }
+
+    impl Default for HesperArtworkFrame {
+        fn default() -> Self {
+            Self {
+                stack: OnceCell::new(),
+                fallback_image: OnceCell::new(),
+                picture: OnceCell::new(),
+                min_size_px: Cell::new(52),
+                target_size_px: Cell::new(52),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for HesperArtworkFrame {
+        const NAME: &'static str = "HesperArtworkFrame";
+        type Type = super::HesperArtworkFrame;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for HesperArtworkFrame {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_overflow(gtk::Overflow::Hidden);
+            obj.set_halign(gtk::Align::Center);
+            obj.set_valign(gtk::Align::Center);
+            obj.set_hexpand(false);
+            obj.set_vexpand(false);
+
+            let stack = gtk::Stack::new();
+            stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+            stack.set_hexpand(true);
+            stack.set_vexpand(true);
+
+            let fallback = gtk::Image::from_icon_name("audio-x-generic-symbolic");
+            fallback.set_pixel_size(22);
+            fallback.set_halign(gtk::Align::Center);
+            fallback.set_valign(gtk::Align::Center);
+            fallback.add_css_class("dim-label");
+
+            let picture = gtk::Picture::new();
+            picture.set_content_fit(gtk::ContentFit::Cover);
+            picture.set_can_shrink(true);
+            picture.set_hexpand(true);
+            picture.set_vexpand(true);
+
+            stack.add_named(&fallback, Some("fallback"));
+            stack.add_named(&picture, Some("image"));
+            stack.set_visible_child_name("fallback");
+            stack.set_parent(&*obj);
+
+            let _ = self.stack.set(stack);
+            let _ = self.fallback_image.set(fallback);
+            let _ = self.picture.set(picture);
+        }
+
+        fn dispose(&self) {
+            if let Some(stack) = self.stack.get() {
+                stack.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for HesperArtworkFrame {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let min = self.min_size_px.get().max(1);
+            let nat = self.target_size_px.get().max(min);
+            (min, nat, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            if let Some(stack) = self.stack.get() {
+                let side = width.min(height).max(1);
+                let x = (width - side) / 2;
+                let y = (height - side) / 2;
+                stack.size_allocate(&gtk::Allocation::new(x, y, side, side), baseline);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// 锁死或响应式正方裁剪封面框（支持任意高分辨率 `gdk::Texture` 零撑爆缩放）。
+    pub struct HesperArtworkFrame(ObjectSubclass<imp::HesperArtworkFrame>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Default for HesperArtworkFrame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HesperArtworkFrame {
+    pub fn new() -> Self {
+        glib::Object::new()
+    }
+
+    /// 严格锁定正方固定边长（底栏缩略图与窄屏紧凑封面专用）。
+    pub fn set_fixed_size(&self, px: i32) {
+        let clamped = px.max(16);
+        let imp = self.imp();
+        imp.min_size_px.set(clamped);
+        imp.target_size_px.set(clamped);
+        if let Some(img) = imp.fallback_image.get() {
+            img.set_pixel_size((clamped * 42 / 100).clamp(16, 72));
+        }
+        self.set_size_request(clamped, clamped);
+        self.queue_resize();
+    }
+
+    /// 设定弹性正方形尺寸区间（供全屏沉浸歌词页大封面使用）。
+    pub fn set_responsive_size(&self, min_px: i32, target_px: i32) {
+        let min = min_px.max(32);
+        let nat = target_px.max(min);
+        let imp = self.imp();
+        imp.min_size_px.set(min);
+        imp.target_size_px.set(nat);
+        if let Some(img) = imp.fallback_image.get() {
+            img.set_pixel_size((nat * 30 / 100).clamp(24, 96));
+        }
+        self.set_size_request(min, min);
+        self.queue_resize();
+    }
+
+    /// 注入高分辨率或缩略封面纹理（传入 `None` 回落至占位图标）。
+    pub fn set_texture(&self, texture: Option<&gdk::Texture>) {
+        let imp = self.imp();
+        if let (Some(pic), Some(stack)) = (imp.picture.get(), imp.stack.get()) {
+            if let Some(tex) = texture {
+                pic.set_paintable(Some(tex));
+                stack.set_visible_child_name("image");
+            } else {
+                pic.set_paintable(gdk::Paintable::NONE);
+                stack.set_visible_child_name("fallback");
+            }
+        }
+    }
+
+    pub fn picture(&self) -> Option<&gtk::Picture> {
+        self.imp().picture.get()
+    }
+}

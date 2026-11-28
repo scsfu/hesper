@@ -1,0 +1,297 @@
+using Gtk 4.0;
+
+// SPlayer-Next 风格全屏沉浸歌词页：
+// 底层为共享 64×64 离屏流体渐变背景（FluidBackgroundView），前景采用双栏/窄屏自动回退结构。
+template $HesperLyricsPage: Gtk.Box {
+  orientation: vertical;
+  hexpand: true;
+  vexpand: true;
+  styles ["hesper-lyrics-page"]
+
+  Gtk.Overlay root_overlay {
+    hexpand: true;
+    vexpand: true;
+
+    [overlay]
+    Gtk.Box foreground_box {
+      orientation: vertical;
+      spacing: 12;
+      hexpand: true;
+      vexpand: true;
+      margin-top: 14;
+      margin-bottom: 18;
+      margin-start: 18;
+      margin-end: 18;
+      styles ["hesper-lyrics-page-fg"]
+
+      Gtk.CenterBox top_bar {
+        hexpand: true;
+
+        [start]
+        Gtk.Button collapse_button {
+          icon-name: "go-down-symbolic";
+          tooltip-text: "Exit Fullscreen Lyrics (Esc)";
+          valign: center;
+          width-request: 36;
+          height-request: 36;
+          styles ["flat", "circular", "hesper-lyrics-top-btn"]
+        }
+
+        [end]
+        Gtk.Box top_right_controls {
+          orientation: horizontal;
+          spacing: 6;
+          valign: center;
+
+          Gtk.Box offset_pill_box {
+            orientation: horizontal;
+            spacing: 2;
+            valign: center;
+            styles ["hesper-lyrics-offset-pill"]
+
+            Gtk.Button offset_minus_btn {
+              label: "-10ms";
+              tooltip-text: "Delay lyrics by 10ms";
+              styles ["flat", "hesper-lyrics-top-btn"]
+            }
+
+            Gtk.Button offset_indicator_btn {
+              label: "0 ms";
+              tooltip-text: "Open Offset Calibration";
+              styles ["flat", "hesper-lyrics-top-btn", "numeric"]
+            }
+
+            Gtk.Button offset_plus_btn {
+              label: "+10ms";
+              tooltip-text: "Advance lyrics by 10ms";
+              styles ["flat", "hesper-lyrics-top-btn"]
+            }
+          }
+
+          Gtk.ToggleButton drawer_toggle_button {
+            icon-name: "view-list-symbolic";
+            tooltip-text: "Up Next & Playback History";
+            valign: center;
+            width-request: 36;
+            height-request: 36;
+            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-drawer-toggle"]
+          }
+        }
+      }
+
+      Gtk.Box body_box {
+        orientation: horizontal;
+        spacing: 24;
+        hexpand: true;
+        vexpand: true;
+
+        // 左栏（宽屏）/ 顶栏（< 760sp 窄屏）
+        Gtk.Box left_column {
+          orientation: vertical;
+          spacing: 16;
+          valign: center;
+          halign: fill;
+          styles ["hesper-lyrics-left-column"]
+
+          Gtk.Box meta_header_box {
+            orientation: vertical;
+            spacing: 14;
+            halign: center;
+
+            $HesperArtworkFrame cover_frame {
+              halign: center;
+              valign: center;
+              styles ["hesper-lyrics-artwork-frame"]
+            }
+
+            Gtk.Box meta_text_box {
+              orientation: vertical;
+              spacing: 6;
+              hexpand: true;
+              halign: center;
+
+              Gtk.Label title_label {
+                label: "Not Playing";
+                xalign: 0.5;
+                justify: center;
+                wrap: true;
+                wrap-mode: word_char;
+                max-width-chars: 32;
+                lines: 2;
+                ellipsize: end;
+                styles ["title-2", "hesper-lyrics-track-title"]
+              }
+
+              Gtk.Label subtitle_label {
+                label: "Select a track to play";
+                xalign: 0.5;
+                justify: center;
+                ellipsize: end;
+                max-width-chars: 36;
+                single-line-mode: true;
+                styles ["dim-label", "hesper-lyrics-track-subtitle"]
+              }
+
+              Gtk.Button quality_badge_button {
+                halign: center;
+                valign: center;
+                tooltip-text: "Audio Quality & Bit-Perfect Details";
+                styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
+
+                child: Gtk.Box {
+                  orientation: horizontal;
+                  spacing: 6;
+                  valign: center;
+
+                  Gtk.Box quality_dot {
+                    width-request: 6;
+                    height-request: 6;
+                    valign: center;
+                    halign: center;
+                    styles ["hesper-quality-dot", "hesper-dot-neutral"]
+                  }
+
+                  Gtk.Label quality_label {
+                    label: "Audio Output Idle";
+                    ellipsize: end;
+                    max-width-chars: 28;
+                    styles ["caption-heading", "numeric"]
+                  }
+                };
+              }
+            }
+          }
+
+          Gtk.Box seek_section_box {
+            orientation: vertical;
+            spacing: 4;
+            hexpand: true;
+
+            Gtk.Scale seek_scale {
+              orientation: horizontal;
+              hexpand: true;
+              draw-value: false;
+              valign: center;
+              styles ["hesper-seek-scale"]
+              adjustment: Gtk.Adjustment seek_adjustment {
+                lower: 0.0;
+                upper: 100.0;
+                step-increment: 1.0;
+                page-increment: 5.0;
+                value: 0.0;
+              };
+            }
+
+            Gtk.CenterBox time_labels_row {
+              hexpand: true;
+
+              [start]
+              Gtk.Label position_label {
+                label: "0:00";
+                xalign: 0.0;
+                styles ["caption", "numeric", "dim-label"]
+              }
+
+              [end]
+              Gtk.Label duration_label {
+                label: "0:00";
+                xalign: 1.0;
+                styles ["caption", "numeric", "dim-label"]
+              }
+            }
+          }
+
+          Gtk.Box transport_row {
+            orientation: horizontal;
+            halign: center;
+            valign: center;
+            spacing: 10;
+
+            Gtk.Button mode_button {
+              icon-name: "media-playlist-consecutive-symbolic";
+              tooltip-text: "Playback Mode: Sequential (click to cycle)";
+              valign: center;
+              width-request: 34;
+              height-request: 34;
+              styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
+            }
+
+            Gtk.Button prev_button {
+              icon-name: "media-skip-backward-symbolic";
+              tooltip-text: "Previous Track";
+              valign: center;
+              width-request: 38;
+              height-request: 38;
+              styles ["flat", "circular", "hesper-lyrics-top-btn"]
+            }
+
+            Gtk.Button play_pause_button {
+              icon-name: "media-playback-start-symbolic";
+              tooltip-text: "Play / Pause";
+              valign: center;
+              width-request: 48;
+              height-request: 48;
+              styles ["circular", "hesper-play-button", "hesper-lyrics-play-button", "hesper-play-paused"]
+            }
+
+            Gtk.Button next_button {
+              icon-name: "media-skip-forward-symbolic";
+              tooltip-text: "Next Track";
+              valign: center;
+              width-request: 38;
+              height-request: 38;
+              styles ["flat", "circular", "hesper-lyrics-top-btn"]
+            }
+
+            Gtk.ToggleButton queue_button {
+              icon-name: "view-list-symbolic";
+              tooltip-text: "Up Next & Playback History";
+              valign: center;
+              width-request: 34;
+              height-request: 34;
+              styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-drawer-toggle"]
+            }
+          }
+
+          Gtk.Box volume_row {
+            orientation: horizontal;
+            spacing: 8;
+            hexpand: true;
+            valign: center;
+
+            Gtk.Button mute_button {
+              icon-name: "audio-volume-high-symbolic";
+              tooltip-text: "Mute / Unmute";
+              valign: center;
+              width-request: 30;
+              height-request: 30;
+              styles ["flat", "circular", "hesper-icon-button"]
+            }
+
+            Gtk.Scale volume_scale {
+              orientation: horizontal;
+              hexpand: true;
+              draw-value: false;
+              valign: center;
+              styles ["hesper-volume-scale"]
+              adjustment: Gtk.Adjustment volume_adjustment {
+                lower: 0.0;
+                upper: 1.0;
+                step-increment: 0.02;
+                page-increment: 0.1;
+                value: 1.0;
+              };
+            }
+          }
+        }
+
+        // 右栏（宽屏）/ 下方主区（窄屏）：直接挂载 LyricsView，严禁外套 GtkScrolledWindow
+        Gtk.Box lyrics_slot {
+          orientation: vertical;
+          hexpand: true;
+          vexpand: true;
+        }
+      }
+    }
+  }
+}

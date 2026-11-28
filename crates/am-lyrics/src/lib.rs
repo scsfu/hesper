@@ -1,11 +1,13 @@
 //! `am-lyrics`: 原生 TTML 解析与 240Hz GTK4 歌词渲染组件（M2 骨架锁定契约）。
 
 pub mod fluid;
+pub mod fluid_view;
 pub mod layout;
 pub mod ttml;
 pub mod view;
 
 pub use fluid::{FLUID_REGEN_INTERVAL_US, FLUID_TEXTURE_SIZE, FluidBackground};
+pub use fluid_view::FluidBackgroundView;
 
 pub use layout::{
     BLUR_DOWNGRADE_THRESHOLD_MS, ClockTracker, FrameLatencyStats, FrameLatencyTracker,

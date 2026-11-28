@@ -430,6 +430,7 @@ pub struct CachedMeasuredLine {
 pub struct LyricsLayoutCache {
     cached_width: i32,
     cached_lyrics_ptr: usize,
+    cached_immersive: bool,
     pub lines: Vec<CachedMeasuredLine>,
     pub total_height: f64,
     pub horizontal_padding: f32,
@@ -463,7 +464,7 @@ impl LyricsLayoutCache {
         self.placeholder_layout.as_ref().expect("placeholder built")
     }
 
-    /// 若宽度或歌词指针发生变化则重建缓存；否则直接复用既有布局。
+    /// 若宽度、排版模式或歌词指针发生变化则重建缓存；否则直接复用既有布局。
     ///
     /// 返回是否发生了重新测量。
     pub fn ensure_measured(
@@ -472,16 +473,21 @@ impl LyricsLayoutCache {
         width: i32,
         viewport_height: i32,
         lyrics: Option<&ParsedLyrics>,
+        immersive: bool,
     ) -> bool {
         let ptr = lyrics
             .map(|l| l as *const ParsedLyrics as usize)
             .unwrap_or(0);
-        if self.cached_width == width && self.cached_lyrics_ptr == ptr {
+        if self.cached_width == width
+            && self.cached_lyrics_ptr == ptr
+            && self.cached_immersive == immersive
+        {
             return false;
         }
 
         self.cached_width = width;
         self.cached_lyrics_ptr = ptr;
+        self.cached_immersive = immersive;
         self.lines.clear();
         self.total_height = 0.0;
 
@@ -492,14 +498,22 @@ impl LyricsLayoutCache {
             return true;
         }
 
-        let h_pad = ((width as f32) * 0.08).clamp(24.0, 96.0);
+        let h_pad = if immersive {
+            ((width as f32) * 0.05).clamp(20.0, 56.0)
+        } else {
+            ((width as f32) * 0.08).clamp(24.0, 96.0)
+        };
         let content_w = ((width as f32) - h_pad * 2.0).max(80.0);
         self.horizontal_padding = h_pad;
         self.content_width = content_w;
 
-        let main_font_px = ((width as f64) * 0.036).clamp(22.0, 34.0);
-        let bg_font_px = (main_font_px * 0.68).clamp(15.0, 23.0);
-        let sub_font_px = (main_font_px * 0.56).clamp(13.0, 19.0);
+        let main_font_px = if immersive {
+            ((width as f64) * 0.048).clamp(24.0, 40.0)
+        } else {
+            ((width as f64) * 0.036).clamp(22.0, 34.0)
+        };
+        let bg_font_px = (main_font_px * 0.68).clamp(15.0, 26.0);
+        let sub_font_px = (main_font_px * 0.54).clamp(13.0, 21.0);
 
         let mut main_desc = pango::FontDescription::from_string("Sans Bold");
         main_desc.set_absolute_size(main_font_px * (pango::SCALE as f64));
@@ -512,7 +526,7 @@ impl LyricsLayoutCache {
 
         let top_pad = (viewport_height.max(200) as f64) * 0.30;
         let bottom_pad = (viewport_height.max(200) as f64) * 0.45;
-        let line_gap = 22.0f64;
+        let line_gap = if immersive { 28.0f64 } else { 22.0f64 };
 
         let mut cursor_y = top_pad;
 

@@ -9,7 +9,7 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use am_core::{
     AudioClockReader, BitPerfectBadge, DynamicPalette, NonBitPerfectReason, OutputRouteMode,
-    PlaybackError, PlaybackSnapshot, PlaybackState,
+    PlaybackError, PlaybackMode, PlaybackSnapshot, PlaybackState,
 };
 use am_lyrics::LyricsView;
 use gtk4 as gtk;
@@ -22,6 +22,7 @@ use crate::dialogs::{
     AuthStatus, HesperSettingsPage, OFFSET_STEP_MS, OffsetState, WrapperHealth,
     present_badge_details_dialog, present_clock_mismatch_dialog,
 };
+use crate::lyrics_page::HesperLyricsPage;
 use crate::palette::{
     DynamicCssManager, PalettePair, default_palette_for_scheme, sync_window_opaque_class,
     sync_window_theme_class,
@@ -177,7 +178,22 @@ pub enum UiAction {
         label: String,
         text: String,
     },
-    ToggleLyricsSheet(bool),
+    ToggleLyricsPage,
+    SetLyricsOpen(bool),
+    ToggleQueueDrawer(bool),
+    CyclePlaybackMode,
+    SetPlaybackMode(PlaybackMode),
+    PlayQueueIndex(usize),
+    RemoveQueueIndex(usize),
+    ReplayHistoryTrack {
+        track_id: String,
+    },
+    RemoveHistoryIndex(usize),
+    ClearHistory,
+    PrefetchLibrary,
+    LoadLibraryMore {
+        tab: LibraryTab,
+    },
 }
 
 impl fmt::Debug for UiAction {
@@ -273,11 +289,42 @@ impl fmt::Debug for UiAction {
                 .debug_struct("CopyTextToClipboard")
                 .field("label", label)
                 .finish(),
-            Self::ToggleLyricsSheet(open) => {
-                f.debug_tuple("ToggleLyricsSheet").field(open).finish()
+            Self::ToggleLyricsPage => f.write_str("ToggleLyricsPage"),
+            Self::SetLyricsOpen(open) => f.debug_tuple("SetLyricsOpen").field(open).finish(),
+            Self::ToggleQueueDrawer(open) => {
+                f.debug_tuple("ToggleQueueDrawer").field(open).finish()
+            }
+            Self::CyclePlaybackMode => f.write_str("CyclePlaybackMode"),
+            Self::SetPlaybackMode(mode) => f.debug_tuple("SetPlaybackMode").field(mode).finish(),
+            Self::PlayQueueIndex(idx) => f.debug_tuple("PlayQueueIndex").field(idx).finish(),
+            Self::RemoveQueueIndex(idx) => f.debug_tuple("RemoveQueueIndex").field(idx).finish(),
+            Self::ReplayHistoryTrack { track_id } => f
+                .debug_struct("ReplayHistoryTrack")
+                .field("track_id", track_id)
+                .finish(),
+            Self::RemoveHistoryIndex(idx) => {
+                f.debug_tuple("RemoveHistoryIndex").field(idx).finish()
+            }
+            Self::ClearHistory => f.write_str("ClearHistory"),
+            Self::PrefetchLibrary => f.write_str("PrefetchLibrary"),
+            Self::LoadLibraryMore { tab } => {
+                f.debug_struct("LoadLibraryMore").field("tab", tab).finish()
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrawerTab {
+    #[default]
+    UpNext,
+    History,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LibraryTabCacheSlot {
+    items: Vec<SearchResultItem>,
+    summary: String,
 }
 
 mod imp {
@@ -289,11 +336,15 @@ mod imp {
         #[template_child]
         pub narrow_breakpoint: TemplateChild<adw::Breakpoint>,
         #[template_child]
+        pub lyrics_narrow_breakpoint: TemplateChild<adw::Breakpoint>,
+        #[template_child]
         pub compact_breakpoint: TemplateChild<adw::Breakpoint>,
         #[template_child]
         pub toast_overlay: TemplateChild<adw::ToastOverlay>,
         #[template_child]
-        pub lyrics_bottom_sheet: TemplateChild<adw::BottomSheet>,
+        pub queue_drawer_split: TemplateChild<adw::OverlaySplitView>,
+        #[template_child]
+        pub root_view_stack: TemplateChild<gtk::Stack>,
         #[template_child]
         pub split_view: TemplateChild<adw::NavigationSplitView>,
         #[template_child]
@@ -339,9 +390,25 @@ mod imp {
         #[template_child]
         pub library_sign_in_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub library_items_list: TemplateChild<gtk::ListBox>,
+        pub library_tabs_stack: TemplateChild<gtk::Stack>,
         #[template_child]
-        pub library_load_more_btn: TemplateChild<gtk::Button>,
+        pub library_songs_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub library_songs_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub library_songs_more_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub library_albums_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub library_albums_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub library_albums_more_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub library_playlists_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub library_playlists_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub library_playlists_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub collection_stack: TemplateChild<gtk::Stack>,
         #[template_child]
@@ -371,19 +438,27 @@ mod imp {
         #[template_child]
         pub player_bar: TemplateChild<HesperPlayerBar>,
         #[template_child]
-        pub collapse_lyrics_button: TemplateChild<gtk::Button>,
+        pub lyrics_page: TemplateChild<HesperLyricsPage>,
         #[template_child]
-        pub sheet_track_title: TemplateChild<gtk::Label>,
+        pub drawer_tab_up_next: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        pub sheet_track_subtitle: TemplateChild<gtk::Label>,
+        pub drawer_tab_history: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        pub sheet_offset_minus_btn: TemplateChild<gtk::Button>,
+        pub drawer_clear_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub sheet_offset_indicator_btn: TemplateChild<gtk::Button>,
+        pub drawer_close_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub sheet_offset_plus_btn: TemplateChild<gtk::Button>,
+        pub drawer_subtitle_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub lyrics_slot: TemplateChild<gtk::Box>,
+        pub drawer_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub drawer_up_next_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub drawer_up_next_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub drawer_history_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub drawer_history_list: TemplateChild<gtk::ListBox>,
 
         pub lyrics_view: OnceCell<LyricsView>,
         pub css_manager: OnceCell<DynamicCssManager>,
@@ -396,11 +471,17 @@ mod imp {
         pub offset_state: RefCell<OffsetState>,
         pub current_collection_id: RefCell<Option<String>>,
         pub active_library_tab: Cell<LibraryTab>,
+        pub library_signed_in: Cell<bool>,
+        pub library_tab_caches: RefCell<[LibraryTabCacheSlot; 3]>,
         pub last_browse_page: Cell<SidebarPage>,
         pub is_opaque: Cell<bool>,
         pub suppress_library_tab_sync: Cell<bool>,
         pub active_palette_pair: RefCell<Option<PalettePair>>,
-        pub suppress_sheet_sync: Cell<bool>,
+        pub suppress_drawer_sync: Cell<bool>,
+        pub playback_mode: Cell<PlaybackMode>,
+        pub active_drawer_tab: Cell<DrawerTab>,
+        pub queue_count: Cell<usize>,
+        pub history_count: Cell<usize>,
     }
 
     impl Default for HesperWindow {
@@ -408,9 +489,11 @@ mod imp {
             let (action_tx, action_rx) = async_channel::unbounded();
             Self {
                 narrow_breakpoint: Default::default(),
+                lyrics_narrow_breakpoint: Default::default(),
                 compact_breakpoint: Default::default(),
                 toast_overlay: Default::default(),
-                lyrics_bottom_sheet: Default::default(),
+                queue_drawer_split: Default::default(),
+                root_view_stack: Default::default(),
                 split_view: Default::default(),
                 nav_list: Default::default(),
                 nav_search_row: Default::default(),
@@ -433,8 +516,16 @@ mod imp {
                 library_refresh_btn: Default::default(),
                 library_stack: Default::default(),
                 library_sign_in_btn: Default::default(),
-                library_items_list: Default::default(),
-                library_load_more_btn: Default::default(),
+                library_tabs_stack: Default::default(),
+                library_songs_stack: Default::default(),
+                library_songs_list: Default::default(),
+                library_songs_more_btn: Default::default(),
+                library_albums_stack: Default::default(),
+                library_albums_list: Default::default(),
+                library_albums_more_btn: Default::default(),
+                library_playlists_stack: Default::default(),
+                library_playlists_list: Default::default(),
+                library_playlists_more_btn: Default::default(),
                 collection_stack: Default::default(),
                 collection_back_btn: Default::default(),
                 collection_title_label: Default::default(),
@@ -449,13 +540,17 @@ mod imp {
                 settings_page: Default::default(),
                 status_label: Default::default(),
                 player_bar: Default::default(),
-                collapse_lyrics_button: Default::default(),
-                sheet_track_title: Default::default(),
-                sheet_track_subtitle: Default::default(),
-                sheet_offset_minus_btn: Default::default(),
-                sheet_offset_indicator_btn: Default::default(),
-                sheet_offset_plus_btn: Default::default(),
-                lyrics_slot: Default::default(),
+                lyrics_page: Default::default(),
+                drawer_tab_up_next: Default::default(),
+                drawer_tab_history: Default::default(),
+                drawer_clear_btn: Default::default(),
+                drawer_close_btn: Default::default(),
+                drawer_subtitle_label: Default::default(),
+                drawer_stack: Default::default(),
+                drawer_up_next_stack: Default::default(),
+                drawer_up_next_list: Default::default(),
+                drawer_history_stack: Default::default(),
+                drawer_history_list: Default::default(),
                 lyrics_view: OnceCell::new(),
                 css_manager: OnceCell::new(),
                 action_tx,
@@ -467,11 +562,17 @@ mod imp {
                 offset_state: RefCell::new(OffsetState::default()),
                 current_collection_id: RefCell::new(None),
                 active_library_tab: Cell::new(LibraryTab::Songs),
+                library_signed_in: Cell::new(false),
+                library_tab_caches: RefCell::new(Default::default()),
                 last_browse_page: Cell::new(SidebarPage::Search),
                 is_opaque: Cell::new(true),
                 suppress_library_tab_sync: Cell::new(false),
                 active_palette_pair: RefCell::new(None),
-                suppress_sheet_sync: Cell::new(false),
+                suppress_drawer_sync: Cell::new(false),
+                playback_mode: Cell::new(PlaybackMode::Sequential),
+                active_drawer_tab: Cell::new(DrawerTab::UpNext),
+                queue_count: Cell::new(0),
+                history_count: Cell::new(0),
             }
         }
     }
@@ -484,6 +585,7 @@ mod imp {
 
         fn class_init(klass: &mut Self::Class) {
             HesperPlayerBar::ensure_type();
+            HesperLyricsPage::ensure_type();
             HesperSettingsPage::ensure_type();
             klass.bind_template();
         }
@@ -517,12 +619,16 @@ impl HesperWindow {
 
         let lyrics_view = LyricsView::new(clock_reader);
         // 冻结契约：直接加入普通 Box 槽位，严禁外套 GtkScrolledWindow，且保留 hexpand/vexpand/Overflow::Hidden。
-        window.imp().lyrics_slot.append(&lyrics_view);
+        window.imp().lyrics_page.mount_lyrics_view(&lyrics_view);
         let _ = window.imp().lyrics_view.set(lyrics_view.clone());
 
         window
             .imp()
             .player_bar
+            .set_action_sender(window.imp().action_tx.clone());
+        window
+            .imp()
+            .lyrics_page
             .set_action_sender(window.imp().action_tx.clone());
         window
             .imp()
@@ -557,11 +663,13 @@ impl HesperWindow {
                     .as_ref()
                     .map(|pair| pair.for_scheme(is_dark).clone())
                     .unwrap_or_else(|| default_palette_for_scheme(is_dark));
+                win.imp().lyrics_page.set_palette(&palette);
                 mgr_css.apply_to_window_and_lyrics(win, Some(lv), &palette);
             };
 
         apply_scheme(&window, &css_manager, &lyrics_view, style_manager.is_dark());
         sync_window_opaque_class(&window, true);
+        window.sync_drawer_subtitle();
 
         let win_weak = window.downgrade();
         let lv_weak = lyrics_view.downgrade();
@@ -602,6 +710,40 @@ impl HesperWindow {
             }
         });
 
+        // 歌词页窄屏断点（< 760sp 回退为单栏竖排防裁切）
+        let win_weak = self.downgrade();
+        imp.lyrics_narrow_breakpoint.connect_apply(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.imp().lyrics_page.set_narrow(true);
+            }
+        });
+        let win_weak = self.downgrade();
+        imp.lyrics_narrow_breakpoint.connect_unapply(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.imp().lyrics_page.set_narrow(false);
+            }
+        });
+
+        // Esc 快捷键：先关闭右侧抽屉，否则退出全屏沉浸歌词页
+        let key_ctrl = gtk::EventControllerKey::new();
+        let win_weak = self.downgrade();
+        key_ctrl.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gdk::Key::Escape
+                && let Some(win) = win_weak.upgrade()
+            {
+                if win.is_queue_drawer_open() {
+                    win.set_queue_drawer_open(false);
+                    return glib::Propagation::Stop;
+                }
+                if win.is_lyrics_open() {
+                    win.set_lyrics_open(false);
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        self.add_controller(key_ctrl);
+
         // LyricsView 点击行触发 Seek -> UiAction::SeekMs
         let win_weak = self.downgrade();
         lyrics_view.connect_seek_requested(move |ms| {
@@ -610,7 +752,7 @@ impl HesperWindow {
             }
         });
 
-        // 侧边栏导航切换
+        // 侧边栏导航切换（进入 Library 时触发后台并发预拉取而非清空旧表）
         let win_weak = self.downgrade();
         imp.nav_list.connect_row_activated(move |_, row| {
             let Some(win) = win_weak.upgrade() else {
@@ -620,8 +762,7 @@ impl HesperWindow {
                 "search" => win.navigate_to(SidebarPage::Search),
                 "library" => {
                     win.navigate_to(SidebarPage::Library);
-                    let tab = win.imp().active_library_tab.get();
-                    win.emit_action(UiAction::LoadLibrary { tab, reset: true });
+                    win.emit_action(UiAction::PrefetchLibrary);
                 }
                 "queue" => win.navigate_to(SidebarPage::Queue),
                 "settings" => win.navigate_to(SidebarPage::Settings),
@@ -644,8 +785,8 @@ impl HesperWindow {
                     && b.is_active()
                     && !win.imp().suppress_library_tab_sync.get()
                 {
-                    win.imp().active_library_tab.set(tab);
-                    win.emit_action(UiAction::LoadLibrary { tab, reset: true });
+                    win.switch_library_tab_immediate(tab);
+                    win.emit_action(UiAction::LoadLibrary { tab, reset: false });
                 }
             });
         };
@@ -661,13 +802,17 @@ impl HesperWindow {
             }
         });
 
-        let win_weak = self.downgrade();
-        imp.library_load_more_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                let tab = win.imp().active_library_tab.get();
-                win.emit_action(UiAction::LoadLibrary { tab, reset: false });
-            }
-        });
+        let wire_more_btn = |btn: &gtk::Button, tab: LibraryTab| {
+            let win_weak = self.downgrade();
+            btn.connect_clicked(move |_| {
+                if let Some(win) = win_weak.upgrade() {
+                    win.emit_action(UiAction::LoadLibraryMore { tab });
+                }
+            });
+        };
+        wire_more_btn(&imp.library_songs_more_btn, LibraryTab::Songs);
+        wire_more_btn(&imp.library_albums_more_btn, LibraryTab::Albums);
+        wire_more_btn(&imp.library_playlists_more_btn, LibraryTab::Playlists);
 
         let win_weak = self.downgrade();
         imp.library_sign_in_btn.connect_clicked(move |_| {
@@ -743,7 +888,7 @@ impl HesperWindow {
             }
         });
 
-        // 交互式音质徽章按钮
+        // 交互式音质徽章按钮（底栏 + 全屏沉浸歌词页）
         let win_weak = self.downgrade();
         imp.player_bar.badge_button().connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
@@ -758,57 +903,88 @@ impl HesperWindow {
             }
         });
 
-        // 歌词 BottomSheet 与播放栏开关同步
         let win_weak = self.downgrade();
-        imp.player_bar
-            .lyrics_toggle_button()
-            .connect_toggled(move |btn| {
-                if let Some(win) = win_weak.upgrade()
-                    && !win.imp().suppress_sheet_sync.get()
-                {
-                    let open = btn.is_active();
-                    win.set_lyrics_open(open);
-                    win.emit_action(UiAction::ToggleLyricsSheet(open));
+        imp.lyrics_page
+            .quality_badge_button()
+            .connect_clicked(move |_| {
+                if let Some(win) = win_weak.upgrade() {
+                    let badge = win.imp().active_badge.borrow().clone();
+                    let err = win.imp().active_error.borrow().clone();
+                    present_badge_details_dialog(
+                        &win,
+                        &badge,
+                        err.as_ref(),
+                        Some(win.imp().action_tx.clone()),
+                    );
+                }
+            });
+
+        // 右侧轻量播放列表抽屉状态同步
+        let win_weak = self.downgrade();
+        imp.queue_drawer_split
+            .connect_show_sidebar_notify(move |split| {
+                if let Some(win) = win_weak.upgrade() {
+                    let open = split.shows_sidebar();
+                    let prev = win.imp().suppress_drawer_sync.replace(true);
+                    win.imp().player_bar.set_queue_drawer_open(open);
+                    win.imp().lyrics_page.set_queue_drawer_open(open);
+                    win.imp().suppress_drawer_sync.set(prev);
                 }
             });
 
         let win_weak = self.downgrade();
-        imp.lyrics_bottom_sheet.connect_open_notify(move |sheet| {
+        imp.drawer_close_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                let prev = win.imp().suppress_sheet_sync.replace(true);
-                win.imp().player_bar.set_lyrics_open(sheet.is_open());
-                win.imp().suppress_sheet_sync.set(prev);
+                win.set_queue_drawer_open(false);
             }
         });
 
         let win_weak = self.downgrade();
-        imp.collapse_lyrics_button.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.set_lyrics_open(false);
-                win.emit_action(UiAction::ToggleLyricsSheet(false));
-            }
-        });
-
-        // 歌词面板顶部快捷偏移校准
-        let win_weak = self.downgrade();
-        imp.sheet_offset_minus_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.adjust_lyrics_offset_by(-OFFSET_STEP_MS);
+        imp.drawer_tab_up_next.connect_toggled(move |btn| {
+            if let Some(win) = win_weak.upgrade()
+                && btn.is_active()
+            {
+                win.imp().active_drawer_tab.set(DrawerTab::UpNext);
+                win.imp().drawer_stack.set_visible_child_name("up_next");
+                win.sync_drawer_subtitle();
             }
         });
 
         let win_weak = self.downgrade();
-        imp.sheet_offset_plus_btn.connect_clicked(move |_| {
+        imp.drawer_tab_history.connect_toggled(move |btn| {
+            if let Some(win) = win_weak.upgrade()
+                && btn.is_active()
+            {
+                win.imp().active_drawer_tab.set(DrawerTab::History);
+                win.imp().drawer_stack.set_visible_child_name("history");
+                win.sync_drawer_subtitle();
+            }
+        });
+
+        let win_weak = self.downgrade();
+        imp.drawer_clear_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                match win.imp().active_drawer_tab.get() {
+                    DrawerTab::UpNext => win.emit_action(UiAction::ClearQueue),
+                    DrawerTab::History => win.emit_action(UiAction::ClearHistory),
+                }
+            }
+        });
+
+        // 沉浸歌词页顶部快捷偏移校准
+        let win_weak = self.downgrade();
+        imp.lyrics_page
+            .offset_minus_btn()
+            .connect_clicked(move |_| {
+                if let Some(win) = win_weak.upgrade() {
+                    win.adjust_lyrics_offset_by(-OFFSET_STEP_MS);
+                }
+            });
+
+        let win_weak = self.downgrade();
+        imp.lyrics_page.offset_plus_btn().connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
                 win.adjust_lyrics_offset_by(OFFSET_STEP_MS);
-            }
-        });
-
-        let win_weak = self.downgrade();
-        imp.sheet_offset_indicator_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.set_lyrics_open(false);
-                win.navigate_to(SidebarPage::Settings);
             }
         });
     }
@@ -829,8 +1005,7 @@ impl HesperWindow {
 
     fn apply_offset_visuals(&self, offset_ms: i32) {
         let imp = self.imp();
-        imp.sheet_offset_indicator_btn
-            .set_label(&format!("{offset_ms:+} ms"));
+        imp.lyrics_page.set_offset_ms(offset_ms);
         if let Some(lv) = self.lyrics_view() {
             lv.set_offset_ms(offset_ms);
         }
@@ -865,7 +1040,7 @@ impl HesperWindow {
         self.imp().player_bar.set_badge(badge);
     }
 
-    /// 将完整 [`PlaybackSnapshot`] 绑定到播放栏、歌词播放态与活跃徽章/错误态。
+    /// 将完整 [`PlaybackSnapshot`] 绑定到播放栏、全屏歌词页与活跃徽章/错误态。
     pub fn bind_playback_snapshot(&self, snapshot: &PlaybackSnapshot) {
         let imp = self.imp();
         *imp.active_badge.borrow_mut() = snapshot.badge.clone();
@@ -876,15 +1051,7 @@ impl HesperWindow {
         }
 
         imp.player_bar.bind_snapshot(snapshot);
-
-        if let Some(track) = &snapshot.current_track {
-            imp.sheet_track_title.set_label(&track.title);
-            imp.sheet_track_subtitle
-                .set_label(&format!("{} — {}", track.artist, track.album));
-        } else {
-            imp.sheet_track_title.set_label("Lyrics");
-            imp.sheet_track_subtitle.set_label("240Hz Native TTML View");
-        }
+        imp.lyrics_page.bind_snapshot(snapshot);
 
         if let Some(lv) = self.lyrics_view() {
             lv.set_playing(matches!(snapshot.state, PlaybackState::Playing));
@@ -894,15 +1061,25 @@ impl HesperWindow {
             .set_strict_bit_perfect(snapshot.strict_bit_perfect);
     }
 
-    /// 刷新播放条当前时间与总时长（ms）。
+    /// 刷新播放条与全屏歌词页当前时间与总时长（ms）。
     pub fn set_playback_position_ms(&self, position_ms: u64, duration_ms: u64) {
-        self.imp()
-            .player_bar
-            .set_position_ms(position_ms, duration_ms);
+        let imp = self.imp();
+        imp.player_bar.set_position_ms(position_ms, duration_ms);
+        imp.lyrics_page.set_position_ms(position_ms, duration_ms);
     }
 
-    /// 应用动态色板：同步窗口明暗类、刷新单个 `CssProvider` 并推送至 `LyricsView`。
+    /// 同步播放模式至底栏、全屏歌词页与右侧抽屉摘要。
+    pub fn set_playback_mode(&self, mode: PlaybackMode) {
+        let imp = self.imp();
+        imp.playback_mode.set(mode);
+        imp.player_bar.set_playback_mode(mode);
+        imp.lyrics_page.set_playback_mode(mode);
+        self.sync_drawer_subtitle();
+    }
+
+    /// 应用动态色板：同步窗口明暗类、刷新单个 `CssProvider` 并推送至 `LyricsView` 与全屏背景。
     pub fn set_palette(&self, palette: &DynamicPalette) {
+        self.imp().lyrics_page.set_palette(palette);
         if let Some(css_mgr) = self.imp().css_manager.get() {
             css_mgr.apply_to_window_and_lyrics(self, self.lyrics_view().as_ref(), palette);
         } else {
@@ -924,9 +1101,11 @@ impl HesperWindow {
         self.set_palette(&palette);
     }
 
-    /// 设置封面纹理预览。
+    /// 设置高清封面纹理（底栏自动锁死 52×52 裁剪，全屏沉浸歌词页高清展示）。
     pub fn set_artwork_texture(&self, texture: Option<&gdk::Texture>) {
-        self.imp().player_bar.set_artwork_texture(texture);
+        let imp = self.imp();
+        imp.player_bar.set_artwork_texture(texture);
+        imp.lyrics_page.set_artwork_texture(texture);
     }
 
     /// 更新搜索结果列表。
@@ -947,17 +1126,65 @@ impl HesperWindow {
         imp.search_results_stack.set_visible_child_name("list");
     }
 
-    /// 更新个人资料库视图（支持未登录引导、三类分栏与分页加载）。
+    fn library_tab_widgets(
+        &self,
+        tab: LibraryTab,
+    ) -> (
+        &'static str,
+        &gtk::Stack,
+        &gtk::ListBox,
+        &gtk::Button,
+        usize,
+    ) {
+        let imp = self.imp();
+        match tab {
+            LibraryTab::Songs => (
+                "songs",
+                &imp.library_songs_stack,
+                &imp.library_songs_list,
+                &imp.library_songs_more_btn,
+                0,
+            ),
+            LibraryTab::Albums => (
+                "albums",
+                &imp.library_albums_stack,
+                &imp.library_albums_list,
+                &imp.library_albums_more_btn,
+                1,
+            ),
+            LibraryTab::Playlists => (
+                "playlists",
+                &imp.library_playlists_stack,
+                &imp.library_playlists_list,
+                &imp.library_playlists_more_btn,
+                2,
+            ),
+        }
+    }
+
+    /// 切换 Library 子标签时 0ms 切页，保留各子页现有列表行与滚动位置。
+    fn switch_library_tab_immediate(&self, tab: LibraryTab) {
+        let imp = self.imp();
+        imp.active_library_tab.set(tab);
+        let (stack_name, _, _, _, idx) = self.library_tab_widgets(tab);
+        imp.library_tabs_stack.set_visible_child_name(stack_name);
+        if imp.library_signed_in.get() {
+            imp.library_stack.set_visible_child_name("tabs");
+        } else {
+            imp.library_stack.set_visible_child_name("signed_out");
+        }
+        let summary = imp.library_tab_caches.borrow()[idx].summary.clone();
+        if summary.is_empty() {
+            imp.library_summary_label.set_label("Personal Library");
+        } else {
+            imp.library_summary_label.set_label(&summary);
+        }
+    }
+
+    /// 更新个人资料库视图（三类独立子页、按差异增量更新，消除切换延迟与重建卡顿）。
     pub fn set_library(&self, vm: &LibraryViewModel) {
         let imp = self.imp();
-        imp.active_library_tab.set(vm.tab);
-        let prev_sync = imp.suppress_library_tab_sync.replace(true);
-        match vm.tab {
-            LibraryTab::Songs => imp.library_tab_songs.set_active(true),
-            LibraryTab::Albums => imp.library_tab_albums.set_active(true),
-            LibraryTab::Playlists => imp.library_tab_playlists.set_active(true),
-        }
-        imp.suppress_library_tab_sync.set(prev_sync);
+        imp.library_signed_in.set(vm.signed_in);
 
         let summary = if !vm.status_message.is_empty() {
             vm.status_message.clone()
@@ -966,28 +1193,70 @@ impl HesperWindow {
         } else {
             format!("{} items", vm.items.len())
         };
-        imp.library_summary_label.set_label(&summary);
 
-        clear_list_box(&imp.library_items_list);
+        let (stack_name, tab_stack, list_box, more_btn, idx) = self.library_tab_widgets(vm.tab);
+
+        // 先检测与上次渲染列表的差异：一致则跳过重建，前缀追加则增量 append
+        let prev_items = imp.library_tab_caches.borrow()[idx].items.clone();
+        let is_exact_same = prev_items == vm.items;
+        let append_tail = if !is_exact_same
+            && !prev_items.is_empty()
+            && vm.items.len() > prev_items.len()
+            && vm.items[..prev_items.len()] == prev_items[..]
+        {
+            Some(&vm.items[prev_items.len()..])
+        } else {
+            None
+        };
+
+        {
+            let mut caches = imp.library_tab_caches.borrow_mut();
+            caches[idx] = LibraryTabCacheSlot {
+                items: vm.items.clone(),
+                summary: summary.clone(),
+            };
+        }
+
         if !vm.signed_in {
-            imp.library_load_more_btn.set_visible(false);
+            more_btn.set_visible(false);
+            if imp.active_library_tab.get() == vm.tab {
+                imp.library_summary_label.set_label(&summary);
+            }
             imp.library_stack.set_visible_child_name("signed_out");
             return;
         }
+
+        imp.library_stack.set_visible_child_name("tabs");
+
         if vm.items.is_empty() {
-            imp.library_load_more_btn.set_visible(false);
-            imp.library_stack.set_visible_child_name("empty");
-            return;
+            clear_list_box(list_box);
+            more_btn.set_visible(false);
+            tab_stack.set_visible_child_name("empty");
+        } else {
+            if let Some(tail) = append_tail {
+                append_catalog_result_rows(
+                    list_box,
+                    tail,
+                    &imp.action_tx,
+                    UiAction::OpenLibraryItem,
+                );
+            } else if !is_exact_same {
+                clear_list_box(list_box);
+                append_catalog_result_rows(
+                    list_box,
+                    &vm.items,
+                    &imp.action_tx,
+                    UiAction::OpenLibraryItem,
+                );
+            }
+            more_btn.set_visible(vm.has_more);
+            tab_stack.set_visible_child_name("list");
         }
 
-        append_catalog_result_rows(
-            &imp.library_items_list,
-            &vm.items,
-            &imp.action_tx,
-            UiAction::OpenLibraryItem,
-        );
-        imp.library_load_more_btn.set_visible(vm.has_more);
-        imp.library_stack.set_visible_child_name("list");
+        if imp.active_library_tab.get() == vm.tab {
+            imp.library_summary_label.set_label(&summary);
+            imp.library_tabs_stack.set_visible_child_name(stack_name);
+        }
     }
 
     /// 更新专辑/歌单详情视图。
@@ -1012,23 +1281,58 @@ impl HesperWindow {
         imp.collection_stack.set_visible_child_name("loaded");
     }
 
-    /// 更新播放队列列表。
+    /// 同步待播队列（主 Queue 页 + 右侧轻量抽屉 Up Next）。
     pub fn set_queue(&self, tracks: &[TrackListItem]) {
         let imp = self.imp();
+        imp.queue_count.set(tracks.len());
         clear_list_box(&imp.queue_tracks_list);
+        clear_list_box(&imp.drawer_up_next_list);
         imp.queue_summary_label
             .set_label(&format!("Playback Queue ({} tracks)", tracks.len()));
 
         if tracks.is_empty() {
             imp.queue_stack.set_visible_child_name("empty");
-            return;
-        }
+            imp.drawer_up_next_stack.set_visible_child_name("empty");
+        } else {
+            for (idx, track) in tracks.iter().enumerate() {
+                let row = build_track_row(track, imp.action_tx.clone(), false);
+                imp.queue_tracks_list.append(&row);
 
-        for track in tracks {
-            let row = build_track_row(track, imp.action_tx.clone(), false);
-            imp.queue_tracks_list.append(&row);
+                let drawer_row = build_drawer_queue_row(idx, track, imp.action_tx.clone());
+                imp.drawer_up_next_list.append(&drawer_row);
+            }
+            imp.queue_stack.set_visible_child_name("list");
+            imp.drawer_up_next_stack.set_visible_child_name("list");
         }
-        imp.queue_stack.set_visible_child_name("list");
+        self.sync_drawer_subtitle();
+    }
+
+    /// 同步播放历史列表到右侧轻量抽屉 History 视图（支持一键重播、入队与移除）。
+    pub fn set_history(&self, tracks: &[TrackListItem]) {
+        let imp = self.imp();
+        imp.history_count.set(tracks.len());
+        clear_list_box(&imp.drawer_history_list);
+
+        if tracks.is_empty() {
+            imp.drawer_history_stack.set_visible_child_name("empty");
+        } else {
+            for (idx, track) in tracks.iter().enumerate() {
+                let row = build_drawer_history_row(idx, track, imp.action_tx.clone());
+                imp.drawer_history_list.append(&row);
+            }
+            imp.drawer_history_stack.set_visible_child_name("list");
+        }
+        self.sync_drawer_subtitle();
+    }
+
+    fn sync_drawer_subtitle(&self) {
+        let imp = self.imp();
+        let mode_label = imp.playback_mode.get().display_label();
+        let text = match imp.active_drawer_tab.get() {
+            DrawerTab::UpNext => format!("{mode_label} · {} in Up Next", imp.queue_count.get()),
+            DrawerTab::History => format!("{} tracks in History", imp.history_count.get()),
+        };
+        imp.drawer_subtitle_label.set_label(&text);
     }
 
     fn sync_settings_account_summary(&self) {
@@ -1094,17 +1398,33 @@ impl HesperWindow {
             .set_cache_summary(summary, can_clear);
     }
 
-    /// 展开或收起底部歌词抽屉 (`AdwBottomSheet`)。
+    /// 切换主窗口顶层 `GtkStack` 的全屏沉浸歌词页（彻底避免弹窗遮罩掉帧与高度塌陷）。
     pub fn set_lyrics_open(&self, open: bool) {
         let imp = self.imp();
-        let prev = imp.suppress_sheet_sync.replace(true);
-        imp.lyrics_bottom_sheet.set_open(open);
-        imp.player_bar.set_lyrics_open(open);
-        imp.suppress_sheet_sync.set(prev);
+        imp.root_view_stack
+            .set_visible_child_name(if open { "lyrics" } else { "main" });
     }
 
     pub fn is_lyrics_open(&self) -> bool {
-        self.imp().lyrics_bottom_sheet.is_open()
+        self.imp().root_view_stack.visible_child_name().as_deref() == Some("lyrics")
+    }
+
+    /// 展开或收起主窗口右侧 `AdwOverlaySplitView` 播放列表/历史抽屉。
+    pub fn set_queue_drawer_open(&self, open: bool) {
+        let imp = self.imp();
+        let prev = imp.suppress_drawer_sync.replace(true);
+        imp.queue_drawer_split.set_show_sidebar(open);
+        imp.player_bar.set_queue_drawer_open(open);
+        imp.lyrics_page.set_queue_drawer_open(open);
+        imp.suppress_drawer_sync.set(prev);
+    }
+
+    pub fn is_queue_drawer_open(&self) -> bool {
+        self.imp().queue_drawer_split.shows_sidebar()
+    }
+
+    pub fn lyrics_page(&self) -> &HesperLyricsPage {
+        &self.imp().lyrics_page
     }
 
     /// 切换主内容区页面。
@@ -1343,6 +1663,121 @@ fn build_track_row(
     row
 }
 
+fn build_drawer_queue_row(
+    index: usize,
+    track: &TrackListItem,
+    tx: async_channel::Sender<UiAction>,
+) -> adw::ActionRow {
+    let subtitle = if track.album.is_empty() {
+        track.artist.clone()
+    } else {
+        format!("{} — {}", track.artist, track.album)
+    };
+    let row = adw::ActionRow::new();
+    row.set_use_markup(false);
+    row.set_title(&track.title);
+    row.set_subtitle(&subtitle);
+    row.set_activatable(true);
+
+    if track.is_current {
+        let icon = gtk::Image::from_icon_name(if track.is_playing {
+            "media-playback-start-symbolic"
+        } else {
+            "media-playback-pause-symbolic"
+        });
+        row.add_prefix(&icon);
+    }
+
+    let dur_label = gtk::Label::new(Some(&format_duration_ms(track.duration_ms)));
+    dur_label.add_css_class("caption");
+    dur_label.add_css_class("dim-label");
+    row.add_suffix(&dur_label);
+
+    let remove_btn = gtk::Button::builder()
+        .icon_name("list-remove-symbolic")
+        .tooltip_text("Remove from Up Next")
+        .valign(gtk::Align::Center)
+        .build();
+    remove_btn.add_css_class("flat");
+    let tx_rm = tx.clone();
+    remove_btn.connect_clicked(move |_| {
+        let _ = tx_rm.try_send(UiAction::RemoveQueueIndex(index));
+    });
+    row.add_suffix(&remove_btn);
+
+    row.connect_activated(move |_| {
+        let _ = tx.try_send(UiAction::PlayQueueIndex(index));
+    });
+    row
+}
+
+fn build_drawer_history_row(
+    index: usize,
+    track: &TrackListItem,
+    tx: async_channel::Sender<UiAction>,
+) -> adw::ActionRow {
+    let subtitle = if track.album.is_empty() {
+        track.artist.clone()
+    } else {
+        format!("{} — {}", track.artist, track.album)
+    };
+    let row = adw::ActionRow::new();
+    row.set_use_markup(false);
+    row.set_title(&track.title);
+    row.set_subtitle(&subtitle);
+    row.set_activatable(true);
+
+    let replay_btn = gtk::Button::builder()
+        .icon_name("media-playback-start-symbolic")
+        .tooltip_text("Replay Now")
+        .valign(gtk::Align::Center)
+        .build();
+    replay_btn.add_css_class("flat");
+    let tx_rp = tx.clone();
+    let tid_rp = track.track_id.clone();
+    replay_btn.connect_clicked(move |_| {
+        let _ = tx_rp.try_send(UiAction::ReplayHistoryTrack {
+            track_id: tid_rp.clone(),
+        });
+    });
+    row.add_suffix(&replay_btn);
+
+    let enqueue_btn = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("Add to Up Next")
+        .valign(gtk::Align::Center)
+        .build();
+    enqueue_btn.add_css_class("flat");
+    let tx_enq = tx.clone();
+    let tid_enq = track.track_id.clone();
+    enqueue_btn.connect_clicked(move |_| {
+        let _ = tx_enq.try_send(UiAction::EnqueueTrack {
+            track_id: tid_enq.clone(),
+        });
+    });
+    row.add_suffix(&enqueue_btn);
+
+    let remove_btn = gtk::Button::builder()
+        .icon_name("list-remove-symbolic")
+        .tooltip_text("Remove from History")
+        .valign(gtk::Align::Center)
+        .build();
+    remove_btn.add_css_class("flat");
+    let tx_rm = tx.clone();
+    remove_btn.connect_clicked(move |_| {
+        let _ = tx_rm.try_send(UiAction::RemoveHistoryIndex(index));
+    });
+    row.add_suffix(&remove_btn);
+
+    let tid_row = track.track_id.clone();
+    row.connect_activated(move |_| {
+        let _ = tx.try_send(UiAction::ReplayHistoryTrack {
+            track_id: tid_row.clone(),
+        });
+    });
+    row
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1423,7 +1858,40 @@ mod tests {
                     .play_pause_button()
                     .has_css_class("hesper-play-paused")
             );
-            assert!(win.imp().lyrics_bottom_sheet.bottom_bar().is_none());
+            assert!(!win.is_lyrics_open());
+            assert!(!win.is_queue_drawer_open());
+
+            // 验证 600x600 高清纹理注入后，底栏封面框严格锁定在 52x52，绝不撑高底栏
+            let big_pixels = vec![120u8; 600 * 600 * 4];
+            let big_tex: gdk::Texture = gdk::MemoryTexture::new(
+                600,
+                600,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from(&big_pixels),
+                600 * 4,
+            )
+            .upcast();
+            win.set_artwork_texture(Some(&big_tex));
+            let (art_min_w, art_nat_w, _, _) = win
+                .player_bar()
+                .artwork_frame()
+                .measure(gtk::Orientation::Horizontal, -1);
+            let (art_min_h, art_nat_h, _, _) = win
+                .player_bar()
+                .artwork_frame()
+                .measure(gtk::Orientation::Vertical, -1);
+            assert_eq!((art_min_w, art_nat_w), (52, 52));
+            assert_eq!((art_min_h, art_nat_h), (52, 52));
+            let (_, bar_nat_h, _, _) = win.player_bar().measure(gtk::Orientation::Vertical, 1100);
+            assert!(
+                bar_nat_h <= 96,
+                "player_bar height {bar_nat_h}px blown up by 600x600 artwork"
+            );
+            let (lyrics_cov_min, lyrics_cov_nat, _, _) = win
+                .lyrics_page()
+                .cover_frame()
+                .measure(gtk::Orientation::Horizontal, -1);
+            assert!(lyrics_cov_nat >= 200 && lyrics_cov_min >= 84);
 
             let playing_snap = PlaybackSnapshot {
                 state: am_core::PlaybackState::Playing,
@@ -1447,7 +1915,7 @@ mod tests {
                 "window min width {min_width}px exceeds 500px narrow tiling budget"
             );
 
-            // 3. 窗口默认不透明实色与可选透明切换 + 歌词 BottomSheet 切换
+            // 3. 窗口默认不透明实色与可选透明切换 + 顶层栈全屏歌词页 + 窄屏自适应 + 右侧抽屉
             assert!(win.is_window_opaque());
             assert!(win.has_css_class(crate::THEME_CLASS_OPAQUE));
             win.set_window_opaque(false);
@@ -1459,10 +1927,37 @@ mod tests {
 
             win.set_lyrics_open(true);
             assert!(win.is_lyrics_open());
+            win.lyrics_page().set_narrow(true);
+            assert!(win.lyrics_page().is_narrow());
+            let (narrow_cov_min, narrow_cov_nat, _, _) = win
+                .lyrics_page()
+                .cover_frame()
+                .measure(gtk::Orientation::Horizontal, -1);
+            assert_eq!((narrow_cov_min, narrow_cov_nat), (84, 84));
+            win.lyrics_page().set_narrow(false);
+            assert!(!win.lyrics_page().is_narrow());
             win.set_lyrics_open(false);
             assert!(!win.is_lyrics_open());
 
-            // 4. 列表（含 `&` 字符防腐）与对话框模板/复用实例化校验
+            win.set_queue_drawer_open(true);
+            assert!(win.is_queue_drawer_open());
+            win.set_queue_drawer_open(false);
+            assert!(!win.is_queue_drawer_open());
+
+            win.set_playback_mode(PlaybackMode::Autoplay);
+            assert!(
+                win.player_bar()
+                    .mode_button()
+                    .has_css_class("hesper-mode-active")
+            );
+            win.set_playback_mode(PlaybackMode::Sequential);
+            assert!(
+                !win.player_bar()
+                    .mode_button()
+                    .has_css_class("hesper-mode-active")
+            );
+
+            // 4. 列表（含 `&` 字符防腐）与独立三子页 Library 缓存保留校验
             win.set_search_results(&[
                 SearchResultItem {
                     id: "123".to_string(),
@@ -1516,18 +2011,41 @@ mod tests {
                 has_more: true,
                 status_message: "Loaded 1 of 10".to_string(),
             });
-            assert!(win.imp().library_load_more_btn.property::<bool>("visible"));
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::Albums,
+                signed_in: true,
+                items: vec![SearchResultItem {
+                    id: "alb-1".to_string(),
+                    kind: SearchResultKind::Album,
+                    title: "Album & One".to_string(),
+                    subtitle: "Curator & Co".to_string(),
+                    artwork_url: None,
+                    audio_traits: Vec::new(),
+                    duration_ms: None,
+                    preview_only: false,
+                }],
+                total: Some(1),
+                has_more: false,
+                status_message: "Loaded 1 of 1".to_string(),
+            });
+            // Albums 加载不能清空 Songs 独立子页的行
+            assert!(win.imp().library_songs_more_btn.property::<bool>("visible"));
             let lib_row = win
                 .imp()
-                .library_items_list
+                .library_songs_list
                 .row_at_index(0)
-                .expect("first library row")
+                .expect("first library song row preserved")
                 .downcast::<adw::ActionRow>()
                 .expect("ActionRow");
             assert!(!lib_row.uses_markup());
             assert_eq!(lib_row.subtitle().as_deref(), Some("Artist A & Artist B"));
+            win.switch_library_tab_immediate(LibraryTab::Songs);
+            assert_eq!(
+                win.imp().library_tabs_stack.visible_child_name().as_deref(),
+                Some("songs")
+            );
 
-            win.set_queue(&[TrackListItem {
+            let sample_track = TrackListItem {
                 track_id: "123".to_string(),
                 title: "Test & Track".to_string(),
                 artist: "HOYO-MiX & 黄霄雲".to_string(),
@@ -1538,7 +2056,9 @@ mod tests {
                 bit_depth: 24,
                 is_playing: true,
                 is_current: true,
-            }]);
+            };
+            win.set_queue(std::slice::from_ref(&sample_track));
+            win.set_history(std::slice::from_ref(&sample_track));
             let queue_row = win
                 .imp()
                 .queue_tracks_list
@@ -1548,6 +2068,22 @@ mod tests {
                 .expect("ActionRow");
             assert!(!queue_row.uses_markup());
             assert_eq!(queue_row.title(), "Test & Track");
+            let drawer_row = win
+                .imp()
+                .drawer_up_next_list
+                .row_at_index(0)
+                .expect("first drawer row")
+                .downcast::<adw::ActionRow>()
+                .expect("ActionRow");
+            assert!(!drawer_row.uses_markup());
+            let history_row = win
+                .imp()
+                .drawer_history_list
+                .row_at_index(0)
+                .expect("first history row")
+                .downcast::<adw::ActionRow>()
+                .expect("ActionRow");
+            assert!(!history_row.uses_markup());
 
             // 验证侧边栏精简为 4 个核心入口（无空占位的 Album/Playlist 或独立 Account 入口）
             let mut nav_rows = 0usize;

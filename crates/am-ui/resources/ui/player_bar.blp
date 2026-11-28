@@ -1,17 +1,12 @@
 using Gtk 4.0;
 using Adw 1;
 
-// 灵感来源：
-// - High Tide (data/ui/window.blp) & Spotify 经典三栏底栏：左封面与曲目信息、中垂直叠放“播控 + 纤细进度条”、右无边框音质芯片 + 歌词入口 + 紧凑内联音量条；
-// - Euphonica (src/gtk/player/bar.ui)：极简 M3 Tonal 停靠底栏与弱分割线；
-// - Amberol (src/gtk/playback-control.blp)：柔和无描边圆角封面投影与紧凑音量调节。
 template $HesperPlayerBar: Gtk.Box {
   orientation: vertical;
   spacing: 0;
   hexpand: true;
   styles ["hesper-floating-bar", "hesper-player-bar"]
 
-  // 单层三栏紧凑布局：宽屏自适应铺开，半屏/窄屏下自动收缩避免右侧裁切
   Gtk.CenterBox main_row_box {
     hexpand: true;
     margin-start: 14;
@@ -20,69 +15,47 @@ template $HesperPlayerBar: Gtk.Box {
     margin-bottom: 8;
 
     [start]
-    Gtk.Box track_info_box {
-      orientation: horizontal;
-      spacing: 10;
+    Gtk.Button open_lyrics_button {
+      tooltip-text: "Open / Close Fullscreen Lyrics";
       valign: center;
+      styles ["flat", "hesper-track-trigger-btn"]
 
-      Gtk.Box artwork_container {
-        width-request: 44;
-        height-request: 44;
+      child: Gtk.Box track_info_box {
+        orientation: horizontal;
+        spacing: 10;
         valign: center;
-        overflow: hidden;
-        styles ["hesper-artwork-frame"]
 
-        Gtk.Stack artwork_stack {
-          transition-type: crossfade;
+        $HesperArtworkFrame artwork_frame {
+          valign: center;
+          styles ["hesper-artwork-frame"]
+        }
 
-          Gtk.StackPage {
-            name: "fallback";
-            child: Gtk.Image {
-              icon-name: "audio-x-generic-symbolic";
-              pixel-size: 20;
-              halign: center;
-              valign: center;
-              styles ["dim-label"]
-            };
+        Gtk.Box track_meta_box {
+          orientation: vertical;
+          valign: center;
+          spacing: 2;
+
+          Gtk.Label track_title_label {
+            label: "Not Playing";
+            xalign: 0.0;
+            width-chars: 6;
+            max-width-chars: 22;
+            ellipsize: end;
+            single-line-mode: true;
+            styles ["heading"]
           }
 
-          Gtk.StackPage {
-            name: "image";
-            child: Gtk.Picture cover_picture {
-              content-fit: cover;
-              can-shrink: true;
-              width-request: 44;
-              height-request: 44;
-            };
+          Gtk.Label track_subtitle_label {
+            label: "Select a track or import cookies";
+            xalign: 0.0;
+            width-chars: 6;
+            max-width-chars: 24;
+            ellipsize: end;
+            single-line-mode: true;
+            styles ["caption", "dim-label"]
           }
         }
-      }
-
-      Gtk.Box track_meta_box {
-        orientation: vertical;
-        valign: center;
-        spacing: 2;
-
-        Gtk.Label track_title_label {
-          label: "Not Playing";
-          xalign: 0.0;
-          width-chars: 6;
-          max-width-chars: 22;
-          ellipsize: end;
-          single-line-mode: true;
-          styles ["heading"]
-        }
-
-        Gtk.Label track_subtitle_label {
-          label: "Select a track or import cookies";
-          xalign: 0.0;
-          width-chars: 6;
-          max-width-chars: 24;
-          ellipsize: end;
-          single-line-mode: true;
-          styles ["caption", "dim-label"]
-        }
-      }
+      };
     }
 
     [center]
@@ -104,7 +77,17 @@ template $HesperPlayerBar: Gtk.Box {
           orientation: horizontal;
           halign: center;
           valign: center;
-          spacing: 10;
+          spacing: 8;
+
+          Gtk.Button mode_button {
+            icon-name: "media-playlist-consecutive-symbolic";
+            tooltip-text: "Playback Mode: Sequential (click to cycle)";
+            halign: center;
+            valign: center;
+            width-request: 30;
+            height-request: 30;
+            styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
+          }
 
           Gtk.Button prev_button {
             icon-name: "media-skip-backward-symbolic";
@@ -184,7 +167,6 @@ template $HesperPlayerBar: Gtk.Box {
       valign: center;
       spacing: 6;
 
-      // 紧凑无硬边框音质状态入口：点击弹出 Bit-Perfect 详情、Strict 开关与 PipeWire 时钟引导
       Gtk.MenuButton quality_menu_button {
         tooltip-text: "Audio Quality & Bit-Perfect Controls";
         valign: center;
@@ -276,17 +258,15 @@ template $HesperPlayerBar: Gtk.Box {
         };
       }
 
-      // 自定义 SVG 气泡词句歌词符号图标
-      Gtk.ToggleButton lyrics_toggle_button {
-        icon-name: "hesper-lyrics-symbolic";
-        tooltip-text: "Expand / Collapse Lyrics";
+      Gtk.ToggleButton queue_drawer_button {
+        icon-name: "view-list-symbolic";
+        tooltip-text: "Up Next & Playback History";
         valign: center;
         width-request: 32;
         height-request: 32;
-        styles ["flat", "circular", "hesper-icon-button", "hesper-lyrics-toggle"]
+        styles ["flat", "circular", "hesper-icon-button", "hesper-drawer-toggle"]
       }
 
-      // 平衡右栏的内联紧凑音量条（静音键 + 64px 纤细音量轨；极窄屏幕下自动折叠滑块保留滚轮与点击静音）
       Gtk.Box volume_box {
         orientation: horizontal;
         spacing: 4;
