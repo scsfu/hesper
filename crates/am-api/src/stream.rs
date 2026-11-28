@@ -702,6 +702,7 @@ impl OnlineFragmentReader {
         }
 
         let seg = self.plan.playlist.segments[self.next_to_fetch_idx].clone();
+        let seg_idx = seg.index;
         let seq = self.seq_counter;
         self.seq_counter = self.seq_counter.saturating_add(1);
         self.next_to_fetch_idx += 1;
@@ -745,7 +746,11 @@ impl OnlineFragmentReader {
             let (key_uri, force_prefetch, unencrypted) = match &seg.key {
                 KeyDirective::None => (None, false, true),
                 KeyDirective::PrefetchSegment0 => (None, true, false),
-                KeyDirective::FairPlaySkd(u) => (Some(u.as_str()), seg.index == 0, false),
+                KeyDirective::FairPlaySkd(u) => {
+                    let is_prefetch = u.contains("/P000000000/")
+                        || (seg.index == 0 && init_ctx.has_dual_encrypted_descriptions());
+                    (Some(u.as_str()), is_prefetch, false)
+                }
             };
             decrypt_fragment_with_lease_recovery(
                 &raw,
@@ -770,7 +775,15 @@ impl OnlineFragmentReader {
                 Ok(true)
             }
             Err(StreamError::Cancelled) => Err(io::Error::new(ErrorKind::Interrupted, "cancelled")),
-            Err(e) => Err(io::Error::other(e.to_string())),
+            Err(e) => {
+                tracing::error!(
+                    adam_id = %self.plan.adam_id,
+                    seg_index = seg_idx,
+                    error = %e,
+                    "在线分片拉取或解密失败"
+                );
+                Err(io::Error::other(e.to_string()))
+            }
         }
     }
 }

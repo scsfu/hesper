@@ -733,13 +733,22 @@ fn extract_enhanced_hls_from_playback(v: &Value) -> Option<String> {
         "/enhancedHls",
         "/hls_url",
         "/songList/0/hls-playlist-url",
-        "/songList/0/assets/0/URL",
+        "/songList/0/mp-hls-playlist-url",
         "/data/0/attributes/extendedAssetUrls/enhancedHls",
     ] {
         if let Some(s) = v.pointer(ptr).and_then(Value::as_str)
             && !s.trim().is_empty()
         {
-            return Some(s.to_string());
+            return Some(s.trim().to_string());
+        }
+    }
+    if let Some(assets) = v.pointer("/songList/0/assets").and_then(Value::as_array) {
+        for asset in assets {
+            if let Some(s) = asset.get("URL").and_then(Value::as_str)
+                && s.to_ascii_lowercase().contains(".m3u8")
+            {
+                return Some(s.trim().to_string());
+            }
         }
     }
     None
@@ -1057,5 +1066,50 @@ mod tests {
                 .expect("parse 2fa");
         assert!(!two_fa.is_authenticated());
         assert!(two_fa.is_two_factor_pending());
+    }
+
+    #[test]
+    fn extract_enhanced_hls_prefers_hls_playlist_url_and_ignores_m4p_assets() {
+        let primary = serde_json::json!({
+            "songList": [{
+                "hls-playlist-url": "https://cdn.example.com/hls/master.m3u8",
+                "assets": [{ "URL": "https://cdn.example.com/audio/track.m4p" }]
+            }]
+        });
+        assert_eq!(
+            extract_enhanced_hls_from_playback(&primary).as_deref(),
+            Some("https://cdn.example.com/hls/master.m3u8")
+        );
+
+        let mp_fallback = serde_json::json!({
+            "songList": [{
+                "mp-hls-playlist-url": "https://cdn.example.com/hls/mp_master.m3u8",
+                "assets": [{ "URL": "https://cdn.example.com/audio/track.m4p" }]
+            }]
+        });
+        assert_eq!(
+            extract_enhanced_hls_from_playback(&mp_fallback).as_deref(),
+            Some("https://cdn.example.com/hls/mp_master.m3u8")
+        );
+
+        let m3u8_asset = serde_json::json!({
+            "songList": [{
+                "assets": [
+                    { "URL": "https://cdn.example.com/audio/track.m4p" },
+                    { "URL": "https://cdn.example.com/hls/asset.m3u8" }
+                ]
+            }]
+        });
+        assert_eq!(
+            extract_enhanced_hls_from_playback(&m3u8_asset).as_deref(),
+            Some("https://cdn.example.com/hls/asset.m3u8")
+        );
+
+        let m4p_only = serde_json::json!({
+            "songList": [{
+                "assets": [{ "URL": "https://cdn.example.com/audio/track.m4p" }]
+            }]
+        });
+        assert_eq!(extract_enhanced_hls_from_playback(&m4p_only), None);
     }
 }

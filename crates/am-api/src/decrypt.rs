@@ -1611,4 +1611,21 @@ mod tests {
         .expect_err("index 2 must require Temari key");
         assert!(matches!(err, DecryptError::MissingKey(2)));
     }
+
+    #[test]
+    fn temari_context_parses_wrapper_v2_x86_64_profile_json() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let ctx_b64 = STANDARD.encode(vec![0u8; 0x8000]);
+        let state_b64 = STANDARD.encode(vec![0u8; 0x800]);
+        let json = format!(
+            r#"{{"profile":"apple-music-1109-x86_64","ctx":"{ctx_b64}","state":"{state_b64}","bl":0,"r9b":0}}"#
+        );
+        let parsed = TemariTrackContext::from_context_json(&json);
+        assert!(
+            parsed.is_ok(),
+            "Wrapper v2 x86_64 profile context should parse cleanly"
+        );
+    }
 }

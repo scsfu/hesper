@@ -1,5 +1,6 @@
 //! Apple Music AMP API 客户端、Enhanced HLS Master 解析与 `previews` 引导（M1b CP1）。
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1039,57 +1040,217 @@ pub fn parse_library_collection_json(
     })
 }
 
+#[derive(Debug, Clone)]
+struct MediaGroupInfo {
+    group_id: String,
+    name: String,
+    channels_raw: Option<String>,
+    channels: u16,
+    sample_rate_hz: Option<u32>,
+    bit_depth: Option<u8>,
+}
+
+fn resolve_m3u8_uri(base: Option<&url::Url>, raw_uri: &str) -> String {
+    match base {
+        Some(b) => b
+            .join(raw_uri)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| raw_uri.to_string()),
+        None => raw_uri.to_string(),
+    }
+}
+
+fn is_downmix_or_binaural(group_lower: &str, channels_upper: &str) -> bool {
+    group_lower.contains("downmix")
+        || group_lower.contains("binaural")
+        || channels_upper.contains("DOWNMIX")
+        || channels_upper.contains("BINAURAL")
+}
+
+fn classify_hls_audio_variant(
+    group_id: &str,
+    codecs: Option<&str>,
+    channels_raw: Option<&str>,
+    explicit_sr: Option<u32>,
+    explicit_bd: Option<u8>,
+    bandwidth: Option<u64>,
+    alac_re: &Regex,
+) -> (AudioCodecKind, u32, u8) {
+    let group_lower = group_id.to_ascii_lowercase();
+    let codecs_lower = codecs.unwrap_or("").to_ascii_lowercase();
+    let channels_upper = channels_raw.unwrap_or("").to_ascii_uppercase();
+
+    // 1. Atmos 严格隔离（优先级高于其他判断）
+    if codecs_lower.contains("ec-3")
+        || codecs_lower.contains("ac-3")
+        || codecs_lower.contains("ac-4")
+        || group_lower.contains("atmos")
+        || group_lower.contains("ec-3")
+        || channels_upper.contains("JOC")
+    {
+        return (
+            AudioCodecKind::AtmosEac3,
+            explicit_sr.unwrap_or(48_000),
+            explicit_bd.unwrap_or(24),
+        );
+    }
+
+    // 2. ALAC 无损/Hi-Res
+    if codecs_lower.contains("alac") || group_lower.contains("alac") {
+        let caps = alac_re.captures(&group_lower);
+        let parsed_sr = caps
+            .as_ref()
+            .and_then(|c| c.get(1))
+            .map(|m| map_apple_rate_token(m.as_str()));
+        let parsed_bd = caps
+            .as_ref()
+            .and_then(|c| c.get(2))
+            .and_then(|m| m.as_str().parse::<u8>().ok());
+        return (
+            AudioCodecKind::Alac,
+            explicit_sr.or(parsed_sr).unwrap_or(44_100),
+            explicit_bd.or(parsed_bd).unwrap_or(16),
+        );
+    }
+
+    // 3. 标准立体声 AAC 256 回退（排除 downmix / binaural 衍生轨）
+    if !is_downmix_or_binaural(&group_lower, &channels_upper)
+        && (group_lower.contains("audio-stereo-256")
+            || group_lower.contains("aac")
+            || (codecs_lower.contains("mp4a.40.2") && bandwidth.is_some_and(|b| b >= 200_000)))
+    {
+        return (
+            AudioCodecKind::Aac256,
+            explicit_sr.unwrap_or(44_100),
+            explicit_bd.unwrap_or(16),
+        );
+    }
+
+    (
+        AudioCodecKind::Unknown,
+        explicit_sr.unwrap_or(44_100),
+        explicit_bd.unwrap_or(16),
+    )
+}
+
 /// 解析 Apple Music Enhanced HLS Master Playlist 中的 `AUDIO` 变体列表。
+/// 支持 `#EXT-X-MEDIA` 直带 `URI` 以及 Apple Music 真实格式（`#EXT-X-MEDIA` 无 `URI` + `#EXT-X-STREAM-INF` 后接相对 `.m3u8`）。
 pub fn parse_enhanced_hls_master(m3u8: &str, base_url: &str) -> Vec<HlsAudioVariant> {
     let base = url::Url::parse(base_url).ok();
     let alac_re =
         Regex::new(r"audio-alac-(?:stereo-)?(\d+(?:\.\d+)?)-(16|20|24|32)").expect("valid regex");
+    let mut media_by_group: HashMap<String, MediaGroupInfo> = HashMap::new();
     let mut variants = Vec::new();
+    let mut seen_uris: HashSet<String> = HashSet::new();
 
+    // Pass 1: 收集 #EXT-X-MEDIA:TYPE=AUDIO 元数据，并直接收录自带 URI 的条目
     for line in m3u8.lines() {
         let trimmed = line.trim();
-        if !trimmed.starts_with("#EXT-X-MEDIA:") {
+        let Some(attrs_str) = trimmed.strip_prefix("#EXT-X-MEDIA:") else {
             continue;
-        }
-        let attrs_str = &trimmed["#EXT-X-MEDIA:".len()..];
+        };
         let attrs = parse_m3u8_attr_list(attrs_str);
         if attr_value(&attrs, "TYPE") != Some("AUDIO") {
             continue;
         }
-        let Some(raw_uri) = attr_value(&attrs, "URI") else {
-            continue;
-        };
-        let uri = match &base {
-            Some(b) => b
-                .join(raw_uri)
-                .map(|u| u.to_string())
-                .unwrap_or_else(|_| raw_uri.to_string()),
-            None => raw_uri.to_string(),
-        };
-
         let group_id = attr_value(&attrs, "GROUP-ID").unwrap_or("").to_string();
         let name = attr_value(&attrs, "NAME").unwrap_or("").to_string();
-        let channels = attr_value(&attrs, "CHANNELS")
+        let channels_raw = attr_value(&attrs, "CHANNELS").map(ToString::to_string);
+        let channels = channels_raw
+            .as_deref()
             .and_then(|c| c.split('/').next())
             .and_then(|c| c.parse::<u16>().ok())
             .unwrap_or(2);
+        let explicit_sr = attr_value(&attrs, "SAMPLE-RATE").and_then(|s| s.parse::<u32>().ok());
+        let explicit_bd = attr_value(&attrs, "BIT-DEPTH").and_then(|s| s.parse::<u8>().ok());
 
-        let group_lower = group_id.to_ascii_lowercase();
-        let (codec_kind, sample_rate_hz, bit_depth) =
-            if let Some(caps) = alac_re.captures(&group_lower) {
-                let khz_tok = caps.get(1).map(|m| m.as_str()).unwrap_or("44");
-                let depth = caps
-                    .get(2)
-                    .and_then(|m| m.as_str().parse::<u8>().ok())
-                    .unwrap_or(16);
-                (AudioCodecKind::Alac, map_apple_khz_token(khz_tok), depth)
-            } else if group_lower.contains("atmos") || group_lower.contains("ec-3") {
-                (AudioCodecKind::AtmosEac3, 48_000, 24)
-            } else if group_lower.contains("aac") || group_lower.contains("audio-stereo-256") {
-                (AudioCodecKind::Aac256, 44_100, 16)
-            } else {
-                (AudioCodecKind::Unknown, 44_100, 16)
-            };
+        let info = MediaGroupInfo {
+            group_id: group_id.clone(),
+            name: name.clone(),
+            channels_raw: channels_raw.clone(),
+            channels,
+            sample_rate_hz: explicit_sr,
+            bit_depth: explicit_bd,
+        };
+        if !group_id.is_empty() {
+            media_by_group.insert(group_id.clone(), info);
+        }
+
+        if let Some(raw_uri) = attr_value(&attrs, "URI").filter(|u| !u.trim().is_empty()) {
+            let uri = resolve_m3u8_uri(base.as_ref(), raw_uri.trim());
+            let (codec_kind, sample_rate_hz, bit_depth) = classify_hls_audio_variant(
+                &group_id,
+                attr_value(&attrs, "CODECS"),
+                channels_raw.as_deref(),
+                explicit_sr,
+                explicit_bd,
+                None,
+                &alac_re,
+            );
+            seen_uris.insert(uri.clone());
+            variants.push(HlsAudioVariant {
+                group_id,
+                name,
+                codec_kind,
+                sample_rate_hz,
+                bit_depth,
+                channels,
+                uri,
+            });
+        }
+    }
+
+    // Pass 2: 解析 #EXT-X-STREAM-INF 及其紧随其后的播放列表 URI 行
+    let mut pending_stream_inf: Option<Vec<(String, String)>> = None;
+    for line in m3u8.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(attrs_str) = trimmed.strip_prefix("#EXT-X-STREAM-INF:") {
+            pending_stream_inf = Some(parse_m3u8_attr_list(attrs_str));
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(attrs) = pending_stream_inf.take() else {
+            continue;
+        };
+
+        let uri = resolve_m3u8_uri(base.as_ref(), trimmed);
+        if !seen_uris.insert(uri.clone()) {
+            continue;
+        }
+
+        let audio_group = attr_value(&attrs, "AUDIO").unwrap_or("");
+        let media = media_by_group.get(audio_group);
+        let group_id = media
+            .map(|m| m.group_id.clone())
+            .unwrap_or_else(|| audio_group.to_string());
+        let name = media.map(|m| m.name.clone()).unwrap_or_default();
+        let channels = media.map(|m| m.channels).unwrap_or(2);
+        let channels_raw = media.and_then(|m| m.channels_raw.as_deref());
+        let explicit_sr = media
+            .and_then(|m| m.sample_rate_hz)
+            .or_else(|| attr_value(&attrs, "SAMPLE-RATE").and_then(|s| s.parse::<u32>().ok()));
+        let explicit_bd = media
+            .and_then(|m| m.bit_depth)
+            .or_else(|| attr_value(&attrs, "BIT-DEPTH").and_then(|s| s.parse::<u8>().ok()));
+        let codecs = attr_value(&attrs, "CODECS");
+        let bandwidth = attr_value(&attrs, "AVERAGE-BANDWIDTH")
+            .or_else(|| attr_value(&attrs, "BANDWIDTH"))
+            .and_then(|b| b.parse::<u64>().ok());
+
+        let (codec_kind, sample_rate_hz, bit_depth) = classify_hls_audio_variant(
+            &group_id,
+            codecs,
+            channels_raw,
+            explicit_sr,
+            explicit_bd,
+            bandwidth,
+            &alac_re,
+        );
 
         variants.push(HlsAudioVariant {
             group_id,
@@ -1107,7 +1268,7 @@ pub fn parse_enhanced_hls_master(m3u8: &str, base_url: &str) -> Vec<HlsAudioVari
 
 /// 选择最佳立体声 PCM 目标音轨：
 /// - 优先 ALAC（`prefer_hires == false` 时上限 48kHz；`true` 时取最高原生采样率/位深）；
-/// - 无 ALAC 的旧曲目显式回退 Enhanced HLS **AAC 256 kbps**；
+/// - 无 ALAC 的旧曲目显式回退 Enhanced HLS **AAC 256 kbps**（优先普通立体声而非 downmix/binaural）；
 /// - 严格隔离 `AtmosEac3`（M1b 绝不让 Atmos 进入 ALAC PCM 管线）。
 pub fn select_best_pcm_variant(
     variants: &[HlsAudioVariant],
@@ -1135,7 +1296,15 @@ pub fn select_best_pcm_variant(
 
     variants
         .iter()
-        .find(|v| v.codec_kind == AudioCodecKind::Aac256)
+        .find(|v| {
+            v.codec_kind == AudioCodecKind::Aac256
+                && !is_downmix_or_binaural(&v.group_id.to_ascii_lowercase(), "")
+        })
+        .or_else(|| {
+            variants
+                .iter()
+                .find(|v| v.codec_kind == AudioCodecKind::Aac256)
+        })
 }
 
 /// 生成未配置/未启动 `Wrapper v2` 时的用户引导说明（禁止绕过 DRM 或引入 Widevine L3）。
@@ -1168,17 +1337,23 @@ pub fn recommended_route_mode(strict: bool) -> OutputRouteMode {
     }
 }
 
-fn map_apple_khz_token(tok: &str) -> u32 {
+fn map_apple_rate_token(tok: &str) -> u32 {
     match tok {
-        "44" | "44.1" => 44_100,
-        "48" => 48_000,
-        "88" | "88.2" => 88_200,
-        "96" => 96_000,
-        "176" | "176.4" => 176_400,
-        "192" => 192_000,
+        "44" | "44.1" | "44100" => 44_100,
+        "48" | "48000" => 48_000,
+        "88" | "88.2" | "88200" => 88_200,
+        "96" | "96000" => 96_000,
+        "176" | "176.4" | "176400" => 176_400,
+        "192" | "192000" => 192_000,
         other => other
             .parse::<f64>()
-            .map(|khz| (khz * 1_000.0).round() as u32)
+            .map(|val| {
+                if val >= 8_000.0 {
+                    val.round() as u32
+                } else {
+                    (val * 1_000.0).round() as u32
+                }
+            })
             .unwrap_or(44_100),
     }
 }
@@ -1322,6 +1497,107 @@ mod tests {
             parse_enhanced_hls_master(aac_only_master, "https://cdn.example.com/m.m3u8");
         let chosen = select_best_pcm_variant(&fallback_vars, true).expect("aac fallback");
         assert_eq!(chosen.codec_kind, AudioCodecKind::Aac256);
+    }
+
+    #[test]
+    fn enhanced_hls_master_parses_stream_inf_variants_with_hz_rates_and_isolates_atmos_and_downmix()
+    {
+        // 脱敏自真实 Apple Music Enhanced HLS Master 格式：#EXT-X-MEDIA 无 URI，URI 跟随 #EXT-X-STREAM-INF
+        let real_style_master = r#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256-downmix",AUTOSELECT=YES,CHANNELS="2/-/DOWNMIX",NAME="songEnhanced"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256-binaural",AUTOSELECT=YES,CHANNELS="2/-/BINAURAL",NAME="songEnhanced"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-atmos-2768",AUTOSELECT=YES,CHANNELS="16/JOC",NAME="songEnhanced"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-44100-24",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced",SAMPLE-RATE=44100,BIT-DEPTH=24
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-48000-24",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced",SAMPLE-RATE=48000,BIT-DEPTH=24
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-96000-24",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced",SAMPLE-RATE=96000,BIT-DEPTH=24
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-192000-24",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced",SAMPLE-RATE=192000,BIT-DEPTH=24
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-128",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-HE-stereo-64",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced"
+
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=254493,BANDWIDTH=269854,CODECS="mp4a.40.2",AUDIO="audio-stereo-256-downmix"
+track_gr256_dm.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=255249,BANDWIDTH=270071,CODECS="mp4a.40.2",AUDIO="audio-stereo-256-binaural"
+track_gr256_bm.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=260109,BANDWIDTH=268281,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"
+track_gr256.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=770156,BANDWIDTH=770845,CODECS="ec-3",AUDIO="audio-atmos-2768"
+track_atmos.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1666635,BANDWIDTH=1755680,CODECS="alac",AUDIO="audio-alac-stereo-44100-24"
+track_alac_44.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1798811,BANDWIDTH=1898818,CODECS="alac",AUDIO="audio-alac-stereo-48000-24"
+track_alac_48.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=3200000,BANDWIDTH=3400000,CODECS="alac",AUDIO="audio-alac-stereo-96000-24"
+track_alac_96.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=6100000,BANDWIDTH=6400000,CODECS="alac",AUDIO="audio-alac-stereo-192000-24"
+track_alac_192.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=130531,BANDWIDTH=138867,CODECS="mp4a.40.2",AUDIO="audio-stereo-128"
+track_gr128.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=69394,BANDWIDTH=76551,CODECS="mp4a.40.5",AUDIO="audio-HE-stereo-64"
+track_gr64.m3u8
+"#;
+
+        let vars =
+            parse_enhanced_hls_master(real_style_master, "https://cdn.example.com/hls/master.m3u8");
+        assert_eq!(vars.len(), 10);
+
+        let alac_rates: Vec<u32> = vars
+            .iter()
+            .filter(|v| v.codec_kind == AudioCodecKind::Alac)
+            .map(|v| v.sample_rate_hz)
+            .collect();
+        assert_eq!(alac_rates, vec![44_100, 48_000, 96_000, 192_000]);
+
+        let atmos = vars
+            .iter()
+            .find(|v| v.group_id == "audio-atmos-2768")
+            .expect("atmos present");
+        assert_eq!(atmos.codec_kind, AudioCodecKind::AtmosEac3);
+        assert_eq!(atmos.channels, 16);
+
+        let hires = select_best_pcm_variant(&vars, true).expect("hires");
+        assert_eq!(hires.sample_rate_hz, 192_000);
+        assert_eq!(hires.bit_depth, 24);
+        assert_eq!(hires.uri, "https://cdn.example.com/hls/track_alac_192.m3u8");
+
+        let standard = select_best_pcm_variant(&vars, false).expect("standard");
+        assert_eq!(standard.sample_rate_hz, 48_000);
+        assert_eq!(standard.bit_depth, 24);
+        assert_eq!(
+            standard.uri,
+            "https://cdn.example.com/hls/track_alac_48.m3u8"
+        );
+
+        // 无 ALAC 的纯 AAC + Atmos 流：忽略 downmix/binaural 与 Atmos，准确选中纯立体声 256kbps AAC
+        let aac_only = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256-downmix",AUTOSELECT=YES,CHANNELS="2/-/DOWNMIX",NAME="songEnhanced"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256-binaural",AUTOSELECT=YES,CHANNELS="2/-/BINAURAL",NAME="songEnhanced"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-atmos-2768",AUTOSELECT=YES,CHANNELS="16/JOC",NAME="songEnhanced"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-128",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced"
+
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=254493,BANDWIDTH=269854,CODECS="mp4a.40.2",AUDIO="audio-stereo-256-downmix"
+track_gr256_dm.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=255249,BANDWIDTH=270071,CODECS="mp4a.40.2",AUDIO="audio-stereo-256-binaural"
+track_gr256_bm.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=260109,BANDWIDTH=268281,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"
+track_aac256.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=770156,BANDWIDTH=770845,CODECS="ec-3",AUDIO="audio-atmos-2768"
+track_atmos.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=130531,BANDWIDTH=138867,CODECS="mp4a.40.2",AUDIO="audio-stereo-128"
+track_gr128.m3u8
+"#;
+        let aac_vars =
+            parse_enhanced_hls_master(aac_only, "https://cdn.example.com/hls/master.m3u8");
+        let fallback = select_best_pcm_variant(&aac_vars, true).expect("aac fallback");
+        assert_eq!(fallback.codec_kind, AudioCodecKind::Aac256);
+        assert_eq!(fallback.group_id, "audio-stereo-256");
+        assert_eq!(
+            fallback.uri,
+            "https://cdn.example.com/hls/track_aac256.m3u8"
+        );
     }
 
     #[test]
