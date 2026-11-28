@@ -58,6 +58,23 @@ pub struct PlayLocalOutcome {
     pub reports: Vec<TrackPlaybackReport>,
 }
 
+/// 延迟构造解码器的装箱闭包类型别名。
+pub type OpenDecoderFn =
+    Box<dyn FnOnce(Arc<AtomicBool>) -> Result<Box<dyn AudioDecoder>, PlaybackError> + Send>;
+
+/// 通用音轨解码器打开描述（供 M1a 本地文件与 M1b 在线/试听流统一复用播放引擎）。
+pub struct DecoderTrackSource {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// 若读取器已完成分片级 Seek，填写实际起播逻辑时间基准（毫秒）。
+    pub start_pts_ms: u64,
+    /// 打开解码器后追加精细 `seek_ms`（如片段内精确跳转）。
+    pub post_open_seek_ms: Option<u64>,
+    pub open_decoder: OpenDecoderFn,
+}
+
 /// 通过 `rtrb` 与同步命令驱动 PipeWire 线程的内部消息。
 enum PwCmd {
     OpenStream {
@@ -795,6 +812,55 @@ impl LocalPlaybackEngine {
         volume: f32,
         max_secs_per_track: Option<u64>,
         cancel: Arc<AtomicBool>,
+        on_progress: F,
+    ) -> Result<PlayLocalOutcome, PlaybackError>
+    where
+        F: FnMut(&PlaybackSnapshot, u64, u64),
+    {
+        let sources: Vec<DecoderTrackSource> = paths
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let p = path.clone();
+                let title = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                DecoderTrackSource {
+                    track_id: format!("local-{idx}"),
+                    title,
+                    artist: "Local Lossless".to_string(),
+                    album: String::new(),
+                    start_pts_ms: 0,
+                    post_open_seek_ms: None,
+                    open_decoder: Box::new(move |tok| {
+                        let dec = FfmpegDecoder::open_file(&p, tok)
+                            .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+                        Ok(Box::new(dec) as Box<dyn AudioDecoder>)
+                    }),
+                }
+            })
+            .collect();
+
+        self.play_sources(
+            sources,
+            strict_bit_perfect,
+            volume,
+            max_secs_per_track,
+            cancel,
+            on_progress,
+        )
+    }
+
+    /// 依次播放任意 `DecoderTrackSource`（M1a 本地与 M1b 在线/试听流统一主路径）。
+    pub fn play_sources<F>(
+        &self,
+        sources: Vec<DecoderTrackSource>,
+        strict_bit_perfect: bool,
+        volume: f32,
+        max_secs_per_track: Option<u64>,
+        cancel: Arc<AtomicBool>,
         mut on_progress: F,
     ) -> Result<PlayLocalOutcome, PlaybackError>
     where
@@ -804,25 +870,33 @@ impl LocalPlaybackEngine {
         let mut active_producer: Option<Producer<i32>> = None;
         let mut active_anchor: Option<Arc<GaplessAnchor>> = None;
         let mut total_pushed_frames: u64 = 0;
-        let mut reports = Vec::with_capacity(paths.len());
+        let mut reports = Vec::with_capacity(sources.len());
 
-        for (idx, path) in paths.iter().enumerate() {
+        for source in sources {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
 
-            let mut decoder = FfmpegDecoder::open_file(path, Arc::clone(&cancel))
-                .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+            let mut decoder = (source.open_decoder)(Arc::clone(&cancel))?;
+            if let Some(seek_ms) = source.post_open_seek_ms
+                && seek_ms > 0
+            {
+                decoder
+                    .seek_ms(seek_ms)
+                    .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+            }
+            let base_pts_ms = source
+                .post_open_seek_ms
+                .filter(|&ms| ms > source.start_pts_ms)
+                .unwrap_or(source.start_pts_ms);
+            let logical_base_pts_ns = base_pts_ms.saturating_mul(1_000_000);
+
             let info = decoder.info().clone();
             let track = TrackMetadata {
-                track_id: format!("local-{idx}"),
-                title: path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
-                artist: "Local Lossless".to_string(),
-                album: String::new(),
+                track_id: source.track_id,
+                title: source.title,
+                artist: source.artist,
+                album: source.album,
                 codec: info.codec_name.clone(),
                 sample_rate_hz: info.sample_rate_hz,
                 bit_depth: info.bit_depth,
@@ -871,7 +945,7 @@ impl LocalPlaybackEngine {
             let producer = match action {
                 RateSwitchAction::ReuseGapless if active_producer.is_some() => {
                     if let Some(anchor) = active_anchor.as_ref() {
-                        anchor.schedule(total_pushed_frames, generation, 0);
+                        anchor.schedule(total_pushed_frames, generation, logical_base_pts_ns);
                     }
                     active_producer.take().expect("checked")
                 }
@@ -891,7 +965,7 @@ impl LocalPlaybackEngine {
                             volume,
                             consumer: cons,
                             generation,
-                            logical_base_pts_ns: 0,
+                            logical_base_pts_ns,
                             gapless_anchor: anchor,
                             reply: reply_tx,
                         })

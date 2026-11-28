@@ -6,6 +6,7 @@ members = [
     ".",
     "crates/am-core",
     "crates/am-audio",
+    "crates/am-api",
 ]
 
 [workspace.package]
@@ -18,6 +19,7 @@ rust-version = "1.97"
 # 内部工作区 Crate
 am-core = { path = "crates/am-core" }
 am-audio = { path = "crates/am-audio" }
+am-api = { path = "crates/am-api" }
 
 # UI 与资源工具链（D4 下探 v4_16/v1_6；D6 走 am-ui/build.rs blueprint-compiler + glib-build-tools，不用 gtk4/blueprint）
 gtk4 = { version = "0.11.5", features = ["v4_16"] }
@@ -76,13 +78,15 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-# M1a 默认空（纯无头本地 CLI，隔离 UI 依赖）；M2 骨架锁定再切为 ["online", "gui"]
-default = []
+# M1a 默认空；M1b 设为 ["online"]；M2 骨架锁定再切为 ["online", "gui"]
+default = ["online"]
+online = ["dep:am-api"]
 gui = ["dep:gtk4", "dep:libadwaita", "dep:glib", "dep:async-channel"]
 
 [dependencies]
 am-core.workspace = true
 am-audio.workspace = true
+am-api = { workspace = true, optional = true }
 tokio.workspace = true
 gtk4 = { workspace = true, optional = true }
 libadwaita = { workspace = true, optional = true }

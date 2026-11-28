@@ -1,0 +1,703 @@
+//! Apple Music AMP API 客户端、Enhanced HLS Master 解析与 `previews` 引导（M1b CP1）。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use am_core::OutputRouteMode;
+use regex::Regex;
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER};
+use reqwest::{Client, StatusCode};
+use serde_json::Value;
+
+use crate::auth::{AuthCallError, AuthError, AuthRecoveryError, AuthSessionManager, SecretStorage};
+
+pub const AMP_API_BASE_URL: &str = "https://amp-api.music.apple.com";
+
+/// 构建带统一 User-Agent 与合理超时的共享 `reqwest::Client`。
+pub fn default_http_client() -> Result<Client, AmpError> {
+    Ok(Client::builder()
+        .user_agent("Hesper/0.1 (Linux GTK4 Apple Music Client)")
+        .timeout(Duration::from_secs(30))
+        .build()?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountStatus {
+    pub storefront: String,
+    pub subscription_active: bool,
+    pub restrictions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewAsset {
+    pub url: String,
+    pub hls_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSong {
+    pub id: String,
+    pub name: String,
+    pub artist_name: String,
+    pub album_name: String,
+    pub duration_ms: u64,
+    pub audio_traits: Vec<String>,
+    pub enhanced_hls_url: Option<String>,
+    pub previews: Vec<PreviewAsset>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioCodecKind {
+    Alac,
+    Aac256,
+    AtmosEac3,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsAudioVariant {
+    pub group_id: String,
+    pub name: String,
+    pub codec_kind: AudioCodecKind,
+    pub sample_rate_hz: u32,
+    pub bit_depth: u8,
+    pub channels: u16,
+    pub uri: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AmpError {
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error("HTTP 请求失败: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("API 返回异常状态 HTTP {status}: {body}")]
+    ApiStatus { status: u16, body: String },
+    #[error("响应体解析失败: {0}")]
+    Parse(String),
+    #[error("未找到目标曲目：{0}")]
+    NotFound(String),
+}
+
+impl From<AuthRecoveryError<AmpError>> for AmpError {
+    fn from(value: AuthRecoveryError<AmpError>) -> Self {
+        match value {
+            AuthRecoveryError::Auth(e) => AmpError::Auth(e),
+            AuthRecoveryError::Call(e) => e,
+        }
+    }
+}
+
+pub struct AmpClient<S: SecretStorage> {
+    http: Client,
+    auth: Arc<AuthSessionManager<S>>,
+    base_url: String,
+}
+
+impl<S: SecretStorage> AmpClient<S> {
+    pub fn new(http: Client, auth: Arc<AuthSessionManager<S>>) -> Self {
+        Self::with_base_url(http, auth, AMP_API_BASE_URL)
+    }
+
+    pub fn with_base_url(
+        http: Client,
+        auth: Arc<AuthSessionManager<S>>,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            http,
+            auth,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    pub fn auth(&self) -> &Arc<AuthSessionManager<S>> {
+        &self.auth
+    }
+
+    /// 探测当前登录账号的 `storefront`、订阅激活状态与限制标记。
+    pub async fn fetch_account_status(&self) -> Result<AccountStatus, AmpError> {
+        let url = format!("{}/v1/me/account?meta=subscription", self.base_url);
+        let json = self.get_json_with_auth(&url, true).await?;
+        parse_account_status_json(&json)
+    }
+
+    /// 查询曲目详情（含 `audioTraits`、`extendedAssetUrls.enhancedHls` 与 `previews`）。
+    /// 不强制要求已登录 `media-user-token`（未登录时仍可用公开 `developer-token` 拉取试听）。
+    pub async fn fetch_catalog_song(
+        &self,
+        storefront: &str,
+        song_id: &str,
+    ) -> Result<CatalogSong, AmpError> {
+        let sf = if storefront.trim().is_empty() {
+            "us"
+        } else {
+            storefront.trim()
+        };
+        let url = format!(
+            "{}/v1/catalog/{sf}/songs/{song_id}?extend=extendedAssetUrls",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, false).await?;
+        parse_catalog_song_json(&json, song_id)
+    }
+
+    /// 搜索 Apple Music 目录曲目。
+    pub async fn search_catalog_songs(
+        &self,
+        storefront: &str,
+        term: &str,
+        limit: u32,
+    ) -> Result<Vec<CatalogSong>, AmpError> {
+        let sf = if storefront.trim().is_empty() {
+            "us"
+        } else {
+            storefront.trim()
+        };
+        let mut url = url::Url::parse(&format!("{}/v1/catalog/{sf}/search", self.base_url))
+            .map_err(|e| AmpError::Parse(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("types", "songs")
+            .append_pair("term", term)
+            .append_pair("limit", &limit.clamp(1, 25).to_string())
+            .append_pair("extend", "extendedAssetUrls");
+
+        let json = self.get_json_with_auth(url.as_str(), false).await?;
+        parse_search_songs_json(&json)
+    }
+
+    /// 下载未加密 `previews` 音频字节流（支持在无 Wrapper v2 / 无登录时直接喂给 `FfmpegDecoder`）。
+    pub async fn download_preview_bytes(&self, preview_url: &str) -> Result<Vec<u8>, AmpError> {
+        let resp = self
+            .http
+            .get(preview_url)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+
+    async fn get_json_with_auth(
+        &self,
+        url: &str,
+        require_user_token: bool,
+    ) -> Result<Value, AmpError> {
+        let url_owned = url.to_string();
+        self.auth
+            .execute_with_auth_recovery(true, require_user_token, |dev_tok, user_tok| {
+                let client = self.http.clone();
+                let u = url_owned.clone();
+                async move {
+                    let mut headers = HeaderMap::new();
+                    let bearer = format!("Bearer {}", dev_tok.expose());
+                    let auth_val = HeaderValue::from_str(&bearer).map_err(|e| {
+                        AuthCallError::Other(AmpError::Parse(format!("无效 Bearer 头: {e}")))
+                    })?;
+                    headers.insert(AUTHORIZATION, auth_val);
+                    headers.insert(ORIGIN, HeaderValue::from_static("https://music.apple.com"));
+                    headers.insert(
+                        REFERER,
+                        HeaderValue::from_static("https://music.apple.com/"),
+                    );
+
+                    if let Some(ref mut_tok) = user_tok {
+                        let mut_str = mut_tok.expose();
+                        if let Ok(hv) = HeaderValue::from_str(mut_str) {
+                            headers.insert("media-user-token", hv);
+                        }
+                        if let Ok(ck) =
+                            HeaderValue::from_str(&format!("media-user-token={mut_str}"))
+                        {
+                            headers.insert(COOKIE, ck);
+                        }
+                    }
+
+                    send_get_json_with_backoff(&client, &u, headers).await
+                }
+            })
+            .await
+            .map_err(AmpError::from)
+    }
+}
+
+async fn send_get_json_with_backoff(
+    client: &Client,
+    url: &str,
+    headers: HeaderMap,
+) -> Result<Value, AuthCallError<AmpError>> {
+    const BACKOFFS_MS: [u64; 3] = [0, 200, 500];
+    let mut last_err = None;
+
+    for (attempt, delay_ms) in BACKOFFS_MS.iter().enumerate() {
+        if *delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+        }
+        let resp = match client.get(url).headers(headers.clone()).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt + 1 < BACKOFFS_MS.len() {
+                    last_err = Some(AmpError::Http(e));
+                    continue;
+                }
+                return Err(AuthCallError::Other(AmpError::Http(e)));
+            }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AuthCallError::Unauthorized {
+                status: status.as_u16(),
+                detail: truncate_detail(&body),
+            });
+        }
+        if status == StatusCode::NOT_FOUND {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AuthCallError::Other(AmpError::NotFound(truncate_detail(
+                &body,
+            ))));
+        }
+        if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && attempt + 1 < BACKOFFS_MS.len()
+        {
+            let body = resp.text().await.unwrap_or_default();
+            last_err = Some(AmpError::ApiStatus {
+                status: status.as_u16(),
+                body: truncate_detail(&body),
+            });
+            continue;
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AuthCallError::Other(AmpError::ApiStatus {
+                status: status.as_u16(),
+                body: truncate_detail(&body),
+            }));
+        }
+
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| AuthCallError::Other(AmpError::Http(e)))?;
+        return Ok(json);
+    }
+
+    Err(AuthCallError::Other(last_err.unwrap_or_else(|| {
+        AmpError::Parse("未知 AMP 重试错误".to_string())
+    })))
+}
+
+fn truncate_detail(s: &str) -> String {
+    const LIMIT: usize = 200;
+    if s.len() <= LIMIT {
+        s.trim().to_string()
+    } else {
+        format!("{}...", s[..LIMIT].trim())
+    }
+}
+
+pub fn parse_account_status_json(v: &Value) -> Result<AccountStatus, AmpError> {
+    let sub = v.pointer("/meta/subscription");
+    let subscription_active = sub
+        .and_then(|s| s.get("active"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let storefront = sub
+        .and_then(|s| s.get("storefront"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("us")
+        .to_ascii_lowercase();
+
+    let restrictions = v
+        .pointer("/data/0/attributes/restrictions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(AccountStatus {
+        storefront,
+        subscription_active,
+        restrictions,
+    })
+}
+
+pub fn parse_catalog_song_json(v: &Value, fallback_id: &str) -> Result<CatalogSong, AmpError> {
+    let item = v
+        .pointer("/data/0")
+        .ok_or_else(|| AmpError::NotFound(fallback_id.to_string()))?;
+    parse_song_node(item)
+}
+
+fn parse_search_songs_json(v: &Value) -> Result<Vec<CatalogSong>, AmpError> {
+    let Some(arr) = v.pointer("/results/songs/data").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    arr.iter().map(parse_song_node).collect()
+}
+
+fn parse_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let attrs = item
+        .get("attributes")
+        .ok_or_else(|| AmpError::Parse("曲目节点缺少 attributes".to_string()))?;
+
+    let name = attrs
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown")
+        .to_string();
+    let artist_name = attrs
+        .get("artistName")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown Artist")
+        .to_string();
+    let album_name = attrs
+        .get("albumName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let duration_ms = attrs
+        .get("durationInMillis")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let audio_traits = attrs
+        .get("audioTraits")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let enhanced_hls_url = attrs
+        .pointer("/extendedAssetUrls/enhancedHls")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let previews = attrs
+        .get("previews")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let url = p.get("url").and_then(Value::as_str)?.to_string();
+                    let hls_url = p
+                        .get("hlsUrl")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    Some(PreviewAsset { url, hls_url })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(CatalogSong {
+        id,
+        name,
+        artist_name,
+        album_name,
+        duration_ms,
+        audio_traits,
+        enhanced_hls_url,
+        previews,
+    })
+}
+
+/// 解析 Apple Music Enhanced HLS Master Playlist 中的 `AUDIO` 变体列表。
+pub fn parse_enhanced_hls_master(m3u8: &str, base_url: &str) -> Vec<HlsAudioVariant> {
+    let base = url::Url::parse(base_url).ok();
+    let alac_re =
+        Regex::new(r"audio-alac-(?:stereo-)?(\d+(?:\.\d+)?)-(16|20|24|32)").expect("valid regex");
+    let mut variants = Vec::new();
+
+    for line in m3u8.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("#EXT-X-MEDIA:") {
+            continue;
+        }
+        let attrs_str = &trimmed["#EXT-X-MEDIA:".len()..];
+        let attrs = parse_m3u8_attr_list(attrs_str);
+        if attr_value(&attrs, "TYPE") != Some("AUDIO") {
+            continue;
+        }
+        let Some(raw_uri) = attr_value(&attrs, "URI") else {
+            continue;
+        };
+        let uri = match &base {
+            Some(b) => b
+                .join(raw_uri)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| raw_uri.to_string()),
+            None => raw_uri.to_string(),
+        };
+
+        let group_id = attr_value(&attrs, "GROUP-ID").unwrap_or("").to_string();
+        let name = attr_value(&attrs, "NAME").unwrap_or("").to_string();
+        let channels = attr_value(&attrs, "CHANNELS")
+            .and_then(|c| c.split('/').next())
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(2);
+
+        let group_lower = group_id.to_ascii_lowercase();
+        let (codec_kind, sample_rate_hz, bit_depth) =
+            if let Some(caps) = alac_re.captures(&group_lower) {
+                let khz_tok = caps.get(1).map(|m| m.as_str()).unwrap_or("44");
+                let depth = caps
+                    .get(2)
+                    .and_then(|m| m.as_str().parse::<u8>().ok())
+                    .unwrap_or(16);
+                (AudioCodecKind::Alac, map_apple_khz_token(khz_tok), depth)
+            } else if group_lower.contains("atmos") || group_lower.contains("ec-3") {
+                (AudioCodecKind::AtmosEac3, 48_000, 24)
+            } else if group_lower.contains("aac") || group_lower.contains("audio-stereo-256") {
+                (AudioCodecKind::Aac256, 44_100, 16)
+            } else {
+                (AudioCodecKind::Unknown, 44_100, 16)
+            };
+
+        variants.push(HlsAudioVariant {
+            group_id,
+            name,
+            codec_kind,
+            sample_rate_hz,
+            bit_depth,
+            channels,
+            uri,
+        });
+    }
+
+    variants
+}
+
+/// 选择最佳立体声 PCM 目标音轨：
+/// - 优先 ALAC（`prefer_hires == false` 时上限 48kHz；`true` 时取最高原生采样率/位深）；
+/// - 无 ALAC 的旧曲目显式回退 Enhanced HLS **AAC 256 kbps**；
+/// - 严格隔离 `AtmosEac3`（M1b 绝不让 Atmos 进入 ALAC PCM 管线）。
+pub fn select_best_pcm_variant(
+    variants: &[HlsAudioVariant],
+    prefer_hires: bool,
+) -> Option<&HlsAudioVariant> {
+    let alac_best = variants
+        .iter()
+        .filter(|v| v.codec_kind == AudioCodecKind::Alac)
+        .filter(|v| prefer_hires || v.sample_rate_hz <= 48_000)
+        .max_by_key(|v| (v.sample_rate_hz, v.bit_depth));
+
+    if alac_best.is_some() {
+        return alac_best;
+    }
+
+    // 若关闭 prefer_hires 但只有 >48kHz ALAC，仍保底选 ALAC，而非丢给 Atmos
+    if !prefer_hires
+        && let Some(any_alac) = variants
+            .iter()
+            .filter(|v| v.codec_kind == AudioCodecKind::Alac)
+            .max_by_key(|v| (v.sample_rate_hz, v.bit_depth))
+    {
+        return Some(any_alac);
+    }
+
+    variants
+        .iter()
+        .find(|v| v.codec_kind == AudioCodecKind::Aac256)
+}
+
+/// 生成未配置/未启动 `Wrapper v2` 时的用户引导说明（禁止绕过 DRM 或引入 Widevine L3）。
+pub fn wrapper_v2_onboarding_guide(wrapper_url: &str, song: Option<&CatalogSong>) -> String {
+    let traits = song
+        .map(|s| {
+            if s.audio_traits.is_empty() {
+                "未知".to_string()
+            } else {
+                s.audio_traits.join(", ")
+            }
+        })
+        .unwrap_or_else(|| "未知".to_string());
+
+    format!(
+        "当前未启用完整 FairPlay 解密环境（{wrapper_url} 不可达）；曲目音质标签: [{traits}]。\n\
+         根据架构决策 D2/D3，Hesper 不集成 Widevine L3；未连接 Wrapper v2 时仅提供明文 `previews` 试听。\n\
+         解锁完整 Hi-Res ALAC / AAC 256 解密步骤：\n\
+         1. 在外部通过 Docker/Podman 本地构建并启动 `glomatico/wrapper-v2` (1.0.1+)，仅映射回环端口 `-p 127.0.0.1:10021:10021`；\n\
+         2. 确保挂载持久化 `wrapper_data` 卷（禁止使用 `docker compose down -v` 删除随机 device_id）；\n\
+         3. 启动后运行 `hesper smoke play-online <adam_id>` 验证完整无损解码。"
+    )
+}
+
+pub fn recommended_route_mode(strict: bool) -> OutputRouteMode {
+    if strict {
+        OutputRouteMode::PcmBitPerfect
+    } else {
+        OutputRouteMode::PcmStandard
+    }
+}
+
+fn map_apple_khz_token(tok: &str) -> u32 {
+    match tok {
+        "44" | "44.1" => 44_100,
+        "48" => 48_000,
+        "88" | "88.2" => 88_200,
+        "96" => 96_000,
+        "176" | "176.4" => 176_400,
+        "192" => 192_000,
+        other => other
+            .parse::<f64>()
+            .map(|khz| (khz * 1_000.0).round() as u32)
+            .unwrap_or(44_100),
+    }
+}
+
+pub fn parse_m3u8_attr_list(input: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = input[key_start..i].trim().to_ascii_uppercase();
+        i += 1; // skip '='
+        if i >= bytes.len() {
+            break;
+        }
+        let val = if bytes[i] == b'"' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let v = input[val_start..i].to_string();
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            input[val_start..i].trim().to_string()
+        };
+        out.push((key, val));
+    }
+
+    out
+}
+
+pub fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_account_status_with_us_fallback() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "data": [{"attributes": {"restrictions": ["explicit"]}}],
+                "meta": {"subscription": {"active": true, "storefront": "jp"}}
+            }"#,
+        )
+        .unwrap();
+        let st = parse_account_status_json(&json).expect("parse account");
+        assert_eq!(st.storefront, "jp");
+        assert!(st.subscription_active);
+        assert_eq!(st.restrictions, vec!["explicit"]);
+
+        let missing_sf: Value =
+            serde_json::from_str(r#"{"meta":{"subscription":{"active":false}}}"#).unwrap();
+        let st2 = parse_account_status_json(&missing_sf).expect("fallback");
+        assert_eq!(st2.storefront, "us");
+        assert!(!st2.subscription_active);
+    }
+
+    #[test]
+    fn parses_catalog_song_traits_and_previews() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "1440857781",
+                    "attributes": {
+                        "name": "Example Lossless",
+                        "artistName": "Artist",
+                        "albumName": "Album",
+                        "durationInMillis": 215000,
+                        "audioTraits": ["lossless", "hi-res-lossless", "atmos"],
+                        "previews": [{"url": "https://audio-ssl.itunes.apple.com/example.m4a"}],
+                        "extendedAssetUrls": {"enhancedHls": "https://play.itunes.apple.com/master.m3u8"}
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let song = parse_catalog_song_json(&json, "1440857781").expect("song");
+        assert_eq!(song.duration_ms, 215_000);
+        assert!(song.audio_traits.contains(&"hi-res-lossless".to_string()));
+        assert_eq!(song.previews.len(), 1);
+        assert!(song.enhanced_hls_url.is_some());
+    }
+
+    #[test]
+    fn enhanced_hls_master_maps_rates_isolates_atmos_and_falls_back_to_aac256() {
+        let master = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-44-16",NAME="Lossless 16/44.1",CHANNELS="2",URI="alac44.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-96-24",NAME="Hi-Res 24/96",CHANNELS="2",URI="alac96.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-192-24",NAME="Hi-Res 24/192",CHANNELS="2",URI="alac192.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-atmos-2448",NAME="Dolby Atmos",CHANNELS="16/JOC",URI="atmos.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",NAME="AAC 256",CHANNELS="2",URI="aac256.m3u8"
+"#;
+        let vars = parse_enhanced_hls_master(master, "https://cdn.example.com/root/master.m3u8");
+        assert_eq!(vars.len(), 5);
+        assert_eq!(vars[0].sample_rate_hz, 44_100);
+        assert_eq!(vars[1].sample_rate_hz, 96_000);
+        assert_eq!(vars[2].sample_rate_hz, 192_000);
+        assert_eq!(vars[3].codec_kind, AudioCodecKind::AtmosEac3);
+
+        let hires = select_best_pcm_variant(&vars, true).expect("hires");
+        assert_eq!(hires.sample_rate_hz, 192_000);
+        assert_eq!(hires.bit_depth, 24);
+        assert_eq!(hires.uri, "https://cdn.example.com/root/alac192.m3u8");
+
+        let standard = select_best_pcm_variant(&vars, false).expect("standard");
+        assert_eq!(standard.sample_rate_hz, 44_100);
+
+        // 无 ALAC 资源的旧曲目（仅有 Atmos + AAC 256）必须严禁走 Atmos，自动回退 AAC 256
+        let aac_only_master = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-atmos-2448",NAME="Dolby Atmos",CHANNELS="16/JOC",URI="atmos.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",NAME="AAC 256",CHANNELS="2",URI="aac256.m3u8"
+"#;
+        let fallback_vars =
+            parse_enhanced_hls_master(aac_only_master, "https://cdn.example.com/m.m3u8");
+        let chosen = select_best_pcm_variant(&fallback_vars, true).expect("aac fallback");
+        assert_eq!(chosen.codec_kind, AudioCodecKind::Aac256);
+    }
+}
