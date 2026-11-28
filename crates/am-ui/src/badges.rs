@@ -62,6 +62,38 @@ pub fn format_badge_presentation(badge: &BitPerfectBadge) -> (BadgeTone, String)
     (details.tone, details.pill_text)
 }
 
+/// 为底部播放栏紧凑状态芯片生成短文本标签（如 `24/96`、`44.1→48`、`Vol`、`Mismatch`）。
+pub fn format_compact_badge_label(
+    badge: &BitPerfectBadge,
+    playback_error: Option<&PlaybackError>,
+) -> String {
+    if let Some(err) = playback_error {
+        return match err {
+            PlaybackError::ClockMismatch { .. } => "Mismatch".to_string(),
+            _ => "Error".to_string(),
+        };
+    }
+    match badge {
+        BitPerfectBadge::BitPerfect { rate_hz, bit_depth } => {
+            format!("{bit_depth}/{}", format_khz(*rate_hz))
+        }
+        BitPerfectBadge::NonBitPerfect {
+            reason: NonBitPerfectReason::SoftwareVolumeActive,
+            ..
+        } => "Vol".to_string(),
+        BitPerfectBadge::NonBitPerfect {
+            track_hz,
+            output_hz,
+            ..
+        } => format!("{}→{}", format_khz(*track_hz), format_khz(*output_hz)),
+        BitPerfectBadge::PassthroughIec61937 { carrier_hz } => {
+            format!("IEC {}k", format_khz(*carrier_hz))
+        }
+        BitPerfectBadge::AtmosRendered { .. } => "Atmos".to_string(),
+        BitPerfectBadge::Inactive => "Audio".to_string(),
+    }
+}
+
 /// 生成包含可操作诊断与 PipeWire 指引建议的完整徽章描述。
 pub fn describe_badge(badge: &BitPerfectBadge) -> BadgeDetails {
     match badge {
@@ -367,6 +399,57 @@ mod tests {
             guide
                 .shell_command
                 .contains("systemctl --user restart pipewire wireplumber")
+        );
+    }
+
+    #[test]
+    fn formats_compact_badge_labels() {
+        assert_eq!(
+            format_compact_badge_label(&BitPerfectBadge::Inactive, None),
+            "Audio"
+        );
+        assert_eq!(
+            format_compact_badge_label(
+                &BitPerfectBadge::BitPerfect {
+                    rate_hz: 96_000,
+                    bit_depth: 24
+                },
+                None
+            ),
+            "24/96"
+        );
+        assert_eq!(
+            format_compact_badge_label(
+                &BitPerfectBadge::NonBitPerfect {
+                    track_hz: 44_100,
+                    output_hz: 48_000,
+                    reason: NonBitPerfectReason::SoftwareVolumeActive,
+                },
+                None
+            ),
+            "Vol"
+        );
+        assert_eq!(
+            format_compact_badge_label(
+                &BitPerfectBadge::NonBitPerfect {
+                    track_hz: 44_100,
+                    output_hz: 48_000,
+                    reason: NonBitPerfectReason::AllowedRatesNotConfigured,
+                },
+                None
+            ),
+            "44.1→48"
+        );
+        assert_eq!(
+            format_compact_badge_label(
+                &BitPerfectBadge::Inactive,
+                Some(&PlaybackError::ClockMismatch {
+                    requested_hz: 96_000,
+                    actual_hz: 48_000,
+                    reason: NonBitPerfectReason::AllowedRatesNotConfigured,
+                })
+            ),
+            "Mismatch"
         );
     }
 }

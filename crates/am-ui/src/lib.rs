@@ -13,7 +13,8 @@ use gtk4::gio;
 
 pub use badges::{
     BadgeDetails, BadgeTone, HiresGuidePresentation, describe_badge, describe_clock_mismatch,
-    describe_playback_error, format_badge_presentation, format_hires_pipewire_guide,
+    describe_playback_error, format_badge_presentation, format_compact_badge_label,
+    format_hires_pipewire_guide,
 };
 pub use dialogs::{
     ALL_OUTPUT_ROUTE_MODES, AuthStatus, AuthTokenState, DialogKind, HesperAuthDialog,
@@ -46,10 +47,13 @@ pub fn init_resources() {
     });
 }
 
-/// 加载 `/io/github/hesper/Hesper/style.css` 到默认显示设备（在 `activate` 阶段调用）。
+/// 加载 `/io/github/hesper/Hesper/style.css` 与内置符号图标路径到默认显示设备（在 `activate` 阶段调用）。
 pub fn load_base_stylesheet() {
     init_resources();
     if let Some(display) = gdk::Display::default() {
+        let icon_theme = gtk4::IconTheme::for_display(&display);
+        icon_theme.add_resource_path("/io/github/hesper/Hesper/icons");
+
         let provider = gtk4::CssProvider::new();
         provider.load_from_resource("/io/github/hesper/Hesper/style.css");
         gtk4::style_context_add_provider_for_display(
@@ -72,6 +76,7 @@ mod tests {
             "/io/github/hesper/Hesper/ui/player_bar.ui",
             "/io/github/hesper/Hesper/ui/auth_dialog.ui",
             "/io/github/hesper/Hesper/ui/settings_dialog.ui",
+            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
             "/io/github/hesper/Hesper/style.css",
         ];
 

@@ -1197,7 +1197,7 @@ mod tests {
             assert!(lv.vexpands());
             assert_eq!(lv.overflow(), gtk::Overflow::Hidden);
 
-            // 2. Strict Bit-Perfect 锁音量 100% 且设置绿标
+            // 2. Strict Bit-Perfect 锁音量 100%、收拢开关状态并设置紧凑绿标 (`24/96`)
             let snap = PlaybackSnapshot {
                 strict_bit_perfect: true,
                 volume: 0.42,
@@ -1210,6 +1210,11 @@ mod tests {
             win.bind_playback_snapshot(&snap);
             assert!(win.player_bar().is_volume_locked());
             assert!((win.player_bar().volume_value() - 1.0).abs() < f64::EPSILON);
+            assert!(win.player_bar().strict_switch().is_active());
+            assert_eq!(win.player_bar().compact_badge_text(), "24/96");
+            assert!(win.player_bar().seek_scale().hexpands());
+            assert!(win.player_bar().seek_scale().width_request() >= 200);
+            assert!(win.imp().lyrics_bottom_sheet.bottom_bar().is_none());
 
             // 3. 窗口透明切换与歌词 BottomSheet 切换
             win.set_window_opaque(true);

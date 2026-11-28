@@ -1,4 +1,9 @@
-//! 模块化底部 M3 Tonal 播放控制栏 (`resources/ui/player_bar.blp`)。
+//! 模块化底部两层式 M3 Tonal 播放控制栏 (`resources/ui/player_bar.blp`)。
+//!
+//! 布局设计与视觉参考：
+//! - Euphonica (`bar.ui` / `seekbar.ui`)：顶部全宽进度条 + 底部三栏对称停靠底栏；
+//! - High Tide (`window.blp`)：紧凑音频质量入口；
+//! - Amberol (`playback-control.blp` / `volume-control.blp`)：弹出式音量控制、静音切换与圆角阴影封面。
 
 use std::cell::{Cell, RefCell};
 
@@ -7,7 +12,9 @@ use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
 use gtk4::{CompositeTemplate, gdk, glib, prelude::*};
 
-use crate::badges::{BadgeDetails, BadgeTone, describe_badge, describe_playback_error};
+use crate::badges::{
+    BadgeDetails, BadgeTone, describe_badge, describe_playback_error, format_compact_badge_label,
+};
 use crate::window::UiAction;
 
 /// 格式化毫秒为 `M:SS` 或 `H:MM:SS`。
@@ -23,10 +30,40 @@ pub fn format_duration_ms(ms: u64) -> String {
     }
 }
 
+fn volume_icon_name(volume: f32) -> &'static str {
+    if volume <= 0.005 {
+        "audio-volume-muted-symbolic"
+    } else if volume < 0.34 {
+        "audio-volume-low-symbolic"
+    } else if volume < 0.67 {
+        "audio-volume-medium-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    }
+}
+
+fn dot_css_class(tone: BadgeTone) -> &'static str {
+    match tone {
+        BadgeTone::Green => "hesper-dot-green",
+        BadgeTone::Yellow => "hesper-dot-yellow",
+        BadgeTone::Error => "hesper-dot-error",
+        BadgeTone::Neutral => "hesper-dot-neutral",
+    }
+}
+
+fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
+    match tone {
+        BadgeTone::Green => "hesper-quality-green",
+        BadgeTone::Yellow => "hesper-quality-yellow",
+        BadgeTone::Error => "hesper-quality-error",
+        BadgeTone::Neutral => "hesper-quality-neutral",
+    }
+}
+
 mod imp {
     use super::*;
 
-    #[derive(Default, CompositeTemplate)]
+    #[derive(CompositeTemplate)]
     #[template(resource = "/io/github/hesper/Hesper/ui/player_bar.ui")]
     pub struct HesperPlayerBar {
         #[template_child]
@@ -52,21 +89,74 @@ mod imp {
         #[template_child]
         pub duration_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub badge_button: TemplateChild<gtk::Button>,
+        pub quality_menu_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub quality_popover: TemplateChild<gtk::Popover>,
+        #[template_child]
+        pub quality_dot: TemplateChild<gtk::Box>,
         #[template_child]
         pub badge_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub strict_toggle: TemplateChild<gtk::ToggleButton>,
+        pub quality_headline_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub quality_explanation_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub strict_switch: TemplateChild<gtk::Switch>,
+        #[template_child]
+        pub badge_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub volume_menu_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub mute_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub volume_scale: TemplateChild<gtk::Scale>,
         #[template_child]
         pub volume_adjustment: TemplateChild<gtk::Adjustment>,
+        #[template_child]
+        pub volume_value_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub lyrics_toggle_button: TemplateChild<gtk::ToggleButton>,
 
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub suppress_signals: Cell<bool>,
         pub duration_ms: Cell<u64>,
+        pub last_nonzero_volume: Cell<f32>,
+    }
+
+    impl Default for HesperPlayerBar {
+        fn default() -> Self {
+            Self {
+                artwork_stack: Default::default(),
+                cover_picture: Default::default(),
+                track_title_label: Default::default(),
+                track_subtitle_label: Default::default(),
+                prev_button: Default::default(),
+                play_pause_button: Default::default(),
+                next_button: Default::default(),
+                position_label: Default::default(),
+                seek_scale: Default::default(),
+                seek_adjustment: Default::default(),
+                duration_label: Default::default(),
+                quality_menu_button: Default::default(),
+                quality_popover: Default::default(),
+                quality_dot: Default::default(),
+                badge_label: Default::default(),
+                quality_headline_label: Default::default(),
+                quality_explanation_label: Default::default(),
+                strict_switch: Default::default(),
+                badge_button: Default::default(),
+                volume_menu_button: Default::default(),
+                mute_button: Default::default(),
+                volume_scale: Default::default(),
+                volume_adjustment: Default::default(),
+                volume_value_label: Default::default(),
+                lyrics_toggle_button: Default::default(),
+                action_tx: RefCell::new(None),
+                suppress_signals: Cell::new(false),
+                duration_ms: Cell::new(0),
+                last_nonzero_volume: Cell::new(1.0),
+            }
+        }
     }
 
     #[glib::object_subclass]
@@ -96,7 +186,7 @@ mod imp {
 }
 
 glib::wrapper! {
-    /// 底部 M3 Tonal 播放控制栏组件。
+    /// 底部两层式 M3 Tonal 播放控制栏组件。
     pub struct HesperPlayerBar(ObjectSubclass<imp::HesperPlayerBar>)
         @extends gtk::Box, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
@@ -148,10 +238,11 @@ impl HesperPlayerBar {
             }
         });
 
+        // Strict Bit-Perfect 开关收拢至音质 Popover
         let bar_weak = self.downgrade();
-        imp.strict_toggle.connect_toggled(move |btn| {
+        imp.strict_switch.connect_active_notify(move |sw| {
             if let Some(bar) = bar_weak.upgrade() {
-                let active = btn.is_active();
+                let active = sw.is_active();
                 bar.update_strict_visual(active);
                 if !bar.imp().suppress_signals.get() {
                     bar.emit_action(UiAction::SetStrictBitPerfect(active));
@@ -159,15 +250,63 @@ impl HesperPlayerBar {
             }
         });
 
-        let bar_weak = self.downgrade();
-        imp.volume_scale.connect_value_changed(move |scale| {
-            if let Some(bar) = bar_weak.upgrade()
-                && !bar.imp().suppress_signals.get()
-            {
-                let vol = (scale.value() as f32).clamp(0.0, 1.0);
-                bar.emit_action(UiAction::SetVolume(vol));
+        // 点击音质详情按钮先关闭 Popover 再弹出 AlertDialog
+        let pop_weak = imp.quality_popover.downgrade();
+        imp.badge_button.connect_clicked(move |_| {
+            if let Some(pop) = pop_weak.upgrade() {
+                pop.popdown();
             }
         });
+
+        let bar_weak = self.downgrade();
+        imp.volume_scale.connect_value_changed(move |scale| {
+            if let Some(bar) = bar_weak.upgrade() {
+                let vol = (scale.value() as f32).clamp(0.0, 1.0);
+                if vol > 0.01 {
+                    bar.imp().last_nonzero_volume.set(vol);
+                }
+                bar.update_volume_visuals(vol, bar.is_volume_locked());
+                if !bar.imp().suppress_signals.get() {
+                    bar.emit_action(UiAction::SetVolume(vol));
+                }
+            }
+        });
+
+        let bar_weak = self.downgrade();
+        imp.mute_button.connect_clicked(move |_| {
+            let Some(bar) = bar_weak.upgrade() else {
+                return;
+            };
+            if bar.is_volume_locked() {
+                return;
+            }
+            let current = bar.imp().volume_adjustment.value() as f32;
+            let next = if current > 0.01 {
+                bar.imp().last_nonzero_volume.set(current);
+                0.0
+            } else {
+                bar.imp().last_nonzero_volume.get().clamp(0.1, 1.0)
+            };
+            bar.imp().volume_adjustment.set_value(f64::from(next));
+        });
+
+        // 在音量按钮上直接滚轮微调音量（±5%）
+        let scroll_ctrl =
+            gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let bar_weak = self.downgrade();
+        scroll_ctrl.connect_scroll(move |_, _dx, dy| {
+            let Some(bar) = bar_weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if bar.is_volume_locked() {
+                return glib::Propagation::Stop;
+            }
+            let current = bar.imp().volume_adjustment.value();
+            let next = (current - dy * 0.05).clamp(0.0, 1.0);
+            bar.imp().volume_adjustment.set_value(next);
+            glib::Propagation::Stop
+        });
+        imp.volume_menu_button.add_controller(scroll_ctrl);
 
         let bar_weak = self.downgrade();
         imp.seek_scale
@@ -186,50 +325,80 @@ impl HesperPlayerBar {
             });
     }
 
+    fn update_volume_visuals(&self, volume: f32, locked: bool) {
+        let imp = self.imp();
+        let pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+        if locked {
+            imp.volume_value_label.set_label("Lock");
+            imp.volume_menu_button
+                .set_icon_name("audio-volume-high-symbolic");
+            imp.mute_button.set_icon_name("audio-volume-high-symbolic");
+        } else {
+            imp.volume_value_label.set_label(&format!("{pct}%"));
+            let icon = volume_icon_name(volume);
+            imp.volume_menu_button.set_icon_name(icon);
+            imp.mute_button.set_icon_name(icon);
+        }
+    }
+
     fn update_strict_visual(&self, strict: bool) {
         let imp = self.imp();
         if strict {
-            imp.strict_toggle.add_css_class("hesper-strict-active");
+            imp.quality_menu_button
+                .add_css_class("hesper-strict-active");
             imp.volume_scale.set_sensitive(false);
+            imp.mute_button.set_sensitive(false);
             let prev = imp.suppress_signals.replace(true);
             imp.volume_adjustment.set_value(1.0);
             imp.suppress_signals.set(prev);
+            self.update_volume_visuals(1.0, true);
         } else {
-            imp.strict_toggle.remove_css_class("hesper-strict-active");
+            imp.quality_menu_button
+                .remove_css_class("hesper-strict-active");
             imp.volume_scale.set_sensitive(true);
+            imp.mute_button.set_sensitive(true);
+            let current = imp.volume_adjustment.value() as f32;
+            self.update_volume_visuals(current, false);
         }
     }
 
     /// 绑定实时 `BitPerfectBadge`。
     pub fn set_badge(&self, badge: &BitPerfectBadge) {
         let details = describe_badge(badge);
-        self.apply_badge_details(&details);
+        let compact = format_compact_badge_label(badge, None);
+        self.apply_badge_details(&details, &compact);
     }
 
     /// 在 `PlaybackState::Error` 时展示红色错误徽章（包括 `ClockMismatch`）。
     pub fn set_playback_error_badge(&self, err: &PlaybackError) {
         let details = describe_playback_error(err);
-        self.apply_badge_details(&details);
+        let compact = format_compact_badge_label(&BitPerfectBadge::Inactive, Some(err));
+        self.apply_badge_details(&details, &compact);
     }
 
-    fn apply_badge_details(&self, details: &BadgeDetails) {
-        let label = &self.imp().badge_label;
+    fn apply_badge_details(&self, details: &BadgeDetails, compact_label: &str) {
+        let imp = self.imp();
+
         for tone in [
             BadgeTone::Green,
             BadgeTone::Yellow,
             BadgeTone::Error,
             BadgeTone::Neutral,
         ] {
-            if let Some(cls) = tone.css_class() {
-                label.remove_css_class(cls);
-            }
+            imp.quality_dot.remove_css_class(dot_css_class(tone));
+            imp.quality_menu_button
+                .remove_css_class(quality_btn_css_class(tone));
         }
-        if let Some(cls) = details.tone.css_class() {
-            label.add_css_class(cls);
-        }
-        label.set_label(&details.pill_text);
-        self.imp()
-            .badge_button
+
+        imp.quality_dot.add_css_class(dot_css_class(details.tone));
+        imp.quality_menu_button
+            .add_css_class(quality_btn_css_class(details.tone));
+
+        imp.badge_label.set_label(compact_label);
+        imp.quality_headline_label.set_label(&details.headline);
+        imp.quality_explanation_label
+            .set_label(&details.explanation);
+        imp.quality_menu_button
             .set_tooltip_text(Some(&details.headline));
     }
 
@@ -254,7 +423,7 @@ impl HesperPlayerBar {
         } else {
             imp.track_title_label.set_label("Not Playing");
             imp.track_subtitle_label
-                .set_label("Select a track or import Apple Music cookies");
+                .set_label("Select a track or import cookies");
             imp.duration_ms.set(0);
             imp.seek_adjustment.set_upper(100.0);
             imp.seek_adjustment.set_value(0.0);
@@ -269,13 +438,15 @@ impl HesperPlayerBar {
             "media-playback-start-symbolic"
         });
 
-        imp.strict_toggle.set_active(snap.strict_bit_perfect);
-        self.update_strict_visual(snap.strict_bit_perfect);
-
+        imp.strict_switch.set_active(snap.strict_bit_perfect);
         if !snap.strict_bit_perfect {
-            imp.volume_adjustment
-                .set_value(f64::from(snap.volume.clamp(0.0, 1.0)));
+            let clamped = snap.volume.clamp(0.0, 1.0);
+            if clamped > 0.01 {
+                imp.last_nonzero_volume.set(clamped);
+            }
+            imp.volume_adjustment.set_value(f64::from(clamped));
         }
+        self.update_strict_visual(snap.strict_bit_perfect);
 
         if let PlaybackState::Error(err) = &snap.state {
             self.set_playback_error_badge(err);
@@ -327,6 +498,22 @@ impl HesperPlayerBar {
 
     pub fn lyrics_toggle_button(&self) -> &gtk::ToggleButton {
         &self.imp().lyrics_toggle_button
+    }
+
+    pub fn seek_scale(&self) -> &gtk::Scale {
+        &self.imp().seek_scale
+    }
+
+    pub fn strict_switch(&self) -> &gtk::Switch {
+        &self.imp().strict_switch
+    }
+
+    pub fn quality_menu_button(&self) -> &gtk::MenuButton {
+        &self.imp().quality_menu_button
+    }
+
+    pub fn compact_badge_text(&self) -> String {
+        self.imp().badge_label.label().to_string()
     }
 
     pub fn is_volume_locked(&self) -> bool {

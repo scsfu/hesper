@@ -4,8 +4,10 @@
  * 三类模糊与性能规则约束：
  * 1. 窗口级 ext-background-effect-v1 仅通过 `backdrop-filter: blur(1px)` 申报透明模糊区域，
  *    实际模糊强度与算法完全交由合成器控制（Hyprland 配置保持用户主权，绝不篡改）。
- * 2. 内部悬浮播放栏与控件严禁启用内部 `backdrop-filter`，默认采用 M3 Tonal 表面以守住 240Hz 4.167ms 预算。
+ * 2. 内部悬浮/停靠播放栏与控件严禁启用内部 `backdrop-filter`，默认采用 M3 Tonal 表面以守住 240Hz 4.167ms 预算。
  * 3. `.hesper-dark` / `.hesper-light` 由顶层窗口同步，am-lyrics 240Hz 热路径不读取 CSS。
+ *
+ * 视觉样式参考自 Euphonica (.player-bar 顶边框)、Amberol (封面投影与滑块高亮) 与 High Tide (紧凑质量芯片)。
  */
 
 .hesper-window {
@@ -48,12 +50,14 @@
   backdrop-filter: none;
 }
 
-/* 内部悬浮播放栏与控件：M3 Tonal 表面，零内部 backdrop-filter */
-.hesper-floating-bar {
+/* 底部停靠 M3 Tonal 播放栏：AdwToolbarView 实体占位，零内部 backdrop-filter */
+.hesper-floating-bar,
+.hesper-player-bar {
   background-color: var(--hesper-surface-container);
-  border-radius: 16px;
-  padding: 10px 14px;
-  border: 1px solid alpha(currentColor, 0.12);
+  border-radius: 0px;
+  padding: 0px;
+  border: none;
+  border-top: 1px solid alpha(currentColor, 0.10);
   backdrop-filter: none;
 }
 
@@ -71,17 +75,137 @@
 }
 
 .hesper-artwork-frame {
-  border-radius: 10px;
+  border-radius: 8px;
   background-color: var(--hesper-surface-container-high);
-  border: 1px solid alpha(currentColor, 0.10);
+  border: 1px solid alpha(currentColor, 0.12);
+  box-shadow: 0px 2px 8px rgba(0, 0, 0, 0.22);
 }
 
-.hesper-badge-button {
-  padding: 0;
-  min-height: 0;
+.hesper-play-button {
+  min-width: 54px;
+  min-height: 36px;
+}
+
+/* 进度条与音量滑块：高可见度圆角轨道 + 悬停加粗 */
+scale.hesper-seek-scale,
+scale.hesper-volume-scale {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+scale.hesper-seek-scale trough,
+scale.hesper-volume-scale trough {
+  min-height: 4px;
   border-radius: 999px;
+  background-color: alpha(currentColor, 0.18);
+  transition: min-height 120ms ease;
 }
 
+scale.hesper-seek-scale:hover trough,
+scale.hesper-volume-scale:hover trough {
+  min-height: 6px;
+}
+
+scale.hesper-seek-scale trough highlight,
+scale.hesper-volume-scale trough highlight {
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: var(--accent-bg-color);
+  transition: min-height 120ms ease;
+}
+
+scale.hesper-seek-scale:hover trough highlight,
+scale.hesper-volume-scale:hover trough highlight {
+  min-height: 6px;
+}
+
+scale.hesper-seek-scale trough slider,
+scale.hesper-volume-scale trough slider {
+  min-width: 12px;
+  min-height: 12px;
+  border-radius: 999px;
+  background-color: var(--accent-bg-color);
+  box-shadow: 0px 1px 4px rgba(0, 0, 0, 0.35);
+  margin: -4px;
+}
+
+/* 紧凑音质状态芯片与 8px 语义圆点 */
+.hesper-quality-button > button {
+  border-radius: 999px;
+  padding: 4px 10px;
+  min-height: 28px;
+  font-weight: 600;
+  border: 1px solid alpha(currentColor, 0.12);
+}
+
+.hesper-quality-dot {
+  border-radius: 999px;
+  min-width: 8px;
+  min-height: 8px;
+}
+
+.hesper-dot-neutral {
+  background-color: var(--hesper-on-surface-muted);
+}
+
+.hesper-dot-green {
+  background-color: rgb(63, 185, 80);
+}
+
+.hesper-dot-yellow {
+  background-color: rgb(210, 153, 34);
+}
+
+.hesper-dot-error {
+  background-color: rgb(248, 81, 73);
+}
+
+.hesper-dark .hesper-quality-green > button {
+  background-color: rgba(46, 160, 67, 0.18);
+  color: rgb(125, 235, 145);
+  border-color: rgba(63, 185, 80, 0.36);
+}
+
+.hesper-light .hesper-quality-green > button {
+  background-color: rgba(34, 139, 58, 0.12);
+  color: rgb(20, 108, 46);
+  border-color: rgba(34, 139, 58, 0.28);
+}
+
+.hesper-dark .hesper-quality-yellow > button {
+  background-color: rgba(210, 153, 34, 0.20);
+  color: rgb(246, 200, 92);
+  border-color: rgba(210, 153, 34, 0.38);
+}
+
+.hesper-light .hesper-quality-yellow > button {
+  background-color: rgba(191, 135, 0, 0.13);
+  color: rgb(125, 78, 0);
+  border-color: rgba(191, 135, 0, 0.30);
+}
+
+.hesper-dark .hesper-quality-error > button {
+  background-color: rgba(248, 81, 73, 0.20);
+  color: rgb(255, 149, 143);
+  border-color: rgba(248, 81, 73, 0.40);
+}
+
+.hesper-light .hesper-quality-error > button {
+  background-color: rgba(207, 34, 46, 0.14);
+  color: rgb(164, 14, 38);
+  border-color: rgba(207, 34, 46, 0.30);
+}
+
+.hesper-quality-button.hesper-strict-active > button {
+  box-shadow: inset 0 0 0 1px var(--accent-bg-color);
+}
+
+.hesper-lyrics-toggle:checked {
+  background-color: alpha(var(--accent-bg-color), 0.20);
+  color: var(--accent-bg-color);
+}
+
+/* 对话框/列表内保留的通用徽章药丸 */
 .hesper-badge-pill {
   border-radius: 999px;
   padding: 4px 10px;
@@ -130,9 +254,4 @@
   background-color: alpha(currentColor, 0.06);
   border-radius: 8px;
   padding: 8px 10px;
-}
-
-.hesper-strict-active {
-  background-color: var(--accent-bg-color);
-  color: var(--accent-fg-color);
 }

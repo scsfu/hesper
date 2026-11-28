@@ -32,6 +32,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", gresource_xml.display());
     println!("cargo:rerun-if-changed={}", style_css.display());
     println!("cargo:rerun-if-changed={}", ui_dir.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        resources_dir.join("icons").display()
+    );
 
     let blp_files = collect_blp_files(&ui_dir);
     assert!(

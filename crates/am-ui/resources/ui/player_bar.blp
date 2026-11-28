@@ -1,180 +1,314 @@
 using Gtk 4.0;
 
+// 灵感来源：
+// - Euphonica (src/gtk/player/bar.ui, seekbar.ui, playback-controls.ui)：顶部全宽进度条 + 底部三栏平衡停靠底栏 + pill 主播控；
+// - High Tide (data/ui/window.blp)：紧凑音频质量标识与滑块布局；
+// - Amberol (src/gtk/playback-control.blp, volume-control.blp)：柔和圆角阴影封面、循环按钮与弹出式音量滑块。
 template $HesperPlayerBar: Gtk.Box {
-  orientation: horizontal;
-  spacing: 14;
-  valign: center;
-  styles ["hesper-floating-bar"]
+  orientation: vertical;
+  spacing: 0;
+  hexpand: true;
+  styles ["hesper-floating-bar", "hesper-player-bar"]
 
-  Gtk.Box artwork_container {
-    width-request: 52;
-    height-request: 52;
-    valign: center;
-    overflow: hidden;
-    styles ["hesper-artwork-frame"]
-
-    Gtk.Stack artwork_stack {
-      transition-type: crossfade;
-
-      Gtk.StackPage {
-        name: "fallback";
-        child: Gtk.Image {
-          icon-name: "audio-x-generic-symbolic";
-          pixel-size: 24;
-          halign: center;
-          valign: center;
-          styles ["dim-label"]
-        };
-      }
-
-      Gtk.StackPage {
-        name: "image";
-        child: Gtk.Picture cover_picture {
-          content-fit: cover;
-          can-shrink: true;
-          width-request: 52;
-          height-request: 52;
-        };
-      }
-    }
-  }
-
-  Gtk.Box track_meta_box {
-    orientation: vertical;
-    valign: center;
-    spacing: 2;
-    width-request: 180;
-
-    Gtk.Label track_title_label {
-      label: "Not Playing";
-      xalign: 0.0;
-      ellipsize: end;
-      single-line-mode: true;
-      styles ["heading"]
-    }
-
-    Gtk.Label track_subtitle_label {
-      label: "Select a track or import Apple Music cookies";
-      xalign: 0.0;
-      ellipsize: end;
-      single-line-mode: true;
-      styles ["caption", "dim-label"]
-    }
-  }
-
-  Gtk.Box transport_seek_box {
-    orientation: vertical;
+  // 顶部全宽紧凑进度条区，彻底防止轨道在三栏挤压下退化成圆点
+  Gtk.Box seek_strip_box {
+    orientation: horizontal;
+    spacing: 10;
     hexpand: true;
-    valign: center;
-    spacing: 2;
+    margin-start: 16;
+    margin-end: 16;
+    margin-top: 6;
 
+    Gtk.Label position_label {
+      label: "0:00";
+      width-chars: 5;
+      xalign: 1.0;
+      styles ["caption", "numeric", "dim-label"]
+    }
+
+    Gtk.Scale seek_scale {
+      orientation: horizontal;
+      hexpand: true;
+      width-request: 200;
+      draw-value: false;
+      styles ["hesper-seek-scale"]
+      adjustment: Gtk.Adjustment seek_adjustment {
+        lower: 0.0;
+        upper: 100.0;
+        step-increment: 1.0;
+        page-increment: 5.0;
+        value: 0.0;
+      };
+    }
+
+    Gtk.Label duration_label {
+      label: "0:00";
+      width-chars: 5;
+      xalign: 0.0;
+      styles ["caption", "numeric", "dim-label"]
+    }
+  }
+
+  // 底部三栏对称主行：[曲目封面与标题 | 居中播控 | 音质芯片 + 音量弹窗 + 歌词入口]
+  Gtk.CenterBox main_row_box {
+    hexpand: true;
+    margin-start: 16;
+    margin-end: 16;
+    margin-top: 2;
+    margin-bottom: 10;
+
+    [start]
+    Gtk.Box track_info_box {
+      orientation: horizontal;
+      spacing: 12;
+      valign: center;
+
+      Gtk.Box artwork_container {
+        width-request: 44;
+        height-request: 44;
+        valign: center;
+        overflow: hidden;
+        styles ["hesper-artwork-frame"]
+
+        Gtk.Stack artwork_stack {
+          transition-type: crossfade;
+
+          Gtk.StackPage {
+            name: "fallback";
+            child: Gtk.Image {
+              icon-name: "audio-x-generic-symbolic";
+              pixel-size: 20;
+              halign: center;
+              valign: center;
+              styles ["dim-label"]
+            };
+          }
+
+          Gtk.StackPage {
+            name: "image";
+            child: Gtk.Picture cover_picture {
+              content-fit: cover;
+              can-shrink: true;
+              width-request: 44;
+              height-request: 44;
+            };
+          }
+        }
+      }
+
+      Gtk.Box track_meta_box {
+        orientation: vertical;
+        valign: center;
+        spacing: 2;
+        width-request: 200;
+
+        Gtk.Label track_title_label {
+          label: "Not Playing";
+          xalign: 0.0;
+          max-width-chars: 26;
+          ellipsize: end;
+          single-line-mode: true;
+          styles ["heading"]
+        }
+
+        Gtk.Label track_subtitle_label {
+          label: "Select a track or import cookies";
+          xalign: 0.0;
+          max-width-chars: 28;
+          ellipsize: end;
+          single-line-mode: true;
+          styles ["caption", "dim-label"]
+        }
+      }
+    }
+
+    [center]
     Gtk.Box transport_buttons_box {
       orientation: horizontal;
       halign: center;
-      spacing: 6;
+      valign: center;
+      spacing: 10;
 
       Gtk.Button prev_button {
         icon-name: "media-skip-backward-symbolic";
         tooltip-text: "Previous Track";
+        valign: center;
         styles ["flat", "circular"]
       }
 
       Gtk.Button play_pause_button {
         icon-name: "media-playback-start-symbolic";
         tooltip-text: "Play / Pause";
-        styles ["circular", "suggested-action"]
+        valign: center;
+        width-request: 54;
+        styles ["pill", "suggested-action", "hesper-play-button"]
       }
 
       Gtk.Button next_button {
         icon-name: "media-skip-forward-symbolic";
         tooltip-text: "Next Track";
+        valign: center;
         styles ["flat", "circular"]
       }
     }
 
-    Gtk.Box seek_row_box {
+    [end]
+    Gtk.Box controls_right_box {
       orientation: horizontal;
-      spacing: 8;
-
-      Gtk.Label position_label {
-        label: "0:00";
-        width-chars: 5;
-        xalign: 1.0;
-        styles ["caption", "numeric", "dim-label"]
-      }
-
-      Gtk.Scale seek_scale {
-        orientation: horizontal;
-        hexpand: true;
-        draw-value: false;
-        adjustment: Gtk.Adjustment seek_adjustment {
-          lower: 0.0;
-          upper: 100.0;
-          step-increment: 1.0;
-          page-increment: 5.0;
-          value: 0.0;
-        };
-      }
-
-      Gtk.Label duration_label {
-        label: "0:00";
-        width-chars: 5;
-        xalign: 0.0;
-        styles ["caption", "numeric", "dim-label"]
-      }
-    }
-  }
-
-  Gtk.Box controls_right_box {
-    orientation: horizontal;
-    valign: center;
-    spacing: 8;
-
-    Gtk.Button badge_button {
-      tooltip-text: "View Bit-Perfect & PipeWire Clock Details";
-      styles ["flat", "hesper-badge-button"]
-
-      Gtk.Label badge_label {
-        label: "Idle";
-        styles ["hesper-badge-pill", "hesper-badge-neutral"]
-      }
-    }
-
-    Gtk.ToggleButton strict_toggle {
-      label: "Strict";
-      tooltip-text: "Strict Bit-Perfect (locks software volume to 100% and halts on clock mismatch)";
-      styles ["flat"]
-    }
-
-    Gtk.Box volume_box {
-      orientation: horizontal;
-      spacing: 4;
+      halign: end;
       valign: center;
+      spacing: 6;
 
-      Gtk.Image volume_icon {
-        icon-name: "audio-volume-high-symbolic";
-        styles ["dim-label"]
-      }
+      // 紧凑音质状态入口：点击弹出 Bit-Perfect 详情、Strict 开关与 PipeWire 时钟引导
+      Gtk.MenuButton quality_menu_button {
+        tooltip-text: "Audio Quality & Bit-Perfect Controls";
+        valign: center;
+        styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
-      Gtk.Scale volume_scale {
-        orientation: horizontal;
-        width-request: 92;
-        draw-value: false;
-        tooltip-text: "Software Volume (locked to 100% in Strict Bit-Perfect mode)";
-        adjustment: Gtk.Adjustment volume_adjustment {
-          lower: 0.0;
-          upper: 1.0;
-          step-increment: 0.02;
-          page-increment: 0.1;
-          value: 1.0;
+        child: Gtk.Box {
+          orientation: horizontal;
+          spacing: 6;
+          valign: center;
+
+          Gtk.Box quality_dot {
+            width-request: 8;
+            height-request: 8;
+            valign: center;
+            halign: center;
+            styles ["hesper-quality-dot", "hesper-dot-neutral"]
+          }
+
+          Gtk.Label badge_label {
+            label: "Audio";
+            styles ["caption-heading", "numeric"]
+          }
+        };
+
+        popover: Gtk.Popover quality_popover {
+          has-arrow: true;
+
+          child: Gtk.Box {
+            orientation: vertical;
+            spacing: 10;
+            width-request: 300;
+            margin-top: 10;
+            margin-bottom: 10;
+            margin-start: 12;
+            margin-end: 12;
+
+            Gtk.Label quality_headline_label {
+              label: "Audio Output Idle";
+              xalign: 0.0;
+              wrap: true;
+              styles ["heading"]
+            }
+
+            Gtk.Label quality_explanation_label {
+              label: "No active PipeWire stream is currently playing.";
+              xalign: 0.0;
+              wrap: true;
+              styles ["caption", "dim-label"]
+            }
+
+            Gtk.Separator {}
+
+            Gtk.Box {
+              orientation: horizontal;
+              spacing: 12;
+              valign: center;
+
+              Gtk.Box {
+                orientation: vertical;
+                spacing: 2;
+                hexpand: true;
+
+                Gtk.Label {
+                  label: "Strict Bit-Perfect";
+                  xalign: 0.0;
+                  styles ["heading"]
+                }
+
+                Gtk.Label {
+                  label: "Lock 100% volume & halt on clock mismatch";
+                  xalign: 0.0;
+                  wrap: true;
+                  styles ["caption", "dim-label"]
+                }
+              }
+
+              Gtk.Switch strict_switch {
+                valign: center;
+              }
+            }
+
+            Gtk.Separator {}
+
+            Gtk.Button badge_button {
+              label: "PipeWire Clock & Hi-Res Guide…";
+              styles ["flat"]
+            }
+          };
         };
       }
-    }
 
-    Gtk.ToggleButton lyrics_toggle_button {
-      icon-name: "view-reveal-symbolic";
-      tooltip-text: "Expand / Collapse Lyrics Sheet";
-      styles ["flat", "circular"]
+      // 弹出式音量控制（借鉴 Amberol volume-control），避免常驻粗滑块挤压底栏
+      Gtk.MenuButton volume_menu_button {
+        icon-name: "audio-volume-high-symbolic";
+        tooltip-text: "Volume (scroll to adjust)";
+        valign: center;
+        styles ["flat", "circular"]
+
+        popover: Gtk.Popover volume_popover {
+          has-arrow: true;
+
+          child: Gtk.Box {
+            orientation: horizontal;
+            spacing: 8;
+            margin-top: 8;
+            margin-bottom: 8;
+            margin-start: 10;
+            margin-end: 10;
+            valign: center;
+
+            Gtk.Button mute_button {
+              icon-name: "audio-volume-high-symbolic";
+              tooltip-text: "Mute / Unmute";
+              valign: center;
+              styles ["flat", "circular"]
+            }
+
+            Gtk.Scale volume_scale {
+              orientation: horizontal;
+              width-request: 150;
+              draw-value: false;
+              tooltip-text: "Software Volume (locked to 100% in Strict Bit-Perfect mode)";
+              styles ["hesper-volume-scale"]
+              adjustment: Gtk.Adjustment volume_adjustment {
+                lower: 0.0;
+                upper: 1.0;
+                step-increment: 0.02;
+                page-increment: 0.1;
+                value: 1.0;
+              };
+            }
+
+            Gtk.Label volume_value_label {
+              label: "100%";
+              width-chars: 5;
+              xalign: 1.0;
+              styles ["caption", "numeric", "dim-label"]
+            }
+          };
+        };
+      }
+
+      // 自定义 SVG 气泡词句歌词符号图标，替代此前不直观的眼睛图标
+      Gtk.ToggleButton lyrics_toggle_button {
+        icon-name: "hesper-lyrics-symbolic";
+        tooltip-text: "Expand / Collapse Lyrics";
+        valign: center;
+        styles ["flat", "circular", "hesper-lyrics-toggle"]
+      }
     }
   }
 }
