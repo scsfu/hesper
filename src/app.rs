@@ -214,8 +214,10 @@ enum BackendAction {
 enum UiUpdate {
     PlaybackSnapshot(PlaybackSnapshot),
     TrackSelected {
+        session_id: u64,
         track_id: String,
         duration_ms: u64,
+        seek_ms: u64,
     },
     SearchResults {
         request_id: [u8; 16],
@@ -231,15 +233,18 @@ enum UiUpdate {
     HistoryUpdated(Vec<TrackListItem>),
     PlaybackControls(PlaybackControlState),
     LyricsLoaded {
+        session_id: u64,
         track_id: String,
         lyrics: Option<Arc<ParsedLyrics>>,
     },
     ArtworkLoaded {
+        session_id: u64,
         track_id: String,
         bytes: Vec<u8>,
         palette_pair: PalettePair,
     },
     ArtworkCleared {
+        session_id: u64,
         track_id: String,
     },
     ThumbnailDecoded {
@@ -284,6 +289,7 @@ enum PlaybackWorkerOutcome {
 
 #[derive(Default)]
 struct UiBridgeState {
+    active_session_id: u64,
     active_track_id: Option<String>,
     active_duration_ms: u64,
     last_error_key: Option<String>,
@@ -727,13 +733,16 @@ fn wire_glib_event_loops(
                         .set_playing(&win, matches!(snap.state, PlaybackState::Playing));
                     let mut st = state_upd.borrow_mut();
                     let next_track_id = snap.current_track.as_ref().map(|t| t.track_id.clone());
-                    st.active_duration_ms = snap
+                    let next_duration_ms = snap
                         .current_track
                         .as_ref()
                         .map(|t| t.duration_ms)
                         .unwrap_or(0);
-                    if st.active_track_id != next_track_id {
+                    if st.active_session_id == 0 {
                         st.active_track_id = next_track_id;
+                        st.active_duration_ms = next_duration_ms;
+                    } else if next_track_id == st.active_track_id && next_duration_ms > 0 {
+                        st.active_duration_ms = next_duration_ms;
                     }
 
                     match &snap.state {
@@ -783,16 +792,20 @@ fn wire_glib_event_loops(
                     }
                 }
                 UiUpdate::TrackSelected {
+                    session_id,
                     track_id,
                     duration_ms,
+                    seek_ms,
                 } => {
                     let mut st = state_upd.borrow_mut();
+                    st.active_session_id = session_id;
                     st.active_track_id = Some(track_id);
                     st.active_duration_ms = duration_ms;
                     if let Some(lv) = win.lyrics_view() {
                         lv.set_lyrics(None);
                     }
                     win.set_artwork_texture(None);
+                    win.set_playback_position_ms(seek_ms, duration_ms);
                 }
                 UiUpdate::SearchResults {
                     request_id,
@@ -829,19 +842,29 @@ fn wire_glib_event_loops(
                 UiUpdate::PlaybackControls(controls) => {
                     win.set_playback_controls(controls);
                 }
-                UiUpdate::LyricsLoaded { track_id, lyrics } => {
-                    if state_upd.borrow().active_track_id.as_deref() == Some(&track_id)
+                UiUpdate::LyricsLoaded {
+                    session_id,
+                    track_id,
+                    lyrics,
+                } => {
+                    let st = state_upd.borrow();
+                    if st.active_session_id == session_id
+                        && st.active_track_id.as_deref() == Some(&track_id)
                         && let Some(lv) = win.lyrics_view()
                     {
                         lv.set_lyrics(lyrics);
                     }
                 }
                 UiUpdate::ArtworkLoaded {
+                    session_id,
                     track_id,
                     bytes,
                     palette_pair,
                 } => {
-                    if state_upd.borrow().active_track_id.as_deref() == Some(&track_id) {
+                    let st = state_upd.borrow();
+                    if st.active_session_id == session_id
+                        && st.active_track_id.as_deref() == Some(&track_id)
+                    {
                         let gbytes = glib::Bytes::from_owned(bytes);
                         match gdk::Texture::from_bytes(&gbytes) {
                             Ok(tex) => win.set_artwork_texture(Some(&tex)),
@@ -852,8 +875,14 @@ fn wire_glib_event_loops(
                         win.set_palette_pair(Some(palette_pair));
                     }
                 }
-                UiUpdate::ArtworkCleared { track_id } => {
-                    if state_upd.borrow().active_track_id.as_deref() == Some(&track_id) {
+                UiUpdate::ArtworkCleared {
+                    session_id,
+                    track_id,
+                } => {
+                    let st = state_upd.borrow();
+                    if st.active_session_id == session_id
+                        && st.active_track_id.as_deref() == Some(&track_id)
+                    {
                         win.set_artwork_texture(None);
                         win.set_palette_pair(None);
                     }
@@ -1089,6 +1118,8 @@ async fn run_backend_coordinator(
     let mut active_2fa_handle: Option<TwoFactorChallengeHandle> = None;
     #[cfg(feature = "online")]
     let mut current_online_plan: Option<(String, Arc<ResolvedOnlineTrackPlan>)> = None;
+    #[cfg(feature = "online")]
+    let mut prefetch_task: Option<tokio::task::JoinHandle<()>> = None;
 
     #[cfg(feature = "online")]
     let (http_client, amp_client, prefetch_coord) = match default_http_client() {
@@ -1335,11 +1366,13 @@ async fn run_backend_coordinator(
                                     active_session_id,
                                     track,
                                     0,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
                                     &mut active_ctrl,
                                     &mut current_online_plan,
+                                    &mut prefetch_task,
                                     &storefront,
                                     amp_client.as_ref(),
                                     http_client.as_ref(),
@@ -1411,11 +1444,13 @@ async fn run_backend_coordinator(
                                     active_session_id,
                                     track,
                                     0,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
                                     &mut active_ctrl,
                                     &mut current_online_plan,
+                                    &mut prefetch_task,
                                     &storefront,
                                     amp_client.as_ref(),
                                     http_client.as_ref(),
@@ -1491,11 +1526,13 @@ async fn run_backend_coordinator(
                                             active_session_id,
                                             track.clone(),
                                             0,
+                                            false,
                                             strict,
                                             volume,
                                             Arc::clone(&engine),
                                             &mut active_ctrl,
                                             &mut current_online_plan,
+                                            &mut prefetch_task,
                                             &storefront,
                                             amp_client.as_ref(),
                                             http_client.as_ref(),
@@ -1575,11 +1612,13 @@ async fn run_backend_coordinator(
                                             active_session_id,
                                             track,
                                             0,
+                                            false,
                                             strict,
                                             volume,
                                             Arc::clone(&engine),
                                             &mut active_ctrl,
                                             &mut current_online_plan,
+                                            &mut prefetch_task,
                                             &storefront,
                                             amp_client.as_ref(),
                                             http_client.as_ref(),
@@ -1602,6 +1641,10 @@ async fn run_backend_coordinator(
                     }
                     PlaybackCommand::Stop => {
                         active_session_id = active_session_id.wrapping_add(1);
+                        #[cfg(feature = "online")]
+                        if let Some(h) = prefetch_task.take() {
+                            h.abort();
+                        }
                         if let Some(ctrl) = active_ctrl.take() {
                             ctrl.request_cancel();
                         }
@@ -1668,11 +1711,13 @@ async fn run_backend_coordinator(
                                                     active_session_id,
                                                     track.clone(),
                                                     0,
+                                                    true,
                                                     strict,
                                                     volume,
                                                     Arc::clone(&engine),
                                                     &mut active_ctrl,
                                                     &mut current_online_plan,
+                                                    &mut prefetch_task,
                                                     &storefront,
                                                     amp_client.as_ref(),
                                                     http_client.as_ref(),
@@ -1754,11 +1799,13 @@ async fn run_backend_coordinator(
                                             active_session_id,
                                             track,
                                             target_ms,
+                                            false,
                                             strict,
                                             volume,
                                             Arc::clone(&engine),
                                             &mut active_ctrl,
                                             &mut current_online_plan,
+                                            &mut prefetch_task,
                                             &storefront,
                                             amp_client.as_ref(),
                                             http_client.as_ref(),
@@ -1778,6 +1825,19 @@ async fn run_backend_coordinator(
                             }
                             Ok(TrackEndReason::Cancelled) => {}
                             Err(err) => {
+                                #[cfg(feature = "online")]
+                                if let Some(prefetch) = prefetch_coord.as_ref()
+                                    && let Some(track) = queue_engine.current_track()
+                                {
+                                    prefetch.invalidate_plan(&track.id).await;
+                                    prefetch.invalidate_temari(&track.id).await;
+                                    if current_online_plan
+                                        .as_ref()
+                                        .is_some_and(|(id, _)| id == &track.id)
+                                    {
+                                        current_online_plan = None;
+                                    }
+                                }
                                 engine.snapshot_sender().send_modify(|s| {
                                     s.state = PlaybackState::Error(err.clone());
                                 });
@@ -1791,11 +1851,16 @@ async fn run_backend_coordinator(
                 let Ok(action) = act else { break; };
                 match action {
                     BackendAction::Shutdown => {
+                        #[cfg(feature = "online")]
+                        if let Some(h) = prefetch_task.take() {
+                            h.abort();
+                        }
                         if let Some(ctrl) = active_ctrl.take() {
                             ctrl.request_cancel();
                         }
                         let eng = Arc::clone(&engine);
                         let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                        persist_config_flush(&config, &config_path).await;
                         break;
                     }
                     BackendAction::SearchSubmitted { query, request_id } => {
@@ -1855,11 +1920,13 @@ async fn run_backend_coordinator(
                                             active_session_id,
                                             track.clone(),
                                             0,
+                                            false,
                                             strict,
                                             volume,
                                             Arc::clone(&engine),
                                             &mut active_ctrl,
                                             &mut current_online_plan,
+                                            &mut prefetch_task,
                                             &storefront,
                                             amp_client.as_ref(),
                                             http_client.as_ref(),
@@ -2100,11 +2167,13 @@ async fn run_backend_coordinator(
                                             active_session_id,
                                             track.clone(),
                                             0,
+                                            false,
                                             strict,
                                             volume,
                                             Arc::clone(&engine),
                                             &mut active_ctrl,
                                             &mut current_online_plan,
+                                            &mut prefetch_task,
                                             &storefront,
                                             amp_client.as_ref(),
                                             http_client.as_ref(),
@@ -2196,11 +2265,13 @@ async fn run_backend_coordinator(
                                     active_session_id,
                                     track.clone(),
                                     0,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
                                     &mut active_ctrl,
                                     &mut current_online_plan,
+                                    &mut prefetch_task,
                                     &storefront,
                                     amp_client.as_ref(),
                                     http_client.as_ref(),
@@ -2242,11 +2313,13 @@ async fn run_backend_coordinator(
                                     active_session_id,
                                     track.clone(),
                                     0,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
                                     &mut active_ctrl,
                                     &mut current_online_plan,
+                                    &mut prefetch_task,
                                     &storefront,
                                     amp_client.as_ref(),
                                     http_client.as_ref(),
@@ -2304,11 +2377,13 @@ async fn run_backend_coordinator(
                                 active_session_id,
                                 first.clone(),
                                 0,
+                                false,
                                 strict,
                                 volume,
                                 Arc::clone(&engine),
                                 &mut active_ctrl,
                                 &mut current_online_plan,
+                                &mut prefetch_task,
                                 &storefront,
                                 amp_client.as_ref(),
                                 http_client.as_ref(),
@@ -2363,11 +2438,13 @@ async fn run_backend_coordinator(
                                 active_session_id,
                                 chosen.clone(),
                                 0,
+                                false,
                                 strict,
                                 volume,
                                 Arc::clone(&engine),
                                 &mut active_ctrl,
                                 &mut current_online_plan,
+                                &mut prefetch_task,
                                 &storefront,
                                 amp_client.as_ref(),
                                 http_client.as_ref(),
@@ -2409,6 +2486,9 @@ async fn run_backend_coordinator(
                         #[cfg(feature = "online")]
                         {
                             last_autoplay_empty_seed = None;
+                            if let Some(h) = prefetch_task.take() {
+                                h.abort();
+                            }
                         }
                         queue_engine.clear();
                         active_session_id = active_session_id.wrapping_add(1);
@@ -2539,11 +2619,13 @@ async fn run_backend_coordinator(
                                     active_session_id,
                                     track.clone(),
                                     0,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
                                     &mut active_ctrl,
                                     &mut current_online_plan,
+                                    &mut prefetch_task,
                                     &storefront,
                                     amp_client.as_ref(),
                                     http_client.as_ref(),
@@ -2585,11 +2667,13 @@ async fn run_backend_coordinator(
                                             active_session_id,
                                             track.clone(),
                                             0,
+                                            false,
                                             strict,
                                             volume,
                                             Arc::clone(&engine),
                                             &mut active_ctrl,
                                             &mut current_online_plan,
+                                            &mut prefetch_task,
                                             &storefront,
                                             amp_client.as_ref(),
                                             http_client.as_ref(),
@@ -2673,11 +2757,13 @@ async fn run_backend_coordinator(
                                     active_session_id,
                                     track.clone(),
                                     0,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
                                     &mut active_ctrl,
                                     &mut current_online_plan,
+                                    &mut prefetch_task,
                                     &storefront,
                                     amp_client.as_ref(),
                                     http_client.as_ref(),
@@ -2742,11 +2828,13 @@ async fn run_backend_coordinator(
                                     active_session_id,
                                     track,
                                     0,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
                                     &mut active_ctrl,
                                     &mut current_online_plan,
+                                    &mut prefetch_task,
                                     &storefront,
                                     amp_client.as_ref(),
                                     http_client.as_ref(),
@@ -3690,14 +3778,36 @@ async fn load_library_page_for_tab(
     }
 }
 
+static CONFIG_SAVE_LOCK: std::sync::OnceLock<Arc<std::sync::Mutex<()>>> =
+    std::sync::OnceLock::new();
+
+fn config_save_lock() -> &'static Arc<std::sync::Mutex<()>> {
+    CONFIG_SAVE_LOCK.get_or_init(|| Arc::new(std::sync::Mutex::new(())))
+}
+
 fn persist_config_async(config: &HesperConfig, path: &Path) {
     let cfg = config.clone();
     let p = path.to_path_buf();
+    let lock = Arc::clone(config_save_lock());
     tokio::task::spawn_blocking(move || {
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = cfg.save_at(&p) {
             warn!("持久化 config.toml 失败: {e}");
         }
     });
+}
+
+async fn persist_config_flush(config: &HesperConfig, path: &Path) {
+    let cfg = config.clone();
+    let p = path.to_path_buf();
+    let lock = Arc::clone(config_save_lock());
+    let _ = tokio::task::spawn_blocking(move || {
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = cfg.save_at(&p) {
+            warn!("退出刷盘 config.toml 失败: {e}");
+        }
+    })
+    .await;
 }
 
 fn track_to_list_item(
@@ -3789,11 +3899,13 @@ async fn start_track_session(
     session_id: u64,
     track: QueueTrack,
     seek_ms: u64,
+    is_auto_advance: bool,
     strict: bool,
     volume: f32,
     engine: Arc<LocalPlaybackEngine>,
     active_ctrl: &mut Option<Arc<InteractiveTrackControl>>,
     current_online_plan: &mut Option<(String, Arc<ResolvedOnlineTrackPlan>)>,
+    prefetch_task: &mut Option<tokio::task::JoinHandle<()>>,
     storefront: &str,
     amp_client: Option<&Arc<AmpClient<KeyringStore>>>,
     http_client: Option<&HttpClient>,
@@ -3808,22 +3920,40 @@ async fn start_track_session(
 ) {
     let next_track = queue_engine
         .peek_next_index()
-        .and_then(|i| queue_engine.queue().get(i));
+        .and_then(|i| queue_engine.queue().get(i))
+        .cloned();
     if let Some(prev) = active_ctrl.take() {
         prev.request_cancel();
     }
+    if let Some(h) = prefetch_task.take() {
+        h.abort();
+    }
 
-    // 在异步封面/歌词与音频流解析启动前先写入 active_track_id，防止快返回的封面/歌词被 UI 主循环丢弃
+    // 切歌瞬间立即重置原子时钟与歌词基准并封锁旧代 PipeWire 回调，确保自动切歌/手动切歌绝不残留上一首末尾时间戳
+    let eng_reset = Arc::clone(&engine);
+    let _ = tokio::task::spawn_blocking(move || {
+        if is_auto_advance {
+            eng_reset.reset_clock_for_track_transition(seek_ms);
+        } else {
+            eng_reset.discard_active_stream_and_reset_clock(seek_ms);
+        }
+    })
+    .await;
+
+    // 在异步封面/歌词与音频流解析启动前先写入 active_session_id 与 active_track_id
     let _ = ui_tx
         .send(UiUpdate::TrackSelected {
+            session_id,
             track_id: track.id.clone(),
             duration_ms: track.duration_ms,
+            seek_ms,
         })
         .await;
 
     // 异步并行拉取歌词 TTML 与封面动态色板（优先命中 $XDG_CACHE_HOME/hesper/ 磁盘缓存）
     if let Some(amp) = amp_client {
         spawn_lyrics_and_artwork_tasks(
+            session_id,
             Arc::clone(amp),
             storefront.to_string(),
             track.clone(),
@@ -3836,6 +3966,17 @@ async fn start_track_session(
     let ctrl = Arc::new(InteractiveTrackControl::new(strict, volume));
     *active_ctrl = Some(Arc::clone(&ctrl));
 
+    // 若队列传入了资料库曲目 ID (`i.XXXX`)，先归一化为真实 Apple Music Catalog ID
+    let effective_adam_id = if !track.id.chars().all(|c| c.is_ascii_digit())
+        && let Some(amp) = amp_client
+    {
+        amp.resolve_catalog_song_id(&track.id)
+            .await
+            .unwrap_or_else(|_| track.id.clone())
+    } else {
+        track.id.clone()
+    };
+
     // 优先走 Wrapper v2 + Temari 完整无损；若 Wrapper 离线则显式回退 previews 试听
     if wrapper_online
         && let (Some(http), Some(wrapper), Some(prefetch)) =
@@ -3843,10 +3984,15 @@ async fn start_track_session(
     {
         let reused_plan = current_online_plan
             .as_ref()
-            .filter(|(id, _)| id == &track.id && seek_ms > 0)
+            .filter(|(id, _)| (id == &track.id || id == &effective_adam_id) && seek_ms > 0)
             .map(|(_, p)| Arc::clone(p));
 
-        let plan_res = match reused_plan {
+        let prefetched_plan = match reused_plan {
+            Some(p) => Some(p),
+            None => prefetch.cached_plan(&effective_adam_id, true).await,
+        };
+
+        let plan_res = match prefetched_plan {
             Some(p) => Ok(p),
             None => {
                 let _ = ui_tx
@@ -3855,8 +4001,8 @@ async fn start_track_session(
                         track.title
                     )))
                     .await;
-                resolve_online_track_plan(
-                    &track.id,
+                let resolved = resolve_online_track_plan(
+                    &effective_adam_id,
                     storefront,
                     true,
                     http,
@@ -3865,7 +4011,13 @@ async fn start_track_session(
                     WrapperPriority::P0Realtime,
                 )
                 .await
-                .map(Arc::new)
+                .map(Arc::new);
+                if let Ok(ref p) = resolved {
+                    prefetch
+                        .store_plan(&effective_adam_id, true, Arc::clone(p))
+                        .await;
+                }
+                resolved
             }
         };
 
@@ -3891,28 +4043,45 @@ async fn start_track_session(
                     )))
                     .await;
 
-                // 后台安全预热下一首（严守 awaitPlaybackIdle + 256 MiB 限额，不抢 P0）
+                // 延迟 2 秒再在后台预热下一首（Audio Init/Seg0-1/Temari + 歌词 + 封面），绝不与当前首片 P0 抢占网络与 Wrapper
                 if let (Some(next_track), Some(amp)) = (next_track, amp_client) {
-                    let next_id = next_track.id.clone();
                     let sf_bg = storefront.to_string();
                     let http_bg = http.clone();
                     let amp_bg = Arc::clone(amp);
                     let wrapper_bg = wrapper.clone();
                     let prefetch_bg = Arc::clone(prefetch);
-                    tokio::spawn(async move {
+                    let cache_bg = cache_store.cloned();
+                    *prefetch_task = Some(tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let next_adam_id = if !next_track.id.chars().all(|c| c.is_ascii_digit()) {
+                            amp_bg
+                                .resolve_catalog_song_id(&next_track.id)
+                                .await
+                                .unwrap_or_else(|_| next_track.id.clone())
+                        } else {
+                            next_track.id.clone()
+                        };
                         let _ = prefetch_bg
                             .prefetch_upcoming_track(
                                 amp_bg.auth(),
                                 &http_bg,
                                 Some(amp_bg.as_ref()),
                                 &wrapper_bg,
-                                &next_id,
+                                &next_adam_id,
                                 &sf_bg,
                                 true,
                                 20_000,
                             )
                             .await;
-                    });
+                        warm_next_track_metadata_cache(
+                            amp_bg,
+                            sf_bg,
+                            next_track,
+                            next_adam_id,
+                            cache_bg,
+                        )
+                        .await;
+                    }));
                 }
 
                 let start_seg = locate_segment_for_ms(&plan.playlist.segments, seek_ms);
@@ -4036,7 +4205,62 @@ async fn start_track_session(
 }
 
 #[cfg(feature = "online")]
+async fn warm_next_track_metadata_cache(
+    amp: Arc<AmpClient<KeyringStore>>,
+    storefront: String,
+    next_track: QueueTrack,
+    next_adam_id: String,
+    cache_store: Option<Arc<XdgCacheStore>>,
+) {
+    let Some(store) = cache_store else {
+        return;
+    };
+    // 1. 预热歌词 TTML 到磁盘缓存
+    let has_lyrics = {
+        let st = Arc::clone(&store);
+        let sf_c = storefront.clone();
+        let id_c = next_adam_id.clone();
+        tokio::task::spawn_blocking(move || st.read_lyrics_ttml(&sf_c, &id_c).is_some())
+            .await
+            .unwrap_or(false)
+    };
+    if !has_lyrics
+        && let Ok(Some(ttml)) = amp.fetch_song_lyrics_ttml(&storefront, &next_adam_id).await
+    {
+        let st = Arc::clone(&store);
+        let sf_w = storefront.clone();
+        let id_w = next_adam_id.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || st.write_lyrics_ttml(&sf_w, &id_w, &ttml)).await;
+    }
+
+    // 2. 预热封面字节到磁盘缓存
+    let art_url = match next_track.artwork_url {
+        Some(url) if !url.trim().is_empty() => Some(url),
+        _ => amp
+            .fetch_catalog_song(&storefront, &next_adam_id)
+            .await
+            .ok()
+            .and_then(|s| s.artwork_url),
+    };
+    if let Some(url) = art_url {
+        let has_art = {
+            let st = Arc::clone(&store);
+            let u = url.clone();
+            tokio::task::spawn_blocking(move || st.read_artwork(&u).is_some())
+                .await
+                .unwrap_or(false)
+        };
+        if !has_art && let Ok(bytes) = amp.download_bytes(&url).await {
+            let st = Arc::clone(&store);
+            let _ = tokio::task::spawn_blocking(move || st.write_artwork(&url, &bytes)).await;
+        }
+    }
+}
+
+#[cfg(feature = "online")]
 fn spawn_lyrics_and_artwork_tasks(
+    session_id: u64,
     amp: Arc<AmpClient<KeyringStore>>,
     storefront: String,
     track: QueueTrack,
@@ -4050,10 +4274,19 @@ fn spawn_lyrics_and_artwork_tasks(
     let ui_lyrics = ui_tx.clone();
     let cache_lyrics = cache_store.clone();
     tokio::spawn(async move {
+        let effective_id = if !tid_lyrics.chars().all(|c| c.is_ascii_digit()) {
+            amp_lyrics
+                .resolve_catalog_song_id(&tid_lyrics)
+                .await
+                .unwrap_or_else(|_| tid_lyrics.clone())
+        } else {
+            tid_lyrics.clone()
+        };
+
         let cached_ttml = if let Some(store) = cache_lyrics.as_ref() {
             let st = Arc::clone(store);
             let sf_c = sf_lyrics.clone();
-            let id_c = tid_lyrics.clone();
+            let id_c = effective_id.clone();
             tokio::task::spawn_blocking(move || st.read_lyrics_ttml(&sf_c, &id_c))
                 .await
                 .ok()
@@ -4067,14 +4300,14 @@ fn spawn_lyrics_and_artwork_tasks(
             Some(hit)
         } else {
             match amp_lyrics
-                .fetch_song_lyrics_ttml(&sf_lyrics, &tid_lyrics)
+                .fetch_song_lyrics_ttml(&sf_lyrics, &effective_id)
                 .await
             {
                 Ok(Some(ttml)) => {
                     if let Some(store) = cache_lyrics.as_ref() {
                         let st = Arc::clone(store);
                         let sf_w = sf_lyrics.clone();
-                        let id_w = tid_lyrics.clone();
+                        let id_w = effective_id.clone();
                         let ttml_w = ttml.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             st.write_lyrics_ttml(&sf_w, &id_w, &ttml_w)
@@ -4086,7 +4319,12 @@ fn spawn_lyrics_and_artwork_tasks(
                 }
                 Ok(None) => None,
                 Err(e) => {
-                    warn!(track_id = %tid_lyrics, error = %e, "未获取到在线歌词（可能未登录、无授权或纯音乐）");
+                    warn!(
+                        track_id = %tid_lyrics,
+                        catalog_id = %effective_id,
+                        error = %e,
+                        "未获取到在线歌词（可能未登录、无授权或纯音乐）"
+                    );
                     None
                 }
             }
@@ -4101,6 +4339,7 @@ fn spawn_lyrics_and_artwork_tasks(
         });
         let _ = ui_lyrics
             .send(UiUpdate::LyricsLoaded {
+                session_id,
                 track_id: tid_lyrics,
                 lyrics: parsed,
             })
@@ -4114,19 +4353,30 @@ fn spawn_lyrics_and_artwork_tasks(
     let sf_art = storefront.clone();
     let ui_art = ui_tx;
     tokio::spawn(async move {
+        let effective_id = if !tid_art.chars().all(|c| c.is_ascii_digit()) {
+            amp.resolve_catalog_song_id(&tid_art)
+                .await
+                .unwrap_or_else(|_| tid_art.clone())
+        } else {
+            tid_art.clone()
+        };
+
         let resolved_url = match track.artwork_url {
             Some(url) if !url.trim().is_empty() => Some(url),
-            _ => match amp.fetch_catalog_song(&sf_art, &tid_art).await {
+            _ => match amp.fetch_catalog_song(&sf_art, &effective_id).await {
                 Ok(song) => song.artwork_url,
                 Err(e) => {
-                    warn!(track_id = %tid_art, error = %e, "补查曲目目录封面 URL 失败");
+                    warn!(track_id = %tid_art, catalog_id = %effective_id, error = %e, "补查曲目目录封面 URL 失败");
                     None
                 }
             },
         };
         let Some(url) = resolved_url else {
             let _ = ui_art
-                .send(UiUpdate::ArtworkCleared { track_id: tid_art })
+                .send(UiUpdate::ArtworkCleared {
+                    session_id,
+                    track_id: tid_art,
+                })
                 .await;
             return;
         };
@@ -4143,13 +4393,15 @@ fn spawn_lyrics_and_artwork_tasks(
         };
 
         let mut cache_updated = false;
-        let resolved_art: Option<(Vec<u8>, Option<PathBuf>)> = if let Some((bytes, path)) =
+        let mut downloaded_fresh = false;
+        let mut resolved_art: Option<(Vec<u8>, Option<PathBuf>)> = if let Some((bytes, path)) =
             cached_art
         {
             Some((bytes, Some(path)))
         } else {
             match amp.download_bytes(&url).await {
                 Ok(bytes) => {
+                    downloaded_fresh = true;
                     let local_path = if let Some(store) = cache_store.as_ref() {
                         let st = Arc::clone(store);
                         let u = url.clone();
@@ -4173,12 +4425,48 @@ fn spawn_lyrics_and_artwork_tasks(
             }
         };
 
-        let Some((bytes, local_path)) = resolved_art else {
+        let Some((mut bytes, mut local_path)) = resolved_art.take() else {
             let _ = ui_art
-                .send(UiUpdate::ArtworkCleared { track_id: tid_art })
+                .send(UiUpdate::ArtworkCleared {
+                    session_id,
+                    track_id: tid_art,
+                })
                 .await;
             return;
         };
+
+        let bytes_for_palette = bytes.clone();
+        let mut palette_res = tokio::task::spawn_blocking(move || {
+            extract_palette_pair_from_image_bytes(&bytes_for_palette)
+        })
+        .await;
+
+        // 若命中磁盘缓存但文件损坏无法解码，丢弃坏缓存并发起一次网络重下刷新
+        if !downloaded_fresh
+            && !matches!(palette_res, Ok(Ok(_)))
+            && let Ok(fresh_bytes) = amp.download_bytes(&url).await
+        {
+            let fresh_local = if let Some(store) = cache_store.as_ref() {
+                let st = Arc::clone(store);
+                let u = url.clone();
+                let b = fresh_bytes.clone();
+                match tokio::task::spawn_blocking(move || st.write_artwork(&u, &b)).await {
+                    Ok(Ok(p)) => {
+                        cache_updated = true;
+                        Some(p)
+                    }
+                    _ => local_path,
+                }
+            } else {
+                local_path
+            };
+            bytes = fresh_bytes.clone();
+            local_path = fresh_local;
+            palette_res = tokio::task::spawn_blocking(move || {
+                extract_palette_pair_from_image_bytes(&fresh_bytes)
+            })
+            .await;
+        }
 
         let _ = mpris_upd_tx
             .send(MprisUpdate::TrackArtwork {
@@ -4188,27 +4476,27 @@ fn spawn_lyrics_and_artwork_tasks(
             })
             .await;
 
-        let bytes_for_palette = bytes.clone();
-        let palette_res = tokio::task::spawn_blocking(move || {
-            extract_palette_pair_from_image_bytes(&bytes_for_palette)
-        })
-        .await;
-        match palette_res {
-            Ok(Ok(palette_pair)) => {
-                let _ = ui_art
-                    .send(UiUpdate::ArtworkLoaded {
-                        track_id: tid_art,
-                        bytes,
-                        palette_pair,
-                    })
-                    .await;
+        let palette_pair = match palette_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                warn!(track_id = %tid_art, error = %e, "封面取色失败，回退默认色板但保留封面图渲染");
+                PalettePair::default()
             }
-            _ => {
-                let _ = ui_art
-                    .send(UiUpdate::ArtworkCleared { track_id: tid_art })
-                    .await;
+            Err(e) => {
+                warn!(track_id = %tid_art, error = %e, "封面取色任务异常，回退默认色板");
+                PalettePair::default()
             }
-        }
+        };
+
+        let _ = ui_art
+            .send(UiUpdate::ArtworkLoaded {
+                session_id,
+                track_id: tid_art,
+                bytes,
+                palette_pair,
+            })
+            .await;
+
         if cache_updated {
             push_cache_summary(cache_store.as_ref(), &ui_art).await;
         }

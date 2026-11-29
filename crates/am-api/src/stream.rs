@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use am_core::PlaybackError;
 use bytes::Bytes;
@@ -288,6 +288,7 @@ pub struct ResolvedOnlineTrackPlan {
 /// 解析在线曲目下载/播放方案：
 /// - 优先选择原生 ALAC（Hi-Res / Lossless）；
 /// - 无 ALAC 资源的旧曲目自动回退至 Enhanced HLS **AAC 256 kbps**，复用同一 FairPlay 解密链路。
+/// - 先直接请求回环 Wrapper v2 `/playback`，仅当其缺少 `enhancedHls` 时才按需补查 AMP 目录元数据，节省冷起播 RTT。
 pub async fn resolve_online_track_plan<S: SecretStorage>(
     adam_id: &str,
     storefront: &str,
@@ -297,20 +298,22 @@ pub async fn resolve_online_track_plan<S: SecretStorage>(
     wrapper: &WrapperClient,
     priority: WrapperPriority,
 ) -> Result<ResolvedOnlineTrackPlan, StreamError> {
-    let song = if let Some(amp_client) = amp {
-        amp_client
-            .fetch_catalog_song(storefront, adam_id)
-            .await
-            .ok()
-    } else {
-        None
-    };
-
     let pb = wrapper.get_playback(adam_id, priority).await?;
-    let master_url = pb
-        .enhanced_hls_url
-        .or_else(|| song.as_ref().and_then(|s| s.enhanced_hls_url.clone()))
-        .ok_or(StreamError::NoSupportedVariant)?;
+    let mut song = None;
+    let master_url = match pb.enhanced_hls_url {
+        Some(url) => url,
+        None => {
+            if let Some(amp_client) = amp {
+                song = amp_client
+                    .fetch_catalog_song(storefront, adam_id)
+                    .await
+                    .ok();
+            }
+            song.as_ref()
+                .and_then(|s| s.enhanced_hls_url.clone())
+                .ok_or(StreamError::NoSupportedVariant)?
+        }
+    };
 
     let master_m3u8 = http
         .get(&master_url)
@@ -497,11 +500,20 @@ impl BudgetCacheInner {
     }
 }
 
-/// 协调主播放流 CDN 读取优先让行 (`awaitPlaybackIdle`)、256 MiB 缓冲上限及 P1/P2 预取隔离。
+const PREFETCH_PLAN_TTL: Duration = Duration::from_secs(10 * 60);
+const PREFETCH_PLAN_MAX_ENTRIES: usize = 8;
+const PREFETCH_TEMARI_MAX_ENTRIES: usize = 16;
+
+type PlanCacheMap = HashMap<(String, bool), (Instant, Arc<ResolvedOnlineTrackPlan>)>;
+type TemariCacheMap = HashMap<(String, String), (Instant, TemariTrackContext)>;
+
+/// 协调主播放流 CDN 读取优先让行 (`awaitPlaybackIdle`)、256 MiB 缓冲上限、方案/Temari 缓存及 P1/P2 预取隔离。
 pub struct PrefetchCoordinator {
     active_playback_reads: AtomicUsize,
     playback_idle_notify: Notify,
     cache: Mutex<BudgetCacheInner>,
+    plan_cache: Mutex<PlanCacheMap>,
+    temari_cache: Mutex<TemariCacheMap>,
     yield_cap: Duration,
 }
 
@@ -517,8 +529,90 @@ impl PrefetchCoordinator {
             active_playback_reads: AtomicUsize::new(0),
             playback_idle_notify: Notify::new(),
             cache: Mutex::new(BudgetCacheInner::new(max_buffered_bytes)),
+            plan_cache: Mutex::new(HashMap::new()),
+            temari_cache: Mutex::new(HashMap::new()),
             yield_cap,
         }
+    }
+
+    pub async fn cached_plan(
+        &self,
+        adam_id: &str,
+        prefer_hires: bool,
+    ) -> Option<Arc<ResolvedOnlineTrackPlan>> {
+        let mut guard = self.plan_cache.lock().await;
+        let key = (adam_id.to_string(), prefer_hires);
+        if let Some((stored_at, plan)) = guard.get(&key) {
+            if stored_at.elapsed() < PREFETCH_PLAN_TTL {
+                return Some(Arc::clone(plan));
+            }
+            guard.remove(&key);
+        }
+        None
+    }
+
+    pub async fn store_plan(
+        &self,
+        adam_id: &str,
+        prefer_hires: bool,
+        plan: Arc<ResolvedOnlineTrackPlan>,
+    ) {
+        let mut guard = self.plan_cache.lock().await;
+        guard.retain(|_, (t, _)| t.elapsed() < PREFETCH_PLAN_TTL);
+        while guard.len() >= PREFETCH_PLAN_MAX_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        guard.insert((adam_id.to_string(), prefer_hires), (Instant::now(), plan));
+    }
+
+    pub async fn invalidate_plan(&self, adam_id: &str) {
+        let mut guard = self.plan_cache.lock().await;
+        guard.retain(|(id, _), _| id != adam_id);
+    }
+
+    pub async fn cached_temari(&self, adam_id: &str, key_uri: &str) -> Option<TemariTrackContext> {
+        let mut guard = self.temari_cache.lock().await;
+        let key = (adam_id.to_string(), key_uri.to_string());
+        if let Some((stored_at, ctx)) = guard.get(&key) {
+            if stored_at.elapsed() < PREFETCH_PLAN_TTL {
+                return Some(ctx.clone());
+            }
+            guard.remove(&key);
+        }
+        None
+    }
+
+    pub async fn store_temari(&self, adam_id: &str, key_uri: &str, ctx: TemariTrackContext) {
+        let mut guard = self.temari_cache.lock().await;
+        guard.retain(|_, (t, _)| t.elapsed() < PREFETCH_PLAN_TTL);
+        while guard.len() >= PREFETCH_TEMARI_MAX_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        guard.insert(
+            (adam_id.to_string(), key_uri.to_string()),
+            (Instant::now(), ctx),
+        );
+    }
+
+    pub async fn invalidate_temari(&self, adam_id: &str) {
+        let mut guard = self.temari_cache.lock().await;
+        guard.retain(|(id, _), _| id != adam_id);
     }
 
     pub fn begin_playback_read(&self) -> PlaybackReadGuard<'_> {
@@ -582,20 +676,33 @@ impl PrefetchCoordinator {
         } else {
             WrapperPriority::P2BackgroundPrefetch
         };
-        let plan = resolve_online_track_plan(
-            adam_id,
-            storefront,
-            prefer_hires,
-            http,
-            amp,
-            wrapper,
-            priority,
-        )
-        .await
-        .ok()?;
+        let plan = if let Some(hit) = self.cached_plan(adam_id, prefer_hires).await {
+            hit
+        } else {
+            let resolved = resolve_online_track_plan(
+                adam_id,
+                storefront,
+                prefer_hires,
+                http,
+                amp,
+                wrapper,
+                priority,
+            )
+            .await
+            .ok()?;
+            let arc_plan = Arc::new(resolved);
+            self.store_plan(adam_id, prefer_hires, Arc::clone(&arc_plan))
+                .await;
+            arc_plan
+        };
 
-        // 缓存 init 与第 0 分片密文，受 MAX_BUFFERED_BYTES (256 MiB) 全局预算限制
-        if let Some(ref init_uri) = plan.playlist.init_uri {
+        // 缓存 init、前两片密文与首把 Temari 密钥上下文（受 MAX_BUFFERED_BYTES 与 P1/P2 让行约束）
+        if let Some(ref init_uri) = plan.playlist.init_uri
+            && self
+                .cache_get(init_uri, plan.playlist.init_byte_range.as_ref())
+                .await
+                .is_none()
+        {
             self.cache_put(
                 init_uri,
                 plan.playlist.init_byte_range.as_ref(),
@@ -603,15 +710,37 @@ impl PrefetchCoordinator {
             )
             .await;
         }
-        if let Some(seg0) = plan.playlist.segments.first()
-            && self.active_playback_reads.load(Ordering::Acquire) == 0
-            && let Ok(bytes) = fetch_range_bytes(http, &seg0.uri, seg0.byte_range.as_ref()).await
-        {
-            self.cache_put(&seg0.uri, seg0.byte_range.as_ref(), Bytes::from(bytes))
-                .await;
+        for seg in plan.playlist.segments.iter().take(2) {
+            if self.active_playback_reads.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            if self
+                .cache_get(&seg.uri, seg.byte_range.as_ref())
+                .await
+                .is_none()
+                && let Ok(bytes) = fetch_range_bytes(http, &seg.uri, seg.byte_range.as_ref()).await
+            {
+                self.cache_put(&seg.uri, seg.byte_range.as_ref(), Bytes::from(bytes))
+                    .await;
+            }
+        }
+        if self.active_playback_reads.load(Ordering::Acquire) == 0 {
+            for seg in plan.playlist.segments.iter().take(3) {
+                if let KeyDirective::FairPlaySkd(ref uri) = seg.key
+                    && !uri.contains("/P000000000/")
+                {
+                    if self.cached_temari(adam_id, uri).await.is_none()
+                        && let Ok(json) = wrapper.get_context(adam_id, uri, priority).await
+                        && let Ok(ctx) = TemariTrackContext::from_context_json(&json)
+                    {
+                        self.store_temari(adam_id, uri, ctx).await;
+                    }
+                    break;
+                }
+            }
         }
 
-        Some(plan)
+        Some((*plan).clone())
     }
 }
 
@@ -647,6 +776,7 @@ pub struct OnlineFragmentReader {
     /// 已拼装到可读缓冲区中的字节（下标 0 永远从 `patched_init_bytes` 开始）
     buffer: Vec<u8>,
     next_to_fetch_idx: usize,
+    lookahead_spawned_up_to: usize,
     seq_counter: u32,
     pos: usize,
     cancel: Arc<AtomicBool>,
@@ -670,27 +800,81 @@ impl OnlineFragmentReader {
             .map(|s| s.start_ms)
             .unwrap_or(0);
         let init_buf = plan.init_ctx.patched_init_bytes.clone();
-        (
-            Self {
-                runtime,
-                http,
-                wrapper,
-                prefetch,
-                plan,
-                temari_cache: Arc::new(Mutex::new(None)),
-                start_seg_idx,
-                buffer: init_buf,
-                next_to_fetch_idx: start_seg_idx,
-                seq_counter: 1,
-                pos: 0,
-                cancel,
-            },
-            actual_start_ms,
-        )
+        let mut reader = Self {
+            runtime,
+            http,
+            wrapper,
+            prefetch,
+            plan,
+            temari_cache: Arc::new(Mutex::new(None)),
+            start_seg_idx,
+            buffer: init_buf,
+            next_to_fetch_idx: start_seg_idx,
+            lookahead_spawned_up_to: start_seg_idx,
+            seq_counter: 1,
+            pos: 0,
+            cancel,
+        };
+        reader.spawn_lookahead_tasks();
+        (reader, actual_start_ms)
     }
 
     pub fn start_segment_index(&self) -> usize {
         self.start_seg_idx
+    }
+
+    /// 并行预拉当前位置之后的至多 `MAX_PLAYBACK_LOOKAHEAD` 个 CDN 分片，并顺便预热首个非 P000000000 的 Temari 上下文。
+    fn spawn_lookahead_tasks(&mut self) {
+        if self.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let upper = self
+            .next_to_fetch_idx
+            .saturating_add(MAX_PLAYBACK_LOOKAHEAD)
+            .min(self.plan.playlist.segments.len());
+        if self.lookahead_spawned_up_to >= upper {
+            return;
+        }
+        for idx in self.lookahead_spawned_up_to..upper {
+            let seg = self.plan.playlist.segments[idx].clone();
+            let http = self.http.clone();
+            let prefetch = Arc::clone(&self.prefetch);
+            let cancel = Arc::clone(&self.cancel);
+            let wrapper = self.wrapper.clone();
+            let adam_id = self.plan.adam_id.clone();
+            let has_dual = self.plan.init_ctx.has_dual_encrypted_descriptions();
+            self.runtime.spawn(async move {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                if prefetch
+                    .cache_get(&seg.uri, seg.byte_range.as_ref())
+                    .await
+                    .is_none()
+                    && let Ok(bytes) =
+                        fetch_range_bytes(&http, &seg.uri, seg.byte_range.as_ref()).await
+                {
+                    prefetch
+                        .cache_put(&seg.uri, seg.byte_range.as_ref(), Bytes::from(bytes))
+                        .await;
+                }
+                if !cancel.load(Ordering::Acquire)
+                    && let KeyDirective::FairPlaySkd(ref uri) = seg.key
+                {
+                    let is_prefetch = uri.contains("/P000000000/") || (seg.index == 0 && has_dual);
+                    if !is_prefetch
+                        && prefetch.cached_temari(&adam_id, uri).await.is_none()
+                        && let Ok(json) = wrapper
+                            .get_context(&adam_id, uri, WrapperPriority::P0Realtime)
+                            .await
+                        && let Ok(ctx) = TemariTrackContext::from_context_json(&json)
+                    {
+                        prefetch.store_temari(&adam_id, uri, ctx).await;
+                    }
+                }
+            });
+        }
+        self.lookahead_spawned_up_to = upper;
     }
 
     fn fetch_next_segment_blocking(&mut self) -> io::Result<bool> {
@@ -701,11 +885,13 @@ impl OnlineFragmentReader {
             return Ok(false);
         }
 
+        self.spawn_lookahead_tasks();
         let seg = self.plan.playlist.segments[self.next_to_fetch_idx].clone();
         let seg_idx = seg.index;
         let seq = self.seq_counter;
         self.seq_counter = self.seq_counter.saturating_add(1);
         self.next_to_fetch_idx += 1;
+        self.spawn_lookahead_tasks();
 
         let cancel = Arc::clone(&self.cancel);
         let http = self.http.clone();
@@ -752,7 +938,15 @@ impl OnlineFragmentReader {
                     (Some(u.as_str()), is_prefetch, false)
                 }
             };
-            decrypt_fragment_with_lease_recovery(
+            if let Some(uri) = key_uri
+                && !force_prefetch
+                && !unencrypted
+                && temari_cache.lock().await.is_none()
+                && let Some(shared_ctx) = prefetch.cached_temari(&adam_id, uri).await
+            {
+                *temari_cache.lock().await = Some(shared_ctx);
+            }
+            let res = decrypt_fragment_with_lease_recovery(
                 &raw,
                 &init_ctx,
                 &adam_id,
@@ -766,7 +960,23 @@ impl OnlineFragmentReader {
                     unencrypted,
                 },
             )
-            .await
+            .await;
+            match res {
+                Ok(bytes) => {
+                    if let Some(uri) = key_uri
+                        && !force_prefetch
+                        && !unencrypted
+                        && let Some(ctx) = temari_cache.lock().await.clone()
+                    {
+                        prefetch.store_temari(&adam_id, uri, ctx).await;
+                    }
+                    Ok(bytes)
+                }
+                Err(err) => {
+                    prefetch.invalidate_temari(&adam_id).await;
+                    Err(err)
+                }
+            }
         });
 
         match dec_bytes {
@@ -1088,5 +1298,131 @@ seg.m4a
         assert_eq!(recovered.len(), raw_frag.len());
         assert!(!recovered.windows(4).any(|w| w == b"senc"));
         assert_ne!(&recovered[recovered.len() - 16..], &ciphertext_sample);
+    }
+
+    #[tokio::test]
+    async fn prefetch_coordinator_caches_and_invalidates_plans_and_reader_spawns_lookahead() {
+        use crate::decrypt::SampleDescriptionInfo;
+
+        let coord = Arc::new(PrefetchCoordinator::default());
+        let init_ctx = CmafInitContext {
+            patched_init_bytes: b"initbytes".to_vec(),
+            track_timescale: 44_100,
+            default_sample_description_index: 1,
+            default_sample_duration: 1_024,
+            default_sample_size: 16,
+            default_sample_flags: 0,
+            sample_descriptions: vec![SampleDescriptionInfo {
+                index_1_based: 1,
+                coding_4cc: *b"mp4a",
+                original_4cc: *b"mp4a",
+                is_encrypted: false,
+                crypt_byte_block: 0,
+                skip_byte_block: 0,
+                per_sample_iv_size: 0,
+                constant_iv: Vec::new(),
+                kid: [0u8; 16],
+            }],
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::AcqRel);
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nABCD";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let plan = Arc::new(ResolvedOnlineTrackPlan {
+            adam_id: "777".to_string(),
+            song: None,
+            variant: HlsAudioVariant {
+                group_id: "alac".to_string(),
+                name: "ALAC".to_string(),
+                codec_kind: AudioCodecKind::Alac,
+                sample_rate_hz: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                uri: format!("{base}/media.m3u8"),
+            },
+            quality_tier: OnlineQualityTier::LosslessAlac {
+                sample_rate_hz: 44_100,
+                bit_depth: 16,
+            },
+            playlist: ParsedMediaPlaylist {
+                init_uri: Some(format!("{base}/init.mp4")),
+                init_byte_range: None,
+                total_duration_ms: 8_000,
+                segments: vec![
+                    HlsMediaSegment {
+                        index: 0,
+                        uri: format!("{base}/seg0.m4a"),
+                        byte_range: None,
+                        duration_ms: 4_000,
+                        start_ms: 0,
+                        key: KeyDirective::None,
+                    },
+                    HlsMediaSegment {
+                        index: 1,
+                        uri: format!("{base}/seg1.m4a"),
+                        byte_range: None,
+                        duration_ms: 4_000,
+                        start_ms: 4_000,
+                        key: KeyDirective::None,
+                    },
+                ],
+            },
+            init_raw: b"initbytes".to_vec(),
+            init_ctx,
+        });
+
+        coord.store_plan("777", true, Arc::clone(&plan)).await;
+        assert!(coord.cached_plan("777", true).await.is_some());
+        assert!(coord.cached_plan("777", false).await.is_none());
+
+        let wrapper = WrapperClient::new("http://127.0.0.1:8080", Client::new()).expect("wrapper");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_reader, start_ms) = OnlineFragmentReader::open_at_ms(
+            tokio::runtime::Handle::current(),
+            Client::new(),
+            wrapper,
+            Arc::clone(&coord),
+            (*plan).clone(),
+            0,
+            cancel,
+        );
+        assert_eq!(start_ms, 0);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(hits.load(Ordering::Acquire) >= 2);
+        assert!(
+            coord
+                .cache_get(&format!("{base}/seg0.m4a"), None)
+                .await
+                .is_some()
+        );
+        assert!(
+            coord
+                .cache_get(&format!("{base}/seg1.m4a"), None)
+                .await
+                .is_some()
+        );
+
+        coord.invalidate_plan("777").await;
+        assert!(coord.cached_plan("777", true).await.is_none());
     }
 }

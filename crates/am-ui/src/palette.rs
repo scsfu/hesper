@@ -71,6 +71,15 @@ impl PalettePair {
     }
 }
 
+impl Default for PalettePair {
+    fn default() -> Self {
+        Self {
+            dark: DynamicPalette::default_dark(),
+            light: DynamicPalette::default_light(),
+        }
+    }
+}
+
 /// 按明暗主题返回默认 M3 基线 [`DynamicPalette`]。
 pub fn default_palette_for_scheme(is_dark: bool) -> DynamicPalette {
     if is_dark {

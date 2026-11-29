@@ -165,6 +165,7 @@ enum PwCmd {
         consumer: Consumer<i32>,
         generation: u64,
         generation_seq: Arc<AtomicU64>,
+        min_publish_generation: Arc<AtomicU64>,
         logical_base_pts_ns: u64,
         gapless_anchor: Arc<GaplessAnchor>,
         reply: std::sync::mpsc::Sender<Result<(), String>>,
@@ -301,6 +302,7 @@ struct StreamUserData {
     clock_store: Arc<AtomicClockStore>,
     generation: u64,
     generation_seq: Arc<AtomicU64>,
+    min_publish_generation: Arc<AtomicU64>,
     logical_base_pts_ns: u64,
     paused_pts_ns: u64,
     was_ever_streaming: bool,
@@ -595,6 +597,7 @@ fn run_pipewire_loop(
             consumer,
             generation,
             generation_seq,
+            min_publish_generation,
             logical_base_pts_ns,
             gapless_anchor,
             reply,
@@ -609,6 +612,7 @@ fn run_pipewire_loop(
                 Arc::clone(&clock_store_cb),
                 generation,
                 generation_seq,
+                min_publish_generation,
                 logical_base_pts_ns,
                 gapless_anchor,
                 Arc::clone(&topo_cmd),
@@ -750,6 +754,7 @@ fn create_and_connect_stream(
     clock_store: Arc<AtomicClockStore>,
     generation: u64,
     generation_seq: Arc<AtomicU64>,
+    min_publish_generation: Arc<AtomicU64>,
     logical_base_pts_ns: u64,
     gapless_anchor: Arc<GaplessAnchor>,
     topology_version: Arc<AtomicU64>,
@@ -783,6 +788,7 @@ fn create_and_connect_stream(
         clock_store,
         generation,
         generation_seq,
+        min_publish_generation,
         logical_base_pts_ns,
         paused_pts_ns: logical_base_pts_ns,
         was_ever_streaming: false,
@@ -825,7 +831,10 @@ fn create_and_connect_stream(
                 }
                 data.was_ever_streaming = true;
                 data.is_playing = true;
-                if !is_resume && let Ok(t) = stream.time() {
+                if !is_resume
+                    && data.generation >= data.min_publish_generation.load(Ordering::Acquire)
+                    && let Ok(t) = stream.time()
+                {
                     let rate = t.rate();
                     if rate.denom > 0 {
                         if data.pw_base_ticks.is_none() {
@@ -897,19 +906,21 @@ fn create_and_connect_stream(
                 data.logical_base_pts_ns = frozen_ns;
                 data.pw_base_ticks = None;
                 data.is_playing = false;
-                data.clock_store.publish(AudioClockSnapshot {
-                    generation: data.generation,
-                    logical_base_pts_ns: frozen_ns,
-                    pw_base_ticks: 0,
-                    pw_now_ns: i64::try_from(now_ns).unwrap_or(i64::MAX),
-                    pw_delay_ns: 0,
-                    pw_ticks: 0,
-                    pw_rate_num: 1,
-                    pw_rate_denom: data.sample_rate_hz.max(1),
-                    pw_buffered_frames: 0,
-                    sample_rate_hz: data.sample_rate_hz,
-                    is_playing: false,
-                });
+                if data.generation >= data.min_publish_generation.load(Ordering::Acquire) {
+                    data.clock_store.publish(AudioClockSnapshot {
+                        generation: data.generation,
+                        logical_base_pts_ns: frozen_ns,
+                        pw_base_ticks: 0,
+                        pw_now_ns: i64::try_from(now_ns).unwrap_or(i64::MAX),
+                        pw_delay_ns: 0,
+                        pw_ticks: 0,
+                        pw_rate_num: 1,
+                        pw_rate_denom: data.sample_rate_hz.max(1),
+                        pw_buffered_frames: 0,
+                        sample_rate_hz: data.sample_rate_hz,
+                        is_playing: false,
+                    });
+                }
             } else {
                 data.is_playing = false;
             }
@@ -918,34 +929,35 @@ fn create_and_connect_stream(
             data.drained_flag.store(true, Ordering::Release);
         })
         .process(|stream, data| {
-            // 读取 RT-safe 时钟并发布给 AtomicClockStore（绝对无锁/无分配）
-            if let Ok(t) = stream.time() {
-                let rate = t.rate();
-                if rate.denom > 0 {
-                    if data.pw_base_ticks.is_none() {
-                        data.pw_base_ticks = Some(t.ticks());
-                    }
-                    data.stream_graph_rate
-                        .store(rate.denom as u64, Ordering::Release);
-                    let delay_ns = ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
-                        / (rate.denom as i128)) as i64;
-                    data.clock_store.publish(AudioClockSnapshot {
-                        generation: data.generation,
-                        logical_base_pts_ns: data.logical_base_pts_ns,
-                        pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
-                        pw_now_ns: t.now(),
-                        pw_delay_ns: delay_ns,
-                        pw_ticks: t.ticks(),
-                        pw_rate_num: rate.num.max(1),
-                        pw_rate_denom: rate.denom,
-                        pw_buffered_frames: t.buffered(),
-                        sample_rate_hz: data.sample_rate_hz,
-                        is_playing: data.is_playing,
-                    });
-                }
-            }
-
             let Some(mut buffer) = stream.dequeue_buffer() else {
+                if data.generation >= data.min_publish_generation.load(Ordering::Acquire)
+                    && let Ok(t) = stream.time()
+                {
+                    let rate = t.rate();
+                    if rate.denom > 0 {
+                        if data.pw_base_ticks.is_none() {
+                            data.pw_base_ticks = Some(t.ticks());
+                        }
+                        data.stream_graph_rate
+                            .store(rate.denom as u64, Ordering::Release);
+                        let delay_ns =
+                            ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
+                                / (rate.denom as i128)) as i64;
+                        data.clock_store.publish(AudioClockSnapshot {
+                            generation: data.generation,
+                            logical_base_pts_ns: data.logical_base_pts_ns,
+                            pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
+                            pw_now_ns: t.now(),
+                            pw_delay_ns: delay_ns,
+                            pw_ticks: t.ticks(),
+                            pw_rate_num: rate.num.max(1),
+                            pw_rate_denom: rate.denom,
+                            pw_buffered_frames: t.buffered(),
+                            sample_rate_hz: data.sample_rate_hz,
+                            is_playing: data.is_playing,
+                        });
+                    }
+                }
                 return;
             };
             let stride = std::mem::size_of::<i32>() * data.channels;
@@ -1008,6 +1020,35 @@ fn create_and_connect_stream(
             *chunk.stride_mut() = stride as _;
             *chunk.size_mut() = written_bytes as _;
 
+            // 在完成消费与 Gapless 切歌边界判定之后再发布实时时钟快照（并阻断已被取代的旧流写入）
+            if data.generation >= data.min_publish_generation.load(Ordering::Acquire)
+                && let Ok(t) = stream.time()
+            {
+                let rate = t.rate();
+                if rate.denom > 0 {
+                    if data.pw_base_ticks.is_none() {
+                        data.pw_base_ticks = Some(t.ticks());
+                    }
+                    data.stream_graph_rate
+                        .store(rate.denom as u64, Ordering::Release);
+                    let delay_ns = ((t.delay() as i128) * (rate.num.max(1) as i128) * 1_000_000_000
+                        / (rate.denom as i128)) as i64;
+                    data.clock_store.publish(AudioClockSnapshot {
+                        generation: data.generation,
+                        logical_base_pts_ns: data.logical_base_pts_ns,
+                        pw_base_ticks: data.pw_base_ticks.unwrap_or(t.ticks()),
+                        pw_now_ns: t.now(),
+                        pw_delay_ns: delay_ns,
+                        pw_ticks: t.ticks(),
+                        pw_rate_num: rate.num.max(1),
+                        pw_rate_denom: rate.denom,
+                        pw_buffered_frames: t.buffered(),
+                        sample_rate_hz: data.sample_rate_hz,
+                        is_playing: data.is_playing,
+                    });
+                }
+            }
+
             if data.end_of_input.load(Ordering::Acquire) && data.consumer.slots() < data.channels {
                 let _ = stream.flush(true);
             }
@@ -1064,6 +1105,7 @@ pub struct LocalPlaybackEngine {
     snap_tx: watch::Sender<PlaybackSnapshot>,
     event_tx: broadcast::Sender<PlaybackEvent>,
     generation_seq: Arc<AtomicU64>,
+    min_publish_generation: Arc<AtomicU64>,
     interactive: std::sync::Mutex<InteractiveAudioState>,
 }
 
@@ -1085,6 +1127,7 @@ impl LocalPlaybackEngine {
             snap_tx,
             event_tx,
             generation_seq: Arc::new(AtomicU64::new(0)),
+            min_publish_generation: Arc::new(AtomicU64::new(0)),
             interactive: std::sync::Mutex::new(InteractiveAudioState::default()),
         })
     }
@@ -1118,6 +1161,43 @@ impl LocalPlaybackEngine {
 
     pub fn controller(&self) -> PlaybackController {
         self.controller.clone()
+    }
+
+    /// 立即递增 `generation` 并将原子时钟重置为指定起播毫秒位置，同时封锁旧代 PipeWire 回调继续回写滞后时间戳。
+    ///
+    /// 用于自动切歌开始加载下一首前瞬间归零歌词与进度条，而不提前打断同率 Gapless 尾音排空。
+    pub fn reset_clock_for_track_transition(&self, start_pts_ms: u64) -> u64 {
+        let new_gen = self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.min_publish_generation
+            .store(new_gen, Ordering::Release);
+        self.clock_store.publish(AudioClockSnapshot {
+            generation: new_gen,
+            logical_base_pts_ns: start_pts_ms.saturating_mul(1_000_000),
+            pw_base_ticks: 0,
+            pw_now_ns: 0,
+            pw_delay_ns: 0,
+            pw_ticks: 0,
+            pw_rate_num: 1,
+            pw_rate_denom: 48_000,
+            pw_buffered_frames: 0,
+            sample_rate_hz: 48_000,
+            is_playing: false,
+        });
+        new_gen
+    }
+
+    /// 立即丢弃当前活动流并重置时钟到 `start_pts_ms`（用于手动切歌/点歌瞬时归零与止音）。
+    pub fn discard_active_stream_and_reset_clock(&self, start_pts_ms: u64) -> u64 {
+        if let Ok(mut st) = self.interactive.lock() {
+            drop(st.active_producer.take());
+            st.active_anchor = None;
+            st.total_pushed_frames = 0;
+            st.planner = RateSwitchPlanner::default();
+        }
+        let (d_tx, d_rx) = std::sync::mpsc::channel();
+        let _ = self.pw.send(PwCmd::DiscardAndClose { reply: d_tx });
+        let _ = d_rx.recv_timeout(Duration::from_millis(300));
+        self.reset_clock_for_track_transition(start_pts_ms)
     }
 
     /// 排空并复位当前交互式音频流（停止播放时调用）。
@@ -1210,6 +1290,10 @@ impl LocalPlaybackEngine {
         let mut current_volume = ctrl.volume();
         let mut current_strict = ctrl.is_strict();
         let generation = self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if !matches!(action, RateSwitchAction::ReuseGapless) {
+            self.min_publish_generation
+                .store(generation, Ordering::Release);
+        }
 
         let (mut producer, mut active_anchor, mut total_pushed_frames) = match action {
             RateSwitchAction::ReuseGapless if prev_state.active_producer.is_some() => {
@@ -1241,6 +1325,7 @@ impl LocalPlaybackEngine {
                         consumer: cons,
                         generation,
                         generation_seq: Arc::clone(&self.generation_seq),
+                        min_publish_generation: Arc::clone(&self.min_publish_generation),
                         logical_base_pts_ns,
                         gapless_anchor: Arc::clone(&anchor),
                         reply: reply_tx,
@@ -1257,6 +1342,67 @@ impl LocalPlaybackEngine {
             }
         };
         drop(prev_state);
+
+        // 非 Strict 新开流场景下在等流收敛前先预填首批 PCM，消除首个 PipeWire process() 静音缓冲帧
+        let mut pre_eof = false;
+        let mut pending_samples: Option<(Vec<i32>, usize, u64)> = None;
+        if !matches!(action, RateSwitchAction::ReuseGapless)
+            && !current_strict
+            && !ctrl.is_paused()
+            && !ctrl.is_cancelled()
+        {
+            let prefill_topo = self.pw.topology_version.load(Ordering::Acquire);
+            for _ in 0..2 {
+                match decoder.read_next_chunk() {
+                    Ok(Some(chunk)) => {
+                        match push_all_blocking_with_pause_and_ctrl(
+                            &mut producer,
+                            &chunk.samples_s32,
+                            &ctrl,
+                            &decode_cancel,
+                            &self.pw.topology_version,
+                            prefill_topo,
+                        ) {
+                            PushChunkOutcome::Completed => {
+                                total_pushed_frames =
+                                    total_pushed_frames.saturating_add(chunk.frames as u64);
+                            }
+                            PushChunkOutcome::Paused(written_rel)
+                            | PushChunkOutcome::TopologyChanged(written_rel) => {
+                                let ch = (info.channels as usize).max(1);
+                                total_pushed_frames =
+                                    total_pushed_frames.saturating_add((written_rel / ch) as u64);
+                                if written_rel < chunk.samples_s32.len() {
+                                    let rem = ((chunk.samples_s32.len() - written_rel) / ch) as u64;
+                                    pending_samples = Some((chunk.samples_s32, written_rel, rem));
+                                }
+                                break;
+                            }
+                            PushChunkOutcome::Seek => break,
+                            PushChunkOutcome::Cancelled => {
+                                self.stop_and_drain();
+                                return Ok(TrackEndReason::Cancelled);
+                            }
+                        }
+                        if total_pushed_frames >= 4_096 {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        pre_eof = true;
+                        break;
+                    }
+                    Err(crate::decoder::DecoderError::Cancelled) => {
+                        self.stop_and_drain();
+                        return Ok(TrackEndReason::Cancelled);
+                    }
+                    Err(e) => {
+                        self.stop_and_drain();
+                        return Err(PlaybackError::AudioFailure(e.to_string()));
+                    }
+                }
+            }
+        }
 
         self.update_snapshot(|s| {
             s.current_track = Some(track.clone());
@@ -1319,7 +1465,14 @@ impl LocalPlaybackEngine {
         let mut last_topology_version = telemetry.topology_version;
         let mut last_sink_name = telemetry.active_sink_name.clone();
         let mut last_hotplug_check = Instant::now();
-        let mut pending_samples: Option<(Vec<i32>, usize, u64)> = None;
+        if pre_eof {
+            if let Ok(mut st) = self.interactive.lock() {
+                st.active_producer = Some(producer);
+                st.active_anchor = active_anchor;
+                st.total_pushed_frames = total_pushed_frames;
+            }
+            return Ok(TrackEndReason::Completed);
+        }
         loop {
             if ctrl.is_cancelled() {
                 decode_cancel.store(true, Ordering::Release);
@@ -1430,6 +1583,9 @@ impl LocalPlaybackEngine {
                                     consumer: cons,
                                     generation: new_gen,
                                     generation_seq: Arc::clone(&self.generation_seq),
+                                    min_publish_generation: Arc::clone(
+                                        &self.min_publish_generation,
+                                    ),
                                     logical_base_pts_ns,
                                     gapless_anchor: Arc::clone(&anchor),
                                     reply: reply_tx,
@@ -1557,6 +1713,7 @@ impl LocalPlaybackEngine {
                         consumer: cons,
                         generation: new_gen,
                         generation_seq: Arc::clone(&self.generation_seq),
+                        min_publish_generation: Arc::clone(&self.min_publish_generation),
                         logical_base_pts_ns,
                         gapless_anchor: Arc::clone(&anchor),
                         reply: reply_tx,
@@ -1875,6 +2032,7 @@ impl LocalPlaybackEngine {
                             consumer: cons,
                             generation,
                             generation_seq: Arc::clone(&self.generation_seq),
+                            min_publish_generation: Arc::clone(&self.min_publish_generation),
                             logical_base_pts_ns,
                             gapless_anchor: anchor,
                             reply: reply_tx,
@@ -2050,13 +2208,13 @@ impl LocalPlaybackEngine {
                 .map_err(PlaybackError::AudioFailure)?;
             if tele.is_streaming && (tele.driver_rate_hz > 0 || tele.stream_graph_rate_hz > 0) {
                 // 等待一小个 graph 周期让 Sink Format 参数完成重协商收敛
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(30));
                 return self.query_telemetry().map_err(PlaybackError::AudioFailure);
             }
             if Instant::now() >= deadline {
                 return Ok(tele);
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -2545,5 +2703,46 @@ mod tests {
         ctrl.request_cancel();
         let res = worker.join().expect("join interactive playback thread");
         assert!(matches!(res, Ok(TrackEndReason::Cancelled)));
+    }
+
+    #[test]
+    fn track_transition_clock_reset_zeros_position_and_blocks_stale_generations() {
+        let Ok(engine) = LocalPlaybackEngine::new(false, 1.0) else {
+            eprintln!("跳过 PipeWire 时钟重置测试：PipeWire 不可用");
+            return;
+        };
+        let clock = engine.clock_reader();
+
+        // 模拟上一首末段的高时间戳残留快照
+        let stale_gen = engine.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        engine.clock_store.publish(AudioClockSnapshot {
+            generation: stale_gen,
+            logical_base_pts_ns: 239_000_000_000,
+            pw_base_ticks: 100,
+            pw_now_ns: 5_000_000_000,
+            pw_delay_ns: 0,
+            pw_ticks: 100,
+            pw_rate_num: 1,
+            pw_rate_denom: 48_000,
+            pw_buffered_frames: 0,
+            sample_rate_hz: 48_000,
+            is_playing: true,
+        });
+
+        let next_gen = engine.reset_clock_for_track_transition(0);
+        assert!(next_gen > stale_gen);
+        assert_eq!(
+            engine.min_publish_generation.load(Ordering::Acquire),
+            next_gen
+        );
+
+        let snap = clock.read_snapshot();
+        assert_eq!(snap.generation, next_gen);
+        assert!(!snap.is_playing);
+        let reading = clock
+            .extrapolated_position_ms(9_000_000_000, 0)
+            .expect("valid reset reading");
+        assert_eq!(reading.position_ms, 0);
+        assert_eq!(reading.generation, next_gen);
     }
 }

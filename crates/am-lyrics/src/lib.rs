@@ -17,8 +17,8 @@ pub use layout::{
     MeasuredLineMeta, SCALE_SPRING_DAMPING, SCALE_SPRING_MASS, SCALE_SPRING_STIFFNESS,
     SCROLL_SPRING_DAMPING, SCROLL_SPRING_MASS, SCROLL_SPRING_STIFFNESS, SpringScrollState,
     TARGET_FRAME_BUDGET_MS, TARGET_RENDER_MS, WORD_FADE_WIDTH_RATIO, compute_active_interlude,
-    compute_active_lines, compute_scroll_focus_index, compute_syllable_lift_y,
-    compute_syllable_progress, hit_test_line,
+    compute_active_lines, compute_placeholder_geometry, compute_scroll_focus_index,
+    compute_syllable_lift_y, compute_syllable_lift_y_f64, compute_syllable_progress, hit_test_line,
 };
 pub use ttml::{
     AgentRole, LyricLine, LyricSyllable, LyricsTimingMode, ParsedLyrics, TtmlError,

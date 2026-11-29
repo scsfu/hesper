@@ -24,15 +24,15 @@ use crate::layout::{
     CachedMeasuredLine, CachedSyllable, ClockTracker, FrameLatencyStats, FrameLatencyTracker,
     InterludeLayout, LineAnimationBank, LyricsLayoutCache, SpringScrollState,
     WORD_FADE_WIDTH_RATIO, compute_active_interlude, compute_active_lines_from_metas_into,
-    compute_active_lines_into, compute_scroll_focus_index, compute_syllable_lift_y,
-    compute_target_scroll_y, hit_test_animated_lines,
+    compute_active_lines_into, compute_placeholder_geometry, compute_scroll_focus_index,
+    compute_syllable_lift_y_f64, compute_target_scroll_y, hit_test_animated_lines,
 };
 use crate::ttml::{AgentRole, LyricsTimingMode, ParsedLyrics};
 
 const USER_SCROLL_COOLDOWN_US: i64 = 1_500_000;
-const WHEEL_SCROLL_STEP_PX: f64 = 64.0;
+const WHEEL_SCROLL_STEP_PX: f64 = 72.0;
 
-/// 基于距当前焦点的行数计算渐进景深模糊与透明度衰减（结合 180ms 平滑悬停去模糊因子）。
+/// 基于距当前焦点的行数计算渐进景深模糊与透明度衰减（轻量化 240Hz 友好半径，结合 180ms 悬停去模糊因子）。
 fn progressive_depth_params(
     distance_from_focus: usize,
     highlight_alpha: f32,
@@ -40,10 +40,10 @@ fn progressive_depth_params(
 ) -> (Option<(f64, f32)>, f32) {
     let (base_blur, pad, base_opacity) = match distance_from_focus {
         0 => (0.0, 0.0f32, 1.0f32),
-        1 => (2.4, 10.0, 0.62),
-        2 => (4.6, 16.0, 0.42),
-        3 => (6.8, 22.0, 0.28),
-        _ => (9.0, 28.0, 0.18),
+        1 => (1.5, 6.0, 0.64),
+        2 => (2.6, 10.0, 0.44),
+        3 => (3.8, 14.0, 0.30),
+        _ => (4.8, 18.0, 0.20),
     };
 
     let active_keep = (1.0 - highlight_alpha * 1.15).clamp(0.0, 1.0);
@@ -198,8 +198,10 @@ mod imp {
         pub(super) last_frame_time_us: Cell<Option<i64>>,
         pub(super) user_scroll_until_us: Cell<i64>,
         pub(super) was_user_scroll_active: Cell<bool>,
+        pub(super) transition_until_us: Cell<i64>,
         pub(super) last_focus_line: Cell<Option<usize>>,
         pub(super) last_effective_ms: Cell<i64>,
+        pub(super) last_effective_ms_f64: Cell<f64>,
         pub(super) pointer_hovering: Cell<bool>,
         pub(super) hovered_line: Cell<Option<usize>>,
         pub(super) scratch_active: RefCell<Vec<usize>>,
@@ -231,8 +233,10 @@ mod imp {
                 last_frame_time_us: Cell::new(None),
                 user_scroll_until_us: Cell::new(0),
                 was_user_scroll_active: Cell::new(false),
+                transition_until_us: Cell::new(0),
                 last_focus_line: Cell::new(None),
                 last_effective_ms: Cell::new(0),
+                last_effective_ms_f64: Cell::new(0.0),
                 pointer_hovering: Cell::new(false),
                 hovered_line: Cell::new(None),
                 scratch_active: RefCell::new(Vec::with_capacity(8)),
@@ -377,19 +381,22 @@ mod imp {
             let mut cache = self.layout_cache.borrow_mut();
 
             let Some(lyrics) = lyrics_opt.as_deref().filter(|l| !l.lines.is_empty()) else {
-                let placeholder = cache.ensure_placeholder(&widget.pango_context(), width_i);
-                let (_, logical) = placeholder.pixel_extents();
-                let pw = logical.width() as f32;
-                let ph = logical.height() as f32;
-                let x = ((width - pw) * 0.5).max(16.0);
-                let y = ((height - ph) * 0.5).max(16.0);
+                let (origin_x, origin_y, clip) = {
+                    let placeholder = cache.ensure_placeholder(&widget.pango_context(), width_i);
+                    let (_, logical) = placeholder.pixel_extents();
+                    let wrap_w = cache.placeholder_wrap_width;
+                    compute_placeholder_geometry(
+                        width,
+                        height,
+                        wrap_w,
+                        logical.x() as f32,
+                        logical.y() as f32,
+                        logical.width() as f32,
+                        logical.height() as f32,
+                    )
+                };
                 if use_screen_blend {
-                    let clip_r = graphene::Rect::new(
-                        (x - 16.0).max(0.0),
-                        (y - 16.0).max(0.0),
-                        (pw + 32.0).min(width),
-                        (ph + 32.0).min(height),
-                    );
+                    let clip_r = graphene::Rect::new(clip[0], clip[1], clip[2], clip[3]);
                     snapshot.push_clip(&clip_r);
                     let mode = if palette.is_dark {
                         gsk::BlendMode::Screen
@@ -401,10 +408,13 @@ mod imp {
                     snapshot.pop();
                 }
 
-                snapshot.save();
-                snapshot.translate(&graphene::Point::new(x, y));
-                snapshot.append_layout(placeholder, &colors.inactive);
-                snapshot.restore();
+                if let Some(placeholder) = cache.placeholder_layout.as_ref() {
+                    snapshot.save();
+                    snapshot.translate(&graphene::Point::new(origin_x, origin_y));
+                    let placeholder_color = scale_alpha(colors.active, 0.72);
+                    snapshot.append_layout(placeholder, &placeholder_color);
+                    snapshot.restore();
+                }
 
                 if use_screen_blend {
                     snapshot.pop();
@@ -417,28 +427,50 @@ mod imp {
                 return;
             };
 
+            let pango_ctx = widget.pango_context();
             let remeasured = cache.ensure_measured(
-                &widget.pango_context(),
+                &pango_ctx,
                 width_i,
                 height_i,
                 Some(lyrics),
                 self.immersive_style.get(),
                 self.show_translations.get(),
             );
+            let is_unsynced = lyrics.timing_mode == LyricsTimingMode::Unsynced;
             let effective_ms = self.last_effective_ms.get();
-            let active_interlude = compute_active_interlude(&cache.interludes, effective_ms);
-            let hovered_line = self.hovered_line.get();
+            let effective_ms_f64 = self.last_effective_ms_f64.get();
+            let active_interlude = if is_unsynced {
+                None
+            } else {
+                compute_active_interlude(&cache.interludes, effective_ms)
+            };
+            let hovered_line = if is_unsynced {
+                None
+            } else {
+                self.hovered_line.get()
+            };
+            let mono_us = glib::monotonic_time();
+            let user_scroll_active = !is_unsynced && mono_us < self.user_scroll_until_us.get();
+            let in_transition = mono_us < self.transition_until_us.get();
 
             if remeasured || self.line_anims.borrow().lines.len() != cache.metas.len() {
-                let focus_idx = compute_scroll_focus_index(&cache.metas, effective_ms)
-                    .or(self.last_focus_line.get())
-                    .unwrap_or(0);
-                let target = compute_target_scroll_y(
-                    &cache.metas,
-                    focus_idx,
-                    height as f64,
-                    cache.total_height,
-                );
+                let focus_idx = if is_unsynced {
+                    0
+                } else {
+                    compute_scroll_focus_index(&cache.metas, effective_ms)
+                        .or(self.last_focus_line.get())
+                        .unwrap_or(0)
+                };
+                let target = if is_unsynced {
+                    0.0
+                } else {
+                    compute_target_scroll_y(
+                        &cache.metas,
+                        focus_idx,
+                        height as f64,
+                        cache.total_height,
+                    )
+                };
                 self.spring.borrow_mut().jump_to(target);
                 let mut anims = self.line_anims.borrow_mut();
                 anims.jump_all_y(&cache.metas, target);
@@ -453,28 +485,40 @@ mod imp {
                     self.pointer_hovering.get(),
                     hovered_line,
                     true,
+                    user_scroll_active || in_transition,
                 );
             }
 
             let scroll_y = self.spring.borrow().scroll_y;
             let anims = self.line_anims.borrow();
             let mut active_buf = self.scratch_active.borrow_mut();
-            let active_focus =
-                compute_active_lines_from_metas_into(&cache.metas, effective_ms, &mut active_buf);
-            let focus_idx = active_focus
-                .or_else(|| compute_scroll_focus_index(&cache.metas, effective_ms))
-                .unwrap_or(0);
+            let active_focus = if is_unsynced {
+                active_buf.clear();
+                Some(0)
+            } else {
+                compute_active_lines_from_metas_into(&cache.metas, effective_ms, &mut active_buf)
+            };
+            let focus_idx = if is_unsynced {
+                0
+            } else {
+                active_focus
+                    .or_else(|| compute_scroll_focus_index(&cache.metas, effective_ms))
+                    .unwrap_or(0)
+            };
 
             let h_pad = cache.horizontal_padding;
             let content_w = cache.content_width;
             let main_font_px = cache.main_font_px;
             let bg_font_px = cache.bg_font_px;
-            let blur_allowed = !self.latency_tracker.borrow().is_blur_downgraded();
+            let blur_allowed = !in_transition
+                && !user_scroll_active
+                && !is_unsynced
+                && !self.latency_tracker.borrow().is_blur_downgraded();
 
-            // 预扫描视口可见行并计算紧致的 Screen 混合裁剪包围盒，消除全屏离屏合成浪费
+            // 预扫描视口可见行：按需懒构建活跃行单音节布局，并仅对高亮/间奏 1–2 行启用紧凑 Screen 混合通道
             let mut visible_buf = self.scratch_visible.borrow_mut();
             visible_buf.clear();
-            let mut blend_rect: Option<graphene::Rect> = None;
+            let mut active_blend_rect: Option<graphene::Rect> = None;
 
             let slot_rect_opt = active_interlude.and_then(|(slot_idx, progress, alpha)| {
                 let slot = cache.interludes.get(slot_idx)?;
@@ -492,7 +536,7 @@ mod imp {
                         content_w,
                         (slot.height as f32) + 8.0,
                     );
-                    blend_rect = Some(rect_union(blend_rect, &r));
+                    active_blend_rect = Some(rect_union(active_blend_rect, &r));
                     Some((slot_idx, slot_y as f32, progress, alpha))
                 } else {
                     None
@@ -501,104 +545,65 @@ mod imp {
 
             let view_top = -36.0f64;
             let view_bottom = (height as f64) + 36.0;
-            for (idx, line) in cache.lines.iter().enumerate() {
+            let num_lines = cache.lines.len();
+            for idx in 0..num_lines {
+                let line_height = cache.lines[idx].meta.height;
                 let anim = anims.lines.get(idx).copied().unwrap_or_default();
                 let draw_y = anim.y_screen;
-                if draw_y + line.meta.height < view_top || draw_y > view_bottom {
+                if draw_y + line_height < view_top || draw_y > view_bottom {
                     continue;
                 }
                 visible_buf.push(idx);
-                let pad_x = 32.0f32;
-                let pad_y = 32.0f32;
-                let r = graphene::Rect::new(
-                    (h_pad + line.ink_x_left - pad_x).max(0.0),
-                    ((draw_y as f32) - pad_y).max(0.0),
-                    (line.ink_width + pad_x * 2.0).min(width),
-                    ((line.meta.height as f32) + pad_y * 2.0).min(height),
-                );
-                if r.width() > 0.0 && r.height() > 0.0 {
-                    blend_rect = Some(rect_union(blend_rect, &r));
+
+                let hl = anim.highlight_alpha;
+                let is_singing_now = !is_unsynced && active_buf.contains(&idx);
+                let hold_or_fading = !is_unsynced && !is_singing_now && hl > 0.004;
+                if (is_singing_now || hold_or_fading)
+                    && lyrics.timing_mode == LyricsTimingMode::Word
+                {
+                    cache.ensure_line_syllables(&pango_ctx, idx);
+                }
+
+                if use_screen_blend && !is_unsynced && (hl > 0.004 || anim.hover_alpha > 0.004) {
+                    let line = &cache.lines[idx];
+                    let pad_x = 28.0f32;
+                    let pad_y = 24.0f32;
+                    let r = graphene::Rect::new(
+                        (h_pad + line.ink_x_left - pad_x).max(0.0),
+                        ((draw_y as f32) - pad_y).max(0.0),
+                        (line.ink_width + pad_x * 2.0).min(width),
+                        ((line_height as f32) + pad_y * 2.0).min(height),
+                    );
+                    if r.width() > 0.0 && r.height() > 0.0 {
+                        active_blend_rect = Some(rect_union(active_blend_rect, &r));
+                    }
                 }
             }
 
-            let pushed_blend = if use_screen_blend {
-                if let Some(clip_r) = blend_rect.and_then(|r| r.intersection(&viewport_bounds)) {
-                    snapshot.push_clip(&clip_r);
-                    let mode = if palette.is_dark {
-                        gsk::BlendMode::Screen
-                    } else {
-                        gsk::BlendMode::Multiply
-                    };
-                    snapshot.push_blend(mode);
-                    self.append_blend_backdrop(snapshot, &shared_tex_and_rect, &viewport_bounds);
-                    snapshot.pop();
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            // 1. 间奏呼吸三点
-            if let Some((slot_idx, slot_y, progress, alpha)) = slot_rect_opt
-                && let Some(slot) = cache.interludes.get(slot_idx)
-            {
-                draw_interlude_dots(
-                    snapshot,
-                    slot,
-                    h_pad,
-                    content_w,
-                    slot_y,
-                    progress,
-                    alpha,
-                    effective_ms,
-                    &colors,
-                );
-            }
-
-            // 2. 仅渲染视口可见行
+            // Pass A: 非活跃/失焦/纯文本阅读行直接绘制（零全屏离屏 Screen 混合 + 轻量裁剪模糊）
             for &idx in visible_buf.iter() {
                 let line = &cache.lines[idx];
                 let anim = anims.lines.get(idx).copied().unwrap_or_default();
-                let draw_y = anim.y_screen as f32;
-                let hl = if lyrics.timing_mode == LyricsTimingMode::Unsynced {
+                let hl = if is_unsynced {
                     1.0
                 } else {
                     anim.highlight_alpha
                 };
-                let is_singing_now =
-                    lyrics.timing_mode == LyricsTimingMode::Unsynced || active_buf.contains(&idx);
-                let hold_or_fading = !is_singing_now && hl > 0.004;
-
+                if !is_unsynced && (hl > 0.004 || anim.hover_alpha > 0.004) {
+                    continue;
+                }
+                let draw_y = anim.y_screen as f32;
                 let distance_from_focus = idx.abs_diff(focus_idx);
-                let (blur_params, dist_opacity) =
-                    if lyrics.timing_mode != LyricsTimingMode::Unsynced {
-                        progressive_depth_params(distance_from_focus, hl, anim.blur_suppress)
-                    } else {
-                        (None, 1.0)
-                    };
+                let (blur_params, dist_opacity) = if is_unsynced {
+                    (None, 1.0)
+                } else {
+                    progressive_depth_params(distance_from_focus, hl, anim.blur_suppress)
+                };
                 let blur_params = if blur_allowed { blur_params } else { None };
 
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(h_pad, draw_y));
 
-                // 180ms ease-out 平滑悬停圆角底色，拖动鼠标无硬切闪烁
-                if anim.hover_alpha > 0.004 {
-                    let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
-                    let hover_rect = graphene::Rect::new(
-                        -14.0,
-                        -8.0,
-                        content_w + 28.0,
-                        (line.meta.height as f32) + 16.0,
-                    );
-                    let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
-                    snapshot.push_rounded_clip(&rounded);
-                    snapshot.append_color(&pill_color, &hover_rect);
-                    snapshot.pop();
-                }
-
-                // SPlayer-Next 聚焦行独立缩放弹簧 (`mass=1, damping=20, stiffness=100`)
                 let scale = anim.scale as f32;
                 let anchor_x = match line.meta.agent_role {
                     AgentRole::Secondary => content_w,
@@ -611,7 +616,6 @@ mod imp {
                     snapshot.translate(&graphene::Point::new(-anchor_x, -anchor_y));
                 }
 
-                // 对离焦行按行墨迹与可视视口严密裁剪后应用渐进景深模糊
                 let clipped_blur = if let Some((blur_radius, clip_pad)) = blur_params {
                     let min_local_y = (-draw_y - 4.0).max(-clip_pad);
                     let max_local_y =
@@ -639,10 +643,10 @@ mod imp {
                     main_font_px,
                     bg_font_px,
                     lyrics.timing_mode,
-                    effective_ms,
+                    effective_ms_f64,
                     hl,
-                    is_singing_now,
-                    hold_or_fading,
+                    is_unsynced,
+                    false,
                     dist_opacity,
                     blur_allowed,
                     &colors,
@@ -656,9 +660,124 @@ mod imp {
                 snapshot.restore();
             }
 
-            if pushed_blend {
-                snapshot.pop();
-                snapshot.pop();
+            // Pass B: 间奏点与正在演唱/淡出/悬停的 1–2 行（严格裁剪极小区域的 Screen / Plus-Lighter 融合）
+            let has_pass_b = slot_rect_opt.is_some()
+                || (!is_unsynced
+                    && visible_buf.iter().any(|&idx| {
+                        let a = anims.lines.get(idx).copied().unwrap_or_default();
+                        a.highlight_alpha > 0.004 || a.hover_alpha > 0.004
+                    }));
+
+            if has_pass_b {
+                let pushed_blend = if use_screen_blend {
+                    if let Some(clip_r) =
+                        active_blend_rect.and_then(|r| r.intersection(&viewport_bounds))
+                    {
+                        snapshot.push_clip(&clip_r);
+                        let mode = if palette.is_dark {
+                            gsk::BlendMode::Screen
+                        } else {
+                            gsk::BlendMode::Multiply
+                        };
+                        snapshot.push_blend(mode);
+                        self.append_blend_backdrop(
+                            snapshot,
+                            &shared_tex_and_rect,
+                            &viewport_bounds,
+                        );
+                        snapshot.pop();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if let Some((slot_idx, slot_y, progress, alpha)) = slot_rect_opt
+                    && let Some(slot) = cache.interludes.get(slot_idx)
+                {
+                    draw_interlude_dots(
+                        snapshot,
+                        slot,
+                        h_pad,
+                        content_w,
+                        slot_y,
+                        progress,
+                        alpha,
+                        effective_ms,
+                        &colors,
+                    );
+                }
+
+                for &idx in visible_buf.iter() {
+                    if is_unsynced {
+                        continue;
+                    }
+                    let line = &cache.lines[idx];
+                    let anim = anims.lines.get(idx).copied().unwrap_or_default();
+                    let hl = anim.highlight_alpha;
+                    if hl <= 0.004 && anim.hover_alpha <= 0.004 {
+                        continue;
+                    }
+                    let draw_y = anim.y_screen as f32;
+                    let is_singing_now = active_buf.contains(&idx);
+                    let hold_or_fading = !is_singing_now && hl > 0.004;
+                    let distance_from_focus = idx.abs_diff(focus_idx);
+                    let (_, dist_opacity) =
+                        progressive_depth_params(distance_from_focus, hl, anim.blur_suppress);
+
+                    snapshot.save();
+                    snapshot.translate(&graphene::Point::new(h_pad, draw_y));
+
+                    if anim.hover_alpha > 0.004 {
+                        let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
+                        let hover_rect = graphene::Rect::new(
+                            -14.0,
+                            -8.0,
+                            content_w + 28.0,
+                            (line.meta.height as f32) + 16.0,
+                        );
+                        let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
+                        snapshot.push_rounded_clip(&rounded);
+                        snapshot.append_color(&pill_color, &hover_rect);
+                        snapshot.pop();
+                    }
+
+                    let scale = anim.scale as f32;
+                    let anchor_x = match line.meta.agent_role {
+                        AgentRole::Secondary => content_w,
+                        AgentRole::Primary | AgentRole::Other(_) => 0.0,
+                    };
+                    let anchor_y = (line.meta.height as f32) * 0.45;
+                    if (scale - 1.0).abs() > 0.001 {
+                        snapshot.translate(&graphene::Point::new(anchor_x, anchor_y));
+                        snapshot.scale(scale, scale);
+                        snapshot.translate(&graphene::Point::new(-anchor_x, -anchor_y));
+                    }
+
+                    draw_amll_line(
+                        snapshot,
+                        line,
+                        main_font_px,
+                        bg_font_px,
+                        lyrics.timing_mode,
+                        effective_ms_f64,
+                        hl,
+                        is_singing_now,
+                        hold_or_fading,
+                        dist_opacity,
+                        blur_allowed,
+                        &colors,
+                    );
+
+                    snapshot.restore();
+                }
+
+                if pushed_blend {
+                    snapshot.pop();
+                    snapshot.pop();
+                }
             }
 
             drop(visible_buf);
@@ -743,7 +862,7 @@ fn draw_amll_line(
     main_font_px: f32,
     bg_font_px: f32,
     timing_mode: LyricsTimingMode,
-    effective_ms: i64,
+    effective_ms_f64: f64,
     hl: f32,
     is_singing_now: bool,
     hold_or_fading: bool,
@@ -754,7 +873,7 @@ fn draw_amll_line(
     let base_inactive = scale_alpha(colors.inactive, dist_opacity);
     let lit_color = lerp_rgba(colors.inactive, colors.active, hl);
 
-    // 1. 主唱文本：逐字演唱期使用预缓存单音节布局（Y 轴弹性上浮 + 0.5 羽化掩码扫光 + 柔和发光光晕）
+    // 1. 主唱文本：逐字演唱期使用预缓存单音节布局（AMLL Y 轴柔顺缓动上浮 + 0.5 羽化掩码扫光 + 柔和发光光晕）
     if line.has_main_text {
         if (is_singing_now || hold_or_fading)
             && timing_mode == LyricsTimingMode::Word
@@ -764,7 +883,7 @@ fn draw_amll_line(
                 snapshot,
                 &line.main_cached_syllables,
                 main_font_px,
-                effective_ms,
+                effective_ms_f64,
                 hl,
                 hold_or_fading,
                 &lit_color,
@@ -791,7 +910,7 @@ fn draw_amll_line(
                 snapshot,
                 &line.bg_cached_syllables,
                 bg_font_px,
-                effective_ms,
+                effective_ms_f64,
                 hl,
                 hold_or_fading,
                 &bg_lit,
@@ -826,52 +945,50 @@ fn draw_syllable_line(
     snapshot: &gtk::Snapshot,
     syllables: &[CachedSyllable],
     font_px: f32,
-    effective_ms: i64,
+    effective_ms_f64: f64,
     hl: f32,
     hold_or_fading: bool,
     lit_color: &gdk::RGBA,
     inactive_color: &gdk::RGBA,
     glow_color_opt: Option<gdk::RGBA>,
 ) {
-    // Pass 1: 紧致裁剪当前已起唱音节的柔和发光光晕（无嵌套 mask）
+    // Pass 1: 紧致裁剪当前已起唱音节的柔和发光光晕（轻量化半径 3.4px，无嵌套 mask）
     if let Some(glow_color) = glow_color_opt {
         let mut glow_bounds: Option<graphene::Rect> = None;
         for syl in syllables {
-            let started = hold_or_fading || effective_ms >= syl.begin_ms as i64;
+            let started = hold_or_fading || effective_ms_f64 >= syl.begin_ms as f64;
             if !started {
                 continue;
             }
-            let lift_y = compute_syllable_lift_y(
+            let lift_y = compute_syllable_lift_y_f64(
                 syl.begin_ms,
                 syl.end_ms,
-                effective_ms,
+                effective_ms_f64,
                 font_px,
                 hl,
-                hold_or_fading,
             );
             let r = graphene::Rect::new(
-                syl.x_left - 10.0,
-                syl.y_top + lift_y - 10.0,
-                syl.width + 20.0,
-                syl.height + 20.0,
+                syl.x_left - 8.0,
+                syl.y_top + lift_y - 8.0,
+                syl.width + 16.0,
+                syl.height + 16.0,
             );
             glow_bounds = Some(rect_union(glow_bounds, &r));
         }
         if let Some(bounds) = glow_bounds {
             snapshot.push_clip(&bounds);
-            snapshot.push_blur(5.2);
+            snapshot.push_blur(3.4);
             for syl in syllables {
-                let started = hold_or_fading || effective_ms >= syl.begin_ms as i64;
+                let started = hold_or_fading || effective_ms_f64 >= syl.begin_ms as f64;
                 if !started {
                     continue;
                 }
-                let lift_y = compute_syllable_lift_y(
+                let lift_y = compute_syllable_lift_y_f64(
                     syl.begin_ms,
                     syl.end_ms,
-                    effective_ms,
+                    effective_ms_f64,
                     font_px,
                     hl,
-                    hold_or_fading,
                 );
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(syl.x_left, syl.y_top + lift_y));
@@ -886,29 +1003,35 @@ fn draw_syllable_line(
     // Pass 2: 逐音节精确绘制 —— 未唱音节 & 已唱音节 0 离屏直绘，仅当前扫光音节启用迷你 push_mask
     let feather_px = (font_px * WORD_FADE_WIDTH_RATIO).max(8.0);
     for syl in syllables {
-        if hold_or_fading || effective_ms >= syl.end_ms as i64 {
-            let lift_y = compute_syllable_lift_y(
+        let b_f64 = syl.begin_ms as f64;
+        let e_f64 = syl.end_ms as f64;
+        if hold_or_fading || effective_ms_f64 >= e_f64 {
+            let lift_y = compute_syllable_lift_y_f64(
                 syl.begin_ms,
                 syl.end_ms,
-                effective_ms,
+                effective_ms_f64,
                 font_px,
                 hl,
-                hold_or_fading,
             );
             snapshot.save();
             snapshot.translate(&graphene::Point::new(syl.x_left, syl.y_top + lift_y));
             snapshot.append_layout(&syl.layout, lit_color);
             snapshot.restore();
-        } else if effective_ms <= syl.begin_ms as i64 {
+        } else if effective_ms_f64 <= b_f64 {
             snapshot.save();
             snapshot.translate(&graphene::Point::new(syl.x_left, syl.y_top));
             snapshot.append_layout(&syl.layout, inactive_color);
             snapshot.restore();
         } else {
-            let dur = syl.end_ms.saturating_sub(syl.begin_ms).max(1) as f32;
-            let progress = ((effective_ms as u64 - syl.begin_ms) as f32 / dur).clamp(0.0, 1.0);
-            let lift_y =
-                compute_syllable_lift_y(syl.begin_ms, syl.end_ms, effective_ms, font_px, hl, false);
+            let dur = (syl.end_ms.saturating_sub(syl.begin_ms)).max(1) as f64;
+            let progress = ((effective_ms_f64 - b_f64) / dur).clamp(0.0, 1.0) as f32;
+            let lift_y = compute_syllable_lift_y_f64(
+                syl.begin_ms,
+                syl.end_ms,
+                effective_ms_f64,
+                font_px,
+                hl,
+            );
 
             snapshot.save();
             snapshot.translate(&graphene::Point::new(syl.x_left, syl.y_top + lift_y));
@@ -984,9 +1107,19 @@ impl LyricsView {
         imp.spring.borrow_mut().jump_to(0.0);
         imp.last_focus_line.set(None);
         imp.last_effective_ms.set(0);
+        imp.last_effective_ms_f64.set(0.0);
         imp.user_scroll_until_us.set(0);
         imp.was_user_scroll_active.set(false);
         imp.hovered_line.set(None);
+        self.sync_tick_state();
+        self.queue_draw();
+    }
+
+    /// 通知歌词视图即将展开（短时压低离焦模糊，保证页滑动画在 240Hz 下零掉帧）。
+    pub fn notify_transition_started(&self, duration_ms: u64) {
+        let until = glib::monotonic_time()
+            .saturating_add((duration_ms.min(600) as i64).saturating_mul(1_000));
+        self.imp().transition_until_us.set(until);
         self.sync_tick_state();
         self.queue_draw();
     }
@@ -1119,6 +1252,18 @@ impl LyricsView {
 
     fn handle_pointer_motion(&self, viewport_y: Option<f64>) {
         let imp = self.imp();
+        let is_unsynced = imp
+            .lyrics
+            .borrow()
+            .as_deref()
+            .is_some_and(|l| l.timing_mode == LyricsTimingMode::Unsynced);
+        if is_unsynced {
+            imp.pointer_hovering.set(false);
+            if imp.hovered_line.replace(None).is_some() {
+                self.set_cursor_from_name(None);
+            }
+            return;
+        }
         let next_hovering = viewport_y.is_some();
         let prev_hovering = imp.pointer_hovering.replace(next_hovering);
 
@@ -1152,6 +1297,7 @@ impl LyricsView {
                 .or(imp.last_focus_line.get())
                 .unwrap_or(0);
             let in_interlude = compute_active_interlude(&cache.interludes, effective_ms).is_some();
+            let user_scroll_active = glib::monotonic_time() < imp.user_scroll_until_us.get();
             imp.line_anims.borrow_mut().update_targets(
                 &cache.metas,
                 timing_mode,
@@ -1163,6 +1309,7 @@ impl LyricsView {
                 next_hovering,
                 next_hovered_line,
                 false,
+                user_scroll_active,
             );
             drop(cache);
             self.sync_tick_state();
@@ -1172,54 +1319,43 @@ impl LyricsView {
 
     fn handle_wheel_scroll(&self, dy: f64) {
         let imp = self.imp();
-        if !self.has_lyrics() {
+        let lyrics_opt = imp.lyrics.borrow().clone();
+        let Some(lyrics) = lyrics_opt.as_deref().filter(|l| !l.lines.is_empty()) else {
             return;
-        }
+        };
+        let is_unsynced = lyrics.timing_mode == LyricsTimingMode::Unsynced;
         let max_scroll = {
             let cache = imp.layout_cache.borrow();
             (cache.total_height - (self.height() as f64)).max(0.0)
         };
-        let next_target = {
+        {
             let mut spring = imp.spring.borrow_mut();
             let t = (spring.target_y + dy * WHEEL_SCROLL_STEP_PX).clamp(0.0, max_scroll);
             spring.set_target(t);
-            t
-        };
-        imp.user_scroll_until_us
-            .set(glib::monotonic_time() + USER_SCROLL_COOLDOWN_US);
-        imp.was_user_scroll_active.set(true);
-
-        let cache = imp.layout_cache.borrow();
-        let timing_mode = imp
-            .lyrics
-            .borrow()
-            .as_ref()
-            .map(|l| l.timing_mode)
-            .unwrap_or_default();
-        let effective_ms = imp.last_effective_ms.get();
-        let scroll_focus_idx = compute_scroll_focus_index(&cache.metas, effective_ms)
-            .or(imp.last_focus_line.get())
-            .unwrap_or(0);
-        let in_interlude = compute_active_interlude(&cache.interludes, effective_ms).is_some();
-        imp.line_anims.borrow_mut().update_targets(
-            &cache.metas,
-            timing_mode,
-            effective_ms,
-            next_target,
-            scroll_focus_idx,
-            true,
-            in_interlude,
-            imp.pointer_hovering.get(),
-            imp.hovered_line.get(),
-            false,
-        );
-        drop(cache);
+        }
+        if is_unsynced {
+            imp.user_scroll_until_us.set(0);
+            imp.was_user_scroll_active.set(false);
+        } else {
+            imp.user_scroll_until_us
+                .set(glib::monotonic_time() + USER_SCROLL_COOLDOWN_US);
+            imp.was_user_scroll_active.set(true);
+        }
+        // 不在此处跳变 Y 坐标，交由 240Hz `on_frame_tick` 中的弹簧顺滑驱动并免去全量模糊
         self.sync_tick_state();
         self.queue_draw();
     }
 
     fn handle_click_at(&self, viewport_y: f64) {
         let imp = self.imp();
+        let is_unsynced = imp
+            .lyrics
+            .borrow()
+            .as_deref()
+            .is_some_and(|l| l.timing_mode == LyricsTimingMode::Unsynced);
+        if is_unsynced {
+            return;
+        }
         let scroll_y = imp.spring.borrow().scroll_y;
         let hit = {
             let cache = imp.layout_cache.borrow();
@@ -1243,7 +1379,12 @@ impl LyricsView {
         }
         let imp = self.imp();
         let now_us = glib::monotonic_time();
-        let user_scroll_active = imp.user_scroll_until_us.get() > now_us;
+        let is_unsynced = imp
+            .lyrics
+            .borrow()
+            .as_deref()
+            .is_some_and(|l| l.timing_mode == LyricsTimingMode::Unsynced);
+        let user_scroll_active = !is_unsynced && imp.user_scroll_until_us.get() > now_us;
         let spring_active = !imp.spring.borrow().is_settled();
         let line_anims_active = !imp.line_anims.borrow().is_settled();
         let palette_animating =
@@ -1254,10 +1395,11 @@ impl LyricsView {
             .as_ref()
             .and_then(|w| w.upgrade())
             .is_some_and(|bg| !bg.is_palette_settled());
-        let needs_tick = imp.is_playing.get()
+        let needs_tick = (imp.is_playing.get() && !is_unsynced)
             || spring_active
             || line_anims_active
             || user_scroll_active
+            || now_us < imp.transition_until_us.get()
             || palette_animating
             || shared_animating;
 
@@ -1283,7 +1425,7 @@ impl LyricsView {
             None => 1.0 / 240.0,
         };
 
-        // 优先对齐帧时钟采样时间，消除垂直同步帧内微抖动
+        // 优先对齐帧时钟采样时间，并通过 PLL 消除垂直同步微抖动与 PipeWire 量子阶跃
         let mono_us = glib::monotonic_time();
         let clock_us = if (frame_time_us - mono_us).abs() < 50_000 {
             frame_time_us
@@ -1293,24 +1435,43 @@ impl LyricsView {
         let now_pw_ns = (clock_us.max(0) as u64).saturating_mul(1_000);
         let offset_ms = imp.offset_ms.get();
 
-        let (effective_ms, gen_changed) = {
+        let (effective_ms_f64, gen_changed) = {
             let reader_opt = imp.clock_reader.borrow();
             if let Some(reader) = reader_opt.as_ref() {
-                imp.clock_tracker
-                    .borrow_mut()
-                    .sample(reader.as_ref(), now_pw_ns, offset_ms)
+                imp.clock_tracker.borrow_mut().sample_smooth(
+                    reader.as_ref(),
+                    now_pw_ns,
+                    offset_ms,
+                    dt_secs,
+                )
             } else {
-                (imp.last_effective_ms.get(), false)
+                (imp.last_effective_ms_f64.get(), false)
             }
         };
+        let effective_ms = effective_ms_f64.round() as i64;
         let prev_effective_ms = imp.last_effective_ms.replace(effective_ms);
+        let prev_effective_ms_f64 = imp.last_effective_ms_f64.replace(effective_ms_f64);
         let jumped_back = gen_changed && effective_ms + 300 < prev_effective_ms;
 
-        let user_scroll_active = mono_us < imp.user_scroll_until_us.get();
-        let prev_user_scroll = imp.was_user_scroll_active.replace(user_scroll_active);
-        let scroll_reacquired = prev_user_scroll && !user_scroll_active;
-
         let lyrics_opt = imp.lyrics.borrow().clone();
+        let is_unsynced = lyrics_opt
+            .as_deref()
+            .is_some_and(|l| l.timing_mode == LyricsTimingMode::Unsynced);
+
+        let user_scroll_active = !is_unsynced && mono_us < imp.user_scroll_until_us.get();
+        let prev_user_scroll = imp.was_user_scroll_active.replace(user_scroll_active);
+        let scroll_reacquired = !is_unsynced && prev_user_scroll && !user_scroll_active;
+        let in_transition = mono_us < imp.transition_until_us.get();
+
+        // 1. 若处于用户滚轮浏览或无时间戳纯文本阅读模式，先推进弹簧再对齐行坐标，避免反向跳变
+        let mut spring = imp.spring.borrow_mut();
+        let was_settled = spring.is_settled();
+        if !was_settled && (user_scroll_active || is_unsynced) {
+            spring.step(dt_secs);
+        }
+        let scroll_y_now = spring.scroll_y;
+        let target_y_before = spring.target_y;
+        drop(spring);
 
         if let Some(lyrics) = lyrics_opt.as_deref()
             && !lyrics.lines.is_empty()
@@ -1327,51 +1488,68 @@ impl LyricsView {
                     imp.immersive_style.get(),
                     imp.show_translations.get(),
                 );
-                let mut active_buf = imp.scratch_active.borrow_mut();
-                let active_focus =
-                    compute_active_lines_into(&lyrics.lines, effective_ms, &mut active_buf);
-                let scroll_focus = compute_scroll_focus_index(&cache.metas, effective_ms)
-                    .or(active_focus)
-                    .unwrap_or(0);
-                let active_interlude = compute_active_interlude(&cache.interludes, effective_ms);
+                if is_unsynced {
+                    imp.line_anims.borrow_mut().update_targets(
+                        &cache.metas,
+                        LyricsTimingMode::Unsynced,
+                        0,
+                        scroll_y_now,
+                        0,
+                        true,
+                        false,
+                        false,
+                        None,
+                        false,
+                        true,
+                    );
+                } else {
+                    let mut active_buf = imp.scratch_active.borrow_mut();
+                    let active_focus =
+                        compute_active_lines_into(&lyrics.lines, effective_ms, &mut active_buf);
+                    let scroll_focus = compute_scroll_focus_index(&cache.metas, effective_ms)
+                        .or(active_focus)
+                        .unwrap_or(0);
+                    let active_interlude =
+                        compute_active_interlude(&cache.interludes, effective_ms);
 
-                if !user_scroll_active {
-                    let focus_changed =
-                        imp.last_focus_line.replace(Some(scroll_focus)) != Some(scroll_focus);
-                    if focus_changed || gen_changed || scroll_reacquired {
-                        let target_y = compute_target_scroll_y(
-                            &cache.metas,
-                            scroll_focus,
-                            height_i as f64,
-                            cache.total_height,
-                        );
-                        imp.spring.borrow_mut().set_target(target_y);
+                    let mut target_scroll_y = target_y_before;
+                    if !user_scroll_active {
+                        let focus_changed =
+                            imp.last_focus_line.replace(Some(scroll_focus)) != Some(scroll_focus);
+                        if focus_changed || gen_changed || scroll_reacquired {
+                            target_scroll_y = compute_target_scroll_y(
+                                &cache.metas,
+                                scroll_focus,
+                                height_i as f64,
+                                cache.total_height,
+                            );
+                            imp.spring.borrow_mut().set_target(target_scroll_y);
+                        }
                     }
-                }
 
-                let target_scroll_y = imp.spring.borrow().target_y;
-                imp.line_anims.borrow_mut().update_targets(
-                    &cache.metas,
-                    lyrics.timing_mode,
-                    effective_ms,
-                    if user_scroll_active {
-                        imp.spring.borrow().scroll_y
-                    } else {
-                        target_scroll_y
-                    },
-                    scroll_focus,
-                    user_scroll_active,
-                    active_interlude.is_some(),
-                    imp.pointer_hovering.get(),
-                    imp.hovered_line.get(),
-                    jumped_back,
-                );
+                    imp.line_anims.borrow_mut().update_targets(
+                        &cache.metas,
+                        lyrics.timing_mode,
+                        effective_ms,
+                        if user_scroll_active {
+                            scroll_y_now
+                        } else {
+                            target_scroll_y
+                        },
+                        scroll_focus,
+                        user_scroll_active,
+                        active_interlude.is_some(),
+                        imp.pointer_hovering.get(),
+                        imp.hovered_line.get(),
+                        jumped_back,
+                        user_scroll_active || in_transition,
+                    );
+                }
             }
         }
 
         let mut spring = imp.spring.borrow_mut();
-        let was_settled = spring.is_settled();
-        if !was_settled {
+        if !spring.is_settled() && !(user_scroll_active || is_unsynced) {
             spring.step(dt_secs);
         }
         let is_settled = spring.is_settled();
@@ -1410,6 +1588,7 @@ impl LyricsView {
             .as_deref()
             .is_some_and(|l| !l.lines.is_empty() && l.timing_mode != LyricsTimingMode::Unsynced);
 
+        let clock_moved = (effective_ms_f64 - prev_effective_ms_f64).abs() >= 0.25;
         let needs_redraw = !was_settled
             || !is_settled
             || !lines_were_settled
@@ -1417,16 +1596,17 @@ impl LyricsView {
             || gen_changed
             || fluid_updated
             || shared_updated
-            || (imp.is_playing.get() && has_animated_lyrics && effective_ms != prev_effective_ms);
+            || (imp.is_playing.get() && has_animated_lyrics && clock_moved);
 
         if needs_redraw {
             self.queue_draw();
         }
 
-        let still_needed = imp.is_playing.get()
+        let still_needed = (imp.is_playing.get() && !is_unsynced)
             || !is_settled
             || !lines_are_settled
             || user_scroll_active
+            || in_transition
             || !palette_settled
             || !shared_settled;
         if still_needed {

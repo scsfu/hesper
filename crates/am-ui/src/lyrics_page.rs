@@ -240,6 +240,26 @@ impl HesperLyricsPage {
         Self::default()
     }
 
+    /// 展开歌词页前同步预热 64×64 流体背景纹理与左栏封面尺寸，避免切页动画第 2 帧二次重排跳变。
+    pub fn prepare_for_window_size(&self, width: i32, height: i32) {
+        let imp = self.imp();
+        if let Some(bg) = imp.fluid_bg.get() {
+            let _ = bg.ensure_texture_clone();
+        }
+        if !imp.narrow.get() && width >= 760 && height >= 480 {
+            let by_h = ((height as f64) * 0.48).round() as i32;
+            let by_w = ((width as f64) * 0.35).round() as i32;
+            let target_side = by_h.min(by_w).clamp(300, 460);
+            if imp.last_cover_side.get() != target_side {
+                imp.pending_cover_resize.set(false);
+                imp.last_cover_side.set(target_side);
+                imp.left_clamp.set_maximum_size(target_side);
+                imp.cover_frame.set_responsive_size(120, target_side);
+                imp.left_inner_box.set_size_request(target_side, -1);
+            }
+        }
+    }
+
     /// 将冻结契约下的 [`LyricsView`] 挂载进右栏槽位，并绑定外层共享 `FluidBackgroundView` 以启用 `Screen` 融合。
     pub fn mount_lyrics_view(&self, lv: &LyricsView) {
         if let Some(bg) = self.imp().fluid_bg.get() {

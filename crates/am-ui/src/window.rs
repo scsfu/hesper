@@ -1673,6 +1673,13 @@ impl HesperWindow {
     /// 切换主窗口顶层 `GtkStack` 的全屏沉浸歌词页（彻底避免弹窗遮罩掉帧与高度塌陷）。
     pub fn set_lyrics_open(&self, open: bool) {
         let imp = self.imp();
+        if open {
+            imp.lyrics_page
+                .prepare_for_window_size(self.width(), self.height());
+            if let Some(lv) = imp.lyrics_view.get() {
+                lv.notify_transition_started(180);
+            }
+        }
         imp.root_view_stack
             .set_visible_child_name(if open { "lyrics" } else { "main" });
     }

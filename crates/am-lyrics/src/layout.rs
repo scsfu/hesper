@@ -405,17 +405,23 @@ impl LineAnimationBank {
         is_pointer_hovering: bool,
         hovered_line: Option<usize>,
         hard_reset_highlights: bool,
+        suppress_all_blur: bool,
     ) {
         self.ensure_len(metas, target_scroll_y);
         if metas.is_empty() {
             return;
         }
 
+        let is_unsynced = timing_mode == LyricsTimingMode::Unsynced;
         let mut active_indices = Vec::new();
-        let active_focus =
-            compute_active_lines_from_metas_into(metas, effective_ms, &mut active_indices);
-        let focus_changed =
-            self.initialized && self.last_scroll_focus_idx != Some(scroll_focus_idx);
+        let active_focus = if is_unsynced {
+            None
+        } else {
+            compute_active_lines_from_metas_into(metas, effective_ms, &mut active_indices)
+        };
+        let focus_changed = !is_unsynced
+            && self.initialized
+            && self.last_scroll_focus_idx != Some(scroll_focus_idx);
         self.last_scroll_focus_idx = Some(scroll_focus_idx);
         self.initialized = true;
 
@@ -423,7 +429,7 @@ impl LineAnimationBank {
 
         for (idx, (state, meta)) in self.lines.iter_mut().zip(metas.iter()).enumerate() {
             let next_y = meta.y_top - target_scroll_y;
-            if immediate_y {
+            if immediate_y || is_unsynced {
                 state.target_y = next_y;
                 state.stagger_delay_secs = 0.0;
                 state.y_screen = next_y;
@@ -437,8 +443,22 @@ impl LineAnimationBank {
                 state.target_y = next_y;
             }
 
-            let is_singing_now =
-                timing_mode == LyricsTimingMode::Unsynced || active_indices.contains(&idx);
+            if is_unsynced {
+                state.target_highlight = 1.0;
+                state.target_scale = ACTIVE_LINE_SCALE;
+                state.target_hover_alpha = 0.0;
+                state.target_blur_suppress = 1.0;
+                if hard_reset_highlights || !self.initialized {
+                    state.highlight_alpha = 1.0;
+                    state.scale = ACTIVE_LINE_SCALE;
+                    state.scale_vel = 0.0;
+                    state.hover_alpha = 0.0;
+                    state.blur_suppress = 1.0;
+                }
+                continue;
+            }
+
+            let is_singing_now = active_indices.contains(&idx);
             let hold_after_end = !in_interlude
                 && active_focus == Some(idx)
                 && now_opt.is_some_and(|now| now >= meta.begin_ms);
@@ -451,7 +471,7 @@ impl LineAnimationBank {
             state.target_highlight = tgt_hl;
 
             let line_hovered = hovered_line == Some(idx);
-            let tgt_scale = if timing_mode == LyricsTimingMode::Unsynced || tgt_hl > 0.5 {
+            let tgt_scale = if tgt_hl > 0.5 {
                 ACTIVE_LINE_SCALE
             } else if line_hovered {
                 HOVER_LINE_SCALE
@@ -461,7 +481,7 @@ impl LineAnimationBank {
             state.target_scale = tgt_scale;
 
             state.target_hover_alpha = if line_hovered { 1.0 } else { 0.0 };
-            state.target_blur_suppress = if line_hovered {
+            state.target_blur_suppress = if suppress_all_blur || line_hovered {
                 1.0
             } else if is_pointer_hovering {
                 0.58
@@ -650,36 +670,39 @@ pub fn compute_active_lines(lines: &[LyricLine], effective_ms: i64) -> ActiveLin
     }
 }
 
-/// 计算正在演唱音节的平滑 Y 轴弹性上浮位移（负数代表上移；唱完保持至行结束并随高亮 420ms 平滑落回）。
+/// 计算正在演唱音节的平滑 Y 轴弹性上浮位移（复刻 AMLL `lyric-line.ts` `floatAnimation` 时序：
+/// `max(950ms, dur)` 缓动浮起至 `-0.052em..=-0.068em`，无起唱硬跳与句中回弹，并在 `hl` 淡出期柔顺落回 `0`）。
+pub fn compute_syllable_lift_y_f64(
+    begin_ms: u64,
+    end_ms: u64,
+    effective_ms: f64,
+    font_px: f32,
+    hl: f32,
+) -> f32 {
+    if hl <= 0.004 || !effective_ms.is_finite() || effective_ms < begin_ms as f64 {
+        return 0.0;
+    }
+    let dur_ms = end_ms.saturating_sub(begin_ms) as f64;
+    let base_ratio = if dur_ms >= 1_000.0 { 0.068 } else { 0.052 };
+    let max_lift = (font_px * base_ratio).clamp(1.8, 3.6);
+    let float_dur_ms = dur_ms.max(950.0);
+    let u = ((effective_ms - begin_ms as f64) / float_dur_ms).clamp(0.0, 1.0) as f32;
+    let rise = u * u * (3.0 - 2.0 * u);
+    let hl_clamped = hl.clamp(0.0, 1.0);
+    let hl_ease = hl_clamped * hl_clamped * (3.0 - 2.0 * hl_clamped);
+    -max_lift * rise * hl_ease
+}
+
+/// 兼容整数毫秒调用的音节 Y 轴平滑上浮位移接口。
 pub fn compute_syllable_lift_y(
     begin_ms: u64,
     end_ms: u64,
     effective_ms: i64,
     font_px: f32,
     hl: f32,
-    hold_or_fading: bool,
+    _hold_or_fading: bool,
 ) -> f32 {
-    if hl <= 0.004 || effective_ms < 0 {
-        return 0.0;
-    }
-    let max_lift = (font_px * 0.115).clamp(3.0, 7.5);
-    let now = effective_ms as u64;
-    if hold_or_fading && now >= end_ms {
-        return -max_lift * 0.65 * hl;
-    }
-    if now < begin_ms {
-        return 0.0;
-    }
-    let dur = end_ms.saturating_sub(begin_ms).max(1) as f32;
-    let p = ((now.saturating_sub(begin_ms) as f32) / dur).clamp(0.0, 1.0);
-    if now >= end_ms {
-        -max_lift * 0.65 * hl
-    } else {
-        // ease-out 上浮 + 演唱期柔和浮起顶波，消除机械硬切
-        let rise = 1.0 - (1.0 - p).powi(2);
-        let crest = (p * std::f32::consts::PI).sin() * 0.35;
-        -max_lift * (rise * 0.65 + crest) * hl
-    }
+    compute_syllable_lift_y_f64(begin_ms, end_ms, effective_ms as f64, font_px, hl)
 }
 
 /// 计算单个音节在当前毫秒位置的归一化进度 `[0.0, 1.0]`。
@@ -698,12 +721,14 @@ pub fn compute_syllable_progress(syl: &LyricSyllable, effective_ms: i64) -> f64 
     (elapsed as f64 / dur as f64).clamp(0.0, 1.0)
 }
 
-/// 跟踪 `AudioClockReader` 的 `generation` 跳变与暂停冻结语义。
+/// 跟踪 `AudioClockReader` 的 `generation` 跳变、暂停冻结与 240Hz 亚毫秒平滑锁相 (`PLL`)。
 #[derive(Debug, Default)]
 pub struct ClockTracker {
     last_generation: u64,
     last_effective_ms: i64,
     last_playing: bool,
+    smooth_ms: f64,
+    has_smooth: bool,
 }
 
 impl ClockTracker {
@@ -711,6 +736,8 @@ impl ClockTracker {
         self.last_generation = 0;
         self.last_effective_ms = 0;
         self.last_playing = false;
+        self.smooth_ms = 0.0;
+        self.has_smooth = false;
     }
 
     /// 零锁读取当前时钟并处理 `generation` 切换与暂停冻结。
@@ -735,6 +762,8 @@ impl ClockTracker {
             }
             self.last_generation = reading.generation;
             self.last_effective_ms = reading.effective_lyric_ms;
+            self.smooth_ms = reading.effective_lyric_ms as f64;
+            self.has_smooth = true;
             self.last_playing = snap.is_playing;
             (reading.effective_lyric_ms, gen_changed)
         } else {
@@ -742,8 +771,67 @@ impl ClockTracker {
         }
     }
 
+    /// 针对 240Hz 渲染的亚毫秒锁相平滑时钟采样，消除 PipeWire 量子跳变与单调时钟抖动，
+    /// 同时在 Seek / 切歌 (`generation` 切换) 与暂停/恢复瞬间保持精确对齐。
+    pub fn sample_smooth(
+        &mut self,
+        reader: &dyn AudioClockReader,
+        now_pw_ns: u64,
+        offset_ms: i32,
+        dt_secs: f64,
+    ) -> (f64, bool) {
+        let snap = reader.read_snapshot();
+        if snap.generation == 0 || snap.pw_rate_denom == 0 || snap.sample_rate_hz == 0 {
+            self.last_playing = snap.is_playing;
+            return (self.smooth_ms, false);
+        }
+
+        let gen_changed = snap.generation != self.last_generation;
+        let Some(reading) = reader.extrapolated_position_ms(now_pw_ns, offset_ms) else {
+            return (self.smooth_ms, false);
+        };
+        let raw_ms = reading.effective_lyric_ms as f64;
+
+        if !snap.is_playing {
+            self.last_generation = reading.generation;
+            self.last_effective_ms = reading.effective_lyric_ms;
+            self.smooth_ms = raw_ms;
+            self.has_smooth = true;
+            self.last_playing = false;
+            return (self.smooth_ms, gen_changed);
+        }
+
+        if gen_changed
+            || !self.has_smooth
+            || !self.last_playing
+            || (raw_ms - self.smooth_ms).abs() > 180.0
+        {
+            self.smooth_ms = raw_ms;
+            self.has_smooth = true;
+        } else {
+            let dt = if dt_secs.is_finite() {
+                dt_secs.clamp(0.0, MAX_FRAME_DT_SECS)
+            } else {
+                0.0
+            };
+            let predicted = self.smooth_ms + dt * 1_000.0;
+            let err = raw_ms - predicted;
+            let corr = err * (1.0 - (-dt * 8.0).exp());
+            self.smooth_ms = (predicted + corr).max(self.smooth_ms);
+        }
+
+        self.last_generation = reading.generation;
+        self.last_effective_ms = self.smooth_ms.round() as i64;
+        self.last_playing = true;
+        (self.smooth_ms, gen_changed)
+    }
+
     pub fn effective_ms(&self) -> i64 {
         self.last_effective_ms
+    }
+
+    pub fn smooth_ms(&self) -> f64 {
+        self.smooth_ms
     }
 
     pub fn generation(&self) -> u64 {
@@ -910,23 +998,27 @@ pub struct VisualLineMetrics {
     pub byte_end: usize,
 }
 
-/// 单行歌词的缓存 Pango 布局与几何测量结果。
+/// 单行歌词的缓存 Pango 布局与几何测量结果（单音节布局按需懒构建，消除切歌/开页首帧尖峰）。
 #[derive(Debug)]
 pub struct CachedMeasuredLine {
     pub meta: MeasuredLineMeta,
     pub has_main_text: bool,
+    pub main_text: String,
     pub main_layout: pango::Layout,
     pub main_y_offset: f32,
     pub main_height: f32,
     pub main_visual_lines: Vec<VisualLineMetrics>,
     pub main_syllables: Vec<SyllableByteSpan>,
     pub main_cached_syllables: Vec<CachedSyllable>,
+    pub main_syllables_built: bool,
     pub bg_layout: Option<pango::Layout>,
+    pub bg_display_text: Option<String>,
     pub bg_y_offset: f32,
     pub bg_height: f32,
     pub bg_visual_lines: Vec<VisualLineMetrics>,
     pub bg_syllables: Vec<SyllableByteSpan>,
     pub bg_cached_syllables: Vec<CachedSyllable>,
+    pub bg_syllables_built: bool,
     pub sub_layouts: Vec<(pango::Layout, f32)>,
     /// 本行所有墨迹（主词/背景/翻译）精确水平包络，用于严密裁剪 `push_blur` 区域。
     pub ink_x_left: f32,
@@ -943,6 +1035,9 @@ pub struct LyricsLayoutCache {
     cached_lyrics_ptr: usize,
     cached_immersive: bool,
     cached_show_translations: bool,
+    cached_word_mode: bool,
+    main_desc: Option<pango::FontDescription>,
+    bg_desc: Option<pango::FontDescription>,
     pub lines: Vec<CachedMeasuredLine>,
     pub metas: Vec<MeasuredLineMeta>,
     pub interludes: Vec<InterludeLayout>,
@@ -951,8 +1046,9 @@ pub struct LyricsLayoutCache {
     pub content_width: f32,
     pub main_font_px: f32,
     pub bg_font_px: f32,
-    placeholder_layout: Option<pango::Layout>,
+    pub placeholder_layout: Option<pango::Layout>,
     placeholder_width: i32,
+    pub placeholder_wrap_width: f32,
 }
 
 impl LyricsLayoutCache {
@@ -960,6 +1056,9 @@ impl LyricsLayoutCache {
         self.cached_width = 0;
         self.cached_height = 0;
         self.cached_lyrics_ptr = 0;
+        self.cached_word_mode = false;
+        self.main_desc = None;
+        self.bg_desc = None;
         self.lines.clear();
         self.metas.clear();
         self.interludes.clear();
@@ -969,16 +1068,19 @@ impl LyricsLayoutCache {
     pub fn ensure_placeholder(&mut self, pango_ctx: &pango::Context, width: i32) -> &pango::Layout {
         let target_w = width.max(120);
         if self.placeholder_layout.is_none() || self.placeholder_width != target_w {
+            let wrap_w = (target_w - 48).max(80);
             let layout = pango::Layout::new(pango_ctx);
             layout.set_alignment(pango::Alignment::Center);
             layout.set_wrap(pango::WrapMode::WordChar);
-            layout.set_width(((target_w - 48).max(80)) * pango::SCALE);
+            layout.set_width(wrap_w * pango::SCALE);
+            layout.set_spacing(8 * pango::SCALE);
             let mut desc = pango::FontDescription::from_string("Sans Bold 22");
             desc.set_absolute_size(24.0 * (pango::SCALE as f64));
             layout.set_font_description(Some(&desc));
             layout.set_text("♪\nInstrumental / No Lyrics");
             self.placeholder_layout = Some(layout);
             self.placeholder_width = target_w;
+            self.placeholder_wrap_width = wrap_w as f32;
         }
         self.placeholder_layout.as_ref().expect("placeholder built")
     }
@@ -1012,6 +1114,7 @@ impl LyricsLayoutCache {
         self.cached_lyrics_ptr = ptr;
         self.cached_immersive = immersive;
         self.cached_show_translations = show_translations;
+        self.cached_word_mode = lyrics.is_some_and(|l| l.timing_mode == LyricsTimingMode::Word);
         self.lines.clear();
         self.metas.clear();
         self.interludes.clear();
@@ -1061,13 +1164,27 @@ impl LyricsLayoutCache {
         sub_desc.set_weight(pango::Weight::Medium);
         sub_desc.set_absolute_size(sub_font_px * (pango::SCALE as f64));
 
+        let is_unsynced = lyrics.timing_mode == LyricsTimingMode::Unsynced;
         let vp_h = viewport_height.max(200) as f64;
-        let top_pad = vp_h * LYRICS_FOCUS_ANCHOR_RATIO;
-        let bottom_pad = vp_h * 0.55;
-        let line_gap = (main_font_px * 0.88).clamp(28.0, 54.0);
+        let (top_pad, bottom_pad, line_gap) = if is_unsynced {
+            (36.0, 64.0, (main_font_px * 0.56).clamp(18.0, 34.0))
+        } else {
+            (
+                vp_h * LYRICS_FOCUS_ANCHOR_RATIO,
+                vp_h * 0.55,
+                (main_font_px * 0.88).clamp(28.0, 54.0),
+            )
+        };
         let section_extra_gap = (main_font_px * 0.60).clamp(18.0, 36.0);
 
-        let detected_interludes = detect_interludes(&lyrics.lines);
+        self.main_desc = Some(main_desc.clone());
+        self.bg_desc = Some(bg_desc.clone());
+
+        let detected_interludes = if is_unsynced {
+            Vec::new()
+        } else {
+            detect_interludes(&lyrics.lines)
+        };
         let mut interlude_cursor = 0usize;
         let mut cursor_y = top_pad;
         let mut prev_song_part: Option<&str> = None;
@@ -1117,30 +1234,15 @@ impl LyricsLayoutCache {
             } else {
                 Vec::new()
             };
-            let main_syllables = if has_main_text {
+            let main_syllables = if has_main_text && !is_unsynced {
                 map_syllables_to_bytes(&line.text, &line.syllables)
-            } else {
-                Vec::new()
-            };
-            let main_cached_syllables = if has_main_text
-                && lyrics.timing_mode == LyricsTimingMode::Word
-                && !main_syllables.is_empty()
-            {
-                build_cached_syllables(
-                    pango_ctx,
-                    &line.text,
-                    &main_layout,
-                    &main_visual_lines,
-                    &main_syllables,
-                    &main_desc,
-                )
             } else {
                 Vec::new()
             };
 
             let mut local_y = main_h;
 
-            let (bg_layout, bg_y_offset, bg_h, bg_visual_lines, bg_syllables, bg_cached_syllables) =
+            let (bg_layout, bg_display_text, bg_y_offset, bg_h, bg_visual_lines, bg_syllables) =
                 if let Some(bg_raw) = line.background_text.as_deref() {
                     let bg_display = normalize_bg_parens(bg_raw);
                     let layout =
@@ -1148,25 +1250,16 @@ impl LyricsLayoutCache {
                     let (_, bg_logical) = layout.pixel_extents();
                     let h = (bg_logical.height().max(1)) as f32;
                     let vlines = extract_visual_lines(&layout);
-                    let syls = map_bg_syllables(&bg_display, bg_raw, &line.background_syllables);
-                    let cached_syls =
-                        if lyrics.timing_mode == LyricsTimingMode::Word && !syls.is_empty() {
-                            build_cached_syllables(
-                                pango_ctx,
-                                &bg_display,
-                                &layout,
-                                &vlines,
-                                &syls,
-                                &bg_desc,
-                            )
-                        } else {
-                            Vec::new()
-                        };
+                    let syls = if is_unsynced {
+                        Vec::new()
+                    } else {
+                        map_bg_syllables(&bg_display, bg_raw, &line.background_syllables)
+                    };
                     let y_off = if has_main_text { local_y + 8.0 } else { 0.0 };
                     local_y = y_off + h;
-                    (Some(layout), y_off, h, vlines, syls, cached_syls)
+                    (Some(layout), Some(bg_display), y_off, h, vlines, syls)
                 } else {
-                    (None, 0.0, 0.0, Vec::new(), Vec::new(), Vec::new())
+                    (None, None, 0.0, 0.0, Vec::new(), Vec::new())
                 };
 
             let mut ink_min_x = content_w;
@@ -1212,7 +1305,7 @@ impl LyricsLayoutCache {
                 .checked_sub(1)
                 .map(|p| lyrics.lines[p].end_ms)
                 .unwrap_or(0);
-            let enter_ms = if lyrics.timing_mode == LyricsTimingMode::Unsynced {
+            let enter_ms = if is_unsynced {
                 line.begin_ms
             } else {
                 line.begin_ms
@@ -1235,18 +1328,22 @@ impl LyricsLayoutCache {
             self.lines.push(CachedMeasuredLine {
                 meta,
                 has_main_text,
+                main_text: line.text.clone(),
                 main_layout,
                 main_y_offset: 0.0,
                 main_height: main_h,
                 main_visual_lines,
                 main_syllables,
-                main_cached_syllables,
+                main_cached_syllables: Vec::new(),
+                main_syllables_built: false,
                 bg_layout,
+                bg_display_text,
                 bg_y_offset,
                 bg_height: bg_h,
                 bg_visual_lines,
                 bg_syllables,
-                bg_cached_syllables,
+                bg_cached_syllables: Vec::new(),
+                bg_syllables_built: false,
                 sub_layouts,
                 ink_x_left,
                 ink_width,
@@ -1258,6 +1355,82 @@ impl LyricsLayoutCache {
         self.total_height = cursor_y + bottom_pad;
         true
     }
+
+    /// 懒构建单行逐字 Pango 布局（仅对实际进入演唱/淡出期的行执行，零首帧重排卡顿）。
+    pub fn ensure_line_syllables(&mut self, pango_ctx: &pango::Context, line_idx: usize) {
+        if !self.cached_word_mode {
+            return;
+        }
+        let Some(line) = self.lines.get_mut(line_idx) else {
+            return;
+        };
+        if !line.main_syllables_built
+            && line.has_main_text
+            && !line.main_syllables.is_empty()
+            && let Some(ref main_desc) = self.main_desc
+        {
+            line.main_cached_syllables = build_cached_syllables(
+                pango_ctx,
+                &line.main_text,
+                &line.main_layout,
+                &line.main_visual_lines,
+                &line.main_syllables,
+                main_desc,
+            );
+            line.main_syllables_built = true;
+        }
+        if !line.bg_syllables_built
+            && let (Some(bg_layout), Some(bg_text), Some(bg_desc)) = (
+                line.bg_layout.as_ref(),
+                line.bg_display_text.as_deref(),
+                self.bg_desc.as_ref(),
+            )
+            && !line.bg_syllables.is_empty()
+        {
+            line.bg_cached_syllables = build_cached_syllables(
+                pango_ctx,
+                bg_text,
+                bg_layout,
+                &line.bg_visual_lines,
+                &line.bg_syllables,
+                bg_desc,
+            );
+            line.bg_syllables_built = true;
+        }
+    }
+}
+
+/// 计算无歌词居中占位布局原点与安全裁剪框（避免居中文本在 `logical.x > 0` 时被二次右偏与截断）。
+///
+/// 返回 `(origin_x, origin_y, [clip_x, clip_y, clip_w, clip_h])`。
+pub fn compute_placeholder_geometry(
+    viewport_w: f32,
+    viewport_h: f32,
+    wrap_w: f32,
+    logical_x: f32,
+    logical_y: f32,
+    logical_w: f32,
+    logical_h: f32,
+) -> (f32, f32, [f32; 4]) {
+    let origin_x = ((viewport_w - wrap_w) * 0.5).max(0.0);
+    let origin_y = ((viewport_h - logical_h) * 0.5).max(16.0) - logical_y;
+    let vis_x = origin_x + logical_x;
+    let vis_y = origin_y + logical_y;
+    let pad = 24.0;
+    let clip_x = (vis_x - pad).max(0.0);
+    let clip_y = (vis_y - pad).max(0.0);
+    let clip_r = (vis_x + logical_w + pad).min(viewport_w);
+    let clip_b = (vis_y + logical_h + pad).min(viewport_h);
+    (
+        origin_x,
+        origin_y,
+        [
+            clip_x,
+            clip_y,
+            (clip_r - clip_x).max(0.0),
+            (clip_b - clip_y).max(0.0),
+        ],
+    )
 }
 
 /// 探测前奏及句间长间奏（返回 `(begin_ms, end_ms, insert_before_line, align_right)`）。
@@ -1626,6 +1799,7 @@ mod tests {
             false,
             None,
             true,
+            false,
         );
         assert_eq!(bank.lines[0].highlight_alpha, 1.0);
         assert_eq!(bank.lines[0].scale, ACTIVE_LINE_SCALE);
@@ -1643,6 +1817,7 @@ mod tests {
             false,
             true,
             Some(0),
+            false,
             false,
         );
         assert_eq!(bank.lines[1].stagger_delay_secs, 0.0);
@@ -1673,11 +1848,16 @@ mod tests {
 
     #[test]
     fn syllable_lift_and_early_entry_anchor_behave_smoothly() {
-        let lift_mid = compute_syllable_lift_y(1_000, 2_000, 1_500, 48.0, 1.0, false);
-        let lift_done = compute_syllable_lift_y(1_000, 2_000, 2_200, 48.0, 1.0, true);
-        let lift_faded = compute_syllable_lift_y(1_000, 2_000, 2_500, 48.0, 0.0, true);
-        assert!((-7.5..-3.0).contains(&lift_mid));
-        assert!(lift_done < 0.0 && lift_done > lift_mid);
+        let lift_start = compute_syllable_lift_y_f64(1_000, 1_200, 1_030.0, 48.0, 1.0);
+        let lift_mid = compute_syllable_lift_y_f64(1_000, 1_200, 1_475.0, 48.0, 1.0);
+        let lift_peak = compute_syllable_lift_y_f64(1_000, 1_200, 2_000.0, 48.0, 1.0);
+        let lift_fading = compute_syllable_lift_y_f64(1_000, 1_200, 2_200.0, 48.0, 0.5);
+        let lift_faded = compute_syllable_lift_y_f64(1_000, 1_200, 2_500.0, 48.0, 0.0);
+        // 起唱 30ms 内零硬跳，短音节也以 ~950ms AMLL 曲线柔和缓动抬升
+        assert!(lift_start < 0.0 && lift_start > -0.3);
+        assert!(lift_mid < lift_start && lift_peak <= lift_mid);
+        assert!((-3.6..=-1.8).contains(&lift_peak));
+        assert!(lift_fading < 0.0 && lift_fading > lift_peak);
         assert_eq!(lift_faded, 0.0);
 
         let metas = vec![
@@ -1891,5 +2071,67 @@ mod tests {
         assert_eq!(compute_syllable_progress(&syl, 900), 0.0);
         assert!((compute_syllable_progress(&syl, 1_500) - 0.5).abs() < 1e-6);
         assert_eq!(compute_syllable_progress(&syl, 2_200), 1.0);
+    }
+
+    #[test]
+    fn clock_tracker_pll_smooths_quantum_steps_and_snaps_on_generation() {
+        let store = AtomicClockStore::new();
+        let mut tracker = ClockTracker::default();
+        store.publish(AudioClockSnapshot {
+            generation: 1,
+            logical_base_pts_ns: 1_000_000_000,
+            pw_base_ticks: 0,
+            pw_now_ns: 1_000_000_000,
+            pw_delay_ns: 0,
+            pw_ticks: 0,
+            pw_rate_num: 1,
+            pw_rate_denom: 48_000,
+            pw_buffered_frames: 0,
+            sample_rate_hz: 48_000,
+            is_playing: true,
+        });
+        let (t0, ch0) = tracker.sample_smooth(&store, 1_000_000_000, 0, 1.0 / 240.0);
+        assert!(ch0);
+        assert!((t0 - 1_000.0).abs() < 0.01);
+
+        // 模拟帧时间略早于 pw_now_ns 导致的负差值抖动：PLL 必须保持 240Hz 单调顺滑前推而非回退卡死
+        let (t1, ch1) = tracker.sample_smooth(&store, 998_000_000, 0, 1.0 / 240.0);
+        assert!(!ch1);
+        assert!(t1 > t0 && t1 <= t0 + 10.0);
+
+        // 模拟 20ms PipeWire 量子跳变，PLL 持续单调递增
+        let (t2, _) = tracker.sample_smooth(&store, 1_020_000_000, 0, 1.0 / 240.0);
+        assert!(t2 > t1);
+
+        // 模拟新曲目 generation 递增与归零：必须瞬间重置，绝不拖延残余毫秒
+        store.publish(AudioClockSnapshot {
+            generation: 2,
+            logical_base_pts_ns: 0,
+            pw_base_ticks: 0,
+            pw_now_ns: 1_050_000_000,
+            pw_delay_ns: 0,
+            pw_ticks: 0,
+            pw_rate_num: 1,
+            pw_rate_denom: 48_000,
+            pw_buffered_frames: 0,
+            sample_rate_hz: 48_000,
+            is_playing: false,
+        });
+        let (t3, ch3) = tracker.sample_smooth(&store, 1_060_000_000, 0, 1.0 / 240.0);
+        assert!(ch3);
+        assert_eq!(t3, 0.0);
+    }
+
+    #[test]
+    fn placeholder_geometry_centers_glyphs_without_double_offset_or_clipping() {
+        let (origin_x, origin_y, clip) =
+            compute_placeholder_geometry(1200.0, 800.0, 1152.0, 420.0, 0.0, 312.0, 64.0);
+        let vis_left = origin_x + 420.0;
+        let vis_right = vis_left + 312.0;
+        let center_x = (vis_left + vis_right) * 0.5;
+        assert!((center_x - 600.0).abs() < 0.01);
+        assert!(origin_y > 300.0 && origin_y < 400.0);
+        assert!(vis_left >= clip[0]);
+        assert!(vis_right <= clip[0] + clip[2]);
     }
 }

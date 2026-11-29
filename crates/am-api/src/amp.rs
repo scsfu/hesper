@@ -337,22 +337,59 @@ impl<S: SecretStorage> AmpClient<S> {
             CatalogCollectionKind::Playlist => "playlists",
         };
         let url = format!(
-            "{}/v1/me/library/{resource}/{collection_id}?include=tracks&extend=extendedAssetUrls",
+            "{}/v1/me/library/{resource}/{collection_id}?include=tracks&include[library-songs]=catalog&extend=extendedAssetUrls",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, true).await?;
         parse_library_collection_json(&json, kind, collection_id)
     }
 
-    /// 拉取曲目 Apple Music TTML 歌词（优先逐字 `syllable-lyrics`，不存在时回退逐行 `lyrics`）。
+    /// 将资料库曲目 ID (`i.XXXX`) 归一化解析为标准 Apple Music Catalog ID；纯数字 ID 直接透传。
+    pub async fn resolve_catalog_song_id(&self, song_id: &str) -> Result<String, AmpError> {
+        let trimmed = song_id.trim();
+        if trimmed.is_empty() {
+            return Err(AmpError::NotFound(song_id.to_string()));
+        }
+        if trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(trimmed.to_string());
+        }
+
+        let catalog_rel_url = format!("{}/v1/me/library/songs/{trimmed}/catalog", self.base_url);
+        if let Ok(json) = self.get_json_with_auth(&catalog_rel_url, true).await
+            && let Some(cat_id) = parse_first_data_id(&json)
+        {
+            return Ok(cat_id);
+        }
+
+        let detail_url = format!(
+            "{}/v1/me/library/songs/{trimmed}?include=catalog",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&detail_url, true).await?;
+        json.pointer("/data/0/attributes/playParams/catalogId")
+            .or_else(|| json.pointer("/data/0/relationships/catalog/data/0/id"))
+            .or_else(|| json.pointer("/data/0/attributes/playParams/reportingId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| AmpError::NotFound(trimmed.to_string()))
+    }
+
+    /// 拉取曲目 Apple Music TTML 歌词（自动归一化 `i.XXXX` 资料库 ID，优先逐字 `syllable-lyrics`，失败或无逐字时平滑回退逐行 `lyrics`）。
     pub async fn fetch_song_lyrics_ttml(
         &self,
         storefront: &str,
         song_id: &str,
     ) -> Result<Option<String>, AmpError> {
         let sf = normalize_storefront(storefront);
+        let effective_id = match self.resolve_catalog_song_id(song_id).await {
+            Ok(resolved) => resolved,
+            Err(AmpError::Auth(e)) => return Err(AmpError::Auth(e)),
+            Err(_) => song_id.trim().to_string(),
+        };
         let syllable_url = format!(
-            "{}/v1/catalog/{sf}/songs/{song_id}/syllable-lyrics",
+            "{}/v1/catalog/{sf}/songs/{effective_id}/syllable-lyrics",
             self.base_url
         );
         match self.get_json_with_auth(&syllable_url, true).await {
@@ -361,11 +398,21 @@ impl<S: SecretStorage> AmpClient<S> {
                     return Ok(Some(ttml));
                 }
             }
-            Err(AmpError::NotFound(_)) | Err(AmpError::ApiStatus { status: 404, .. }) => {}
-            Err(e) => return Err(e),
+            Err(AmpError::Auth(e)) => return Err(AmpError::Auth(e)),
+            Err(e) => {
+                tracing::debug!(
+                    song_id = %song_id,
+                    catalog_id = %effective_id,
+                    error = %e,
+                    "syllable-lyrics 不可用，回退尝试逐行 /lyrics"
+                );
+            }
         }
 
-        let line_url = format!("{}/v1/catalog/{sf}/songs/{song_id}/lyrics", self.base_url);
+        let line_url = format!(
+            "{}/v1/catalog/{sf}/songs/{effective_id}/lyrics",
+            self.base_url
+        );
         match self.get_json_with_auth(&line_url, true).await {
             Ok(json) => Ok(parse_lyrics_ttml_json(&json)),
             Err(AmpError::NotFound(_)) | Err(AmpError::ApiStatus { status: 404, .. }) => Ok(None),
@@ -483,10 +530,50 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(collected)
     }
 
-    /// 下载任意公开静态资源字节（如专辑封面图）。
+    /// 下载任意公开静态资源字节（如专辑封面图，带短暂网络抖动与 429/5xx 重试）。
     pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>, AmpError> {
-        let resp = self.http.get(url).send().await?.error_for_status()?;
-        Ok(resp.bytes().await?.to_vec())
+        const BACKOFFS_MS: [u64; 3] = [0, 250, 700];
+        let mut last_err = None;
+        for (attempt, delay_ms) in BACKOFFS_MS.iter().enumerate() {
+            if *delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+            }
+            match self.http.get(url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        match resp.bytes().await {
+                            Ok(b) => return Ok(b.to_vec()),
+                            Err(e) if attempt + 1 < BACKOFFS_MS.len() => {
+                                last_err = Some(AmpError::Http(e));
+                                continue;
+                            }
+                            Err(e) => return Err(AmpError::Http(e)),
+                        }
+                    }
+                    if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                        && attempt + 1 < BACKOFFS_MS.len()
+                    {
+                        let body = resp.text().await.unwrap_or_default();
+                        last_err = Some(AmpError::ApiStatus {
+                            status: status.as_u16(),
+                            body: truncate_detail(&body),
+                        });
+                        continue;
+                    }
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(AmpError::ApiStatus {
+                        status: status.as_u16(),
+                        body: truncate_detail(&body),
+                    });
+                }
+                Err(e) if attempt + 1 < BACKOFFS_MS.len() => {
+                    last_err = Some(AmpError::Http(e));
+                }
+                Err(e) => return Err(AmpError::Http(e)),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AmpError::Parse("未知封面下载重试错误".to_string())))
     }
 
     /// 下载未加密 `previews` 音频字节流（支持在无 Wrapper v2 / 无登录时直接喂给 `FfmpegDecoder`）。
@@ -691,6 +778,7 @@ fn normalize_storefront(storefront: &str) -> &str {
 
 pub fn parse_lyrics_ttml_json(v: &Value) -> Option<String> {
     v.pointer("/data/0/attributes/ttml")
+        .or_else(|| v.pointer("/data/0/attributes/ttmlLocalizations"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -956,6 +1044,12 @@ fn parse_library_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
         .or_else(|| {
             catalog_node
                 .and_then(|c| c.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            attrs
+                .pointer("/playParams/reportingId")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
         })
@@ -2031,5 +2125,136 @@ track_gr128.m3u8
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].id, "501");
         assert_eq!(parsed[1].id, "502");
+    }
+
+    #[tokio::test]
+    async fn resolves_library_song_id_falls_back_from_syllable_to_line_lyrics_and_retries_download()
+    {
+        use crate::auth::{AuthError, DeveloperTokenProvider, SecretStorage, SecretString};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex as TokioMutex;
+
+        #[derive(Default)]
+        struct LocalMockSecretStore {
+            tok: TokioMutex<Option<SecretString>>,
+        }
+        impl SecretStorage for LocalMockSecretStore {
+            async fn load_media_user_token(&self) -> Result<Option<SecretString>, AuthError> {
+                Ok(self.tok.lock().await.clone())
+            }
+            async fn save_media_user_token(&self, token: &SecretString) -> Result<(), AuthError> {
+                *self.tok.lock().await = Some(token.clone());
+                Ok(())
+            }
+            async fn delete_media_user_token(&self) -> Result<(), AuthError> {
+                *self.tok.lock().await = None;
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let art_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let art_attempts_srv = Arc::clone(&art_attempts);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let art_cnt = Arc::clone(&art_attempts_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = if path
+                        .starts_with("/v1/me/library/songs/i.lib999/catalog")
+                    {
+                        (
+                            "200 OK",
+                            "application/json",
+                            br#"{"data":[{"id":"1800580288","type":"songs"}]}"#.to_vec(),
+                        )
+                    } else if path.contains("/syllable-lyrics") {
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            br#"{"errors":[{"status":"400"}]}"#.to_vec(),
+                        )
+                    } else if path.contains("/lyrics") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            br#"{"data":[{"attributes":{"ttml":"<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"1s\" end=\"3s\">Fallback Line</p></div></body></tt>"}}]}"#
+                                .to_vec(),
+                        )
+                    } else if path == "/cover.jpg" {
+                        let attempt = art_cnt.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        if attempt == 0 {
+                            ("503 Service Unavailable", "text/plain", b"busy".to_vec())
+                        } else {
+                            ("200 OK", "image/jpeg", vec![0xFF, 0xD8, 0xFF, 0xD9])
+                        }
+                    } else {
+                        ("404 Not Found", "text/plain", Vec::new())
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let http = Client::new();
+        let dev = Arc::new(DeveloperTokenProvider::with_custom_endpoints(
+            http.clone(),
+            base_url.clone(),
+            Some("test.dev.jwt".to_string()),
+            None,
+        ));
+        let store = Arc::new(LocalMockSecretStore::default());
+        let auth = Arc::new(AuthSessionManager::new(dev, store));
+        auth.import_media_user_token(SecretString::new(
+            "AoFakeUserToken_1234567890abcdef".to_string(),
+        ))
+        .await
+        .expect("import token");
+        let amp = AmpClient::with_base_url(http, auth, base_url.clone());
+
+        assert_eq!(
+            amp.resolve_catalog_song_id("1800580288")
+                .await
+                .expect("numeric passthrough"),
+            "1800580288"
+        );
+        assert_eq!(
+            amp.resolve_catalog_song_id("i.lib999")
+                .await
+                .expect("resolve library id"),
+            "1800580288"
+        );
+
+        let ttml = amp
+            .fetch_song_lyrics_ttml("us", "i.lib999")
+            .await
+            .expect("fallback lyrics result")
+            .expect("ttml body");
+        assert!(ttml.contains("Fallback Line"));
+
+        let art = amp
+            .download_bytes(&format!("{base_url}/cover.jpg"))
+            .await
+            .expect("download_bytes recovers after transient 503");
+        assert_eq!(art, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        assert_eq!(art_attempts.load(std::sync::atomic::Ordering::Acquire), 2);
     }
 }

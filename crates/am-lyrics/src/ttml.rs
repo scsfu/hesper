@@ -774,8 +774,56 @@ pub fn parse_ttml(xml: &str) -> Result<ParsedLyrics, TtmlError> {
         language,
         lines,
     };
+    normalize_duet_agent_roles(&mut parsed.lines);
     clean_lyrics_timeline(&mut parsed);
     Ok(parsed)
+}
+
+/// 依据实际出场演唱声部数量规范化左右对齐：
+/// - `<ttm:agent type="group|other|character">` 映射的 `Other(_)` 保持原样（左对齐合唱/旁白）；
+/// - 若实际仅有一名（或零名）非群体声部演唱，强制全部非 `Other` 行为 `Primary`（左对齐），
+///   防止单人演唱歌曲因头声明冗余 `v1`/`v2` 或单标 `v2` 而被误右对齐；
+/// - 仅当存在 >= 2 个实际发声的非群体声部时，主声部 (`__default__` / `"v1"` / 首个出场) 保持 `Primary`，其余对唱副声部设为 `Secondary`。
+fn normalize_duet_agent_roles(lines: &mut [LyricLine]) {
+    let mut person_vocalists: Vec<String> = Vec::new();
+    for line in lines.iter() {
+        if matches!(line.agent_role, AgentRole::Other(_)) {
+            continue;
+        }
+        let id = line.agent_id.as_deref().unwrap_or("__default__");
+        if !person_vocalists.iter().any(|existing| existing == id) {
+            person_vocalists.push(id.to_string());
+        }
+    }
+
+    if person_vocalists.len() <= 1 {
+        for line in lines.iter_mut() {
+            if !matches!(line.agent_role, AgentRole::Other(_)) {
+                line.agent_role = AgentRole::Primary;
+            }
+        }
+        return;
+    }
+
+    let primary_id: String = if person_vocalists.iter().any(|s| s == "__default__") {
+        "__default__".to_string()
+    } else if person_vocalists.iter().any(|s| s == "v1") {
+        "v1".to_string()
+    } else {
+        person_vocalists[0].clone()
+    };
+
+    for line in lines.iter_mut() {
+        if matches!(line.agent_role, AgentRole::Other(_)) {
+            continue;
+        }
+        let id = line.agent_id.as_deref().unwrap_or("__default__");
+        line.agent_role = if id == primary_id {
+            AgentRole::Primary
+        } else {
+            AgentRole::Secondary
+        };
+    }
 }
 
 fn collapse_spaces_preserving_ends(raw: &str) -> String {
@@ -879,6 +927,15 @@ pub fn clean_lyrics_timeline(parsed: &mut ParsedLyrics) {
                 line.end_ms = line.end_ms.max(bg_max);
             }
         }
+    }
+
+    if !parsed.lines.is_empty()
+        && parsed
+            .lines
+            .iter()
+            .all(|l| l.begin_ms == 0 && l.end_ms == 0 && l.syllables.is_empty())
+    {
+        parsed.timing_mode = LyricsTimingMode::Unsynced;
     }
 
     if parsed.timing_mode == LyricsTimingMode::Unsynced {
@@ -1146,5 +1203,101 @@ mod tests {
         // 不同声部 (v1 vs v2) 对唱重叠应完整保留不被截断
         assert_eq!(parsed.lines[1].text, "Next line");
         assert_eq!(parsed.lines[1].end_ms, 7_000);
+    }
+
+    #[test]
+    fn solo_songs_stay_left_aligned_even_with_v2_or_redundant_head_agents() {
+        // 1) <head> 声明了 v1/v2 但正文全部由 v2 演唱
+        let xml_head_v1_v2_body_only_v2 = r#"
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions"
+    itunes:timing="Line">
+  <head>
+    <metadata>
+      <ttm:agent type="person" xml:id="v1"/>
+      <ttm:agent type="person" xml:id="v2"/>
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:04.000" ttm:agent="v2">Solo singer tagged v2</p>
+      <p begin="00:04.500" end="00:08.000" ttm:agent="v2">Still the same single singer</p>
+    </div>
+  </body>
+</tt>
+"#;
+        let parsed_a = parse_ttml(xml_head_v1_v2_body_only_v2).expect("solo with v2");
+        assert!(
+            parsed_a
+                .lines
+                .iter()
+                .all(|l| l.agent_role == AgentRole::Primary),
+            "solo song must normalize v2 to Primary left alignment"
+        );
+
+        // 2) 无 <head> 但正文全标 ttm:agent="v2"
+        let xml_no_head_only_v2 = r#"
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions"
+    itunes:timing="Line">
+  <body>
+    <div>
+      <p begin="00:02.000" end="00:05.000" ttm:agent="v2">Only one voice without head</p>
+    </div>
+  </body>
+</tt>
+"#;
+        let parsed_b = parse_ttml(xml_no_head_only_v2).expect("no-head solo v2");
+        assert_eq!(parsed_b.lines[0].agent_role, AgentRole::Primary);
+
+        // 3) 单人主唱 v1 + 合唱团 group v1000（不应触发右对齐，group 保持 Other）
+        let xml_solo_plus_group = r#"
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions"
+    itunes:timing="Line">
+  <head>
+    <metadata>
+      <ttm:agent type="person" xml:id="v1"/>
+      <ttm:agent type="group" xml:id="v1000"/>
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:04.000" ttm:agent="v1">Lead solo</p>
+      <p begin="00:05.000" end="00:08.000" ttm:agent="v1000">Choir group</p>
+    </div>
+  </body>
+</tt>
+"#;
+        let parsed_c = parse_ttml(xml_solo_plus_group).expect("solo + group");
+        assert_eq!(parsed_c.lines[0].agent_role, AgentRole::Primary);
+        assert_eq!(
+            parsed_c.lines[1].agent_role,
+            AgentRole::Other("v1000".to_string())
+        );
+    }
+
+    #[test]
+    fn downgrades_zero_timestamp_line_ttml_to_unsynced_mode() {
+        let xml = r#"
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions"
+    itunes:timing="Line">
+  <body>
+    <div>
+      <p>First plain line</p>
+      <p>Second plain line</p>
+    </div>
+  </body>
+</tt>
+"#;
+        let parsed = parse_ttml(xml).expect("zero-timestamp ttml");
+        assert_eq!(parsed.timing_mode, LyricsTimingMode::Unsynced);
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].begin_ms, 0);
+        assert_eq!(parsed.lines[1].end_ms, 0);
     }
 }

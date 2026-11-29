@@ -3,6 +3,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use directories::ProjectDirs;
 use rand::Rng;
@@ -132,13 +135,22 @@ impl HesperConfig {
 
     /// 以 `0600` 权限持久化配置至指定路径（先写临时文件再原子重命名）。
     pub fn save_at(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let body = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
-        write_private_file(&tmp, body.as_bytes())?;
-        fs::rename(&tmp, path)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        if let Err(err) =
+            write_private_file(&tmp, body.as_bytes()).and_then(|_| fs::rename(&tmp, path))
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -304,5 +316,73 @@ mod tests {
         assert!(!reloaded_mode.lyrics_show_translations);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_at_creates_nested_parent_dirs_with_0600_and_survives_concurrency() {
+        let base = std::env::temp_dir().join(format!(
+            "hesper-cfg-conc-{}-{}",
+            std::process::id(),
+            generate_random_device_id()
+        ));
+        let path = base.join("nested").join("deep").join("config.toml");
+
+        let initial = HesperConfig {
+            volume: 0.42,
+            ..HesperConfig::default()
+        };
+        initial
+            .save_at(&path)
+            .expect("save into nested missing dir");
+        assert!(path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for step in 0..10usize {
+                    let cfg = HesperConfig {
+                        volume: ((t * 10 + step) as f32) / 100.0,
+                        last_page: if (t + step) % 2 == 0 {
+                            "search".to_string()
+                        } else {
+                            "library".to_string()
+                        },
+                        ..HesperConfig::default()
+                    };
+                    cfg.save_at(&p).expect("concurrent save_at must not ENOENT");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        let reloaded =
+            HesperConfig::load_or_init_at(&path).expect("valid TOML after concurrent saves");
+        assert!(reloaded.volume >= 0.0 && reloaded.volume <= 1.0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let parent = path.parent().expect("parent");
+        let leftovers: Vec<_> = fs::read_dir(parent)
+            .expect("read parent")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
