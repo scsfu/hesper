@@ -135,6 +135,9 @@ pub fn validate_loopback_url(raw: &str) -> Result<Url, WrapperError> {
         "http" | "https" => {}
         _ => return Err(WrapperError::NonLoopbackUrl(trimmed.to_string())),
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(WrapperError::NonLoopbackUrl(trimmed.to_string()));
+    }
 
     let is_loopback = match parsed.host() {
         Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
@@ -409,11 +412,19 @@ pub struct WrapperClient {
 }
 
 impl WrapperClient {
-    pub fn new(raw_base_url: &str, http: Client) -> Result<Self, WrapperError> {
+    pub fn new(raw_base_url: &str, _http: Client) -> Result<Self, WrapperError> {
         let base_url = validate_loopback_url(raw_base_url)?;
+        // Wrapper v2 HTTP 接口无鉴权且直传登录凭据，强制构造禁用重定向与代理的专用回环客户端。
+        let loopback_http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent("Hesper/0.1 (Linux GTK4 Apple Music Client)")
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .build()?;
         Ok(Self {
             base_url,
-            http,
+            http: loopback_http,
             scheduler: Arc::new(WrapperPriorityScheduler::new()),
         })
     }
@@ -821,6 +832,8 @@ mod tests {
             "http://10.0.0.5:10021",
             "https://example.com:10021",
             "ftp://127.0.0.1:10021",
+            "http://user:pass@127.0.0.1:8080",
+            "http://user@localhost:8080",
             "not-a-url",
         ] {
             assert!(
@@ -1111,5 +1124,34 @@ mod tests {
             }]
         });
         assert_eq!(extract_enhanced_hls_from_playback(&m4p_only), None);
+    }
+
+    #[tokio::test]
+    async fn wrapper_client_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let _ = read_http_json_request(&mut sock).await;
+            let body = r#"{"redirect":"forbidden"}"#;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://example.com/steal\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let client =
+            WrapperClient::new(&format!("http://{addr}"), Client::new()).expect("loopback");
+        let err = match client.login("user@example.com", "secret-pw").await {
+            Ok(_) => panic!("expected 307 rejection without following redirect"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, WrapperError::ApiStatus { status: 307, .. }),
+            "expected ApiStatus 307, got {err:?}"
+        );
+        server.await.expect("server");
     }
 }

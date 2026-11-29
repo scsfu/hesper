@@ -30,7 +30,7 @@ impl HiresPipewireConfigGuide {
 }
 
 /// 持久化在 `$XDG_CONFIG_HOME/hesper/config.toml` 的应用配置。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HesperConfig {
     /// 首次启动生成的独立随机 64-bit 设备 ID（16 位小写十六进制），仅“忘记设备”时轮换。
@@ -59,6 +59,29 @@ pub struct HesperConfig {
     pub lyrics_blend_plus_lighter: bool,
     /// 全屏歌词页是否显示翻译/音译行（默认开启）。
     pub lyrics_show_translations: bool,
+}
+
+impl std::fmt::Debug for HesperConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HesperConfig")
+            .field("device_id", &self.device_id)
+            .field("strict_bit_perfect", &self.strict_bit_perfect)
+            .field("volume", &self.volume)
+            .field("wrapper_url", &self.wrapper_url)
+            .field(
+                "developer_token_override",
+                &self.developer_token_override.as_ref().map(|_| "<redacted>"),
+            )
+            .field("lyrics_offsets", &self.lyrics_offsets)
+            .field("idle_inhibit_enabled", &self.idle_inhibit_enabled)
+            .field("shuffle", &self.shuffle)
+            .field("repeat", &self.repeat)
+            .field("autoplay", &self.autoplay)
+            .field("last_page", &self.last_page)
+            .field("lyrics_blend_plus_lighter", &self.lyrics_blend_plus_lighter)
+            .field("lyrics_show_translations", &self.lyrics_show_translations)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -247,6 +270,17 @@ mod tests {
         assert_eq!(cfg2.device_id.len(), 16);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hesper_config_debug_redacts_developer_token_override() {
+        let cfg = HesperConfig {
+            developer_token_override: Some("eyJ.secret.override".to_string()),
+            ..HesperConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("eyJ.secret.override"));
+        assert!(dbg.contains("<redacted>"));
     }
 
     #[test]
