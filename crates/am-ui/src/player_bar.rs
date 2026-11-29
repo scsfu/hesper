@@ -44,6 +44,49 @@ pub fn repeat_mode_tooltip(repeat: RepeatMode) -> &'static str {
     }
 }
 
+/// 底栏单颗模式键循环逻辑：「顺序 (`Off`) → 列表循环 (`All`) → 单曲循环 (`One`) → 随机 (`Shuffle`)」。
+/// 绝不修改独立的 `∞ Autoplay` 状态。
+pub fn quick_mode_next_state(cur: PlaybackControlState) -> (bool, RepeatMode) {
+    if cur.shuffle {
+        (false, RepeatMode::Off)
+    } else {
+        match cur.repeat {
+            RepeatMode::Off => (false, RepeatMode::All),
+            RepeatMode::All => (false, RepeatMode::One),
+            RepeatMode::One => (true, RepeatMode::Off),
+        }
+    }
+}
+
+/// 返回底栏单颗模式键对应的符号图标名、提示文本与激活态标记。
+pub fn quick_mode_icon_and_tooltip(c: PlaybackControlState) -> (&'static str, &'static str, bool) {
+    if c.shuffle {
+        (
+            "media-playlist-shuffle-symbolic",
+            "Shuffle (click for Sequential)",
+            true,
+        )
+    } else {
+        match c.repeat {
+            RepeatMode::Off => (
+                "media-playlist-consecutive-symbolic",
+                "Sequential (click for Repeat All)",
+                false,
+            ),
+            RepeatMode::All => (
+                "media-playlist-repeat-symbolic",
+                "Repeat All (click for Repeat One)",
+                true,
+            ),
+            RepeatMode::One => (
+                "media-playlist-repeat-song-symbolic",
+                "Repeat One (click for Shuffle)",
+                true,
+            ),
+        }
+    }
+}
+
 pub(crate) fn volume_icon_name(volume: f32) -> &'static str {
     if volume <= 0.005 {
         "audio-volume-muted-symbolic"
@@ -123,13 +166,7 @@ mod imp {
         #[template_child]
         pub badge_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub mode_controls_box: TemplateChild<gtk::Box>,
-        #[template_child]
-        pub shuffle_button: TemplateChild<gtk::ToggleButton>,
-        #[template_child]
-        pub repeat_button: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub autoplay_button: TemplateChild<gtk::ToggleButton>,
+        pub mode_cycle_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub queue_drawer_button: TemplateChild<gtk::ToggleButton>,
         #[template_child]
@@ -145,6 +182,7 @@ mod imp {
         pub suppress_signals: Cell<bool>,
         pub duration_ms: Cell<u64>,
         pub last_nonzero_volume: Cell<f32>,
+        pub controls: Cell<PlaybackControlState>,
     }
 
     impl Default for HesperPlayerBar {
@@ -171,10 +209,7 @@ mod imp {
                 quality_explanation_label: Default::default(),
                 strict_switch: Default::default(),
                 badge_button: Default::default(),
-                mode_controls_box: Default::default(),
-                shuffle_button: Default::default(),
-                repeat_button: Default::default(),
-                autoplay_button: Default::default(),
+                mode_cycle_button: Default::default(),
                 queue_drawer_button: Default::default(),
                 volume_box: Default::default(),
                 mute_button: Default::default(),
@@ -184,6 +219,7 @@ mod imp {
                 suppress_signals: Cell::new(false),
                 duration_ms: Cell::new(0),
                 last_nonzero_volume: Cell::new(1.0),
+                controls: Cell::new(PlaybackControlState::default()),
             }
         }
     }
@@ -256,27 +292,16 @@ impl HesperPlayerBar {
         });
 
         let bar_weak = self.downgrade();
-        imp.shuffle_button.connect_toggled(move |btn| {
-            if let Some(bar) = bar_weak.upgrade()
-                && !bar.imp().suppress_signals.get()
-            {
-                bar.emit_action(UiAction::SetShuffle(btn.is_active()));
-            }
-        });
-
-        let bar_weak = self.downgrade();
-        imp.repeat_button.connect_clicked(move |_| {
+        imp.mode_cycle_button.connect_clicked(move |_| {
             if let Some(bar) = bar_weak.upgrade() {
-                bar.emit_action(UiAction::CycleRepeatMode);
-            }
-        });
-
-        let bar_weak = self.downgrade();
-        imp.autoplay_button.connect_toggled(move |btn| {
-            if let Some(bar) = bar_weak.upgrade()
-                && !bar.imp().suppress_signals.get()
-            {
-                bar.emit_action(UiAction::SetAutoplay(btn.is_active()));
+                let cur = bar.imp().controls.get();
+                let (next_shuffle, next_repeat) = quick_mode_next_state(cur);
+                if next_shuffle != cur.shuffle {
+                    bar.emit_action(UiAction::SetShuffle(next_shuffle));
+                }
+                if next_repeat != cur.repeat {
+                    bar.emit_action(UiAction::SetRepeatMode(next_repeat));
+                }
             }
         });
 
@@ -529,45 +554,19 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 同步三独立播控（Shuffle / Repeat / ∞ Autoplay）状态到右侧控件。
+    /// 同步播放模式状态到底栏单颗循环按钮（与抽屉内独立 Shuffle / Repeat 双向同步）。
     pub fn set_playback_controls(&self, controls: PlaybackControlState) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
+        imp.controls.set(controls);
 
-        imp.shuffle_button.set_active(controls.shuffle);
-        imp.shuffle_button
-            .set_tooltip_text(Some(if controls.shuffle {
-                "Shuffle: On"
-            } else {
-                "Shuffle: Off"
-            }));
-        if controls.shuffle {
-            imp.shuffle_button.add_css_class("hesper-mode-active");
+        let (icon, tooltip, active) = quick_mode_icon_and_tooltip(controls);
+        imp.mode_cycle_button.set_icon_name(icon);
+        imp.mode_cycle_button.set_tooltip_text(Some(tooltip));
+        if active {
+            imp.mode_cycle_button.add_css_class("hesper-mode-active");
         } else {
-            imp.shuffle_button.remove_css_class("hesper-mode-active");
-        }
-
-        imp.repeat_button
-            .set_icon_name(repeat_mode_icon_name(controls.repeat));
-        imp.repeat_button
-            .set_tooltip_text(Some(repeat_mode_tooltip(controls.repeat)));
-        if controls.repeat == RepeatMode::Off {
-            imp.repeat_button.remove_css_class("hesper-mode-active");
-        } else {
-            imp.repeat_button.add_css_class("hesper-mode-active");
-        }
-
-        imp.autoplay_button.set_active(controls.autoplay);
-        imp.autoplay_button
-            .set_tooltip_text(Some(if controls.autoplay {
-                "∞ Autoplay: On"
-            } else {
-                "∞ Autoplay: Off"
-            }));
-        if controls.autoplay {
-            imp.autoplay_button.add_css_class("hesper-mode-active");
-        } else {
-            imp.autoplay_button.remove_css_class("hesper-mode-active");
+            imp.mode_cycle_button.remove_css_class("hesper-mode-active");
         }
 
         imp.suppress_signals.set(prev);
@@ -601,11 +600,10 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 窄屏（半屏平铺）紧凑模式切换：收起内联音量滑块与独立模式键并收紧左右边距。
+    /// 窄屏（半屏平铺）紧凑模式切换：收起内联音量滑块并收紧左右边距。
     pub fn set_compact(&self, compact: bool) {
         let imp = self.imp();
         imp.volume_scale.set_visible(!compact);
-        imp.mode_controls_box.set_visible(!compact);
         let margin = if compact { 8 } else { 14 };
         imp.main_row_box.set_margin_start(margin);
         imp.main_row_box.set_margin_end(margin);
@@ -629,16 +627,8 @@ impl HesperPlayerBar {
         &self.imp().artwork_frame
     }
 
-    pub fn shuffle_button(&self) -> &gtk::ToggleButton {
-        &self.imp().shuffle_button
-    }
-
-    pub fn repeat_button(&self) -> &gtk::Button {
-        &self.imp().repeat_button
-    }
-
-    pub fn autoplay_button(&self) -> &gtk::ToggleButton {
-        &self.imp().autoplay_button
+    pub fn mode_cycle_button(&self) -> &gtk::Button {
+        &self.imp().mode_cycle_button
     }
 
     pub fn queue_drawer_button(&self) -> &gtk::ToggleButton {
@@ -691,5 +681,63 @@ mod tests {
             assert!(!repeat_mode_icon_name(repeat).is_empty());
             assert!(!repeat_mode_tooltip(repeat).is_empty());
         }
+    }
+
+    #[test]
+    fn quick_mode_cycles_sequential_all_one_shuffle_without_touching_autoplay() {
+        let mut c = PlaybackControlState {
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            autoplay: true,
+        };
+        assert!(!quick_mode_icon_and_tooltip(c).2);
+
+        let (sh, rp) = quick_mode_next_state(c);
+        c.shuffle = sh;
+        c.repeat = rp;
+        assert_eq!(
+            (c.shuffle, c.repeat, c.autoplay),
+            (false, RepeatMode::All, true)
+        );
+        assert_eq!(
+            quick_mode_icon_and_tooltip(c).0,
+            "media-playlist-repeat-symbolic"
+        );
+
+        let (sh, rp) = quick_mode_next_state(c);
+        c.shuffle = sh;
+        c.repeat = rp;
+        assert_eq!(
+            (c.shuffle, c.repeat, c.autoplay),
+            (false, RepeatMode::One, true)
+        );
+        assert_eq!(
+            quick_mode_icon_and_tooltip(c).0,
+            "media-playlist-repeat-song-symbolic"
+        );
+
+        let (sh, rp) = quick_mode_next_state(c);
+        c.shuffle = sh;
+        c.repeat = rp;
+        assert_eq!(
+            (c.shuffle, c.repeat, c.autoplay),
+            (true, RepeatMode::Off, true)
+        );
+        assert_eq!(
+            quick_mode_icon_and_tooltip(c).0,
+            "media-playlist-shuffle-symbolic"
+        );
+
+        let (sh, rp) = quick_mode_next_state(c);
+        c.shuffle = sh;
+        c.repeat = rp;
+        assert_eq!(
+            (c.shuffle, c.repeat, c.autoplay),
+            (false, RepeatMode::Off, true)
+        );
+        assert_eq!(
+            quick_mode_icon_and_tooltip(c).0,
+            "media-playlist-consecutive-symbolic"
+        );
     }
 }

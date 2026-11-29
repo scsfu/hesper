@@ -1584,24 +1584,25 @@ impl HesperWindow {
 
     fn sync_drawer_subtitle(&self) {
         let imp = self.imp();
-        let summary = imp.playback_controls.get().summary_label();
         let src_header = imp.queue_source_header.borrow().clone();
-        match (imp.active_drawer_tab.get(), src_header) {
-            (DrawerTab::UpNext, Some(src)) => {
-                imp.drawer_source_label.set_label(&src);
-                imp.drawer_source_label.set_visible(true);
-                imp.drawer_subtitle_label
-                    .set_label(&format!("{summary} · {} in Up Next", imp.queue_count.get()));
+        match imp.active_drawer_tab.get() {
+            DrawerTab::UpNext => {
+                if let Some(src) = src_header {
+                    imp.drawer_source_label.set_label(&src);
+                    imp.drawer_source_label.set_visible(true);
+                } else {
+                    imp.drawer_source_label.set_visible(false);
+                }
+                let n = imp.queue_count.get();
+                let noun = if n == 1 { "track" } else { "tracks" };
+                imp.drawer_subtitle_label.set_label(&format!("{n} {noun}"));
             }
-            (DrawerTab::UpNext, None) => {
+            DrawerTab::History => {
                 imp.drawer_source_label.set_visible(false);
+                let n = imp.history_count.get();
+                let noun = if n == 1 { "track" } else { "tracks" };
                 imp.drawer_subtitle_label
-                    .set_label(&format!("{summary} · {} in Up Next", imp.queue_count.get()));
-            }
-            (DrawerTab::History, _) => {
-                imp.drawer_source_label.set_visible(false);
-                imp.drawer_subtitle_label
-                    .set_label(&format!("{} tracks in History", imp.history_count.get()));
+                    .set_label(&format!("{n} {noun} in History"));
             }
         }
     }
@@ -2324,6 +2325,7 @@ mod tests {
             assert!(!win.player_bar().volume_scale().property::<bool>("visible"));
             win.player_bar().set_compact(false);
             assert!(win.player_bar().volume_scale().property::<bool>("visible"));
+            assert!(win.player_bar().volume_scale().width_request() >= 100);
 
             let (min_width, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
             assert!(
@@ -2360,7 +2362,7 @@ mod tests {
             win.set_queue_drawer_open(false);
             assert!(!win.is_queue_drawer_open());
 
-            // 三项独立播控同步校验
+            // 三项独立播控与底栏单颗模式循环键双向同步校验（不出现 Standard 文案）
             let active_ctrl = PlaybackControlState {
                 shuffle: true,
                 repeat: RepeatMode::One,
@@ -2369,17 +2371,7 @@ mod tests {
             win.set_playback_controls(active_ctrl);
             assert!(
                 win.player_bar()
-                    .shuffle_button()
-                    .has_css_class("hesper-mode-active")
-            );
-            assert!(
-                win.player_bar()
-                    .repeat_button()
-                    .has_css_class("hesper-mode-active")
-            );
-            assert!(
-                win.player_bar()
-                    .autoplay_button()
+                    .mode_cycle_button()
                     .has_css_class("hesper-mode-active")
             );
             assert!(
@@ -2387,12 +2379,29 @@ mod tests {
                     .drawer_shuffle_btn
                     .has_css_class("hesper-mode-active")
             );
+            assert!(
+                win.imp()
+                    .drawer_repeat_btn
+                    .has_css_class("hesper-mode-active")
+            );
+            assert!(
+                win.imp()
+                    .drawer_autoplay_btn
+                    .has_css_class("hesper-mode-active")
+            );
+            assert!(!win.imp().drawer_subtitle_label.label().contains("Standard"));
             win.set_playback_controls(PlaybackControlState::default());
             assert!(
                 !win.player_bar()
-                    .autoplay_button()
+                    .mode_cycle_button()
                     .has_css_class("hesper-mode-active")
             );
+            assert!(
+                !win.imp()
+                    .drawer_autoplay_btn
+                    .has_css_class("hesper-mode-active")
+            );
+            assert!(!win.imp().drawer_subtitle_label.label().contains("Standard"));
 
             // 全屏歌词二级设置开关校验
             win.set_lyrics_blend_plus_lighter(false);
@@ -2530,6 +2539,7 @@ mod tests {
             win.set_history(std::slice::from_ref(&manual_track));
             assert!(win.imp().drawer_source_label.property::<bool>("visible"));
             assert_eq!(win.imp().drawer_source_label.label(), "来自 喜爱歌曲");
+            assert_eq!(win.imp().drawer_subtitle_label.label(), "2 tracks");
             // row 0 = manual_track, row 1 = `正在自动播放类似音乐` 分割行, row 2 = autoplay_track
             assert!(
                 win.imp()

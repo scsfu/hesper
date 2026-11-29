@@ -16,13 +16,13 @@ template $HesperLyricsPage: Gtk.Box {
     [overlay]
     Gtk.Box foreground_box {
       orientation: vertical;
-      spacing: 12;
+      spacing: 14;
       hexpand: true;
       vexpand: true;
-      margin-top: 14;
-      margin-bottom: 18;
-      margin-start: 20;
-      margin-end: 20;
+      margin-top: 16;
+      margin-bottom: 22;
+      margin-start: 32;
+      margin-end: 28;
       styles ["hesper-lyrics-page-fg"]
 
       Gtk.CenterBox top_bar {
@@ -185,11 +185,11 @@ template $HesperLyricsPage: Gtk.Box {
 
       Gtk.Box body_box {
         orientation: horizontal;
-        spacing: 28;
+        spacing: 44;
         hexpand: true;
         vexpand: true;
 
-        // 左栏（宽屏对齐 SPlayer-Next 340px 封面柱）/ 顶栏（< 760sp 窄屏）
+        // 左栏（宽屏对齐 SPlayer-Next 自适应 380–460px 封面柱）/ 顶栏（< 760sp 窄屏）
         Gtk.Box left_column {
           orientation: vertical;
           valign: center;
@@ -197,22 +197,22 @@ template $HesperLyricsPage: Gtk.Box {
           styles ["hesper-lyrics-left-column"]
 
           Adw.Clamp left_clamp {
-            maximum-size: 340;
-            tightening-threshold: 260;
+            maximum-size: 420;
+            tightening-threshold: 300;
             hexpand: false;
             halign: center;
             valign: center;
 
             child: Gtk.Box left_inner_box {
               orientation: vertical;
-              spacing: 14;
+              spacing: 16;
               hexpand: true;
               halign: fill;
               valign: center;
 
               Gtk.Box meta_header_box {
                 orientation: vertical;
-                spacing: 14;
+                spacing: 24;
                 halign: fill;
 
                 $HesperArtworkFrame cover_frame {
@@ -223,7 +223,7 @@ template $HesperLyricsPage: Gtk.Box {
 
                 Gtk.Box meta_text_box {
                   orientation: vertical;
-                  spacing: 4;
+                  spacing: 3;
                   hexpand: true;
                   halign: fill;
 
@@ -250,7 +250,7 @@ template $HesperLyricsPage: Gtk.Box {
                   Gtk.Button quality_badge_button {
                     halign: start;
                     valign: center;
-                    margin-top: 2;
+                    margin-top: 10;
                     tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
                     styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
 
@@ -281,7 +281,9 @@ template $HesperLyricsPage: Gtk.Box {
               Gtk.Box seek_section_box {
                 orientation: vertical;
                 spacing: 4;
+                margin-top: 4;
                 hexpand: true;
+                halign: fill;
 
                 Gtk.Scale seek_scale {
                   orientation: horizontal;
@@ -317,64 +319,75 @@ template $HesperLyricsPage: Gtk.Box {
                 }
               }
 
-              Gtk.Box transport_row {
-                orientation: horizontal;
-                halign: center;
+              Gtk.CenterBox transport_row {
+                hexpand: true;
+                halign: fill;
                 valign: center;
-                spacing: 12;
+                margin-top: 6;
 
+                [start]
                 Gtk.ToggleButton shuffle_button {
                   icon-name: "media-playlist-shuffle-symbolic";
                   tooltip-text: "Shuffle: Off";
                   valign: center;
-                  width-request: 32;
-                  height-request: 32;
+                  width-request: 34;
+                  height-request: 34;
                   styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
                 }
 
-                Gtk.Button prev_button {
-                  icon-name: "media-skip-backward-symbolic";
-                  tooltip-text: "Previous Track";
+                [center]
+                Gtk.Box {
+                  orientation: horizontal;
+                  spacing: 20;
                   valign: center;
-                  width-request: 38;
-                  height-request: 38;
-                  styles ["flat", "circular", "hesper-lyrics-top-btn"]
+
+                  Gtk.Button prev_button {
+                    icon-name: "media-skip-backward-symbolic";
+                    tooltip-text: "Previous Track";
+                    valign: center;
+                    width-request: 38;
+                    height-request: 38;
+                    styles ["flat", "circular", "hesper-lyrics-top-btn"]
+                  }
+
+                  Gtk.Button play_pause_button {
+                    icon-name: "media-playback-start-symbolic";
+                    tooltip-text: "Play / Pause";
+                    valign: center;
+                    width-request: 48;
+                    height-request: 48;
+                    styles ["circular", "hesper-play-button", "hesper-lyrics-play-button", "hesper-play-paused"]
+                  }
+
+                  Gtk.Button next_button {
+                    icon-name: "media-skip-forward-symbolic";
+                    tooltip-text: "Next Track";
+                    valign: center;
+                    width-request: 38;
+                    height-request: 38;
+                    styles ["flat", "circular", "hesper-lyrics-top-btn"]
+                  }
                 }
 
-                Gtk.Button play_pause_button {
-                  icon-name: "media-playback-start-symbolic";
-                  tooltip-text: "Play / Pause";
-                  valign: center;
-                  width-request: 48;
-                  height-request: 48;
-                  styles ["circular", "hesper-play-button", "hesper-lyrics-play-button", "hesper-play-paused"]
-                }
-
-                Gtk.Button next_button {
-                  icon-name: "media-skip-forward-symbolic";
-                  tooltip-text: "Next Track";
-                  valign: center;
-                  width-request: 38;
-                  height-request: 38;
-                  styles ["flat", "circular", "hesper-lyrics-top-btn"]
-                }
-
+                [end]
                 Gtk.Button repeat_button {
                   icon-name: "media-playlist-repeat-symbolic";
                   tooltip-text: "Repeat: Off";
                   valign: center;
-                  width-request: 32;
-                  height-request: 32;
+                  width-request: 34;
+                  height-request: 34;
                   styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
                 }
               }
 
-              // 弱化克制的小幅静音灰白音量条，避免长亮黄条抢戏
+              // 与封面左右边缘严格对齐的克制低饱和音量条
               Gtk.Box volume_row {
                 orientation: horizontal;
                 spacing: 8;
-                halign: center;
+                hexpand: true;
+                halign: fill;
                 valign: center;
+                margin-top: 6;
                 styles ["hesper-lyrics-volume-box"]
 
                 Gtk.Button mute_button {
@@ -388,8 +401,8 @@ template $HesperLyricsPage: Gtk.Box {
 
                 Gtk.Scale volume_scale {
                   orientation: horizontal;
-                  width-request: 148;
-                  hexpand: false;
+                  width-request: 120;
+                  hexpand: true;
                   draw-value: false;
                   valign: center;
                   styles ["hesper-volume-scale", "hesper-lyrics-volume-scale"]

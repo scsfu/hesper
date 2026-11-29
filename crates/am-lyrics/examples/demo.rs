@@ -214,6 +214,8 @@ fn main() -> anyhow::Result<()> {
     let start_ms = args.start_ms.min(track_duration_ms);
     let final_stats = Rc::new(Cell::new(None));
     let final_stats_out = Rc::clone(&final_stats);
+    let final_font_px = Rc::new(Cell::new(0.0f32));
+    let final_font_out = Rc::clone(&final_font_px);
 
     app.connect_activate(move |app| {
         let clock = Arc::new(AtomicClockStore::new());
@@ -285,7 +287,8 @@ fn main() -> anyhow::Result<()> {
             let s = lv_stats.frame_latency_stats();
             if s.count > 0 {
                 println!(
-                    "[demo] fluid=64x64 blend=screen blur=progressive frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms over_target={} over_budget={} blur_downgraded={}",
+                    "[demo] fluid=64x64 blend=screen blur=progressive font={:.0}px frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms over_target={} over_budget={} blur_downgraded={}",
+                    lv_stats.main_font_px(),
                     s.count,
                     s.avg_ms,
                     s.p95_ms,
@@ -303,15 +306,17 @@ fn main() -> anyhow::Result<()> {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title("Hesper Lyrics Demo (240Hz Benchmark)")
-            .default_width(960)
-            .default_height(720)
+            .default_width(1120)
+            .default_height(860)
             .child(&lyrics_view)
             .build();
 
         let lv_close = lyrics_view.clone();
         let stats_cell = Rc::clone(&final_stats_out);
+        let final_font_close = Rc::clone(&final_font_out);
         window.connect_close_request(move |_| {
             stats_cell.set(Some(lv_close.frame_latency_stats()));
+            final_font_close.set(lv_close.main_font_px());
             glib::Propagation::Proceed
         });
 
@@ -333,7 +338,8 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(s) = final_stats.get() {
         println!(
-            "[demo-final] fluid=64x64 blend=screen blur=progressive frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms (target<{:.3}ms, budget<{:.3}ms) over_target={} over_budget={} blur_downgraded={}",
+            "[demo-final] fluid=64x64 blend=screen blur=progressive font={:.0}px frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms (target<{:.3}ms, budget<{:.3}ms) over_target={} over_budget={} blur_downgraded={}",
+            final_font_px.get(),
             s.count,
             s.avg_ms,
             s.p95_ms,

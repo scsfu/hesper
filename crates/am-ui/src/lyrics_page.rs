@@ -54,6 +54,8 @@ mod imp {
         #[template_child]
         pub left_clamp: TemplateChild<adw::Clamp>,
         #[template_child]
+        pub left_inner_box: TemplateChild<gtk::Box>,
+        #[template_child]
         pub meta_header_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub cover_frame: TemplateChild<HesperArtworkFrame>,
@@ -104,6 +106,8 @@ mod imp {
         pub duration_ms: Cell<u64>,
         pub last_nonzero_volume: Cell<f32>,
         pub narrow: Cell<bool>,
+        pub last_cover_side: Cell<i32>,
+        pub pending_cover_resize: Cell<bool>,
     }
 
     impl Default for HesperLyricsPage {
@@ -124,6 +128,7 @@ mod imp {
                 body_box: Default::default(),
                 left_column: Default::default(),
                 left_clamp: Default::default(),
+                left_inner_box: Default::default(),
                 meta_header_box: Default::default(),
                 cover_frame: Default::default(),
                 meta_text_box: Default::default(),
@@ -152,6 +157,8 @@ mod imp {
                 duration_ms: Cell::new(0),
                 last_nonzero_volume: Cell::new(1.0),
                 narrow: Cell::new(false),
+                last_cover_side: Cell::new(0),
+                pending_cover_resize: Cell::new(false),
             }
         }
     }
@@ -179,13 +186,39 @@ mod imp {
             self.root_overlay.set_child(Some(&fluid_bg));
             let _ = self.fluid_bg.set(fluid_bg);
 
-            self.cover_frame.set_responsive_size(120, 340);
+            self.cover_frame.set_responsive_size(120, 420);
             self.cover_frame.add_css_class("hesper-cover-paused");
             self.obj().wire_signals();
         }
     }
 
-    impl WidgetImpl for HesperLyricsPage {}
+    impl WidgetImpl for HesperLyricsPage {
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            if !self.narrow.get() && width >= 760 && height >= 480 {
+                let by_h = ((height as f64) * 0.48).round() as i32;
+                let by_w = ((width as f64) * 0.35).round() as i32;
+                let target_side = by_h.min(by_w).clamp(300, 460);
+                if (target_side - self.last_cover_side.get()).abs() >= 12
+                    && !self.pending_cover_resize.replace(true)
+                {
+                    let page_weak = self.obj().downgrade();
+                    glib::idle_add_local_once(move || {
+                        if let Some(page) = page_weak.upgrade() {
+                            let imp = page.imp();
+                            imp.pending_cover_resize.set(false);
+                            if !imp.narrow.get() {
+                                imp.last_cover_side.set(target_side);
+                                imp.left_clamp.set_maximum_size(target_side);
+                                imp.cover_frame.set_responsive_size(120, target_side);
+                                imp.left_inner_box.set_size_request(target_side, -1);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
     impl BoxImpl for HesperLyricsPage {}
 }
 
@@ -370,6 +403,8 @@ impl HesperLyricsPage {
         let imp = self.imp();
         imp.narrow.set(narrow);
         if narrow {
+            imp.last_cover_side.set(0);
+            imp.left_inner_box.set_size_request(-1, -1);
             imp.foreground_box.set_margin_start(14);
             imp.foreground_box.set_margin_end(14);
             imp.foreground_box.set_margin_top(10);
@@ -391,21 +426,27 @@ impl HesperLyricsPage {
                 .add_css_class("hesper-lyrics-artwork-compact");
             imp.volume_row.set_visible(false);
         } else {
-            imp.foreground_box.set_margin_start(20);
-            imp.foreground_box.set_margin_end(20);
-            imp.foreground_box.set_margin_top(14);
-            imp.foreground_box.set_margin_bottom(18);
+            imp.foreground_box.set_margin_start(32);
+            imp.foreground_box.set_margin_end(28);
+            imp.foreground_box.set_margin_top(16);
+            imp.foreground_box.set_margin_bottom(22);
             imp.body_box.set_orientation(gtk::Orientation::Horizontal);
-            imp.body_box.set_spacing(28);
+            imp.body_box.set_spacing(44);
             imp.left_column.set_halign(gtk::Align::Center);
             imp.left_column.set_valign(gtk::Align::Center);
-            imp.left_clamp.set_maximum_size(340);
+            let raw_side = imp.last_cover_side.get();
+            let side = if raw_side == 0 {
+                420
+            } else {
+                raw_side.clamp(300, 460)
+            };
+            imp.left_clamp.set_maximum_size(side);
             imp.left_clamp.set_halign(gtk::Align::Center);
             imp.meta_header_box
                 .set_orientation(gtk::Orientation::Vertical);
             imp.meta_header_box.set_halign(gtk::Align::Fill);
-            imp.meta_header_box.set_spacing(14);
-            imp.cover_frame.set_responsive_size(120, 340);
+            imp.meta_header_box.set_spacing(24);
+            imp.cover_frame.set_responsive_size(120, side);
             imp.cover_frame
                 .remove_css_class("hesper-lyrics-artwork-compact");
             imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");

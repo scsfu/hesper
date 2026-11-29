@@ -249,38 +249,14 @@ template $HesperPlayerBar: Gtk.Box {
         };
       }
 
-      // 三项独立播控与播放列表按钮统一放在底栏右侧
-      Gtk.Box mode_controls_box {
-        orientation: horizontal;
-        spacing: 2;
+      // 单颗精简播放模式循环键（顺序 -> 列表循环 -> 单曲循环 -> 随机，不触碰独立的 ∞ Autoplay）与播放列表按钮
+      Gtk.Button mode_cycle_button {
+        icon-name: "media-playlist-consecutive-symbolic";
+        tooltip-text: "Sequential (click for Repeat All)";
         valign: center;
-
-        Gtk.ToggleButton shuffle_button {
-          icon-name: "media-playlist-shuffle-symbolic";
-          tooltip-text: "Shuffle: Off";
-          valign: center;
-          width-request: 26;
-          height-request: 26;
-          styles ["flat", "circular", "hesper-mode-btn", "hesper-compact-btn"]
-        }
-
-        Gtk.Button repeat_button {
-          icon-name: "media-playlist-repeat-symbolic";
-          tooltip-text: "Repeat: Off";
-          valign: center;
-          width-request: 26;
-          height-request: 26;
-          styles ["flat", "circular", "hesper-mode-btn", "hesper-compact-btn"]
-        }
-
-        Gtk.ToggleButton autoplay_button {
-          icon-name: "hesper-autoplay-symbolic";
-          tooltip-text: "∞ Autoplay: Off";
-          valign: center;
-          width-request: 26;
-          height-request: 26;
-          styles ["flat", "circular", "hesper-mode-btn", "hesper-compact-btn"]
-        }
+        width-request: 28;
+        height-request: 28;
+        styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
       }
 
       Gtk.ToggleButton queue_drawer_button {
@@ -308,7 +284,7 @@ template $HesperPlayerBar: Gtk.Box {
 
         Gtk.Scale volume_scale {
           orientation: horizontal;
-          width-request: 48;
+          width-request: 108;
           draw-value: false;
           valign: center;
           tooltip-text: "Software Volume (scroll to adjust; locked to 100% in Strict Bit-Perfect mode)";

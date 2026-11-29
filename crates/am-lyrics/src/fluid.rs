@@ -21,6 +21,7 @@ pub struct FluidBackground {
     phase_secs: f64,
     last_regen_us: Option<i64>,
     pixel_buf: Vec<u8>,
+    buffer_dirty: bool,
     cached_texture: Option<gdk::MemoryTexture>,
     generation: u64,
 }
@@ -35,6 +36,7 @@ impl Default for FluidBackground {
             phase_secs: 0.0,
             last_regen_us: None,
             pixel_buf: vec![0u8; FLUID_TEXTURE_SIZE * FLUID_TEXTURE_SIZE * 4],
+            buffer_dirty: true,
             cached_texture: None,
             generation: 0,
         }
@@ -53,6 +55,7 @@ impl FluidBackground {
             self.current_stops = palette.fluid_stops;
             self.has_initialized_stops = true;
             self.last_regen_us = None;
+            self.buffer_dirty = true;
             self.cached_texture = None;
         }
     }
@@ -103,6 +106,7 @@ impl FluidBackground {
         if due && (playing || !settled || self.cached_texture.is_none()) {
             self.last_regen_us = Some(now_us);
             self.render_rgba_buffer();
+            self.buffer_dirty = false;
             self.cached_texture = None;
             true
         } else {
@@ -110,13 +114,16 @@ impl FluidBackground {
         }
     }
 
-    /// 获取已上传的 64×64 `GdkMemoryTexture`（若尚无缓存则立即在主线程生成一次）。
+    /// 获取已上传的 64×64 `GdkMemoryTexture`（若尚无缓存则直接封装已生成缓冲区或按需冷渲染）。
     pub fn ensure_texture(&mut self) -> &gdk::MemoryTexture {
         if self.cached_texture.is_none() {
             if !self.has_initialized_stops {
                 self.has_initialized_stops = true;
             }
-            self.render_rgba_buffer();
+            if self.buffer_dirty {
+                self.render_rgba_buffer();
+                self.buffer_dirty = false;
+            }
             let bytes = glib::Bytes::from(&self.pixel_buf);
             let tex = gdk::MemoryTexture::new(
                 FLUID_TEXTURE_SIZE as i32,

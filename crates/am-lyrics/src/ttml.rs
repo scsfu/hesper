@@ -769,11 +769,145 @@ pub fn parse_ttml(xml: &str) -> Result<ParsedLyrics, TtmlError> {
         );
     }
 
-    Ok(ParsedLyrics {
+    let mut parsed = ParsedLyrics {
         timing_mode,
         language,
         lines,
-    })
+    };
+    clean_lyrics_timeline(&mut parsed);
+    Ok(parsed)
+}
+
+fn collapse_spaces_preserving_ends(raw: &str) -> String {
+    let lead_space = raw.starts_with(char::is_whitespace);
+    let trail_space = raw.ends_with(char::is_whitespace);
+    let mut inner = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !inner.is_empty() {
+                inner.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            inner.push(ch);
+            prev_ws = false;
+        }
+    }
+    if inner.ends_with(' ') {
+        inner.pop();
+    }
+    if inner.is_empty() {
+        return if lead_space || trail_space {
+            " ".to_string()
+        } else {
+            String::new()
+        };
+    }
+    let mut out = String::with_capacity(inner.len() + 2);
+    if lead_space {
+        out.push(' ');
+    }
+    out.push_str(&inner);
+    if trail_space {
+        out.push(' ');
+    }
+    out
+}
+
+/// 清洗解析后的 TTML 歌词时间轴与空格排版：
+/// 1. 规范化文本与音节内部多余连续空白（保留词间单个分隔空格）；
+/// 2. 同步 `x-bg` 背景人声时间范围至所属主行（无时间戳背景行继承主行范围）；
+/// 3. 消除同声部相邻行 `<= 600ms` 的微小时间重叠（保留男女对唱重叠）。
+pub fn clean_lyrics_timeline(parsed: &mut ParsedLyrics) {
+    for line in &mut parsed.lines {
+        line.text = collapse_spaces_preserving_ends(line.text.trim());
+        for syl in &mut line.syllables {
+            syl.text = collapse_spaces_preserving_ends(&syl.text);
+            if syl.end_ms < syl.begin_ms {
+                syl.end_ms = syl.begin_ms;
+            }
+        }
+        if let Some(bg) = &mut line.background_text {
+            *bg = collapse_spaces_preserving_ends(bg.trim());
+        }
+        for syl in &mut line.background_syllables {
+            syl.text = collapse_spaces_preserving_ends(&syl.text);
+            if syl.end_ms < syl.begin_ms {
+                syl.end_ms = syl.begin_ms;
+            }
+        }
+        for (_, t) in &mut line.translations {
+            *t = collapse_spaces_preserving_ends(t.trim());
+        }
+        for (_, r) in &mut line.transliterations {
+            *r = collapse_spaces_preserving_ends(r.trim());
+        }
+
+        if line.end_ms < line.begin_ms {
+            line.end_ms = line.begin_ms;
+        }
+
+        // 同步背景人声 (x-bg) 时间
+        if let Some(bg_text) = line.background_text.as_deref()
+            && !bg_text.is_empty()
+            && parsed.timing_mode != LyricsTimingMode::Unsynced
+        {
+            if line.background_syllables.is_empty() {
+                line.background_syllables.push(LyricSyllable {
+                    text: bg_text.to_string(),
+                    begin_ms: line.begin_ms,
+                    end_ms: line.end_ms,
+                    is_background: true,
+                });
+            } else {
+                let bg_min = line
+                    .background_syllables
+                    .iter()
+                    .map(|s| s.begin_ms)
+                    .min()
+                    .unwrap_or(line.begin_ms);
+                let bg_max = line
+                    .background_syllables
+                    .iter()
+                    .map(|s| s.end_ms)
+                    .max()
+                    .unwrap_or(line.end_ms);
+                if bg_min < line.begin_ms && line.begin_ms.saturating_sub(bg_min) <= 1_000 {
+                    line.begin_ms = bg_min;
+                }
+                line.end_ms = line.end_ms.max(bg_max);
+            }
+        }
+    }
+
+    if parsed.timing_mode == LyricsTimingMode::Unsynced {
+        return;
+    }
+
+    // 消除同声部相邻行微小重叠 (<= 600ms)，保留男女对唱交叠
+    const MAX_OVERLAP_CLEAN_MS: u64 = 600;
+    for i in 0..parsed.lines.len().saturating_sub(1) {
+        if parsed.lines[i].agent_role != parsed.lines[i + 1].agent_role {
+            continue;
+        }
+        let next_begin = parsed.lines[i + 1].begin_ms;
+        let cur = &mut parsed.lines[i];
+        if cur.end_ms > next_begin && cur.end_ms - next_begin <= MAX_OVERLAP_CLEAN_MS {
+            let clamped_end = next_begin.max(cur.begin_ms);
+            cur.end_ms = clamped_end;
+            for syl in &mut cur.syllables {
+                if syl.end_ms > clamped_end {
+                    syl.end_ms = clamped_end.max(syl.begin_ms);
+                }
+            }
+            for syl in &mut cur.background_syllables {
+                if syl.end_ms > clamped_end {
+                    syl.end_ms = clamped_end.max(syl.begin_ms);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -969,5 +1103,48 @@ mod tests {
         assert_eq!(parsed_unsynced.lines.len(), 1);
         assert_eq!(parsed_unsynced.lines[0].text, "Plain verse line");
         assert_eq!(parsed_unsynced.lines[0].begin_ms, 0);
+    }
+
+    #[test]
+    fn cleans_small_overlaps_syncs_xbg_and_normalizes_whitespace() {
+        let xml = r#"
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions"
+    itunes:timing="Word">
+  <head><metadata><ttm:agent type="person" xml:id="v1"/><ttm:agent type="person" xml:id="v2"/></metadata></head>
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:04.250" ttm:agent="v1">
+        <span begin="00:01.000" end="00:02.000">Hello   </span><span begin="00:02.000" end="00:04.250">world</span>
+        <span ttm:role="x-bg"><span>(echo   bg)</span></span>
+      </p>
+      <p begin="00:04.000" end="00:07.000" ttm:agent="v1">
+        <span begin="00:04.000" end="00:07.000">Next   line</span>
+      </p>
+      <p begin="00:05.500" end="00:09.000" ttm:agent="v2">
+        <span begin="00:05.500" end="00:09.000">Duet overlap kept</span>
+      </p>
+    </div>
+  </body>
+</tt>
+"#;
+        let parsed = parse_ttml(xml).expect("clean parsed");
+        assert_eq!(parsed.lines.len(), 3);
+        // 规范化空格 + 微小同声部重叠 (250ms <= 600ms) 已收敛到下一行 begin_ms=4000
+        assert_eq!(parsed.lines[0].text, "Hello world");
+        assert_eq!(parsed.lines[0].end_ms, 4_000);
+        assert_eq!(parsed.lines[0].syllables[1].end_ms, 4_000);
+        // 无独立时间戳的 x-bg 已同步并清理多余空格
+        assert_eq!(
+            parsed.lines[0].background_text.as_deref(),
+            Some("(echo bg)")
+        );
+        assert_eq!(parsed.lines[0].background_syllables.len(), 1);
+        assert_eq!(parsed.lines[0].background_syllables[0].begin_ms, 1_000);
+        assert_eq!(parsed.lines[0].background_syllables[0].end_ms, 4_000);
+        // 不同声部 (v1 vs v2) 对唱重叠应完整保留不被截断
+        assert_eq!(parsed.lines[1].text, "Next line");
+        assert_eq!(parsed.lines[1].end_ms, 7_000);
     }
 }

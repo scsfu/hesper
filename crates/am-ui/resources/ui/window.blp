@@ -30,6 +30,7 @@ template $HesperWindow: Adw.ApplicationWindow {
       show-sidebar: false;
       min-sidebar-width: 300;
       max-sidebar-width: 360;
+      styles ["hesper-queue-split"]
 
       content: Gtk.Stack root_view_stack {
         hexpand: true;
@@ -544,10 +545,6 @@ template $HesperWindow: Adw.ApplicationWindow {
       sidebar: Gtk.Box queue_drawer_box {
         orientation: vertical;
         spacing: 10;
-        margin-top: 12;
-        margin-bottom: 12;
-        margin-start: 12;
-        margin-end: 12;
         styles ["hesper-queue-drawer"]
 
         Gtk.Box drawer_header_box {
@@ -670,7 +667,7 @@ template $HesperWindow: Adw.ApplicationWindow {
           }
 
           Gtk.Label drawer_subtitle_label {
-            label: "Standard · 0 tracks";
+            label: "0 tracks";
             xalign: 0.0;
             ellipsize: end;
             styles ["caption", "dim-label"]

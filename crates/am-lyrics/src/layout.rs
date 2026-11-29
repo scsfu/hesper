@@ -19,17 +19,40 @@ pub const BLUR_DOWNGRADE_THRESHOLD_MS: f64 = 3.5;
 /// 240Hz 物理步进最大子步长（秒），确保低帧率卡顿时弹簧仍数值稳定。
 const MAX_SUBSTEP_SECS: f64 = 1.0 / 240.0;
 const MAX_FRAME_DT_SECS: f64 = 0.05;
-const SPRING_OMEGA: f64 = 14.0;
-const SPRING_STIFFNESS: f64 = SPRING_OMEGA * SPRING_OMEGA;
-const SPRING_DAMPING: f64 = 2.0 * SPRING_OMEGA;
 
-/// AMLL 逐行阻尼弹簧刚度与阻尼（略带有机回弹滞后感，配 stagger 交错延迟）。
-const LINE_SPRING_STIFFNESS: f64 = 145.0;
-const LINE_SPRING_DAMPING: f64 = 22.0;
+/// SPlayer-Next AMLL 垂直滚动弹簧物理参数（关闭强制软弹簧，保留自然弹性回弹）。
+pub const SCROLL_SPRING_MASS: f64 = 1.0;
+pub const SCROLL_SPRING_DAMPING: f64 = 15.0;
+pub const SCROLL_SPRING_STIFFNESS: f64 = 100.0;
+
+/// SPlayer-Next AMLL 聚焦行缩放弹簧物理参数（开启歌词缩放：聚焦当前行，非激活行轻微缩小）。
+pub const SCALE_SPRING_MASS: f64 = 1.0;
+pub const SCALE_SPRING_DAMPING: f64 = 20.0;
+pub const SCALE_SPRING_STIFFNESS: f64 = 100.0;
+
+/// 当前行垂直视觉重心位置比例（0.35 = 视觉偏上三分之一）。
+pub const LYRICS_FOCUS_ANCHOR_RATIO: f64 = 0.35;
+
+/// 逐字高亮掩码渐变羽化宽度比例（0.5 × 主字号）。
+pub const WORD_FADE_WIDTH_RATIO: f32 = 0.5;
+
+/// 切行提前入场动画最大提前量（ms）。
+pub const MAX_EARLY_ENTRY_MS: u64 = 1_000;
+
+/// 默认基准主行字号（px，自适应缩放，字重 700，翻译副行严格 0.5 倍）。
+pub const BASE_MAIN_FONT_PX: f64 = 48.0;
+
+/// 鼠标悬停圆角底色与清晰度恢复平滑过渡速率（~180ms 95% ease-out）。
+pub const HOVER_TRANSITION_RATE: f32 = 16.6;
+
+/// 聚焦行 / 悬停非活跃行 / 非聚焦行缩放比例。
+pub const ACTIVE_LINE_SCALE: f64 = 1.0;
+pub const HOVER_LINE_SCALE: f64 = 0.985;
+pub const INACTIVE_LINE_SCALE: f64 = 0.94;
 
 /// 歌词行结束后的高亮维持/淡出包络时间（约 420ms，消除播完瞬间切回灰色的生硬感）。
 pub const HIGHLIGHT_FADEOUT_SECS: f32 = 0.42;
-const HIGHLIGHT_ATTACK_RATE: f32 = 18.0;
+const HIGHLIGHT_ATTACK_RATE: f32 = 20.0;
 
 const INTRO_INTERLUDE_MIN_MS: u64 = 4_000;
 const MID_INTERLUDE_MIN_GAP_MS: u64 = 4_500;
@@ -80,10 +103,12 @@ impl SpringScrollState {
 
         let steps = ((clamped_dt / MAX_SUBSTEP_SECS).ceil() as usize).clamp(1, 16);
         let h = clamped_dt / (steps as f64);
+        let k_over_m = SCROLL_SPRING_STIFFNESS / SCROLL_SPRING_MASS;
+        let c_over_m = SCROLL_SPRING_DAMPING / SCROLL_SPRING_MASS;
 
         for _ in 0..steps {
             let disp = self.scroll_y - self.target_y;
-            let accel = -SPRING_STIFFNESS * disp - SPRING_DAMPING * self.velocity_y;
+            let accel = -k_over_m * disp - c_over_m * self.velocity_y;
             self.velocity_y += accel * h;
             self.scroll_y += self.velocity_y * h;
         }
@@ -95,11 +120,13 @@ impl SpringScrollState {
     }
 }
 
-/// 纯几何歌词行元数据（用于点击命中测试与目标滚动计算，不依赖显示服务器）。
+/// 纯几何歌词行元数据（用于点击命中测试、提前入场与目标滚动计算，不依赖显示服务器）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeasuredLineMeta {
     pub line_index: usize,
     pub begin_ms: u64,
+    /// 切行提前滚动入场时间点（最多提前 `MAX_EARLY_ENTRY_MS` = 1000ms，不越过上一行结束时刻）。
+    pub enter_ms: u64,
     pub end_ms: u64,
     pub y_top: f64,
     pub height: f64,
@@ -151,19 +178,26 @@ pub fn compute_active_interlude(
     None
 }
 
-/// 单行歌词在 AMLL 物理系统中的实时动画状态（独立弹簧 Y 位移 + 平滑高亮淡出 + 悬停去模糊）。
+/// 单行歌词在 AMLL 物理系统中的实时动画状态（独立位置弹簧 + 独立缩放弹簧 + 平滑高亮 + 悬停 180ms 过渡）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LineAnimState {
     pub y_screen: f64,
     pub target_y: f64,
     pub vel_y: f64,
     pub stagger_delay_secs: f64,
+    /// 歌词行独立缩放（`SCALE_SPRING_*`: mass=1.0, damping=20.0, stiffness=100.0）。
+    pub scale: f64,
+    pub target_scale: f64,
+    pub scale_vel: f64,
     /// `[0.0, 1.0]` 平滑高亮强度（含句末保持与 420ms 自然淡出）。
     pub highlight_alpha: f32,
     pub target_highlight: f32,
-    /// `[0.0, 1.0]` 悬停去模糊平滑因子。
+    /// `[0.0, 1.0]` 悬停去模糊平滑因子（~180ms ease-out）。
     pub blur_suppress: f32,
     pub target_blur_suppress: f32,
+    /// `[0.0, 1.0]` 单行悬停圆角底色透明度（~180ms ease-out，消除拖动闪烁）。
+    pub hover_alpha: f32,
+    pub target_hover_alpha: f32,
 }
 
 impl Default for LineAnimState {
@@ -173,10 +207,15 @@ impl Default for LineAnimState {
             target_y: 0.0,
             vel_y: 0.0,
             stagger_delay_secs: 0.0,
+            scale: INACTIVE_LINE_SCALE,
+            target_scale: INACTIVE_LINE_SCALE,
+            scale_vel: 0.0,
             highlight_alpha: 0.0,
             target_highlight: 0.0,
             blur_suppress: 0.0,
             target_blur_suppress: 0.0,
+            hover_alpha: 0.0,
+            target_hover_alpha: 0.0,
         }
     }
 }
@@ -185,8 +224,11 @@ impl LineAnimState {
     pub fn is_settled(&self) -> bool {
         (self.target_y - self.y_screen).abs() < 0.25
             && self.vel_y.abs() < 0.5
+            && (self.target_scale - self.scale).abs() < 0.001
+            && self.scale_vel.abs() < 0.01
             && (self.target_highlight - self.highlight_alpha).abs() < 0.004
             && (self.target_blur_suppress - self.blur_suppress).abs() < 0.004
+            && (self.target_hover_alpha - self.hover_alpha).abs() < 0.004
     }
 
     pub fn jump_y(&mut self, y: f64) {
@@ -206,7 +248,12 @@ impl LineAnimState {
             return;
         }
 
-        // 1. 逐行交错阻尼弹簧位置积分
+        let scroll_k = SCROLL_SPRING_STIFFNESS / SCROLL_SPRING_MASS;
+        let scroll_c = SCROLL_SPRING_DAMPING / SCROLL_SPRING_MASS;
+        let scale_k = SCALE_SPRING_STIFFNESS / SCALE_SPRING_MASS;
+        let scale_c = SCALE_SPRING_DAMPING / SCALE_SPRING_MASS;
+
+        // 1. 逐行交错阻尼弹簧位置积分（mass=1.0, damping=15.0, stiffness=100.0）
         if (self.target_y - self.y_screen).abs() >= 0.25 || self.vel_y.abs() >= 0.5 {
             let mut move_dt = dt;
             if self.stagger_delay_secs > 0.0 {
@@ -223,7 +270,7 @@ impl LineAnimState {
                 let h = move_dt / (steps as f64);
                 for _ in 0..steps {
                     let disp = self.y_screen - self.target_y;
-                    let accel = -LINE_SPRING_STIFFNESS * disp - LINE_SPRING_DAMPING * self.vel_y;
+                    let accel = -scroll_k * disp - scroll_c * self.velocity_or_vel_y();
                     self.vel_y += accel * h;
                     self.y_screen += self.vel_y * h;
                 }
@@ -238,7 +285,26 @@ impl LineAnimState {
             self.stagger_delay_secs = 0.0;
         }
 
-        // 2. 高亮包络：快速点亮 + 切行后 ~420ms 平滑缓动淡出（绝不瞬间变灰）
+        // 2. 独立缩放阻尼弹簧积分（mass=1.0, damping=20.0, stiffness=100.0）
+        if (self.target_scale - self.scale).abs() >= 0.001 || self.scale_vel.abs() >= 0.01 {
+            let steps = ((dt / MAX_SUBSTEP_SECS).ceil() as usize).clamp(1, 16);
+            let h = dt / (steps as f64);
+            for _ in 0..steps {
+                let disp = self.scale - self.target_scale;
+                let accel = -scale_k * disp - scale_c * self.scale_vel;
+                self.scale_vel += accel * h;
+                self.scale += self.scale_vel * h;
+            }
+            if (self.target_scale - self.scale).abs() < 0.001 && self.scale_vel.abs() < 0.01 {
+                self.scale = self.target_scale;
+                self.scale_vel = 0.0;
+            }
+        } else {
+            self.scale = self.target_scale;
+            self.scale_vel = 0.0;
+        }
+
+        // 3. 高亮包络：快速点亮 + 切行后 ~420ms 平滑缓动淡出（绝不瞬间变灰）
         let dt_f = dt as f32;
         if (self.target_highlight - self.highlight_alpha).abs() < 0.004 {
             self.highlight_alpha = self.target_highlight;
@@ -248,7 +314,6 @@ impl LineAnimState {
                 + (self.target_highlight - self.highlight_alpha) * k)
                 .clamp(0.0, 1.0);
         } else {
-            // 约 420ms 平滑自然淡出（结合线性斜率与轻微缓动尾段）
             let step_down = dt_f / HIGHLIGHT_FADEOUT_SECS;
             let next = (self.highlight_alpha - step_down).max(self.target_highlight);
             self.highlight_alpha = next.clamp(0.0, 1.0);
@@ -257,30 +322,43 @@ impl LineAnimState {
             }
         }
 
-        // 3. 悬停去模糊平滑过渡
+        // 4. 鼠标悬停去模糊与悬停底色平滑渐显/渐隐（~180ms ease-out）
+        let hover_k = 1.0 - (-dt_f * HOVER_TRANSITION_RATE).exp();
         if (self.target_blur_suppress - self.blur_suppress).abs() < 0.004 {
             self.blur_suppress = self.target_blur_suppress;
         } else {
-            let k = 1.0 - (-dt_f * 12.0).exp();
             self.blur_suppress = (self.blur_suppress
-                + (self.target_blur_suppress - self.blur_suppress) * k)
+                + (self.target_blur_suppress - self.blur_suppress) * hover_k)
+                .clamp(0.0, 1.0);
+        }
+
+        if (self.target_hover_alpha - self.hover_alpha).abs() < 0.004 {
+            self.hover_alpha = self.target_hover_alpha;
+        } else {
+            self.hover_alpha = (self.hover_alpha
+                + (self.target_hover_alpha - self.hover_alpha) * hover_k)
                 .clamp(0.0, 1.0);
         }
     }
+
+    #[inline(always)]
+    fn velocity_or_vel_y(&self) -> f64 {
+        self.vel_y
+    }
 }
 
-/// 整首曲目每行动画状态池（支持 stagger、 Seek 重置与渐隐保持）。
+/// 整首曲目每行动画状态池（支持 stagger、 Seek 重置、渐隐保持、独立缩放与悬停平滑过渡）。
 #[derive(Debug, Default)]
 pub struct LineAnimationBank {
     pub lines: Vec<LineAnimState>,
-    last_focus_idx: Option<usize>,
+    last_scroll_focus_idx: Option<usize>,
     initialized: bool,
 }
 
 impl LineAnimationBank {
     pub fn reset(&mut self) {
         self.lines.clear();
-        self.last_focus_idx = None;
+        self.last_scroll_focus_idx = None;
         self.initialized = false;
     }
 
@@ -313,7 +391,7 @@ impl LineAnimationBank {
         }
     }
 
-    /// 刷新每行的目标屏幕 Y、交错 stagger、目标高亮（含句末保持）与悬停状态。
+    /// 刷新每行的目标屏幕 Y、交错 stagger、独立缩放目标、高亮（含句末保持）与悬停过渡目标。
     #[allow(clippy::too_many_arguments)]
     pub fn update_targets(
         &mut self,
@@ -321,9 +399,11 @@ impl LineAnimationBank {
         timing_mode: LyricsTimingMode,
         effective_ms: i64,
         target_scroll_y: f64,
+        scroll_focus_idx: usize,
         immediate_y: bool,
         in_interlude: bool,
         is_pointer_hovering: bool,
+        hovered_line: Option<usize>,
         hard_reset_highlights: bool,
     ) {
         self.ensure_len(metas, target_scroll_y);
@@ -331,10 +411,12 @@ impl LineAnimationBank {
             return;
         }
 
-        let active = compute_active_lines_from_metas(metas, effective_ms);
-        let focus_idx = active.focus_index.unwrap_or(0);
-        let focus_changed = self.initialized && self.last_focus_idx != Some(focus_idx);
-        self.last_focus_idx = Some(focus_idx);
+        let mut active_indices = Vec::new();
+        let active_focus =
+            compute_active_lines_from_metas_into(metas, effective_ms, &mut active_indices);
+        let focus_changed =
+            self.initialized && self.last_scroll_focus_idx != Some(scroll_focus_idx);
+        self.last_scroll_focus_idx = Some(scroll_focus_idx);
         self.initialized = true;
 
         let now_opt = (effective_ms >= 0).then_some(effective_ms as u64);
@@ -344,23 +426,21 @@ impl LineAnimationBank {
             if immediate_y {
                 state.target_y = next_y;
                 state.stagger_delay_secs = 0.0;
-                // 用户滚轮拖动时直接跟手无延迟
                 state.y_screen = next_y;
                 state.vel_y = 0.0;
             } else {
                 if (state.target_y - next_y).abs() > 0.25 && focus_changed {
                     // AMLL 标志性 stagger 波浪交错延迟
-                    state.stagger_delay_secs = ((idx.abs_diff(focus_idx) as f64) * 0.042).min(0.28);
+                    state.stagger_delay_secs =
+                        ((idx.abs_diff(scroll_focus_idx) as f64) * 0.038).min(0.26);
                 }
                 state.target_y = next_y;
             }
 
             let is_singing_now =
-                timing_mode == LyricsTimingMode::Unsynced || active.active_indices.contains(&idx);
-            // 修复“唱完瞬间切回灰色”的关键规则：
-            // 当本行已唱到 end_ms、但下一行尚未开始且不处于长间奏时，保持 1.0 高亮直至真正切行后再平滑淡出！
+                timing_mode == LyricsTimingMode::Unsynced || active_indices.contains(&idx);
             let hold_after_end = !in_interlude
-                && active.focus_index == Some(idx)
+                && active_focus == Some(idx)
                 && now_opt.is_some_and(|now| now >= meta.begin_ms);
 
             let tgt_hl = if is_singing_now || hold_after_end {
@@ -369,11 +449,33 @@ impl LineAnimationBank {
                 0.0
             };
             state.target_highlight = tgt_hl;
+
+            let line_hovered = hovered_line == Some(idx);
+            let tgt_scale = if timing_mode == LyricsTimingMode::Unsynced || tgt_hl > 0.5 {
+                ACTIVE_LINE_SCALE
+            } else if line_hovered {
+                HOVER_LINE_SCALE
+            } else {
+                INACTIVE_LINE_SCALE
+            };
+            state.target_scale = tgt_scale;
+
+            state.target_hover_alpha = if line_hovered { 1.0 } else { 0.0 };
+            state.target_blur_suppress = if line_hovered {
+                1.0
+            } else if is_pointer_hovering {
+                0.58
+            } else {
+                0.0
+            };
+
             if hard_reset_highlights {
                 state.highlight_alpha = tgt_hl;
+                state.scale = tgt_scale;
+                state.scale_vel = 0.0;
+                state.hover_alpha = state.target_hover_alpha;
+                state.blur_suppress = state.target_blur_suppress;
             }
-
-            state.target_blur_suppress = if is_pointer_hovering { 1.0 } else { 0.0 };
         }
     }
 
@@ -440,7 +542,7 @@ pub fn hit_test_animated_lines(
     None
 }
 
-/// 计算当前生效行对应的目标滚动位置（将主聚焦行置于视口约 38% 视觉重心并钳位在可滚动区间）。
+/// 计算当前生效行对应的目标滚动位置（将主聚焦行置于视口 `0.35` 视觉重心并钳位在可滚动区间）。
 pub fn compute_target_scroll_y(
     lines: &[MeasuredLineMeta],
     focus_index: usize,
@@ -450,10 +552,85 @@ pub fn compute_target_scroll_y(
     let Some(focus) = lines.get(focus_index) else {
         return 0.0;
     };
-    let anchor = viewport_height * 0.38;
+    let anchor = viewport_height * LYRICS_FOCUS_ANCHOR_RATIO;
     let raw = focus.center_y() - anchor;
     let max_scroll = (total_content_height - viewport_height).max(0.0);
     raw.clamp(0.0, max_scroll)
+}
+
+/// 计算带“最多 1s 提前入场 (`enter_ms`)”的滚屏焦点索引，令切行位移动画预先顺滑起跳。
+pub fn compute_scroll_focus_index(metas: &[MeasuredLineMeta], effective_ms: i64) -> Option<usize> {
+    if metas.is_empty() {
+        return None;
+    }
+    if effective_ms < 0 {
+        return Some(0);
+    }
+    let now = effective_ms as u64;
+    let mut latest_entered: Option<usize> = None;
+    let mut active_last: Option<usize> = None;
+    for (idx, meta) in metas.iter().enumerate() {
+        if meta.enter_ms <= now {
+            latest_entered = Some(idx);
+        }
+        if meta.begin_ms <= now
+            && (now <= meta.end_ms || (meta.end_ms == meta.begin_ms && now == meta.begin_ms))
+        {
+            active_last = Some(idx);
+        }
+    }
+    latest_entered.or(active_last).or(Some(0))
+}
+
+/// Zero-alloc variant of active line computation reusing caller scratch buffer.
+pub fn compute_active_lines_into(
+    lines: &[LyricLine],
+    effective_ms: i64,
+    active_out: &mut Vec<usize>,
+) -> Option<usize> {
+    active_out.clear();
+    if lines.is_empty() {
+        return None;
+    }
+    if effective_ms < 0 {
+        return Some(0);
+    }
+    let now = effective_ms as u64;
+    let mut latest_started: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.begin_ms <= now {
+            latest_started = Some(idx);
+            if now <= line.end_ms || (line.end_ms == line.begin_ms && now == line.begin_ms) {
+                active_out.push(idx);
+            }
+        }
+    }
+    active_out.last().copied().or(latest_started).or(Some(0))
+}
+
+pub fn compute_active_lines_from_metas_into(
+    metas: &[MeasuredLineMeta],
+    effective_ms: i64,
+    active_out: &mut Vec<usize>,
+) -> Option<usize> {
+    active_out.clear();
+    if metas.is_empty() {
+        return None;
+    }
+    if effective_ms < 0 {
+        return Some(0);
+    }
+    let now = effective_ms as u64;
+    let mut latest_started: Option<usize> = None;
+    for (idx, meta) in metas.iter().enumerate() {
+        if meta.begin_ms <= now {
+            latest_started = Some(idx);
+            if now <= meta.end_ms || (meta.end_ms == meta.begin_ms && now == meta.begin_ms) {
+                active_out.push(idx);
+            }
+        }
+    }
+    active_out.last().copied().or(latest_started).or(Some(0))
 }
 
 /// 当前时刻的活跃歌词行集合（兼容对唱重叠行）。
@@ -465,70 +642,43 @@ pub struct ActiveLines {
 
 /// 计算给定毫秒位置下的活跃歌词行与滚动焦点行。
 pub fn compute_active_lines(lines: &[LyricLine], effective_ms: i64) -> ActiveLines {
-    if lines.is_empty() {
-        return ActiveLines::default();
-    }
-    if effective_ms < 0 {
-        return ActiveLines {
-            focus_index: Some(0),
-            active_indices: Vec::new(),
-        };
-    }
-
-    let now = effective_ms as u64;
     let mut active_indices = Vec::new();
-    let mut latest_started: Option<usize> = None;
-
-    for (idx, line) in lines.iter().enumerate() {
-        if line.begin_ms <= now {
-            latest_started = Some(idx);
-            if now <= line.end_ms || (line.end_ms == line.begin_ms && now == line.begin_ms) {
-                active_indices.push(idx);
-            }
-        }
-    }
-
-    let focus_index = active_indices
-        .last()
-        .copied()
-        .or(latest_started)
-        .or(Some(0));
-
+    let focus_index = compute_active_lines_into(lines, effective_ms, &mut active_indices);
     ActiveLines {
         focus_index,
         active_indices,
     }
 }
 
-fn compute_active_lines_from_metas(metas: &[MeasuredLineMeta], effective_ms: i64) -> ActiveLines {
-    if metas.is_empty() {
-        return ActiveLines::default();
+/// 计算正在演唱音节的平滑 Y 轴弹性上浮位移（负数代表上移；唱完保持至行结束并随高亮 420ms 平滑落回）。
+pub fn compute_syllable_lift_y(
+    begin_ms: u64,
+    end_ms: u64,
+    effective_ms: i64,
+    font_px: f32,
+    hl: f32,
+    hold_or_fading: bool,
+) -> f32 {
+    if hl <= 0.004 || effective_ms < 0 {
+        return 0.0;
     }
-    if effective_ms < 0 {
-        return ActiveLines {
-            focus_index: Some(0),
-            active_indices: Vec::new(),
-        };
-    }
+    let max_lift = (font_px * 0.115).clamp(3.0, 7.5);
     let now = effective_ms as u64;
-    let mut active_indices = Vec::new();
-    let mut latest_started: Option<usize> = None;
-    for (idx, meta) in metas.iter().enumerate() {
-        if meta.begin_ms <= now {
-            latest_started = Some(idx);
-            if now <= meta.end_ms || (meta.end_ms == meta.begin_ms && now == meta.begin_ms) {
-                active_indices.push(idx);
-            }
-        }
+    if hold_or_fading && now >= end_ms {
+        return -max_lift * 0.65 * hl;
     }
-    let focus_index = active_indices
-        .last()
-        .copied()
-        .or(latest_started)
-        .or(Some(0));
-    ActiveLines {
-        focus_index,
-        active_indices,
+    if now < begin_ms {
+        return 0.0;
+    }
+    let dur = end_ms.saturating_sub(begin_ms).max(1) as f32;
+    let p = ((now.saturating_sub(begin_ms) as f32) / dur).clamp(0.0, 1.0);
+    if now >= end_ms {
+        -max_lift * 0.65 * hl
+    } else {
+        // ease-out 上浮 + 演唱期柔和浮起顶波，消除机械硬切
+        let rise = 1.0 - (1.0 - p).powi(2);
+        let crest = (p * std::f32::consts::PI).sin() * 0.35;
+        -max_lift * (rise * 0.65 + crest) * hl
     }
 }
 
@@ -736,6 +886,18 @@ pub struct SyllableByteSpan {
     pub end_ms: u64,
 }
 
+/// 预测量并缓存的单音节 Pango 布局与精确基线坐标（用于零重排 240Hz 逐字上浮 + 羽化扫光）。
+#[derive(Debug)]
+pub struct CachedSyllable {
+    pub layout: pango::Layout,
+    pub x_left: f32,
+    pub y_top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub begin_ms: u64,
+    pub end_ms: u64,
+}
+
 /// 缓存的 Pango 视觉行边界与字节区间。
 #[derive(Debug, Clone, Copy)]
 pub struct VisualLineMetrics {
@@ -743,6 +905,7 @@ pub struct VisualLineMetrics {
     pub y_top: f32,
     pub width: f32,
     pub height: f32,
+    pub baseline_y: f32,
     pub byte_start: usize,
     pub byte_end: usize,
 }
@@ -757,28 +920,37 @@ pub struct CachedMeasuredLine {
     pub main_height: f32,
     pub main_visual_lines: Vec<VisualLineMetrics>,
     pub main_syllables: Vec<SyllableByteSpan>,
+    pub main_cached_syllables: Vec<CachedSyllable>,
     pub bg_layout: Option<pango::Layout>,
     pub bg_y_offset: f32,
     pub bg_height: f32,
     pub bg_visual_lines: Vec<VisualLineMetrics>,
     pub bg_syllables: Vec<SyllableByteSpan>,
+    pub bg_cached_syllables: Vec<CachedSyllable>,
     pub sub_layouts: Vec<(pango::Layout, f32)>,
+    /// 本行所有墨迹（主词/背景/翻译）精确水平包络，用于严密裁剪 `push_blur` 区域。
+    pub ink_x_left: f32,
+    pub ink_width: f32,
 }
 
-/// 按 `(lyrics_ptr, width_px, immersive, show_translations)` 键控的宽键 Pango 布局缓存。
+/// 按 `(lyrics_ptr, width_px, viewport_height, immersive, show_translations)` 键控的宽键 Pango 布局缓存。
 ///
-/// 窗口宽度、配置与歌词树未变化时，240Hz 每帧 `snapshot()` 零 Pango 重排。
+/// 窗口尺寸、配置与歌词树未变化时，240Hz 每帧 `snapshot()` 零 Pango 重排与零 `Vec` 堆分配。
 #[derive(Debug, Default)]
 pub struct LyricsLayoutCache {
     cached_width: i32,
+    cached_height: i32,
     cached_lyrics_ptr: usize,
     cached_immersive: bool,
     cached_show_translations: bool,
     pub lines: Vec<CachedMeasuredLine>,
+    pub metas: Vec<MeasuredLineMeta>,
     pub interludes: Vec<InterludeLayout>,
     pub total_height: f64,
     pub horizontal_padding: f32,
     pub content_width: f32,
+    pub main_font_px: f32,
+    pub bg_font_px: f32,
     placeholder_layout: Option<pango::Layout>,
     placeholder_width: i32,
 }
@@ -786,8 +958,10 @@ pub struct LyricsLayoutCache {
 impl LyricsLayoutCache {
     pub fn invalidate(&mut self) {
         self.cached_width = 0;
+        self.cached_height = 0;
         self.cached_lyrics_ptr = 0;
         self.lines.clear();
+        self.metas.clear();
         self.interludes.clear();
         self.total_height = 0.0;
     }
@@ -799,8 +973,8 @@ impl LyricsLayoutCache {
             layout.set_alignment(pango::Alignment::Center);
             layout.set_wrap(pango::WrapMode::WordChar);
             layout.set_width(((target_w - 48).max(80)) * pango::SCALE);
-            let mut desc = pango::FontDescription::from_string("Sans Bold 20");
-            desc.set_absolute_size(22.0 * (pango::SCALE as f64));
+            let mut desc = pango::FontDescription::from_string("Sans Bold 22");
+            desc.set_absolute_size(24.0 * (pango::SCALE as f64));
             layout.set_font_description(Some(&desc));
             layout.set_text("♪\nInstrumental / No Lyrics");
             self.placeholder_layout = Some(layout);
@@ -809,7 +983,7 @@ impl LyricsLayoutCache {
         self.placeholder_layout.as_ref().expect("placeholder built")
     }
 
-    /// 若宽度、排版模式、翻译开关或歌词指针发生变化则重建缓存；否则直接复用既有布局。
+    /// 若宽高、排版模式、翻译开关或歌词指针发生变化则重建缓存；否则直接复用既有布局。
     ///
     /// 返回是否发生了重新测量。
     pub fn ensure_measured(
@@ -825,6 +999,7 @@ impl LyricsLayoutCache {
             .map(|l| l as *const ParsedLyrics as usize)
             .unwrap_or(0);
         if self.cached_width == width
+            && self.cached_height == viewport_height
             && self.cached_lyrics_ptr == ptr
             && self.cached_immersive == immersive
             && self.cached_show_translations == show_translations
@@ -833,10 +1008,12 @@ impl LyricsLayoutCache {
         }
 
         self.cached_width = width;
+        self.cached_height = viewport_height;
         self.cached_lyrics_ptr = ptr;
         self.cached_immersive = immersive;
         self.cached_show_translations = show_translations;
         self.lines.clear();
+        self.metas.clear();
         self.interludes.clear();
         self.total_height = 0.0;
 
@@ -848,7 +1025,7 @@ impl LyricsLayoutCache {
         }
 
         let h_pad = if immersive {
-            ((width as f32) * 0.05).clamp(20.0, 56.0)
+            ((width as f32) * 0.055).clamp(24.0, 64.0)
         } else {
             ((width as f32) * 0.08).clamp(24.0, 96.0)
         };
@@ -856,32 +1033,55 @@ impl LyricsLayoutCache {
         self.horizontal_padding = h_pad;
         self.content_width = content_w;
 
+        // SPlayer-Next AMLL 自适应字号：按窗口高度比例缩放，基准主行 48px / 700，翻译副行严格一半 24px
+        let h_scale = ((viewport_height.max(360) as f64) / 860.0).clamp(0.62, 1.25);
+        let w_cap = ((width.max(240) as f64) / 10.5).clamp(26.0, 62.0);
         let main_font_px = if immersive {
-            ((width as f64) * 0.048).clamp(24.0, 40.0)
+            (BASE_MAIN_FONT_PX * h_scale).clamp(30.0, 60.0).min(w_cap)
         } else {
-            ((width as f64) * 0.036).clamp(22.0, 34.0)
+            (36.0 * h_scale).clamp(24.0, 44.0).min(w_cap)
         };
-        let bg_font_px = (main_font_px * 0.68).clamp(15.0, 26.0);
-        let sub_font_px = (main_font_px * 0.54).clamp(13.0, 21.0);
+        let bg_font_px = (main_font_px * 0.62).clamp(16.0, 36.0);
+        let sub_font_px = main_font_px * 0.5;
+        self.main_font_px = main_font_px as f32;
+        self.bg_font_px = bg_font_px as f32;
 
-        let mut main_desc = pango::FontDescription::from_string("Sans Bold");
+        let mut main_desc = pango::FontDescription::new();
+        main_desc.set_family("Sans");
+        main_desc.set_weight(pango::Weight::Bold); // 700
         main_desc.set_absolute_size(main_font_px * (pango::SCALE as f64));
 
-        let mut bg_desc = pango::FontDescription::from_string("Sans Medium");
+        let mut bg_desc = pango::FontDescription::new();
+        bg_desc.set_family("Sans");
+        bg_desc.set_weight(pango::Weight::Semibold);
         bg_desc.set_absolute_size(bg_font_px * (pango::SCALE as f64));
 
-        let mut sub_desc = pango::FontDescription::from_string("Sans");
+        let mut sub_desc = pango::FontDescription::new();
+        sub_desc.set_family("Sans");
+        sub_desc.set_weight(pango::Weight::Medium);
         sub_desc.set_absolute_size(sub_font_px * (pango::SCALE as f64));
 
-        let top_pad = (viewport_height.max(200) as f64) * 0.30;
-        let bottom_pad = (viewport_height.max(200) as f64) * 0.45;
-        let line_gap = if immersive { 28.0f64 } else { 22.0f64 };
+        let vp_h = viewport_height.max(200) as f64;
+        let top_pad = vp_h * LYRICS_FOCUS_ANCHOR_RATIO;
+        let bottom_pad = vp_h * 0.55;
+        let line_gap = (main_font_px * 0.88).clamp(28.0, 54.0);
+        let section_extra_gap = (main_font_px * 0.60).clamp(18.0, 36.0);
 
         let detected_interludes = detect_interludes(&lyrics.lines);
         let mut interlude_cursor = 0usize;
         let mut cursor_y = top_pad;
+        let mut prev_song_part: Option<&str> = None;
 
         for (idx, line) in lyrics.lines.iter().enumerate() {
+            let cur_part = line.song_part.as_deref();
+            if idx > 0
+                && cur_part != prev_song_part
+                && (cur_part.is_some() || prev_song_part.is_some())
+            {
+                cursor_y += section_extra_gap;
+            }
+            prev_song_part = cur_part;
+
             if let Some(&(b_ms, e_ms, before_idx, right_align)) =
                 detected_interludes.get(interlude_cursor)
                 && before_idx == idx
@@ -894,7 +1094,7 @@ impl LyricsLayoutCache {
                     insert_before_line: before_idx,
                     agent_role_right: right_align,
                 });
-                cursor_y += INTERLUDE_SLOT_HEIGHT + 12.0;
+                cursor_y += INTERLUDE_SLOT_HEIGHT + line_gap * 0.5;
                 interlude_cursor += 1;
             }
 
@@ -922,10 +1122,25 @@ impl LyricsLayoutCache {
             } else {
                 Vec::new()
             };
+            let main_cached_syllables = if has_main_text
+                && lyrics.timing_mode == LyricsTimingMode::Word
+                && !main_syllables.is_empty()
+            {
+                build_cached_syllables(
+                    pango_ctx,
+                    &line.text,
+                    &main_layout,
+                    &main_visual_lines,
+                    &main_syllables,
+                    &main_desc,
+                )
+            } else {
+                Vec::new()
+            };
 
             let mut local_y = main_h;
 
-            let (bg_layout, bg_y_offset, bg_h, bg_visual_lines, bg_syllables) =
+            let (bg_layout, bg_y_offset, bg_h, bg_visual_lines, bg_syllables, bg_cached_syllables) =
                 if let Some(bg_raw) = line.background_text.as_deref() {
                     let bg_display = normalize_bg_parens(bg_raw);
                     let layout =
@@ -934,15 +1149,36 @@ impl LyricsLayoutCache {
                     let h = (bg_logical.height().max(1)) as f32;
                     let vlines = extract_visual_lines(&layout);
                     let syls = map_bg_syllables(&bg_display, bg_raw, &line.background_syllables);
-                    let y_off = if has_main_text { local_y + 6.0 } else { 0.0 };
+                    let cached_syls =
+                        if lyrics.timing_mode == LyricsTimingMode::Word && !syls.is_empty() {
+                            build_cached_syllables(
+                                pango_ctx,
+                                &bg_display,
+                                &layout,
+                                &vlines,
+                                &syls,
+                                &bg_desc,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                    let y_off = if has_main_text { local_y + 8.0 } else { 0.0 };
                     local_y = y_off + h;
-                    (Some(layout), y_off, h, vlines, syls)
+                    (Some(layout), y_off, h, vlines, syls, cached_syls)
                 } else {
-                    (None, 0.0, 0.0, Vec::new(), Vec::new())
+                    (None, 0.0, 0.0, Vec::new(), Vec::new(), Vec::new())
                 };
+
+            let mut ink_min_x = content_w;
+            let mut ink_max_x = 0.0f32;
+            for vl in main_visual_lines.iter().chain(bg_visual_lines.iter()) {
+                ink_min_x = ink_min_x.min(vl.x_left);
+                ink_max_x = ink_max_x.max(vl.x_left + vl.width);
+            }
 
             let mut sub_layouts = Vec::new();
             if show_translations {
+                let sub_gap = (sub_font_px as f32 * 0.38).clamp(6.0, 12.0);
                 for (_, trans) in line
                     .transliterations
                     .iter()
@@ -952,21 +1188,49 @@ impl LyricsLayoutCache {
                     let sub = build_pango_layout(pango_ctx, trans, &sub_desc, align, content_w);
                     let (_, sub_logical) = sub.pixel_extents();
                     let h = (sub_logical.height().max(1)) as f32;
-                    let y_off = local_y + 5.0;
+                    let sub_vlines = extract_visual_lines(&sub);
+                    for vl in &sub_vlines {
+                        ink_min_x = ink_min_x.min(vl.x_left);
+                        ink_max_x = ink_max_x.max(vl.x_left + vl.width);
+                    }
+                    let y_off = local_y + sub_gap;
                     local_y = y_off + h;
                     sub_layouts.push((sub, y_off));
                 }
             }
 
+            let (ink_x_left, ink_width) = if ink_max_x > ink_min_x {
+                (
+                    ink_min_x.max(0.0),
+                    (ink_max_x - ink_min_x.max(0.0)).min(content_w),
+                )
+            } else {
+                (0.0, content_w)
+            };
+
+            let prev_end_ms = idx
+                .checked_sub(1)
+                .map(|p| lyrics.lines[p].end_ms)
+                .unwrap_or(0);
+            let enter_ms = if lyrics.timing_mode == LyricsTimingMode::Unsynced {
+                line.begin_ms
+            } else {
+                line.begin_ms
+                    .saturating_sub(MAX_EARLY_ENTRY_MS)
+                    .max(prev_end_ms.min(line.begin_ms))
+            };
+
             let line_height = (local_y as f64).max(16.0);
             let meta = MeasuredLineMeta {
                 line_index: idx,
                 begin_ms: line.begin_ms,
+                enter_ms,
                 end_ms: line.end_ms,
                 y_top: cursor_y,
                 height: line_height,
                 agent_role: line.agent_role.clone(),
             };
+            self.metas.push(meta.clone());
 
             self.lines.push(CachedMeasuredLine {
                 meta,
@@ -976,12 +1240,16 @@ impl LyricsLayoutCache {
                 main_height: main_h,
                 main_visual_lines,
                 main_syllables,
+                main_cached_syllables,
                 bg_layout,
                 bg_y_offset,
                 bg_height: bg_h,
                 bg_visual_lines,
                 bg_syllables,
+                bg_cached_syllables,
                 sub_layouts,
+                ink_x_left,
+                ink_width,
             });
 
             cursor_y += line_height + line_gap;
@@ -989,10 +1257,6 @@ impl LyricsLayoutCache {
 
         self.total_height = cursor_y + bottom_pad;
         true
-    }
-
-    pub fn metadata_slice(&self) -> Vec<MeasuredLineMeta> {
-        self.lines.iter().map(|l| l.meta.clone()).collect()
     }
 }
 
@@ -1044,12 +1308,13 @@ fn build_pango_layout(
 fn extract_visual_lines(layout: &pango::Layout) -> Vec<VisualLineMetrics> {
     let mut out = Vec::new();
     let mut iter = layout.iter();
+    let scale = pango::SCALE as f32;
     loop {
         let Some(line) = iter.line_readonly() else {
             break;
         };
         let (_, logical) = iter.line_extents();
-        let scale = pango::SCALE as f32;
+        let baseline_y = (iter.baseline() as f32) / scale;
         let start = line.start_index().max(0) as usize;
         let len = line.length().max(0) as usize;
         out.push(VisualLineMetrics {
@@ -1057,11 +1322,75 @@ fn extract_visual_lines(layout: &pango::Layout) -> Vec<VisualLineMetrics> {
             y_top: (logical.y() as f32) / scale,
             width: ((logical.width() as f32) / scale).max(1.0),
             height: ((logical.height() as f32) / scale).max(1.0),
+            baseline_y,
             byte_start: start,
             byte_end: start + len,
         });
         if !iter.next_line() {
             break;
+        }
+    }
+    out
+}
+
+fn build_cached_syllables(
+    pango_ctx: &pango::Context,
+    full_text: &str,
+    full_layout: &pango::Layout,
+    visual_lines: &[VisualLineMetrics],
+    syllables: &[SyllableByteSpan],
+    font_desc: &pango::FontDescription,
+) -> Vec<CachedSyllable> {
+    let mut out = Vec::with_capacity(syllables.len());
+    let scale = pango::SCALE as f32;
+    let pango_lines = full_layout.lines_readonly();
+
+    for syl in syllables {
+        if syl.byte_end <= syl.byte_start || syl.byte_end > full_text.len() {
+            continue;
+        }
+        for vline in visual_lines {
+            if syl.byte_end <= vline.byte_start || syl.byte_start >= vline.byte_end {
+                continue;
+            }
+            let c_start = syl.byte_start.max(vline.byte_start);
+            let c_end = syl.byte_end.min(vline.byte_end);
+            if c_end <= c_start
+                || !full_text.is_char_boundary(c_start)
+                || !full_text.is_char_boundary(c_end)
+            {
+                continue;
+            }
+            let Some(p_line) = pango_lines.iter().find(|pl| {
+                let s = pl.start_index().max(0) as usize;
+                let e = s + pl.length().max(0) as usize;
+                s == vline.byte_start && e == vline.byte_end
+            }) else {
+                continue;
+            };
+            let x0 = vline.x_left + (p_line.index_to_x(c_start as i32, false) as f32) / scale;
+            let x1 = vline.x_left + (p_line.index_to_x(c_end as i32, false) as f32) / scale;
+            let x_left = x0.min(x1);
+            let width = (x1 - x0).abs().max(1.0);
+
+            let syl_layout = pango::Layout::new(pango_ctx);
+            syl_layout.set_font_description(Some(font_desc));
+            syl_layout.set_width(-1);
+            syl_layout.set_text(&full_text[c_start..c_end]);
+            let (_, syl_logical) = syl_layout.pixel_extents();
+            let syl_baseline = (syl_layout.iter().baseline() as f32) / scale;
+            let height = (syl_logical.height().max(1)) as f32;
+            let y_top = vline.baseline_y - syl_baseline;
+
+            out.push(CachedSyllable {
+                layout: syl_layout,
+                x_left,
+                y_top,
+                width,
+                height,
+                begin_ms: syl.begin_ms,
+                end_ms: syl.end_ms,
+            });
         }
     }
     out
@@ -1238,12 +1567,12 @@ mod tests {
         assert!(!spring.is_settled());
 
         let dt = 1.0 / 240.0;
-        for _ in 0..240 {
+        for _ in 0..400 {
             spring.step(dt);
         }
         assert!(
             spring.is_settled(),
-            "spring should settle within 1s: {spring:?}"
+            "spring (mass=1, damping=15, stiffness=100) should settle smoothly: {spring:?}"
         );
         assert!((spring.scroll_y - 240.0).abs() < 0.25);
         assert_eq!(spring.velocity_y, 0.0);
@@ -1267,6 +1596,7 @@ mod tests {
             MeasuredLineMeta {
                 line_index: 0,
                 begin_ms: 1_000,
+                enter_ms: 0,
                 end_ms: 3_000,
                 y_top: 200.0,
                 height: 44.0,
@@ -1275,6 +1605,7 @@ mod tests {
             MeasuredLineMeta {
                 line_index: 1,
                 begin_ms: 3_600,
+                enter_ms: 3_000,
                 end_ms: 6_500,
                 y_top: 272.0,
                 height: 44.0,
@@ -1289,30 +1620,35 @@ mod tests {
             LyricsTimingMode::Word,
             3_100,
             0.0,
+            0,
             false,
             false,
             false,
+            None,
             true,
         );
         assert_eq!(bank.lines[0].highlight_alpha, 1.0);
+        assert_eq!(bank.lines[0].scale, ACTIVE_LINE_SCALE);
         assert_eq!(bank.lines[1].highlight_alpha, 0.0);
+        assert_eq!(bank.lines[1].scale, INACTIVE_LINE_SCALE);
 
-        // 第 1 句开始（3600ms）：第 0 句目标高亮变为 0，开始 ~420ms 平滑淡出
+        // 第 1 句开始（3600ms）：第 0 句目标高亮变为 0，开始 ~420ms 平滑淡出并触发缩放弹簧 + 悬停过渡
         bank.update_targets(
             &metas,
             LyricsTimingMode::Word,
             3_600,
             72.0,
+            1,
             false,
             false,
-            false,
+            true,
+            Some(0),
             false,
         );
-        // 交错 stagger：第 1 句无延迟、第 0 句有 ~42ms 交错延迟
         assert_eq!(bank.lines[1].stagger_delay_secs, 0.0);
         assert!(bank.lines[0].stagger_delay_secs > 0.03);
 
-        // 推进 150ms：第 0 句尚未突然变黑，仍在平稳淡出中
+        // 推进 150ms：第 0 句仍在平稳淡出，悬停底色平滑渐显，第 1 句缩放弹簧向上趋近 1.0
         for _ in 0..36 {
             bank.step(1.0 / 240.0);
         }
@@ -1321,13 +1657,54 @@ mod tests {
             "line 0 should fade smoothly around ~150ms, got {}",
             bank.lines[0].highlight_alpha
         );
+        assert!(bank.lines[0].hover_alpha > 0.80 && bank.lines[0].hover_alpha <= 1.0);
+        assert!(
+            bank.lines[1].scale > INACTIVE_LINE_SCALE && bank.lines[1].scale <= ACTIVE_LINE_SCALE
+        );
 
-        // 推进至 ~550ms：完全淡出且行弹簧全部收敛
-        for _ in 0..160 {
+        // 推进至收敛：缩放与悬停全部稳定收敛
+        for _ in 0..360 {
             bank.step(1.0 / 240.0);
         }
         assert_eq!(bank.lines[0].highlight_alpha, 0.0);
+        assert!((bank.lines[1].scale - ACTIVE_LINE_SCALE).abs() < 0.002);
         assert!(bank.is_settled());
+    }
+
+    #[test]
+    fn syllable_lift_and_early_entry_anchor_behave_smoothly() {
+        let lift_mid = compute_syllable_lift_y(1_000, 2_000, 1_500, 48.0, 1.0, false);
+        let lift_done = compute_syllable_lift_y(1_000, 2_000, 2_200, 48.0, 1.0, true);
+        let lift_faded = compute_syllable_lift_y(1_000, 2_000, 2_500, 48.0, 0.0, true);
+        assert!((-7.5..-3.0).contains(&lift_mid));
+        assert!(lift_done < 0.0 && lift_done > lift_mid);
+        assert_eq!(lift_faded, 0.0);
+
+        let metas = vec![
+            MeasuredLineMeta {
+                line_index: 0,
+                begin_ms: 1_000,
+                enter_ms: 0,
+                end_ms: 3_000,
+                y_top: 100.0,
+                height: 60.0,
+                agent_role: AgentRole::Primary,
+            },
+            MeasuredLineMeta {
+                line_index: 1,
+                begin_ms: 5_000,
+                enter_ms: 4_000,
+                end_ms: 8_000,
+                y_top: 300.0,
+                height: 60.0,
+                agent_role: AgentRole::Primary,
+            },
+        ];
+        // 4200ms 时提前 <= 1s 进入第 1 行滚动聚焦，同时第 1 行正文高亮仍等待 5000ms
+        assert_eq!(compute_scroll_focus_index(&metas, 4_200), Some(1));
+        let scroll = compute_target_scroll_y(&metas, 1, 1_000.0, 2_000.0);
+        // focus.center_y = 330, anchor = 1000 * 0.35 = 350 -> clamped to 0.0
+        assert_eq!(scroll, 0.0);
     }
 
     #[test]
@@ -1382,6 +1759,7 @@ mod tests {
             MeasuredLineMeta {
                 line_index: 0,
                 begin_ms: 1_000,
+                enter_ms: 0,
                 end_ms: 4_000,
                 y_top: 100.0,
                 height: 40.0,
@@ -1390,6 +1768,7 @@ mod tests {
             MeasuredLineMeta {
                 line_index: 1,
                 begin_ms: 4_500,
+                enter_ms: 4_000,
                 end_ms: 8_000,
                 y_top: 162.0,
                 height: 50.0,
