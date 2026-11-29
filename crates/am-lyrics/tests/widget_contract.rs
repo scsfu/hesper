@@ -17,10 +17,11 @@ fn lyrics_view_preserves_frozen_mount_contract() {
     let clock = Arc::new(AtomicClockStore::new());
     let view = LyricsView::new(clock);
 
-    // PLAN.md §3.6 冻结默认挂载属性
+    // PLAN.md §3.6 冻结默认挂载属性与亚像素字形定位
     assert!(view.hexpands());
     assert!(view.vexpands());
     assert_eq!(view.overflow(), gtk::Overflow::Hidden);
+    assert!(!view.pango_context().is_round_glyph_positions());
     assert!(view.has_clock_reader());
     assert!(!view.has_lyrics());
     assert!(!view.is_playing());

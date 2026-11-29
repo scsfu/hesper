@@ -2,7 +2,7 @@ using Gtk 4.0;
 using Adw 1;
 
 // SPlayer-Next 风格全屏沉浸歌词页：
-// 底层为共享 64×64 离屏流体渐变背景（FluidBackgroundView），前景采用对齐封面的优雅双栏/窄屏回退结构。
+// 底层为共享 64×64 离屏流体渐变背景（FluidBackgroundView），前景采用平衡留白、左栏 5 行与封面等宽对齐及 <760sp 单栏回退结构。
 template $HesperLyricsPage: Gtk.Box {
   orientation: vertical;
   hexpand: true;
@@ -16,13 +16,13 @@ template $HesperLyricsPage: Gtk.Box {
     [overlay]
     Gtk.Box foreground_box {
       orientation: vertical;
-      spacing: 14;
+      spacing: 16;
       hexpand: true;
       vexpand: true;
-      margin-top: 16;
-      margin-bottom: 22;
-      margin-start: 32;
-      margin-end: 28;
+      margin-top: 20;
+      margin-bottom: 26;
+      margin-start: 40;
+      margin-end: 40;
       styles ["hesper-lyrics-page-fg"]
 
       Gtk.CenterBox top_bar {
@@ -185,34 +185,37 @@ template $HesperLyricsPage: Gtk.Box {
 
       Gtk.Box body_box {
         orientation: horizontal;
-        spacing: 44;
+        spacing: 56;
         hexpand: true;
         vexpand: true;
+        margin-start: 16;
+        margin-end: 12;
 
-        // 左栏（宽屏对齐 SPlayer-Next 自适应 380–460px 封面柱）/ 顶栏（< 760sp 窄屏）
+        // 左栏（宽屏平衡留白、封面与下方 5 行控件等宽对齐）/ 顶栏（< 760sp 窄屏）
         Gtk.Box left_column {
           orientation: vertical;
+          hexpand: true;
           valign: center;
-          halign: center;
+          halign: fill;
           styles ["hesper-lyrics-left-column"]
 
           Adw.Clamp left_clamp {
-            maximum-size: 420;
-            tightening-threshold: 300;
+            maximum-size: 400;
+            tightening-threshold: 280;
             hexpand: false;
             halign: center;
             valign: center;
 
             child: Gtk.Box left_inner_box {
               orientation: vertical;
-              spacing: 16;
+              spacing: 14;
               hexpand: true;
               halign: fill;
               valign: center;
 
               Gtk.Box meta_header_box {
                 orientation: vertical;
-                spacing: 24;
+                spacing: 22;
                 halign: fill;
 
                 $HesperArtworkFrame cover_frame {
@@ -221,67 +224,98 @@ template $HesperLyricsPage: Gtk.Box {
                   styles ["hesper-lyrics-artwork-frame"]
                 }
 
+                // 封面下方第 1 行（歌名 + 不收缩音质徽章）与第 2 行（歌手 — 专辑）
                 Gtk.Box meta_text_box {
                   orientation: vertical;
-                  spacing: 3;
+                  spacing: 4;
                   hexpand: true;
                   halign: fill;
 
-                  Gtk.Label title_label {
-                    label: "Not Playing";
-                    xalign: 0.0;
-                    wrap: true;
-                    wrap-mode: word_char;
-                    max-width-chars: 28;
-                    lines: 2;
-                    ellipsize: end;
-                    styles ["title-2", "hesper-lyrics-track-title"]
+                  // 第 1 行：左侧歌名（hexpand: true, ellipsize: end）+ 右侧不收缩 Bit-Perfect/采样率徽章
+                  Gtk.Box title_badge_row {
+                    orientation: horizontal;
+                    spacing: 10;
+                    hexpand: true;
+                    halign: fill;
+                    valign: center;
+
+                    Gtk.Label title_label {
+                      label: "Not Playing";
+                      hexpand: true;
+                      xalign: 0.0;
+                      width-chars: 6;
+                      ellipsize: end;
+                      single-line-mode: true;
+                      styles ["title-2", "hesper-lyrics-track-title"]
+                    }
+
+                    Gtk.Button quality_badge_button {
+                      hexpand: false;
+                      halign: end;
+                      valign: center;
+                      tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
+                      styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
+
+                      child: Gtk.Box {
+                        orientation: horizontal;
+                        spacing: 6;
+                        valign: center;
+
+                        Gtk.Box quality_dot {
+                          width-request: 6;
+                          height-request: 6;
+                          valign: center;
+                          halign: center;
+                          styles ["hesper-quality-dot", "hesper-dot-neutral"]
+                        }
+
+                        Gtk.Stack quality_label_stack {
+                          transition-type: crossfade;
+                          transition-duration: 220;
+                          hhomogeneous: false;
+                          vhomogeneous: true;
+                          valign: center;
+
+                          Gtk.StackPage {
+                            name: "a";
+                            child: Gtk.Label quality_label_a {
+                              label: "Idle";
+                              single-line-mode: true;
+                              styles ["caption-heading", "numeric"]
+                            };
+                          }
+
+                          Gtk.StackPage {
+                            name: "b";
+                            child: Gtk.Label quality_label_b {
+                              label: "Idle";
+                              single-line-mode: true;
+                              styles ["caption-heading", "numeric"]
+                            };
+                          }
+                        }
+                      };
+                    }
                   }
 
+                  // 第 2 行：歌手 — 专辑
                   Gtk.Label subtitle_label {
                     label: "Select a track to play";
+                    hexpand: true;
                     xalign: 0.0;
+                    width-chars: 6;
                     ellipsize: end;
-                    max-width-chars: 32;
                     single-line-mode: true;
                     styles ["dim-label", "hesper-lyrics-track-subtitle"]
-                  }
-
-                  Gtk.Button quality_badge_button {
-                    halign: start;
-                    valign: center;
-                    margin-top: 10;
-                    tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
-                    styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
-
-                    child: Gtk.Box {
-                      orientation: horizontal;
-                      spacing: 6;
-                      valign: center;
-
-                      Gtk.Box quality_dot {
-                        width-request: 6;
-                        height-request: 6;
-                        valign: center;
-                        halign: center;
-                        styles ["hesper-quality-dot", "hesper-dot-neutral"]
-                      }
-
-                      Gtk.Label quality_label {
-                        label: "Audio Output Idle";
-                        ellipsize: end;
-                        max-width-chars: 26;
-                        styles ["caption-heading", "numeric"]
-                      }
-                    };
                   }
                 }
               }
 
+              // 第 3 行：进度条（拖拽防抖）+ 左右时间戳
               Gtk.Box seek_section_box {
                 orientation: vertical;
                 spacing: 4;
-                margin-top: 4;
+                margin-top: 2;
                 hexpand: true;
                 halign: fill;
 
@@ -319,19 +353,20 @@ template $HesperLyricsPage: Gtk.Box {
                 }
               }
 
+              // 第 4 行（5 颗对称按钮）：左端播放模式循环键 + 中间「上一首 / 播放暂停 / 下一首」+ 右端 ⭐ 喜爱/取消喜爱
               Gtk.CenterBox transport_row {
                 hexpand: true;
                 halign: fill;
                 valign: center;
-                margin-top: 6;
+                margin-top: 4;
 
                 [start]
-                Gtk.ToggleButton shuffle_button {
-                  icon-name: "media-playlist-shuffle-symbolic";
-                  tooltip-text: "Shuffle: Off";
+                Gtk.Button mode_cycle_button {
+                  icon-name: "media-playlist-consecutive-symbolic";
+                  tooltip-text: "Sequential (click for Repeat All)";
                   valign: center;
-                  width-request: 34;
-                  height-request: 34;
+                  width-request: 36;
+                  height-request: 36;
                   styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
                 }
 
@@ -370,24 +405,25 @@ template $HesperLyricsPage: Gtk.Box {
                 }
 
                 [end]
-                Gtk.Button repeat_button {
-                  icon-name: "media-playlist-repeat-symbolic";
-                  tooltip-text: "Repeat: Off";
+                Gtk.Button favorite_button {
+                  icon-name: "non-starred-symbolic";
+                  tooltip-text: "Favorite Track";
                   valign: center;
-                  width-request: 34;
-                  height-request: 34;
-                  styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
+                  width-request: 36;
+                  height-request: 36;
+                  sensitive: false;
+                  styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-favorite-btn"]
                 }
               }
 
-              // 与封面左右边缘严格对齐的克制低饱和音量条
+              // 第 5 行：音量图标 + 音量条 + 右端 ⋮ 更多 GtkPopover 菜单（未接通项自动隐藏）
               Gtk.Box volume_row {
                 orientation: horizontal;
                 spacing: 8;
                 hexpand: true;
                 halign: fill;
                 valign: center;
-                margin-top: 6;
+                margin-top: 4;
                 styles ["hesper-lyrics-volume-box"]
 
                 Gtk.Button mute_button {
@@ -401,7 +437,7 @@ template $HesperLyricsPage: Gtk.Box {
 
                 Gtk.Scale volume_scale {
                   orientation: horizontal;
-                  width-request: 120;
+                  width-request: 100;
                   hexpand: true;
                   draw-value: false;
                   valign: center;
@@ -412,6 +448,210 @@ template $HesperLyricsPage: Gtk.Box {
                     step-increment: 0.02;
                     page-increment: 0.1;
                     value: 1.0;
+                  };
+                }
+
+                Gtk.MenuButton track_more_button {
+                  icon-name: "view-more-symbolic";
+                  tooltip-text: "More Track Actions";
+                  valign: center;
+                  width-request: 28;
+                  height-request: 28;
+                  visible: false;
+                  styles ["flat", "circular", "hesper-icon-button", "hesper-lyrics-more-btn"]
+
+                  popover: Gtk.Popover track_more_popover {
+                    has-arrow: true;
+
+                    child: Gtk.Box track_more_menu_box {
+                      orientation: vertical;
+                      spacing: 2;
+                      margin-top: 6;
+                      margin-bottom: 6;
+                      margin-start: 6;
+                      margin-end: 6;
+                      styles ["hesper-track-more-menu"]
+
+                      Gtk.Button menu_add_to_library_btn {
+                        visible: false;
+                        styles ["flat", "hesper-track-menu-item"]
+
+                        child: Gtk.Box {
+                          orientation: horizontal;
+                          spacing: 10;
+
+                          Gtk.Image {
+                            icon-name: "list-add-symbolic";
+                            pixel-size: 16;
+                          }
+
+                          Gtk.Label {
+                            label: "Add to Library";
+                            hexpand: true;
+                            xalign: 0.0;
+                          }
+                        };
+                      }
+
+                      Gtk.Button menu_add_to_playlist_btn {
+                        visible: false;
+                        styles ["flat", "hesper-track-menu-item"]
+
+                        child: Gtk.Box {
+                          orientation: horizontal;
+                          spacing: 10;
+
+                          Gtk.Image {
+                            icon-name: "bookmark-new-symbolic";
+                            pixel-size: 16;
+                          }
+
+                          Gtk.Label {
+                            label: "Add to Playlist…";
+                            hexpand: true;
+                            xalign: 0.0;
+                          }
+                        };
+                      }
+
+                      Gtk.Separator menu_sep_library {
+                        visible: false;
+                        margin-top: 4;
+                        margin-bottom: 4;
+                      }
+
+                      Gtk.Button menu_copy_link_btn {
+                        visible: false;
+                        styles ["flat", "hesper-track-menu-item"]
+
+                        child: Gtk.Box {
+                          orientation: horizontal;
+                          spacing: 10;
+
+                          Gtk.Image {
+                            icon-name: "insert-link-symbolic";
+                            pixel-size: 16;
+                          }
+
+                          Gtk.Label {
+                            label: "Copy Link";
+                            hexpand: true;
+                            xalign: 0.0;
+                          }
+                        };
+                      }
+
+                      Gtk.Button menu_track_info_btn {
+                        visible: false;
+                        styles ["flat", "hesper-track-menu-item"]
+
+                        child: Gtk.Box {
+                          orientation: horizontal;
+                          spacing: 10;
+
+                          Gtk.Image {
+                            icon-name: "dialog-information-symbolic";
+                            pixel-size: 16;
+                          }
+
+                          Gtk.Label {
+                            label: "Track Info";
+                            hexpand: true;
+                            xalign: 0.0;
+                          }
+                        };
+                      }
+
+                      Gtk.Button menu_create_station_btn {
+                        visible: false;
+                        styles ["flat", "hesper-track-menu-item"]
+
+                        child: Gtk.Box {
+                          orientation: horizontal;
+                          spacing: 10;
+
+                          Gtk.Image {
+                            icon-name: "network-wireless-symbolic";
+                            pixel-size: 16;
+                          }
+
+                          Gtk.Label {
+                            label: "Create Station";
+                            hexpand: true;
+                            xalign: 0.0;
+                          }
+                        };
+                      }
+
+                      Gtk.Button menu_sleep_timer_btn {
+                        visible: false;
+                        styles ["flat", "hesper-track-menu-item"]
+
+                        child: Gtk.Box {
+                          orientation: horizontal;
+                          spacing: 10;
+
+                          Gtk.Image {
+                            icon-name: "alarm-symbolic";
+                            pixel-size: 16;
+                          }
+
+                          Gtk.Label {
+                            label: "Sleep Timer";
+                            hexpand: true;
+                            xalign: 0.0;
+                          }
+                        };
+                      }
+
+                      Gtk.Separator menu_sep_taste {
+                        visible: false;
+                        margin-top: 4;
+                        margin-bottom: 4;
+                      }
+
+                      Gtk.Button menu_favorite_btn {
+                        visible: false;
+                        styles ["flat", "hesper-track-menu-item"]
+
+                        child: Gtk.Box {
+                          orientation: horizontal;
+                          spacing: 10;
+
+                          Gtk.Image menu_favorite_icon {
+                            icon-name: "non-starred-symbolic";
+                            pixel-size: 16;
+                          }
+
+                          Gtk.Label menu_favorite_label {
+                            label: "Favorite";
+                            hexpand: true;
+                            xalign: 0.0;
+                          }
+                        };
+                      }
+
+                      Gtk.Button menu_suggest_less_btn {
+                        visible: false;
+                        styles ["flat", "hesper-track-menu-item"]
+
+                        child: Gtk.Box {
+                          orientation: horizontal;
+                          spacing: 10;
+
+                          Gtk.Image {
+                            icon-name: "action-unavailable-symbolic";
+                            pixel-size: 16;
+                          }
+
+                          Gtk.Label menu_suggest_less_label {
+                            label: "Suggest Less";
+                            hexpand: true;
+                            xalign: 0.0;
+                          }
+                        };
+                      }
+                    };
                   };
                 }
               }

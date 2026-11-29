@@ -24,7 +24,7 @@ use crate::dialogs::{
     AuthStatus, HesperSettingsPage, OFFSET_STEP_MS, OffsetState, WrapperHealth,
     present_badge_details_dialog, present_clock_mismatch_dialog,
 };
-use crate::lyrics_page::HesperLyricsPage;
+use crate::lyrics_page::{HesperLyricsPage, TrackMenuCapabilities};
 use crate::palette::{
     DynamicCssManager, PalettePair, default_palette_for_scheme, sync_window_opaque_class,
     sync_window_theme_class,
@@ -233,6 +233,30 @@ pub enum UiAction {
     RequestArtworkThumbnail {
         url: String,
     },
+    SetTrackFavorite {
+        track_id: String,
+        favorite: bool,
+    },
+    SetTrackDisliked {
+        track_id: String,
+        disliked: bool,
+    },
+    AddTrackToLibrary {
+        track_id: String,
+    },
+    AddTrackToPlaylist {
+        track_id: String,
+    },
+    CopyTrackLink {
+        track_id: String,
+    },
+    OpenTrackInfo {
+        track_id: String,
+    },
+    CreateTrackStation {
+        track_id: String,
+    },
+    OpenSleepTimer,
 }
 
 impl fmt::Debug for UiAction {
@@ -370,6 +394,37 @@ impl fmt::Debug for UiAction {
                 .debug_struct("RequestArtworkThumbnail")
                 .field("url", url)
                 .finish(),
+            Self::SetTrackFavorite { track_id, favorite } => f
+                .debug_struct("SetTrackFavorite")
+                .field("track_id", track_id)
+                .field("favorite", favorite)
+                .finish(),
+            Self::SetTrackDisliked { track_id, disliked } => f
+                .debug_struct("SetTrackDisliked")
+                .field("track_id", track_id)
+                .field("disliked", disliked)
+                .finish(),
+            Self::AddTrackToLibrary { track_id } => f
+                .debug_struct("AddTrackToLibrary")
+                .field("track_id", track_id)
+                .finish(),
+            Self::AddTrackToPlaylist { track_id } => f
+                .debug_struct("AddTrackToPlaylist")
+                .field("track_id", track_id)
+                .finish(),
+            Self::CopyTrackLink { track_id } => f
+                .debug_struct("CopyTrackLink")
+                .field("track_id", track_id)
+                .finish(),
+            Self::OpenTrackInfo { track_id } => f
+                .debug_struct("OpenTrackInfo")
+                .field("track_id", track_id)
+                .finish(),
+            Self::CreateTrackStation { track_id } => f
+                .debug_struct("CreateTrackStation")
+                .field("track_id", track_id)
+                .finish(),
+            Self::OpenSleepTimer => f.write_str("OpenSleepTimer"),
         }
     }
 }
@@ -1253,6 +1308,27 @@ impl HesperWindow {
         if let Some(lv) = self.lyrics_view() {
             lv.set_show_translations(show);
         }
+    }
+
+    /// 配置全屏歌词页 `⋮` 更多菜单已接通的能力集合（未接通项自动隐藏，不渲染空壳按钮）。
+    pub fn set_track_menu_capabilities(&self, capabilities: TrackMenuCapabilities) {
+        self.imp()
+            .lyrics_page
+            .set_track_menu_capabilities(capabilities);
+    }
+
+    pub fn track_menu_capabilities(&self) -> TrackMenuCapabilities {
+        self.imp().lyrics_page.track_menu_capabilities()
+    }
+
+    /// 同步当前播放曲目的喜爱状态至全屏歌词页 ⭐ 按钮与 `⋮` 菜单。
+    pub fn set_track_favorite(&self, favorite: bool) {
+        self.imp().lyrics_page.set_track_favorite(favorite);
+    }
+
+    /// 同步当前播放曲目的「减少推荐」状态至全屏歌词页 `⋮` 菜单。
+    pub fn set_track_disliked(&self, disliked: bool) {
+        self.imp().lyrics_page.set_track_disliked(disliked);
     }
 
     /// 应用动态色板：同步窗口明暗类、刷新单个 `CssProvider` 并推送至 `LyricsView` 与全屏背景。
@@ -2319,6 +2395,18 @@ mod tests {
 
             let playing_snap = PlaybackSnapshot {
                 state: am_core::PlaybackState::Playing,
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: "track-sym-9".to_string(),
+                    title: "Symphony No. 9 in D Minor, Op. 125: IV. Presto - Allegro assai (Live)"
+                        .to_string(),
+                    artist: "Berliner Philharmoniker & Herbert von Karajan".to_string(),
+                    album: "Beethoven: Complete Symphonies".to_string(),
+                    codec: "ALAC".to_string(),
+                    sample_rate_hz: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    duration_ms: 240_000,
+                }),
                 ..snap
             };
             win.bind_playback_snapshot(&playing_snap);
@@ -2326,6 +2414,258 @@ mod tests {
                 !win.player_bar()
                     .play_pause_button()
                     .has_css_class("hesper-play-paused")
+            );
+
+            // 验证底栏左下角曲目信息长度自适应：无固定 max-width-chars 截断，宽屏自由展开，窄屏仍 <= 500px
+            assert!(win.player_bar().track_meta_box().hexpands());
+            assert!(win.player_bar().track_title_label().hexpands());
+            assert!(win.player_bar().track_subtitle_label().hexpands());
+            assert!((win.player_bar().track_title_label().xalign() - 0.0).abs() < f32::EPSILON);
+            assert!((win.player_bar().track_subtitle_label().xalign() - 0.0).abs() < f32::EPSILON);
+            assert_eq!(
+                win.player_bar().track_title_label().ellipsize(),
+                gtk::pango::EllipsizeMode::End
+            );
+            assert_eq!(
+                win.player_bar().track_subtitle_label().ellipsize(),
+                gtk::pango::EllipsizeMode::End
+            );
+            assert_eq!(win.player_bar().track_title_label().width_chars(), 6);
+            assert_eq!(win.player_bar().track_subtitle_label().width_chars(), 6);
+            assert_eq!(win.player_bar().track_title_label().max_width_chars(), -1);
+            assert_eq!(
+                win.player_bar().track_subtitle_label().max_width_chars(),
+                -1
+            );
+            let (title_min_w, title_nat_w, _, _) = win
+                .player_bar()
+                .track_title_label()
+                .measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                title_nat_w > 250 && title_min_w <= 100,
+                "expected adaptive title measurement, got min={title_min_w}, nat={title_nat_w}"
+            );
+
+            // 验证底栏与全屏歌词页进度条拖拽防抖：拖动中不发 SeekMs 且屏蔽后台旧时钟回拉，松手发一次 SeekMs
+            while win.action_receiver().try_recv().is_ok() {}
+            win.set_playback_position_ms(10_000, 240_000);
+            assert_eq!(win.player_bar().position_label().label(), "0:10");
+            assert_eq!(win.lyrics_page().position_label().label(), "0:10");
+            {
+                let bar_seek = win.player_bar().imp().seek_controller.state_rc();
+                bar_seek.borrow_mut().on_pointer_press();
+                assert_eq!(
+                    bar_seek.borrow_mut().on_change_value(95_000.0),
+                    crate::seek::SeekDecision::PreviewOnly { preview_ms: 95_000 }
+                );
+                win.player_bar().position_label().set_label("1:35");
+                // 拖动中后台旧时钟刷新不得覆盖预览
+                win.player_bar().set_position_ms(11_000, 240_000);
+                assert_eq!(win.player_bar().position_label().label(), "1:35");
+                assert!(
+                    win.action_receiver().try_recv().is_err(),
+                    "dragging must not emit SeekMs"
+                );
+                let commit = bar_seek
+                    .borrow_mut()
+                    .on_pointer_release(std::time::Instant::now());
+                assert_eq!(
+                    commit,
+                    crate::seek::SeekDecision::CommitSeek { target_ms: 95_000 }
+                );
+                // 刚松手后台旧时钟刷新仍被保护窗口拦截
+                win.player_bar().set_position_ms(11_500, 240_000);
+                assert_eq!(win.player_bar().position_label().label(), "1:35");
+                // 真实时钟追上后平滑恢复跟踪
+                win.player_bar().set_position_ms(95_500, 240_000);
+                assert_eq!(win.player_bar().position_label().label(), "1:35");
+                win.player_bar().set_position_ms(97_000, 240_000);
+                assert_eq!(win.player_bar().position_label().label(), "1:37");
+            }
+            {
+                let lp_seek = win.lyrics_page().imp().seek_controller.state_rc();
+                lp_seek.borrow_mut().on_pointer_press();
+                assert_eq!(
+                    lp_seek.borrow_mut().on_change_value(125_000.0),
+                    crate::seek::SeekDecision::PreviewOnly {
+                        preview_ms: 125_000
+                    }
+                );
+                win.lyrics_page().position_label().set_label("2:05");
+                win.lyrics_page().set_position_ms(12_000, 240_000);
+                assert_eq!(win.lyrics_page().position_label().label(), "2:05");
+                assert_eq!(
+                    lp_seek
+                        .borrow_mut()
+                        .on_pointer_release(std::time::Instant::now()),
+                    crate::seek::SeekDecision::CommitSeek { target_ms: 125_000 }
+                );
+                win.lyrics_page().set_position_ms(126_000, 240_000);
+                assert_eq!(win.lyrics_page().position_label().label(), "2:06");
+            }
+
+            // 验证全屏歌词页左栏 5 行绑定、等宽对齐与 `⋮` 菜单未接通项隐藏逻辑
+            win.lyrics_page().prepare_for_window_size(1280, 800);
+            let expected_side = crate::compute_lyrics_cover_side(1280, 800);
+            assert_eq!(
+                win.lyrics_page().imp().left_inner_box.width_request(),
+                expected_side
+            );
+            assert!(win.lyrics_page().title_label().hexpands());
+            assert_eq!(
+                win.lyrics_page().title_label().ellipsize(),
+                gtk::pango::EllipsizeMode::End
+            );
+            assert!(!win.lyrics_page().quality_badge_button().hexpands());
+            assert_eq!(
+                win.lyrics_page().quality_badge_text(),
+                "Bit-Perfect · 24/96"
+            );
+            assert_eq!(
+                win.lyrics_page().subtitle_label().label(),
+                "Berliner Philharmoniker & Herbert von Karajan — Beethoven: Complete Symphonies"
+            );
+
+            // 第 4 行右端 ⭐ 喜爱/取消喜爱按钮切换与动作派发
+            while win.action_receiver().try_recv().is_ok() {}
+            assert!(win.lyrics_page().favorite_button().is_sensitive());
+            assert!(!win.lyrics_page().is_track_favorite());
+            assert_eq!(
+                win.lyrics_page().favorite_button().icon_name().as_deref(),
+                Some("non-starred-symbolic")
+            );
+            win.lyrics_page().favorite_button().emit_clicked();
+            assert!(win.lyrics_page().is_track_favorite());
+            assert_eq!(
+                win.lyrics_page().favorite_button().icon_name().as_deref(),
+                Some("starred-symbolic")
+            );
+            assert!(
+                win.lyrics_page()
+                    .favorite_button()
+                    .has_css_class("hesper-favorite-active")
+            );
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::SetTrackFavorite {
+                    track_id: "track-sym-9".to_string(),
+                    favorite: true,
+                })
+            );
+            win.lyrics_page().favorite_button().emit_clicked();
+            assert!(!win.lyrics_page().is_track_favorite());
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::SetTrackFavorite {
+                    track_id: "track-sym-9".to_string(),
+                    favorite: false,
+                })
+            );
+
+            // 第 5 行 `⋮` 更多菜单：默认全未接通 -> 整颗 `⋮` 按钮与全部 8 项均隐藏（零空壳）
+            assert!(
+                !win.lyrics_page()
+                    .track_more_button()
+                    .property::<bool>("visible")
+            );
+            for action in crate::TrackMenuAction::ALL {
+                assert!(!win.lyrics_page().is_track_menu_action_visible(action));
+            }
+
+            // 仅接通部分能力 -> 仅显示已接通项，其余自动隐藏，点击发出精确 UiAction
+            let partial_caps = TrackMenuCapabilities {
+                add_to_library: true,
+                create_station: true,
+                favorite: true,
+                ..TrackMenuCapabilities::none()
+            };
+            win.set_track_menu_capabilities(partial_caps);
+            assert_eq!(win.track_menu_capabilities(), partial_caps);
+            assert!(
+                win.lyrics_page()
+                    .track_more_button()
+                    .property::<bool>("visible")
+            );
+            assert!(
+                win.lyrics_page()
+                    .is_track_menu_action_visible(crate::TrackMenuAction::AddToLibrary)
+            );
+            assert!(
+                win.lyrics_page()
+                    .is_track_menu_action_visible(crate::TrackMenuAction::CreateStation)
+            );
+            assert!(
+                win.lyrics_page()
+                    .is_track_menu_action_visible(crate::TrackMenuAction::Favorite)
+            );
+            assert!(
+                !win.lyrics_page()
+                    .is_track_menu_action_visible(crate::TrackMenuAction::AddToPlaylist)
+            );
+            assert!(
+                !win.lyrics_page()
+                    .is_track_menu_action_visible(crate::TrackMenuAction::CopyLink)
+            );
+            assert!(
+                !win.lyrics_page()
+                    .is_track_menu_action_visible(crate::TrackMenuAction::TrackInfo)
+            );
+            assert!(
+                !win.lyrics_page()
+                    .is_track_menu_action_visible(crate::TrackMenuAction::SleepTimer)
+            );
+            assert!(
+                !win.lyrics_page()
+                    .is_track_menu_action_visible(crate::TrackMenuAction::SuggestLess)
+            );
+
+            while win.action_receiver().try_recv().is_ok() {}
+            win.lyrics_page()
+                .track_menu_item_button(crate::TrackMenuAction::AddToLibrary)
+                .emit_clicked();
+            win.lyrics_page()
+                .track_menu_item_button(crate::TrackMenuAction::CreateStation)
+                .emit_clicked();
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::AddTrackToLibrary {
+                    track_id: "track-sym-9".to_string(),
+                })
+            );
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::CreateTrackStation {
+                    track_id: "track-sym-9".to_string(),
+                })
+            );
+
+            // 全接通校验与互斥口味动作
+            win.set_track_menu_capabilities(TrackMenuCapabilities::all());
+            for action in crate::TrackMenuAction::ALL {
+                assert!(win.lyrics_page().is_track_menu_action_visible(action));
+            }
+            win.lyrics_page()
+                .track_menu_item_button(crate::TrackMenuAction::SuggestLess)
+                .emit_clicked();
+            win.lyrics_page()
+                .track_menu_item_button(crate::TrackMenuAction::SleepTimer)
+                .emit_clicked();
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::SetTrackDisliked {
+                    track_id: "track-sym-9".to_string(),
+                    disliked: true,
+                })
+            );
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::OpenSleepTimer)
+            );
+            win.set_track_menu_capabilities(TrackMenuCapabilities::none());
+            assert!(
+                !win.lyrics_page()
+                    .track_more_button()
+                    .property::<bool>("visible")
             );
 
             win.player_bar().set_compact(true);

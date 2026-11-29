@@ -6,6 +6,7 @@ pub mod dialogs;
 pub mod lyrics_page;
 pub mod palette;
 pub mod player_bar;
+pub mod seek;
 pub mod window;
 
 use std::sync::Once;
@@ -25,7 +26,10 @@ pub use dialogs::{
     WrapperHealthState, WrapperUrlError, clamp_offset_ms, present_badge_details_dialog,
     present_clock_mismatch_dialog, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
-pub use lyrics_page::HesperLyricsPage;
+pub use lyrics_page::{
+    HesperLyricsPage, TrackMenuAction, TrackMenuCapabilities, compute_lyrics_cover_side,
+    format_lyrics_badge_label,
+};
 pub use palette::{
     DecodedRgbaImage, DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK,
     THEME_CLASS_LIGHT, THEME_CLASS_OPAQUE, decode_thumbnail_rgba, default_palette_for_scheme,
@@ -34,6 +38,10 @@ pub use palette::{
 };
 pub use player_bar::{
     HesperPlayerBar, format_duration_ms, repeat_mode_icon_name, repeat_mode_tooltip,
+};
+pub use seek::{
+    SEEK_KEYBOARD_DEBOUNCE_MS, SEEK_SETTLE_HOLD_MS, SEEK_SETTLE_TOLERANCE_MS, SeekDebounceState,
+    SeekDecision,
 };
 pub use window::{
     CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel, SearchResultItem,
@@ -116,6 +124,13 @@ mod tests {
         assert!(css.contains(".hesper-drawer-list"));
         assert!(css.contains(".hesper-drawer-mode-pill"));
         assert!(css.contains(".hesper-lyrics-page-fg"));
+        assert!(css.contains("button.hesper-lyrics-quality-badge"));
+        assert!(css.contains("button.hesper-favorite-btn.hesper-favorite-active"));
+        assert!(css.contains(".hesper-track-more-menu"));
+        assert!(
+            !css.contains("margin-start") && !css.contains("margin-end"),
+            "GTK4 CSS must use physical margin-left/margin-right"
+        );
 
         // 校验 window.ui 与 lyrics_page.ui 契约：主窗顶层 GtkStack + AdwOverlaySplitView，严禁外套 GtkScrolledWindow 包裹 lyrics_slot
         let win_ui_bytes = gio::resources_lookup_data(
@@ -150,7 +165,31 @@ mod tests {
         assert!(lyrics_ui.contains("id=\"lyrics_slot\""));
         assert!(lyrics_ui.contains("id=\"lyrics_settings_button\""));
         assert!(lyrics_ui.contains("id=\"blend_mode_switch\""));
+        assert!(lyrics_ui.contains("id=\"title_badge_row\""));
+        assert!(lyrics_ui.contains("id=\"quality_label_stack\""));
+        assert!(lyrics_ui.contains("id=\"mode_cycle_button\""));
+        assert!(lyrics_ui.contains("id=\"favorite_button\""));
+        assert!(lyrics_ui.contains("id=\"track_more_button\""));
+        assert!(lyrics_ui.contains("id=\"track_more_popover\""));
+        assert!(lyrics_ui.contains("id=\"menu_add_to_library_btn\""));
+        assert!(lyrics_ui.contains("id=\"menu_add_to_playlist_btn\""));
+        assert!(lyrics_ui.contains("id=\"menu_copy_link_btn\""));
+        assert!(lyrics_ui.contains("id=\"menu_track_info_btn\""));
+        assert!(lyrics_ui.contains("id=\"menu_create_station_btn\""));
+        assert!(lyrics_ui.contains("id=\"menu_sleep_timer_btn\""));
+        assert!(lyrics_ui.contains("id=\"menu_favorite_btn\""));
+        assert!(lyrics_ui.contains("id=\"menu_suggest_less_btn\""));
+        assert!(!lyrics_ui.contains("GtkScrolledWindow"));
         assert!(lyrics_ui.contains("HesperArtworkFrame"));
+
+        let player_ui_bytes = gio::resources_lookup_data(
+            "/io/github/hesper/Hesper/ui/player_bar.ui",
+            gio::ResourceLookupFlags::NONE,
+        )
+        .expect("lookup player_bar.ui");
+        let player_ui = std::str::from_utf8(&player_ui_bytes).expect("utf-8 player_bar.ui");
+        assert!(player_ui.contains("id=\"track_meta_box\""));
+        assert!(!player_ui.contains("max-width-chars"));
 
         let settings_ui_bytes = gio::resources_lookup_data(
             "/io/github/hesper/Hesper/ui/settings_page.ui",

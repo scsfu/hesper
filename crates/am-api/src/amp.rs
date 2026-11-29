@@ -16,11 +16,14 @@ pub type HttpClient = Client;
 
 pub const AMP_API_BASE_URL: &str = "https://amp-api.music.apple.com";
 
-/// 构建带统一 User-Agent 与合理超时的共享 `reqwest::Client`。
+/// 构建带统一 User-Agent、连接池复用与低延迟 TCP 参数的共享 `reqwest::Client`。
 pub fn default_http_client() -> Result<Client, AmpError> {
     Ok(Client::builder()
         .user_agent("Hesper/0.1 (Linux GTK4 Apple Music Client)")
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(16)
+        .tcp_nodelay(true)
         .build()?)
 }
 
@@ -105,6 +108,40 @@ pub struct CatalogSearchResults {
     pub playlists: Vec<CatalogCollectionSummary>,
 }
 
+/// Apple Music 曲目个人偏好评分（喜爱 / 减少推荐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SongRating {
+    /// 喜爱（AMP `value = 1`）。
+    Love,
+    /// 减少推荐 / 不喜欢（AMP `value = -1`）。
+    Dislike,
+}
+
+impl SongRating {
+    pub const fn amp_value(self) -> i8 {
+        match self {
+            Self::Love => 1,
+            Self::Dislike => -1,
+        }
+    }
+
+    pub const fn from_amp_value(value: i64) -> Option<Self> {
+        match value {
+            1 => Some(Self::Love),
+            -1 => Some(Self::Dislike),
+            _ => None,
+        }
+    }
+}
+
+/// 基于曲目创建的相似电台结果（含电台 ID、可选名称与首批推荐曲目列表）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SongStationResult {
+    pub station_id: String,
+    pub station_name: Option<String>,
+    pub tracks: Vec<CatalogSong>,
+}
+
 /// 将 Apple Music `artwork.url` 模板 (`{w}x{h}`) 展开为目标尺寸。
 pub fn format_artwork_url(template: &str, size_px: u32) -> Option<String> {
     let trimmed = template.trim();
@@ -139,13 +176,45 @@ pub enum AmpError {
     #[error(transparent)]
     Auth(#[from] AuthError),
     #[error("HTTP 请求失败: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("API 返回异常状态 HTTP {status}: {body}")]
     ApiStatus { status: u16, body: String },
     #[error("响应体解析失败: {0}")]
     Parse(String),
     #[error("未找到目标曲目：{0}")]
     NotFound(String),
+}
+
+impl From<reqwest::Error> for AmpError {
+    fn from(value: reqwest::Error) -> Self {
+        Self::Http(value.without_url())
+    }
+}
+
+impl AmpError {
+    /// 是否属于 `media-user-token` 失效 / 未授权（401/403）需要重新导入凭证。
+    pub fn is_auth_expired(&self) -> bool {
+        matches!(self, Self::Auth(AuthError::MediaUserTokenExpired(_)))
+    }
+
+    /// 返回面向 UI Toast 的脱敏语义提示（绝不泄露任何 Token / Cookie / 签名 URL）。
+    pub fn user_toast_message(&self) -> String {
+        match self {
+            Self::Auth(AuthError::MediaUserTokenExpired(_)) => {
+                "Apple Music 登录态已失效（401/403），请在设置中重新导入凭证".to_string()
+            }
+            Self::Auth(AuthError::KeyringLocked(_)) => {
+                "系统密钥环已锁定，请先解锁密钥环后重试".to_string()
+            }
+            Self::Auth(_) => "Apple Music 鉴权失败，请检查账号登录状态".to_string(),
+            Self::NotFound(_) => "未找到目标曲目、歌单或电台".to_string(),
+            Self::ApiStatus { status, .. } => {
+                format!("Apple Music 服务返回异常状态（HTTP {status}）")
+            }
+            Self::Http(_) => "网络请求失败，请检查网络连接后重试".to_string(),
+            Self::Parse(_) => "Apple Music 响应解析失败".to_string(),
+        }
+    }
 }
 
 impl From<AuthRecoveryError<AmpError>> for AmpError {
@@ -545,10 +614,10 @@ impl<S: SecretStorage> AmpClient<S> {
                         match resp.bytes().await {
                             Ok(b) => return Ok(b.to_vec()),
                             Err(e) if attempt + 1 < BACKOFFS_MS.len() => {
-                                last_err = Some(AmpError::Http(e));
+                                last_err = Some(AmpError::from(e));
                                 continue;
                             }
-                            Err(e) => return Err(AmpError::Http(e)),
+                            Err(e) => return Err(AmpError::from(e)),
                         }
                     }
                     if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
@@ -568,9 +637,9 @@ impl<S: SecretStorage> AmpClient<S> {
                     });
                 }
                 Err(e) if attempt + 1 < BACKOFFS_MS.len() => {
-                    last_err = Some(AmpError::Http(e));
+                    last_err = Some(AmpError::from(e));
                 }
-                Err(e) => return Err(AmpError::Http(e)),
+                Err(e) => return Err(AmpError::from(e)),
             }
         }
         Err(last_err.unwrap_or_else(|| AmpError::Parse("未知封面下载重试错误".to_string())))
@@ -585,6 +654,191 @@ impl<S: SecretStorage> AmpClient<S> {
             .await?
             .error_for_status()?;
         Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// 查询曲目当前的个人评分状态（喜爱 / 减少推荐 / 未评分）。
+    pub async fn fetch_song_rating(&self, song_id: &str) -> Result<Option<SongRating>, AmpError> {
+        let (resource, resolved_id) = self.resolve_rating_target(song_id).await?;
+        let url = format!("{}/v1/me/ratings/{resource}/{resolved_id}", self.base_url);
+        match self
+            .request_optional_json_with_auth(reqwest::Method::GET, &url, None, true, true)
+            .await
+        {
+            Ok(Some(json)) => Ok(json
+                .pointer("/data/0/attributes/value")
+                .and_then(Value::as_i64)
+                .and_then(SongRating::from_amp_value)),
+            Ok(None) => Ok(None),
+            Err(AmpError::NotFound(_)) | Err(AmpError::ApiStatus { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 设置曲目个人评分：`SongRating::Love` (`value = 1`) 或 `SongRating::Dislike` (`value = -1`)。
+    pub async fn set_song_rating(&self, song_id: &str, rating: SongRating) -> Result<(), AmpError> {
+        let (resource, resolved_id) = self.resolve_rating_target(song_id).await?;
+        let url = format!("{}/v1/me/ratings/{resource}/{resolved_id}", self.base_url);
+        let payload = serde_json::json!({
+            "type": "rating",
+            "attributes": {
+                "value": rating.amp_value(),
+            }
+        });
+        let _ = self
+            .request_optional_json_with_auth(reqwest::Method::PUT, &url, Some(payload), true, true)
+            .await?;
+        Ok(())
+    }
+
+    /// 取消喜爱 / 清除曲目个人评分（`DELETE /v1/me/ratings/songs/{id}`）。
+    pub async fn delete_song_rating(&self, song_id: &str) -> Result<(), AmpError> {
+        let (resource, resolved_id) = self.resolve_rating_target(song_id).await?;
+        let url = format!("{}/v1/me/ratings/{resource}/{resolved_id}", self.base_url);
+        match self
+            .request_optional_json_with_auth(reqwest::Method::DELETE, &url, None, true, true)
+            .await
+        {
+            Ok(_) => Ok(()),
+            // 已无评分时按幂等删除成功处理
+            Err(AmpError::NotFound(_)) | Err(AmpError::ApiStatus { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 喜爱曲目（`PUT /v1/me/ratings/songs/{id}`，`value = 1`）。
+    pub async fn love_song(&self, song_id: &str) -> Result<(), AmpError> {
+        self.set_song_rating(song_id, SongRating::Love).await
+    }
+
+    /// 取消喜爱曲目（`DELETE /v1/me/ratings/songs/{id}`）。
+    pub async fn unlove_song(&self, song_id: &str) -> Result<(), AmpError> {
+        self.delete_song_rating(song_id).await
+    }
+
+    /// 减少推荐 / 不喜欢曲目（`PUT /v1/me/ratings/songs/{id}`，`value = -1`）。
+    pub async fn dislike_song(&self, song_id: &str) -> Result<(), AmpError> {
+        self.set_song_rating(song_id, SongRating::Dislike).await
+    }
+
+    /// 将目录曲目添加到用户个人资料库（`POST /v1/me/library?ids[songs]={catalog_id}`，返回 `202 Accepted`）。
+    pub async fn add_song_to_library(&self, song_id: &str) -> Result<(), AmpError> {
+        let catalog_id = self.resolve_catalog_song_id(song_id).await?;
+        let mut url = url::Url::parse(&format!("{}/v1/me/library", self.base_url))
+            .map_err(|e| AmpError::Parse(e.to_string()))?;
+        url.query_pairs_mut().append_pair("ids[songs]", &catalog_id);
+        let _ = self
+            .request_optional_json_with_auth(reqwest::Method::POST, url.as_str(), None, true, true)
+            .await?;
+        Ok(())
+    }
+
+    /// 将单首曲目添加到用户的资料库歌单（`POST /v1/me/library/playlists/{playlist_id}/tracks`）。
+    pub async fn add_song_to_playlist(
+        &self,
+        playlist_id: &str,
+        song_id: &str,
+    ) -> Result<(), AmpError> {
+        self.add_songs_to_playlist(playlist_id, &[song_id]).await
+    }
+
+    /// 将一首或多首曲目添加到用户的资料库歌单（自动区分目录曲目 `songs` 与资料库曲目 `library-songs`）。
+    pub async fn add_songs_to_playlist(
+        &self,
+        playlist_id: &str,
+        song_ids: &[&str],
+    ) -> Result<(), AmpError> {
+        let pid = playlist_id.trim();
+        if pid.is_empty() {
+            return Err(AmpError::NotFound("歌单 ID 不能为空".to_string()));
+        }
+        let entries: Vec<Value> = song_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(|id| {
+                let item_type = if id.starts_with("i.") {
+                    "library-songs"
+                } else {
+                    "songs"
+                };
+                serde_json::json!({
+                    "id": id,
+                    "type": item_type,
+                })
+            })
+            .collect();
+        if entries.is_empty() {
+            return Err(AmpError::NotFound("待添加曲目列表不能为空".to_string()));
+        }
+        let url = format!("{}/v1/me/library/playlists/{pid}/tracks", self.base_url);
+        let payload = serde_json::json!({ "data": entries });
+        // 歌单追加在 5xx 上不盲目重试以避免重复添加，但在 401/403 拒绝时允许刷新一次 dev-token 后重试。
+        let _ = self
+            .request_optional_json_with_auth(
+                reqwest::Method::POST,
+                &url,
+                Some(payload),
+                true,
+                false,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// 基于种子曲目创建/获取相似电台并拉取首批电台推荐曲目（严格向上暴露 `401/403` 鉴权错误供 UI Toast 提示）。
+    pub async fn create_song_station(
+        &self,
+        storefront: &str,
+        song_id: &str,
+        limit: usize,
+    ) -> Result<SongStationResult, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let catalog_id = self.resolve_catalog_song_id(song_id).await?;
+        let station_url = format!(
+            "{}/v1/catalog/{sf}/songs/{catalog_id}/station",
+            self.base_url
+        );
+        let station_json = self.get_json_with_auth(&station_url, true).await?;
+        let station_id = parse_station_id_json(&station_json)
+            .ok_or_else(|| AmpError::NotFound(format!("曲目 {catalog_id} 无可用相似电台")))?;
+        let station_name = station_json
+            .pointer("/data/0/attributes/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let max_items = limit.clamp(1, 25);
+        let next_url = format!(
+            "{}/v1/me/stations/next-tracks/{station_id}?limit={max_items}&extend=extendedAssetUrls",
+            self.base_url
+        );
+        let next_json = self.post_json_with_auth(&next_url, true).await?;
+        let tracks = parse_song_list_data_json(&next_json);
+        Ok(SongStationResult {
+            station_id,
+            station_name,
+            tracks,
+        })
+    }
+
+    async fn resolve_rating_target(
+        &self,
+        song_id: &str,
+    ) -> Result<(&'static str, String), AmpError> {
+        let trimmed = song_id.trim();
+        if trimmed.is_empty() {
+            return Err(AmpError::NotFound(song_id.to_string()));
+        }
+        if trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(("songs", trimmed.to_string()));
+        }
+        match self.resolve_catalog_song_id(trimmed).await {
+            Ok(cat_id) => Ok(("songs", cat_id)),
+            Err(AmpError::Auth(e)) => Err(AmpError::Auth(e)),
+            Err(_) if trimmed.starts_with("i.") => Ok(("library-songs", trimmed.to_string())),
+            Err(e) => Err(e),
+        }
     }
 
     async fn get_json_with_auth(
@@ -611,15 +865,30 @@ impl<S: SecretStorage> AmpClient<S> {
         url: &str,
         require_user_token: bool,
     ) -> Result<Value, AmpError> {
+        self.request_optional_json_with_auth(method, url, None, require_user_token, true)
+            .await?
+            .ok_or_else(|| AmpError::Parse("AMP 响应体为空（期望 JSON）".to_string()))
+    }
+
+    async fn request_optional_json_with_auth(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        json_body: Option<Value>,
+        require_user_token: bool,
+        retry_transient_errors: bool,
+    ) -> Result<Option<Value>, AmpError> {
         let url_owned = url.to_string();
         self.auth
             .execute_with_auth_recovery(true, require_user_token, |dev_tok, user_tok| {
                 let client = self.http.clone();
                 let u = url_owned.clone();
                 let m = method.clone();
+                let body_opt = json_body.clone();
                 async move {
                     let mut headers = HeaderMap::new();
-                    let bearer = format!("Bearer {}", dev_tok.expose());
+                    let dev_raw = dev_tok.expose().to_string();
+                    let bearer = format!("Bearer {dev_raw}");
                     let auth_val = HeaderValue::from_str(&bearer).map_err(|e| {
                         AuthCallError::Other(AmpError::Parse(format!("无效 Bearer 头: {e}")))
                     })?;
@@ -630,8 +899,10 @@ impl<S: SecretStorage> AmpClient<S> {
                         HeaderValue::from_static("https://music.apple.com/"),
                     );
 
+                    let mut user_raw = None;
                     if let Some(ref mut_tok) = user_tok {
                         let mut_str = mut_tok.expose();
+                        user_raw = Some(mut_str.to_string());
                         if let Ok(hv) = HeaderValue::from_str(mut_str) {
                             headers.insert("media-user-token", hv);
                         }
@@ -642,7 +913,17 @@ impl<S: SecretStorage> AmpClient<S> {
                         }
                     }
 
-                    send_json_with_backoff(&client, m, &u, headers).await
+                    send_optional_json_with_backoff(
+                        &client,
+                        m,
+                        &u,
+                        headers,
+                        body_opt,
+                        retry_transient_errors,
+                        &dev_raw,
+                        user_raw.as_deref(),
+                    )
+                    .await
                 }
             })
             .await
@@ -650,32 +931,43 @@ impl<S: SecretStorage> AmpClient<S> {
     }
 }
 
-async fn send_json_with_backoff(
+#[allow(clippy::too_many_arguments)]
+async fn send_optional_json_with_backoff(
     client: &Client,
     method: reqwest::Method,
     url: &str,
     headers: HeaderMap,
-) -> Result<Value, AuthCallError<AmpError>> {
+    json_body: Option<Value>,
+    retry_transient_errors: bool,
+    dev_token_raw: &str,
+    user_token_raw: Option<&str>,
+) -> Result<Option<Value>, AuthCallError<AmpError>> {
     const BACKOFFS_MS: [u64; 3] = [0, 200, 500];
+    let max_attempts = if retry_transient_errors {
+        BACKOFFS_MS.len()
+    } else {
+        1
+    };
     let mut last_err = None;
 
-    for (attempt, delay_ms) in BACKOFFS_MS.iter().enumerate() {
+    for (attempt, delay_ms) in BACKOFFS_MS.iter().take(max_attempts).enumerate() {
         if *delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
         }
-        let req = if method == reqwest::Method::POST {
-            client.post(url).headers(headers.clone()).body("")
-        } else {
-            client.request(method.clone(), url).headers(headers.clone())
-        };
+        let mut req = client.request(method.clone(), url).headers(headers.clone());
+        if let Some(ref body_val) = json_body {
+            req = req.json(body_val);
+        } else if method == reqwest::Method::POST {
+            req = req.body("");
+        }
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                if attempt + 1 < BACKOFFS_MS.len() {
-                    last_err = Some(AmpError::Http(e));
+                if attempt + 1 < max_attempts {
+                    last_err = Some(AmpError::from(e));
                     continue;
                 }
-                return Err(AuthCallError::Other(AmpError::Http(e)));
+                return Err(AuthCallError::Other(AmpError::from(e)));
             }
         };
 
@@ -684,22 +976,22 @@ async fn send_json_with_backoff(
             let body = resp.text().await.unwrap_or_default();
             return Err(AuthCallError::Unauthorized {
                 status: status.as_u16(),
-                detail: truncate_detail(&body),
+                detail: sanitize_error_detail(&body, dev_token_raw, user_token_raw),
             });
         }
         if status == StatusCode::NOT_FOUND {
             let body = resp.text().await.unwrap_or_default();
-            return Err(AuthCallError::Other(AmpError::NotFound(truncate_detail(
-                &body,
-            ))));
+            return Err(AuthCallError::Other(AmpError::NotFound(
+                sanitize_error_detail(&body, dev_token_raw, user_token_raw),
+            )));
         }
         if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-            && attempt + 1 < BACKOFFS_MS.len()
+            && attempt + 1 < max_attempts
         {
             let body = resp.text().await.unwrap_or_default();
             last_err = Some(AmpError::ApiStatus {
                 status: status.as_u16(),
-                body: truncate_detail(&body),
+                body: sanitize_error_detail(&body, dev_token_raw, user_token_raw),
             });
             continue;
         }
@@ -707,15 +999,23 @@ async fn send_json_with_backoff(
             let body = resp.text().await.unwrap_or_default();
             return Err(AuthCallError::Other(AmpError::ApiStatus {
                 status: status.as_u16(),
-                body: truncate_detail(&body),
+                body: sanitize_error_detail(&body, dev_token_raw, user_token_raw),
             }));
         }
 
-        let json: Value = resp
-            .json()
+        if status == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let raw_bytes = resp
+            .bytes()
             .await
-            .map_err(|e| AuthCallError::Other(AmpError::Http(e)))?;
-        return Ok(json);
+            .map_err(|e| AuthCallError::Other(AmpError::from(e)))?;
+        if raw_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(None);
+        }
+        let json: Value = serde_json::from_slice(&raw_bytes)
+            .map_err(|e| AuthCallError::Other(AmpError::Parse(e.to_string())))?;
+        return Ok(Some(json));
     }
 
     Err(AuthCallError::Other(last_err.unwrap_or_else(|| {
@@ -723,12 +1023,30 @@ async fn send_json_with_backoff(
     })))
 }
 
+fn sanitize_error_detail(s: &str, dev_token: &str, user_token: Option<&str>) -> String {
+    let mut cleaned = s.to_string();
+    if !dev_token.is_empty() && cleaned.contains(dev_token) {
+        cleaned = cleaned.replace(dev_token, "<redacted>");
+    }
+    if let Some(ut) = user_token
+        && !ut.is_empty()
+        && cleaned.contains(ut)
+    {
+        cleaned = cleaned.replace(ut, "<redacted>");
+    }
+    truncate_detail(&cleaned)
+}
+
 fn truncate_detail(s: &str) -> String {
     const LIMIT: usize = 200;
     if s.len() <= LIMIT {
         s.trim().to_string()
     } else {
-        format!("{}...", s[..LIMIT].trim())
+        let mut end = LIMIT;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", s[..end].trim())
     }
 }
 
@@ -2256,5 +2574,240 @@ track_gr128.m3u8
             .expect("download_bytes recovers after transient 503");
         assert_eq!(art, vec![0xFF, 0xD8, 0xFF, 0xD9]);
         assert_eq!(art_attempts.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn song_actions_love_unlove_dislike_library_playlist_station_and_401_403_redaction() {
+        use crate::auth::{AuthError, DeveloperTokenProvider, SecretStorage, SecretString};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex as TokioMutex;
+
+        #[derive(Default)]
+        struct ActionMockStore {
+            tok: TokioMutex<Option<SecretString>>,
+        }
+        impl SecretStorage for ActionMockStore {
+            async fn load_media_user_token(&self) -> Result<Option<SecretString>, AuthError> {
+                Ok(self.tok.lock().await.clone())
+            }
+            async fn save_media_user_token(&self, token: &SecretString) -> Result<(), AuthError> {
+                *self.tok.lock().await = Some(token.clone());
+                Ok(())
+            }
+            async fn delete_media_user_token(&self) -> Result<(), AuthError> {
+                *self.tok.lock().await = None;
+                Ok(())
+            }
+        }
+
+        let dev_secret = "FAKE_DEV_JWT_SHOULD_NEVER_LEAK_998877";
+        let user_secret = "FAKE_MUT_TOKEN_SHOULD_NEVER_LEAK_112233";
+        let recorded: Arc<TokioMutex<Vec<(String, String, String)>>> =
+            Arc::new(TokioMutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let force_status = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let force_status_srv = Arc::clone(&force_status);
+        let secret_echo = user_secret.to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&recorded_srv);
+                let force_st = Arc::clone(&force_status_srv);
+                let echo_tok = secret_echo.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    let header_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    let first_line = head.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let body_str =
+                        String::from_utf8_lossy(&raw[header_end..header_end + content_len])
+                            .to_string();
+                    rec.lock()
+                        .await
+                        .push((method.clone(), path.clone(), body_str));
+
+                    let forced = force_st.load(std::sync::atomic::Ordering::Acquire);
+                    let (status, body): (&str, Vec<u8>) = if forced == 401 {
+                        (
+                            "401 Unauthorized",
+                            format!(r#"{{"error":"expired","echo":"{echo_tok}"}}"#).into_bytes(),
+                        )
+                    } else if forced == 403 {
+                        (
+                            "403 Forbidden",
+                            format!(r#"{{"error":"forbidden","echo":"{echo_tok}"}}"#).into_bytes(),
+                        )
+                    } else if (method == "PUT" || method == "GET")
+                        && path == "/v1/me/ratings/songs/1440857781"
+                    {
+                        (
+                            "200 OK",
+                            br#"{"data":[{"id":"1440857781","type":"ratings","attributes":{"value":1}}]}"#
+                                .to_vec(),
+                        )
+                    } else if method == "DELETE" && path == "/v1/me/ratings/songs/1440857781" {
+                        ("204 No Content", Vec::new())
+                    } else if method == "POST"
+                        && (path == "/v1/me/library?ids%5Bsongs%5D=1440857781"
+                            || path == "/v1/me/library?ids[songs]=1440857781")
+                    {
+                        ("202 Accepted", Vec::new())
+                    } else if method == "POST" && path == "/v1/me/library/playlists/p.pl77/tracks" {
+                        ("204 No Content", Vec::new())
+                    } else if method == "GET" && path == "/v1/catalog/us/songs/1440857781/station" {
+                        (
+                            "200 OK",
+                            br#"{"data":[{"id":"ra.7781","type":"stations","attributes":{"name":"Similar Mix"}}]}"#
+                                .to_vec(),
+                        )
+                    } else if method == "POST"
+                        && path.starts_with("/v1/me/stations/next-tracks/ra.7781?")
+                    {
+                        (
+                            "200 OK",
+                            br#"{"data":[{"id":"9001","type":"songs","attributes":{"name":"Station Song 1","artistName":"Artist A","albumName":"Album A","durationInMillis":205000}}]}"#
+                                .to_vec(),
+                        )
+                    } else {
+                        ("404 Not Found", Vec::new())
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let http = Client::new();
+        let dev = Arc::new(DeveloperTokenProvider::with_custom_endpoints(
+            http.clone(),
+            base_url.clone(),
+            Some(dev_secret.to_string()),
+            None,
+        ));
+        let store = Arc::new(ActionMockStore::default());
+        let auth = Arc::new(AuthSessionManager::new(dev, store));
+        auth.import_media_user_token(SecretString::new(user_secret.to_string()))
+            .await
+            .expect("import mut");
+        let amp = AmpClient::with_base_url(http, Arc::clone(&auth), base_url);
+
+        // 1. 喜爱 / 查询评分 / 减少推荐 / 取消喜爱
+        amp.love_song("1440857781").await.expect("love song");
+        assert_eq!(
+            amp.fetch_song_rating("1440857781")
+                .await
+                .expect("fetch rating"),
+            Some(SongRating::Love)
+        );
+        amp.dislike_song("1440857781").await.expect("dislike song");
+        amp.unlove_song("1440857781").await.expect("unlove song");
+
+        // 2. 添加到资料库 (202 empty body)
+        amp.add_song_to_library("1440857781")
+            .await
+            .expect("add to library");
+
+        // 3. 添加到歌单（目录 ID + 资料库 ID 混合）
+        amp.add_songs_to_playlist("p.pl77", &["1440857781", "i.lib42"])
+            .await
+            .expect("add to playlist");
+
+        // 4. 基于曲目创建相似电台
+        let station = amp
+            .create_song_station("us", "1440857781", 8)
+            .await
+            .expect("create station");
+        assert_eq!(station.station_id, "ra.7781");
+        assert_eq!(station.station_name.as_deref(), Some("Similar Mix"));
+        assert_eq!(station.tracks.len(), 1);
+        assert_eq!(station.tracks[0].id, "9001");
+
+        // 核对真实发送的 payload 符合 Apple Music AMP 规范
+        let logs = recorded.lock().await.clone();
+        let love_req = logs.iter().find(|(m, p, b)| {
+            m == "PUT" && p.ends_with("/1440857781") && b.contains("\"value\":1")
+        });
+        assert!(love_req.is_some(), "missing love PUT payload");
+        let dislike_req = logs.iter().find(|(m, p, b)| {
+            m == "PUT" && p.ends_with("/1440857781") && b.contains("\"value\":-1")
+        });
+        assert!(dislike_req.is_some(), "missing dislike PUT payload");
+        let playlist_req = logs
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/v1/me/library/playlists/p.pl77/tracks")
+            .expect("playlist POST");
+        let pl_json: Value = serde_json::from_str(&playlist_req.2).expect("playlist json");
+        assert_eq!(pl_json["data"][0]["type"], "songs");
+        assert_eq!(pl_json["data"][1]["type"], "library-songs");
+
+        // 5. 401 清晰语义错误 + 严禁泄露 token
+        force_status.store(401, std::sync::atomic::Ordering::Release);
+        let err401 = amp
+            .love_song("1440857781")
+            .await
+            .expect_err("401 must fail");
+        assert!(err401.is_auth_expired());
+        let err401_text = format!("{err401}");
+        let toast401 = err401.user_toast_message();
+        assert!(!err401_text.contains(user_secret));
+        assert!(!err401_text.contains(dev_secret));
+        assert!(!toast401.contains(user_secret));
+        assert!(toast401.contains("401/403"));
+
+        // 重新导入恢复会话后测试 403
+        auth.import_media_user_token(SecretString::new(user_secret.to_string()))
+            .await
+            .expect("re-import");
+        force_status.store(403, std::sync::atomic::Ordering::Release);
+        let err403 = amp
+            .create_song_station("us", "1440857781", 5)
+            .await
+            .expect_err("403 must fail");
+        assert!(err403.is_auth_expired());
+        assert!(!format!("{err403}").contains(user_secret));
+        assert!(!err403.user_toast_message().contains(user_secret));
     }
 }

@@ -12,7 +12,7 @@ use std::io::Cursor;
 
 #[cfg(feature = "online")]
 use am_api::amp::{
-    AmpClient, CatalogCollectionKind, CatalogSearchResults, CatalogSong, HttpClient,
+    AmpClient, CatalogCollectionKind, CatalogSearchResults, CatalogSong, HttpClient, SongRating,
     default_http_client,
 };
 #[cfg(feature = "online")]
@@ -28,27 +28,30 @@ use am_api::stream::{
 #[cfg(feature = "online")]
 use am_api::wrapper::{LoginOutcome, TwoFactorChallengeHandle, WrapperClient, WrapperPriority};
 
+use adw::prelude::{AdwDialogExt, AlertDialogExt};
 use am_audio::{
     AudioDecoder, DecoderTrackSource, FfmpegDecoder, InteractiveTrackControl, LocalPlaybackEngine,
     TrackEndReason,
 };
 use am_core::{
-    AudioClockReader, HesperConfig, OutputRouteMode, PlaybackCommand, PlaybackControlState,
-    PlaybackError, PlaybackEvent, PlaybackQueueEngine, PlaybackSnapshot, PlaybackState,
-    QueueAdvance, QueueEntryOrigin, QueueSource, QueueTrackId, RemoveQueueOutcome, RepeatMode,
-    XdgCacheStore, format_human_size,
+    AudioClockReader, BitPerfectBadge, HesperConfig, OutputRouteMode, PlaybackCommand,
+    PlaybackControlState, PlaybackError, PlaybackEvent, PlaybackQueueEngine, PlaybackSnapshot,
+    PlaybackState, QueueAdvance, QueueEntryOrigin, QueueSource, QueueTrackId, RemoveQueueOutcome,
+    RepeatMode, XdgCacheStore, format_human_size,
 };
 use am_lyrics::ParsedLyrics;
 use am_ui::{
     AuthStatus, CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel, OffsetState,
-    PalettePair, SearchResultItem, SearchResultKind, SidebarPage, TrackListItem, UiAction,
-    WrapperHealth, present_hires_guide_dialog, validate_wrapper_loopback_url,
+    PalettePair, SearchResultItem, SearchResultKind, SidebarPage, TrackListItem,
+    TrackMenuCapabilities, UiAction, WrapperHealth, format_duration_ms, present_hires_guide_dialog,
+    validate_wrapper_loopback_url,
 };
 #[cfg(feature = "online")]
 use am_ui::{
     AuthTokenState, WrapperHealthState, decode_thumbnail_rgba,
     extract_palette_pair_from_image_bytes,
 };
+use gtk4 as gtk;
 use gtk4::{gdk, glib, prelude::*};
 use libadwaita as adw;
 #[cfg(feature = "online")]
@@ -127,6 +130,13 @@ impl QueueTrack {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SleepTimerMode {
+    Off,
+    Minutes(u64),
+    EndOfTrack,
+}
+
 /// GLib UI 主线程发往 Tokio 后台协调器的业务消息。
 enum BackendAction {
     SearchSubmitted {
@@ -180,6 +190,35 @@ enum BackendAction {
     RequestArtworkThumbnail {
         url: String,
     },
+    SetTrackFavorite {
+        track_id: String,
+        favorite: bool,
+    },
+    SetTrackDisliked {
+        track_id: String,
+        disliked: bool,
+    },
+    AddTrackToLibrary {
+        track_id: String,
+    },
+    RequestAddTrackToPlaylist {
+        track_id: String,
+    },
+    ConfirmAddTrackToPlaylist {
+        track_id: String,
+        playlist_id: String,
+        playlist_name: String,
+    },
+    CopyTrackLink {
+        track_id: String,
+    },
+    RequestTrackInfo {
+        track_id: String,
+    },
+    CreateTrackStation {
+        track_id: String,
+    },
+    SetSleepTimer(SleepTimerMode),
     ResumeOrStartQueue,
     ImportCookieFile(PathBuf),
     ImportCookieText(String),
@@ -218,6 +257,7 @@ enum UiUpdate {
         track_id: String,
         duration_ms: u64,
         seek_ms: u64,
+        is_same_track_seek: bool,
     },
     SearchResults {
         request_id: [u8; 16],
@@ -274,6 +314,28 @@ enum UiUpdate {
         summary: String,
         can_clear: bool,
     },
+    TrackRatingLoaded {
+        session_id: u64,
+        track_id: String,
+        favorite: bool,
+        disliked: bool,
+    },
+    CopyTextToClipboard {
+        text: String,
+        toast: String,
+    },
+    ShowTrackInfo {
+        title: String,
+        body: String,
+    },
+    ShowPlaylistPicker {
+        track_id: String,
+        track_title: String,
+        playlists: Vec<(String, String)>,
+    },
+    SleepTimerStatus {
+        label: Option<String>,
+    },
     RaiseWindow,
     QuitApp,
     Toast(String),
@@ -295,6 +357,7 @@ struct UiBridgeState {
     last_error_key: Option<String>,
     last_search_req: Option<[u8; 16]>,
     current_lyrics_generation: u64,
+    sleep_timer_label: Option<String>,
 }
 
 /// 启动 Hesper GTK4 + libadwaita 桌面客户端（三域闭环总装入口）。
@@ -413,6 +476,14 @@ pub fn run_gui() -> anyhow::Result<()> {
 
         am_ui::load_base_stylesheet();
         let window = HesperWindow::new(app, Arc::clone(&clock_ui));
+        #[cfg(feature = "online")]
+        window.set_track_menu_capabilities(TrackMenuCapabilities::all());
+        #[cfg(not(feature = "online"))]
+        window.set_track_menu_capabilities(TrackMenuCapabilities {
+            track_info: true,
+            sleep_timer: true,
+            ..TrackMenuCapabilities::none()
+        });
 
         if !wired_once.replace(true)
             && let Some(ui_rx) = ui_rx_shared.borrow_mut().take()
@@ -710,6 +781,37 @@ fn wire_glib_event_loops(
                 UiAction::RequestArtworkThumbnail { url } => {
                     let _ = backend_act.try_send(BackendAction::RequestArtworkThumbnail { url });
                 }
+                UiAction::SetTrackFavorite { track_id, favorite } => {
+                    let _ = backend_act
+                        .try_send(BackendAction::SetTrackFavorite { track_id, favorite });
+                }
+                UiAction::SetTrackDisliked { track_id, disliked } => {
+                    let _ = backend_act
+                        .try_send(BackendAction::SetTrackDisliked { track_id, disliked });
+                }
+                UiAction::AddTrackToLibrary { track_id } => {
+                    let _ = backend_act.try_send(BackendAction::AddTrackToLibrary { track_id });
+                }
+                UiAction::AddTrackToPlaylist { track_id } => {
+                    let _ =
+                        backend_act.try_send(BackendAction::RequestAddTrackToPlaylist { track_id });
+                }
+                UiAction::CopyTrackLink { track_id } => {
+                    let _ = backend_act.try_send(BackendAction::CopyTrackLink { track_id });
+                }
+                UiAction::OpenTrackInfo { track_id } => {
+                    let _ = backend_act.try_send(BackendAction::RequestTrackInfo { track_id });
+                }
+                UiAction::CreateTrackStation { track_id } => {
+                    let _ = backend_act.try_send(BackendAction::CreateTrackStation { track_id });
+                }
+                UiAction::OpenSleepTimer => {
+                    present_sleep_timer_dialog(
+                        &win,
+                        state_act.borrow().sleep_timer_label.as_deref(),
+                        backend_act.clone(),
+                    );
+                }
             }
         }
     });
@@ -796,15 +898,20 @@ fn wire_glib_event_loops(
                     track_id,
                     duration_ms,
                     seek_ms,
+                    is_same_track_seek,
                 } => {
                     let mut st = state_upd.borrow_mut();
                     st.active_session_id = session_id;
                     st.active_track_id = Some(track_id);
                     st.active_duration_ms = duration_ms;
-                    if let Some(lv) = win.lyrics_view() {
-                        lv.set_lyrics(None);
+                    if !is_same_track_seek {
+                        if let Some(lv) = win.lyrics_view() {
+                            lv.set_lyrics(None);
+                        }
+                        win.set_artwork_texture(None);
+                        win.set_track_favorite(false);
+                        win.set_track_disliked(false);
                     }
-                    win.set_artwork_texture(None);
                     win.set_playback_position_ms(seek_ms, duration_ms);
                 }
                 UiUpdate::SearchResults {
@@ -953,6 +1060,43 @@ fn wire_glib_event_loops(
                 UiUpdate::CacheSummary { summary, can_clear } => {
                     win.set_cache_summary(&summary, can_clear);
                 }
+                UiUpdate::TrackRatingLoaded {
+                    session_id,
+                    track_id,
+                    favorite,
+                    disliked,
+                } => {
+                    let st = state_upd.borrow();
+                    if st.active_session_id == session_id
+                        && st.active_track_id.as_deref() == Some(&track_id)
+                    {
+                        win.set_track_favorite(favorite);
+                        win.set_track_disliked(disliked);
+                    }
+                }
+                UiUpdate::CopyTextToClipboard { text, toast } => {
+                    win.clipboard().set_text(&text);
+                    win.show_toast(&toast);
+                }
+                UiUpdate::ShowTrackInfo { title, body } => {
+                    present_track_info_dialog(&win, &title, &body);
+                }
+                UiUpdate::ShowPlaylistPicker {
+                    track_id,
+                    track_title,
+                    playlists,
+                } => {
+                    present_playlist_picker_dialog(
+                        &win,
+                        track_id,
+                        &track_title,
+                        playlists,
+                        backend_upd.clone(),
+                    );
+                }
+                UiUpdate::SleepTimerStatus { label } => {
+                    state_upd.borrow_mut().sleep_timer_label = label;
+                }
                 UiUpdate::RaiseWindow => {
                     win.present();
                 }
@@ -987,6 +1131,115 @@ fn wire_glib_event_loops(
         }
         glib::ControlFlow::Continue
     });
+}
+
+fn present_sleep_timer_dialog(
+    win: &HesperWindow,
+    current_status: Option<&str>,
+    backend_tx: async_channel::Sender<BackendAction>,
+) {
+    let body = match current_status {
+        Some(status) => format!("当前状态：{status}"),
+        None => "选择睡眠定时时长，到期后自动暂停播放".to_string(),
+    };
+    let dialog = adw::AlertDialog::builder()
+        .heading("睡眠定时")
+        .body(&body)
+        .build();
+    dialog.add_response("close", "取消");
+    dialog.set_close_response("close");
+
+    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    list_box.set_margin_top(6);
+    list_box.set_margin_bottom(6);
+
+    let options = [
+        ("关闭定时", SleepTimerMode::Off),
+        ("15 分钟后暂停", SleepTimerMode::Minutes(15)),
+        ("30 分钟后暂停", SleepTimerMode::Minutes(30)),
+        ("45 分钟后暂停", SleepTimerMode::Minutes(45)),
+        ("60 分钟后暂停", SleepTimerMode::Minutes(60)),
+        ("当前曲目播完后暂停", SleepTimerMode::EndOfTrack),
+    ];
+
+    for (label, mode) in options {
+        let btn = gtk::Button::with_label(label);
+        btn.add_css_class("flat");
+        let tx = backend_tx.clone();
+        let dlg_weak = dialog.downgrade();
+        btn.connect_clicked(move |_| {
+            let _ = tx.try_send(BackendAction::SetSleepTimer(mode));
+            if let Some(d) = dlg_weak.upgrade() {
+                d.force_close();
+            }
+        });
+        list_box.append(&btn);
+    }
+
+    dialog.set_extra_child(Some(&list_box));
+    dialog.present(Some(win));
+}
+
+fn present_track_info_dialog(win: &HesperWindow, title: &str, body: &str) {
+    let dialog = adw::AlertDialog::builder()
+        .heading(title)
+        .body(body)
+        .build();
+    dialog.add_response("close", "关闭");
+    dialog.set_default_response(Some("close"));
+    dialog.set_close_response("close");
+    dialog.present(Some(win));
+}
+
+fn present_playlist_picker_dialog(
+    win: &HesperWindow,
+    track_id: String,
+    track_title: &str,
+    playlists: Vec<(String, String)>,
+    backend_tx: async_channel::Sender<BackendAction>,
+) {
+    let dialog = adw::AlertDialog::builder()
+        .heading("添加到歌单")
+        .body(format!("选择要加入「{track_title}」的歌单"))
+        .build();
+    dialog.add_response("close", "取消");
+    dialog.set_close_response("close");
+
+    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    list_box.set_margin_top(6);
+    list_box.set_margin_bottom(6);
+
+    for (playlist_id, playlist_name) in playlists {
+        let btn = gtk::Button::with_label(&playlist_name);
+        btn.add_css_class("flat");
+        let tx = backend_tx.clone();
+        let tid = track_id.clone();
+        let pid = playlist_id;
+        let pname = playlist_name;
+        let dlg_weak = dialog.downgrade();
+        btn.connect_clicked(move |_| {
+            let _ = tx.try_send(BackendAction::ConfirmAddTrackToPlaylist {
+                track_id: tid.clone(),
+                playlist_id: pid.clone(),
+                playlist_name: pname.clone(),
+            });
+            if let Some(d) = dlg_weak.upgrade() {
+                d.force_close();
+            }
+        });
+        list_box.append(&btn);
+    }
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .max_content_height(300)
+        .propagate_natural_height(true)
+        .child(&list_box)
+        .build();
+
+    dialog.set_extra_child(Some(&scroller));
+    dialog.present(Some(win));
 }
 
 async fn run_backend_coordinator(
@@ -1189,6 +1442,12 @@ async fn run_backend_coordinator(
     let (lib_fetch_tx, mut lib_fetch_rx) = tokio::sync::mpsc::channel::<LibraryFetchOutcome>(16);
     #[cfg_attr(not(feature = "online"), allow(unused_variables, unused_mut))]
     let (autoplay_tx, mut autoplay_rx) = tokio::sync::mpsc::channel::<AutoplayFetchOutcome>(8);
+    #[cfg_attr(not(feature = "online"), allow(unused_variables, unused_mut))]
+    let (station_tx, mut station_rx) =
+        tokio::sync::mpsc::channel::<Result<(String, Vec<QueueTrack>), String>>(4);
+    let (sleep_fire_tx, mut sleep_fire_rx) = tokio::sync::mpsc::channel::<()>(2);
+    let mut sleep_timer_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut sleep_after_current_track = false;
     let mut active_session_id: u64 = 0;
     let mut active_ctrl: Option<Arc<InteractiveTrackControl>> = None;
 
@@ -1367,6 +1626,7 @@ async fn run_backend_coordinator(
                                     track,
                                     0,
                                     false,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
@@ -1445,6 +1705,7 @@ async fn run_backend_coordinator(
                                     track,
                                     0,
                                     false,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
@@ -1472,7 +1733,48 @@ async fn run_backend_coordinator(
                         }
                     }
                     PlaybackCommand::SeekMs(ms) => {
-                        if let Some(ctrl) = active_ctrl.as_ref() {
+                        #[cfg(feature = "online")]
+                        let handled_online_seek = if let Some(track) = queue_engine.current_track().cloned()
+                            && current_online_plan
+                                .as_ref()
+                                .is_some_and(|(id, _)| id == &track.id)
+                        {
+                            active_session_id = active_session_id.wrapping_add(1);
+                            start_track_session(
+                                active_session_id,
+                                track,
+                                ms,
+                                false,
+                                true,
+                                strict,
+                                volume,
+                                Arc::clone(&engine),
+                                &mut active_ctrl,
+                                &mut current_online_plan,
+                                &mut prefetch_task,
+                                &storefront,
+                                amp_client.as_ref(),
+                                http_client.as_ref(),
+                                wrapper_client.as_ref(),
+                                prefetch_coord.as_ref(),
+                                wrapper_online,
+                                &queue_engine,
+                                cache_store.as_ref(),
+                                &ui_tx,
+                                &mpris_upd_tx,
+                                &worker_done_tx,
+                            )
+                            .await;
+                            true
+                        } else {
+                            false
+                        };
+                        #[cfg(not(feature = "online"))]
+                        let handled_online_seek = false;
+
+                        if !handled_online_seek
+                            && let Some(ctrl) = active_ctrl.as_ref()
+                        {
                             ctrl.request_seek_ms(ms);
                         }
                     }
@@ -1526,6 +1828,7 @@ async fn run_backend_coordinator(
                                             active_session_id,
                                             track.clone(),
                                             0,
+                                            false,
                                             false,
                                             strict,
                                             volume,
@@ -1613,6 +1916,7 @@ async fn run_backend_coordinator(
                                             track,
                                             0,
                                             false,
+                                            false,
                                             strict,
                                             volume,
                                             Arc::clone(&engine),
@@ -1690,6 +1994,93 @@ async fn run_backend_coordinator(
                 }
             }
 
+            Some(()) = sleep_fire_rx.recv() => {
+                sleep_timer_task = None;
+                sleep_after_current_track = false;
+                let _ = ui_tx.send(UiUpdate::SleepTimerStatus { label: None }).await;
+                if let Some(ctrl) = active_ctrl.as_ref() {
+                    ctrl.set_paused(true);
+                    let _ = engine.set_paused(true);
+                }
+                let _ = ui_tx
+                    .send(UiUpdate::Toast("睡眠定时已到，已暂停播放".to_string()))
+                    .await;
+            }
+
+            Some(station_res) = station_rx.recv() => {
+                #[cfg(feature = "online")]
+                match station_res {
+                    Ok((station_name, tracks)) => {
+                        if tracks.is_empty() {
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast("未能获取到类似电台曲目".to_string()))
+                                .await;
+                        } else {
+                            last_autoplay_empty_seed = None;
+                            for t in &tracks {
+                                search_song_cache.insert(t.id.clone(), t.clone());
+                            }
+                            let count = tracks.len();
+                            queue_engine.replace_queue_with_source(
+                                tracks,
+                                Some(0),
+                                QueueSource::Playlist(station_name.clone()),
+                            );
+                            let first = queue_engine.current_track().cloned().expect("non-empty station");
+                            queue_engine.record_history(first.clone());
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
+                            active_session_id = active_session_id.wrapping_add(1);
+                            start_track_session(
+                                active_session_id,
+                                first.clone(),
+                                0,
+                                false,
+                                false,
+                                strict,
+                                volume,
+                                Arc::clone(&engine),
+                                &mut active_ctrl,
+                                &mut current_online_plan,
+                                &mut prefetch_task,
+                                &storefront,
+                                amp_client.as_ref(),
+                                http_client.as_ref(),
+                                wrapper_client.as_ref(),
+                                prefetch_coord.as_ref(),
+                                wrapper_online,
+                                &queue_engine,
+                                cache_store.as_ref(),
+                                &ui_tx,
+                                &mpris_upd_tx,
+                                &worker_done_tx,
+                            )
+                            .await;
+                            maybe_spawn_autoplay_prefill(
+                                &queue_engine,
+                                &mut autoplay_in_flight,
+                                false,
+                                &mut autoplay_play_when_ready,
+                                &mut last_autoplay_empty_seed,
+                                amp_client.as_ref(),
+                                &storefront,
+                                Some(&first),
+                                &autoplay_tx,
+                            );
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(format!(
+                                    "已创建电台「{station_name}」（{count} 首）"
+                                )))
+                                .await;
+                        }
+                    }
+                    Err(msg) => {
+                        let _ = ui_tx.send(UiUpdate::Toast(msg)).await;
+                    }
+                }
+                #[cfg(not(feature = "online"))]
+                let _ = station_res;
+            }
+
             Some(outcome) = worker_done_rx.recv() => {
                 match outcome {
                     PlaybackWorkerOutcome::Finished { session_id, result } => {
@@ -1699,6 +2090,19 @@ async fn run_backend_coordinator(
                         active_ctrl = None;
                         match result {
                             Ok(TrackEndReason::Completed) => {
+                                if sleep_after_current_track {
+                                    sleep_after_current_track = false;
+                                    let _ = ui_tx
+                                        .send(UiUpdate::SleepTimerStatus { label: None })
+                                        .await;
+                                    let eng = Arc::clone(&engine);
+                                    let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                                    push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
+                                    let _ = ui_tx
+                                        .send(UiUpdate::Toast("睡眠定时：当前曲目已播完并停止".to_string()))
+                                        .await;
+                                    continue;
+                                }
                                 match queue_engine.advance_on_complete() {
                                     QueueAdvance::PlayIndex(next_idx) => {
                                         if let Some(track) = queue_engine.queue().get(next_idx).cloned() {
@@ -1712,6 +2116,7 @@ async fn run_backend_coordinator(
                                                     track.clone(),
                                                     0,
                                                     true,
+                                                    false,
                                                     strict,
                                                     volume,
                                                     Arc::clone(&engine),
@@ -1800,6 +2205,7 @@ async fn run_backend_coordinator(
                                             track,
                                             target_ms,
                                             false,
+                                            true,
                                             strict,
                                             volume,
                                             Arc::clone(&engine),
@@ -1851,6 +2257,10 @@ async fn run_backend_coordinator(
                 let Ok(action) = act else { break; };
                 match action {
                     BackendAction::Shutdown => {
+                        if let Some(h) = sleep_timer_task.take() {
+                            h.abort();
+                        }
+                        let _ = sleep_after_current_track;
                         #[cfg(feature = "online")]
                         if let Some(h) = prefetch_task.take() {
                             h.abort();
@@ -1920,6 +2330,7 @@ async fn run_backend_coordinator(
                                             active_session_id,
                                             track.clone(),
                                             0,
+                                            false,
                                             false,
                                             strict,
                                             volume,
@@ -2168,6 +2579,7 @@ async fn run_backend_coordinator(
                                             track.clone(),
                                             0,
                                             false,
+                                            false,
                                             strict,
                                             volume,
                                             Arc::clone(&engine),
@@ -2266,6 +2678,7 @@ async fn run_backend_coordinator(
                                     track.clone(),
                                     0,
                                     false,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
@@ -2313,6 +2726,7 @@ async fn run_backend_coordinator(
                                     active_session_id,
                                     track.clone(),
                                     0,
+                                    false,
                                     false,
                                     strict,
                                     volume,
@@ -2378,6 +2792,7 @@ async fn run_backend_coordinator(
                                 first.clone(),
                                 0,
                                 false,
+                                false,
                                 strict,
                                 volume,
                                 Arc::clone(&engine),
@@ -2438,6 +2853,7 @@ async fn run_backend_coordinator(
                                 active_session_id,
                                 chosen.clone(),
                                 0,
+                                false,
                                 false,
                                 strict,
                                 volume,
@@ -2620,6 +3036,7 @@ async fn run_backend_coordinator(
                                     track.clone(),
                                     0,
                                     false,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
@@ -2667,6 +3084,7 @@ async fn run_backend_coordinator(
                                             active_session_id,
                                             track.clone(),
                                             0,
+                                            false,
                                             false,
                                             strict,
                                             volume,
@@ -2758,6 +3176,7 @@ async fn run_backend_coordinator(
                                     track.clone(),
                                     0,
                                     false,
+                                    false,
                                     strict,
                                     volume,
                                     Arc::clone(&engine),
@@ -2828,6 +3247,7 @@ async fn run_backend_coordinator(
                                     active_session_id,
                                     track,
                                     0,
+                                    false,
                                     false,
                                     strict,
                                     volume,
@@ -3357,6 +3777,457 @@ async fn run_backend_coordinator(
                         if let Some(amp) = amp_client.as_ref() {
                             let (st, _) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
                             let _ = ui_tx.send(UiUpdate::AuthStatus(st)).await;
+                        }
+                    }
+                    BackendAction::SetTrackFavorite { track_id, favorite } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            let amp = Arc::clone(amp);
+                            let ui = ui_tx.clone();
+                            let session = active_session_id;
+                            tokio::spawn(async move {
+                                let catalog_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
+                                    amp.resolve_catalog_song_id(&track_id)
+                                        .await
+                                        .unwrap_or_else(|_| track_id.clone())
+                                } else {
+                                    track_id.clone()
+                                };
+                                let res = if favorite {
+                                    amp.love_song(&catalog_id).await
+                                } else {
+                                    amp.unlove_song(&catalog_id).await
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        let _ = ui
+                                            .send(UiUpdate::TrackRatingLoaded {
+                                                session_id: session,
+                                                track_id,
+                                                favorite,
+                                                disliked: false,
+                                            })
+                                            .await;
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(if favorite {
+                                                "已添加到喜爱".to_string()
+                                            } else {
+                                                "已取消喜爱".to_string()
+                                            }))
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        let _ = ui
+                                            .send(UiUpdate::TrackRatingLoaded {
+                                                session_id: session,
+                                                track_id,
+                                                favorite: !favorite,
+                                                disliked: false,
+                                            })
+                                            .await;
+                                        let _ = ui.send(UiUpdate::Toast(e.user_toast_message())).await;
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = ui_tx
+                                .send(UiUpdate::TrackRatingLoaded {
+                                    session_id: active_session_id,
+                                    track_id,
+                                    favorite: !favorite,
+                                    disliked: false,
+                                })
+                                .await;
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    "请先登录 Apple Music 账号后再操作喜爱".to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        {
+                            let _ = (track_id, favorite);
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast("离线构建不支持在线喜爱操作".to_string()))
+                                .await;
+                        }
+                    }
+                    BackendAction::SetTrackDisliked { track_id, disliked } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            let amp = Arc::clone(amp);
+                            let ui = ui_tx.clone();
+                            let session = active_session_id;
+                            tokio::spawn(async move {
+                                let catalog_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
+                                    amp.resolve_catalog_song_id(&track_id)
+                                        .await
+                                        .unwrap_or_else(|_| track_id.clone())
+                                } else {
+                                    track_id.clone()
+                                };
+                                let res = if disliked {
+                                    amp.dislike_song(&catalog_id).await
+                                } else {
+                                    amp.delete_song_rating(&catalog_id).await
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        let _ = ui
+                                            .send(UiUpdate::TrackRatingLoaded {
+                                                session_id: session,
+                                                track_id,
+                                                favorite: false,
+                                                disliked,
+                                            })
+                                            .await;
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(if disliked {
+                                                "已标记减少推荐".to_string()
+                                            } else {
+                                                "已取消减少推荐".to_string()
+                                            }))
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        let _ = ui
+                                            .send(UiUpdate::TrackRatingLoaded {
+                                                session_id: session,
+                                                track_id,
+                                                favorite: false,
+                                                disliked: !disliked,
+                                            })
+                                            .await;
+                                        let _ = ui.send(UiUpdate::Toast(e.user_toast_message())).await;
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = ui_tx
+                                .send(UiUpdate::TrackRatingLoaded {
+                                    session_id: active_session_id,
+                                    track_id,
+                                    favorite: false,
+                                    disliked: !disliked,
+                                })
+                                .await;
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    "请先登录 Apple Music 账号后再操作减少推荐".to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        {
+                            let _ = (track_id, disliked);
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast("离线构建不支持减少推荐操作".to_string()))
+                                .await;
+                        }
+                    }
+                    BackendAction::AddTrackToLibrary { track_id } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            let amp = Arc::clone(amp);
+                            let ui = ui_tx.clone();
+                            tokio::spawn(async move {
+                                let catalog_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
+                                    amp.resolve_catalog_song_id(&track_id)
+                                        .await
+                                        .unwrap_or(track_id)
+                                } else {
+                                    track_id
+                                };
+                                match amp.add_song_to_library(&catalog_id).await {
+                                    Ok(()) => {
+                                        let _ = ui
+                                            .send(UiUpdate::Toast("已添加到资料库".to_string()))
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        let _ = ui.send(UiUpdate::Toast(e.user_toast_message())).await;
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = (track_id,);
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    "请先登录 Apple Music 账号后再添加到资料库".to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        {
+                            let _ = track_id;
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast("离线构建不支持添加到资料库".to_string()))
+                                .await;
+                        }
+                    }
+                    BackendAction::RequestAddTrackToPlaylist { track_id } => {
+                        let track_title = queue_engine
+                            .current_track()
+                            .filter(|t| t.id == track_id)
+                            .or_else(|| search_song_cache.get(&track_id))
+                            .map(|t| t.title.clone())
+                            .unwrap_or_else(|| "当前曲目".to_string());
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            let cached_playlists: Vec<(String, String)> = library_pages
+                                [library_tab_index(LibraryTab::Playlists)]
+                                .items
+                                .iter()
+                                .map(|it| (it.id.clone(), it.title.clone()))
+                                .collect();
+                            if !cached_playlists.is_empty() {
+                                let _ = ui_tx
+                                    .send(UiUpdate::ShowPlaylistPicker {
+                                        track_id,
+                                        track_title,
+                                        playlists: cached_playlists,
+                                    })
+                                    .await;
+                            } else {
+                                let amp = Arc::clone(amp);
+                                let ui = ui_tx.clone();
+                                tokio::spawn(async move {
+                                    match amp.fetch_library_playlists(50, 0).await {
+                                        Ok(page) => {
+                                            let playlists: Vec<(String, String)> = page
+                                                .items
+                                                .into_iter()
+                                                .map(|p| (p.id, p.name))
+                                                .collect();
+                                            if playlists.is_empty() {
+                                                let _ = ui
+                                                    .send(UiUpdate::Toast(
+                                                        "资料库中暂无可用歌单".to_string(),
+                                                    ))
+                                                    .await;
+                                            } else {
+                                                let _ = ui
+                                                    .send(UiUpdate::ShowPlaylistPicker {
+                                                        track_id,
+                                                        track_title,
+                                                        playlists,
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = ui
+                                                .send(UiUpdate::Toast(e.user_toast_message()))
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                        } else {
+                            let _ = (track_id, track_title);
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    "请先登录 Apple Music 账号后再添加到歌单".to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        {
+                            let _ = (track_id, track_title);
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast("离线构建不支持添加到歌单".to_string()))
+                                .await;
+                        }
+                    }
+                    BackendAction::ConfirmAddTrackToPlaylist {
+                        track_id,
+                        playlist_id,
+                        playlist_name,
+                    } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            let amp = Arc::clone(amp);
+                            let ui = ui_tx.clone();
+                            tokio::spawn(async move {
+                                match amp.add_song_to_playlist(&playlist_id, &track_id).await {
+                                    Ok(()) => {
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(format!(
+                                                "已添加到歌单「{playlist_name}」"
+                                            )))
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        let _ = ui.send(UiUpdate::Toast(e.user_toast_message())).await;
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = (track_id, playlist_id, playlist_name);
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    "请先登录 Apple Music 账号后再添加到歌单".to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        {
+                            let _ = (track_id, playlist_id, playlist_name);
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast("离线构建不支持添加到歌单".to_string()))
+                                .await;
+                        }
+                    }
+                    BackendAction::CopyTrackLink { track_id } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref() {
+                            let amp = Arc::clone(amp);
+                            let sf = storefront.clone();
+                            let ui = ui_tx.clone();
+                            tokio::spawn(async move {
+                                let catalog_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
+                                    amp.resolve_catalog_song_id(&track_id)
+                                        .await
+                                        .unwrap_or(track_id)
+                                } else {
+                                    track_id
+                                };
+                                let url = format!("https://music.apple.com/{sf}/song/{catalog_id}");
+                                let _ = ui
+                                    .send(UiUpdate::CopyTextToClipboard {
+                                        text: url,
+                                        toast: "已复制 Apple Music 曲目链接".to_string(),
+                                    })
+                                    .await;
+                            });
+                        } else {
+                            let url = format!("https://music.apple.com/{storefront}/song/{track_id}");
+                            let _ = ui_tx
+                                .send(UiUpdate::CopyTextToClipboard {
+                                    text: url,
+                                    toast: "已复制曲目链接".to_string(),
+                                })
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        {
+                            let _ = ui_tx
+                                .send(UiUpdate::CopyTextToClipboard {
+                                    text: track_id,
+                                    toast: "已复制曲目 ID".to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                    BackendAction::RequestTrackInfo { track_id } => {
+                        let snap = engine.controller().snapshot();
+                        let track_opt = queue_engine
+                            .current_track()
+                            .filter(|t| t.id == track_id)
+                            .or_else(|| search_song_cache.get(&track_id))
+                            .or_else(|| queue_engine.current_track());
+                        let (title, body) = build_track_info_dialog_text(
+                            track_opt,
+                            &snap,
+                            &track_id,
+                            #[cfg(feature = "online")]
+                            current_online_plan.as_ref().and_then(|(id, plan)| {
+                                (id == &track_id).then_some(plan.quality_tier)
+                            }),
+                        );
+                        let _ = ui_tx.send(UiUpdate::ShowTrackInfo { title, body }).await;
+                    }
+                    BackendAction::CreateTrackStation { track_id } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            let amp = Arc::clone(amp);
+                            let sf = storefront.clone();
+                            let tx = station_tx.clone();
+                            let _ = ui_tx
+                                .send(UiUpdate::Status("正在创建类似歌曲电台…".to_string()))
+                                .await;
+                            tokio::spawn(async move {
+                                let catalog_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
+                                    amp.resolve_catalog_song_id(&track_id)
+                                        .await
+                                        .unwrap_or(track_id)
+                                } else {
+                                    track_id
+                                };
+                                let res = match amp.create_song_station(&sf, &catalog_id, 20).await
+                                {
+                                    Ok(station) => {
+                                        let name = station
+                                            .station_name
+                                            .unwrap_or_else(|| "类似歌曲电台".to_string());
+                                        let tracks = station
+                                            .tracks
+                                            .iter()
+                                            .map(QueueTrack::from_catalog_song)
+                                            .collect();
+                                        Ok((name, tracks))
+                                    }
+                                    Err(e) => Err(e.user_toast_message()),
+                                };
+                                let _ = tx.send(res).await;
+                            });
+                        } else {
+                            let _ = track_id;
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    "请先登录 Apple Music 账号后再创建电台".to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        {
+                            let _ = track_id;
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast("离线构建不支持创建相似电台".to_string()))
+                                .await;
+                        }
+                    }
+                    BackendAction::SetSleepTimer(mode) => {
+                        if let Some(h) = sleep_timer_task.take() {
+                            h.abort();
+                        }
+                        match mode {
+                            SleepTimerMode::Off => {
+                                sleep_after_current_track = false;
+                                let _ = ui_tx.send(UiUpdate::SleepTimerStatus { label: None }).await;
+                                let _ = ui_tx
+                                    .send(UiUpdate::Toast("已关闭睡眠定时".to_string()))
+                                    .await;
+                            }
+                            SleepTimerMode::Minutes(mins) => {
+                                sleep_after_current_track = false;
+                                let fire_tx = sleep_fire_tx.clone();
+                                sleep_timer_task = Some(tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_secs(mins * 60)).await;
+                                    let _ = fire_tx.send(()).await;
+                                }));
+                                let label = format!("{mins} 分钟后暂停");
+                                let _ = ui_tx
+                                    .send(UiUpdate::SleepTimerStatus {
+                                        label: Some(label.clone()),
+                                    })
+                                    .await;
+                                let _ = ui_tx
+                                    .send(UiUpdate::Toast(format!("睡眠定时已设定：{label}")))
+                                    .await;
+                            }
+                            SleepTimerMode::EndOfTrack => {
+                                sleep_after_current_track = true;
+                                let label = "当前曲目播完后停止".to_string();
+                                let _ = ui_tx
+                                    .send(UiUpdate::SleepTimerStatus {
+                                        label: Some(label.clone()),
+                                    })
+                                    .await;
+                                let _ = ui_tx
+                                    .send(UiUpdate::Toast(format!("睡眠定时已设定：{label}")))
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -3893,6 +4764,130 @@ fn spawn_interactive_worker(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_track_info_dialog_text(
+    track: Option<&QueueTrack>,
+    snap: &PlaybackSnapshot,
+    fallback_track_id: &str,
+    #[cfg(feature = "online")] quality_tier: Option<OnlineQualityTier>,
+) -> (String, String) {
+    let title = track
+        .map(|t| t.title.clone())
+        .or_else(|| snap.current_track.as_ref().map(|m| m.title.clone()))
+        .unwrap_or_else(|| "曲目信息".to_string());
+    let artist = track
+        .map(|t| t.artist.as_str())
+        .or_else(|| snap.current_track.as_ref().map(|m| m.artist.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未知艺人");
+    let album = track
+        .map(|t| t.album.as_str())
+        .or_else(|| snap.current_track.as_ref().map(|m| m.album.as_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未知专辑");
+    let duration_ms = track
+        .map(|t| t.duration_ms)
+        .filter(|&d| d > 0)
+        .or_else(|| snap.current_track.as_ref().map(|m| m.duration_ms))
+        .unwrap_or(0);
+    let track_id = track
+        .map(|t| t.id.as_str())
+        .or_else(|| snap.current_track.as_ref().map(|m| m.track_id.as_str()))
+        .unwrap_or(fallback_track_id);
+
+    let quality = {
+        #[cfg(feature = "online")]
+        {
+            match quality_tier {
+                Some(OnlineQualityTier::HiResAlac {
+                    sample_rate_hz,
+                    bit_depth,
+                }) => format!("Hi-Res Lossless · ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
+                Some(OnlineQualityTier::LosslessAlac {
+                    sample_rate_hz,
+                    bit_depth,
+                }) => format!("Lossless · ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
+                Some(OnlineQualityTier::Aac256Fallback) => "AAC 256 kbps Fallback".to_string(),
+                None => snap
+                    .current_track
+                    .as_ref()
+                    .map(|m| format!("{} {}bit/{}Hz", m.codec, m.bit_depth, m.sample_rate_hz))
+                    .unwrap_or_else(|| "未播放 / 待解析".to_string()),
+            }
+        }
+        #[cfg(not(feature = "online"))]
+        {
+            snap.current_track
+                .as_ref()
+                .map(|m| format!("{} {}bit/{}Hz", m.codec, m.bit_depth, m.sample_rate_hz))
+                .unwrap_or_else(|| "本地曲目".to_string())
+        }
+    };
+
+    let sink = if snap.active_sink_name.is_empty() {
+        "默认输出设备"
+    } else {
+        snap.active_sink_name.as_str()
+    };
+    let bit_perfect = match &snap.badge {
+        BitPerfectBadge::BitPerfect { rate_hz, bit_depth } => {
+            format!("是（{bit_depth}bit/{rate_hz} Hz 原生锁定）")
+        }
+        BitPerfectBadge::NonBitPerfect {
+            track_hz,
+            output_hz,
+            reason,
+        } => format!("否（{track_hz} Hz -> {output_hz} Hz，{reason:?}）"),
+        BitPerfectBadge::PassthroughIec61937 { carrier_hz } => {
+            format!("直通 IEC61937（{carrier_hz} Hz）")
+        }
+        BitPerfectBadge::AtmosRendered { renderer } => format!("空间渲染（{renderer}）"),
+        BitPerfectBadge::Inactive => "未激活".to_string(),
+    };
+
+    let body = format!(
+        "艺人：{artist}\n专辑：{album}\n时长：{}\n曲目 ID：{track_id}\n音质流：{quality}\n输出设备：{sink}\nBit-Perfect：{bit_perfect}",
+        format_duration_ms(duration_ms)
+    );
+    (title, body)
+}
+
+#[cfg(feature = "online")]
+fn spawn_track_rating_task(
+    session_id: u64,
+    amp: Arc<AmpClient<KeyringStore>>,
+    track_id: String,
+    ui_tx: async_channel::Sender<UiUpdate>,
+) {
+    tokio::spawn(async move {
+        if !matches!(amp.auth().media_user_token().await, Ok(Some(_))) {
+            return;
+        }
+        let effective_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
+            amp.resolve_catalog_song_id(&track_id)
+                .await
+                .unwrap_or_else(|_| track_id.clone())
+        } else {
+            track_id.clone()
+        };
+        if let Ok(rating) = amp.fetch_song_rating(&effective_id).await {
+            let (favorite, disliked) = match rating {
+                Some(SongRating::Love) => (true, false),
+                Some(SongRating::Dislike) => (false, true),
+                None => (false, false),
+            };
+            let _ = ui_tx
+                .send(UiUpdate::TrackRatingLoaded {
+                    session_id,
+                    track_id,
+                    favorite,
+                    disliked,
+                })
+                .await;
+        }
+    });
+}
+
 #[cfg(feature = "online")]
 #[allow(clippy::too_many_arguments)]
 async fn start_track_session(
@@ -3900,6 +4895,7 @@ async fn start_track_session(
     track: QueueTrack,
     seek_ms: u64,
     is_auto_advance: bool,
+    is_same_track_seek: bool,
     strict: bool,
     volume: f32,
     engine: Arc<LocalPlaybackEngine>,
@@ -3918,6 +4914,7 @@ async fn start_track_session(
     mpris_upd_tx: &async_channel::Sender<MprisUpdate>,
     done_tx: &tokio::sync::mpsc::Sender<PlaybackWorkerOutcome>,
 ) {
+    let t0_start = Instant::now();
     let next_track = queue_engine
         .peek_next_index()
         .and_then(|i| queue_engine.queue().get(i))
@@ -3947,11 +4944,12 @@ async fn start_track_session(
             track_id: track.id.clone(),
             duration_ms: track.duration_ms,
             seek_ms,
+            is_same_track_seek,
         })
         .await;
 
-    // 异步并行拉取歌词 TTML 与封面动态色板（优先命中 $XDG_CACHE_HOME/hesper/ 磁盘缓存）
-    if let Some(amp) = amp_client {
+    // 同曲 Seek 不清空也不重复拉取封面、歌词与喜爱状态；切歌时并行异步拉取
+    if !is_same_track_seek && let Some(amp) = amp_client {
         spawn_lyrics_and_artwork_tasks(
             session_id,
             Arc::clone(amp),
@@ -3961,6 +4959,7 @@ async fn start_track_session(
             ui_tx.clone(),
             mpris_upd_tx.clone(),
         );
+        spawn_track_rating_task(session_id, Arc::clone(amp), track.id.clone(), ui_tx.clone());
     }
 
     let ctrl = Arc::new(InteractiveTrackControl::new(strict, volume));
@@ -3984,13 +4983,25 @@ async fn start_track_session(
     {
         let reused_plan = current_online_plan
             .as_ref()
-            .filter(|(id, _)| (id == &track.id || id == &effective_adam_id) && seek_ms > 0)
+            .filter(|(id, _)| id == &track.id || id == &effective_adam_id)
             .map(|(_, p)| Arc::clone(p));
 
+        let plan_hit_in_memory = reused_plan.is_some();
         let prefetched_plan = match reused_plan {
             Some(p) => Some(p),
             None => prefetch.cached_plan(&effective_adam_id, true).await,
         };
+        let plan_hit_prefetch = !plan_hit_in_memory && prefetched_plan.is_some();
+
+        tracing::debug!(
+            track_id = %track.id,
+            seek_ms,
+            is_same_track_seek,
+            plan_hit_in_memory,
+            plan_hit_prefetch,
+            t0_dispatch_ms = t0_start.elapsed().as_millis() as u64,
+            "[timing] track_session t0(dispatch)"
+        );
 
         let plan_res = match prefetched_plan {
             Some(p) => Ok(p),

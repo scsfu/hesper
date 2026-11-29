@@ -18,7 +18,110 @@ pub const BLUR_DOWNGRADE_THRESHOLD_MS: f64 = 3.5;
 
 /// 240Hz 物理步进最大子步长（秒），确保低帧率卡顿时弹簧仍数值稳定。
 const MAX_SUBSTEP_SECS: f64 = 1.0 / 240.0;
-const MAX_FRAME_DT_SECS: f64 = 0.05;
+
+/// 单帧物理 `dt` 钳位上限（33ms = `0.033`s），避免切工作区或偶发卡顿导致弹簧过冲掉帧。
+pub const MAX_FRAME_DT_SECS: f64 = 0.033;
+
+/// 长时间未渲染恢复阈值（秒）：超过 `0.5s` 且目标行/位置跨度大时首帧直接 snap 对齐当前播放行。
+pub const RESUME_SNAP_GAP_SECS: f64 = 0.5;
+
+/// 长时间未渲染恢复时触发直接 snap 的最小行数跳变阈值。
+pub const RESUME_SNAP_LINE_DELTA: usize = 2;
+
+/// 长时间未渲染恢复时触发直接 snap 的最小滚动位移跨度（px）。
+pub const RESUME_SNAP_SCROLL_DELTA_PX: f64 = 120.0;
+
+/// 将单帧 `dt` 钳位至 `[0.0, MAX_FRAME_DT_SECS]`（`<= 33ms`）。
+#[inline]
+pub fn clamp_frame_dt(raw_dt_secs: f64) -> f64 {
+    if raw_dt_secs.is_finite() {
+        raw_dt_secs.clamp(0.0, MAX_FRAME_DT_SECS)
+    } else {
+        0.0
+    }
+}
+
+/// 判定长时间未渲染（如 Hyprland 切工作区返回，`raw_dt > 0.5s`）且位置/行数跨度大时是否应首帧直接 snap。
+#[inline]
+pub fn should_snap_on_resume(
+    raw_dt_secs: f64,
+    prev_focus_line: Option<usize>,
+    new_focus_line: usize,
+    current_scroll_y: f64,
+    target_scroll_y: f64,
+) -> bool {
+    if !raw_dt_secs.is_finite() || raw_dt_secs <= RESUME_SNAP_GAP_SECS {
+        return false;
+    }
+    let line_jump = prev_focus_line
+        .map(|prev| prev.abs_diff(new_focus_line) >= RESUME_SNAP_LINE_DELTA)
+        .unwrap_or(false);
+    let scroll_jump = (target_scroll_y - current_scroll_y).abs() >= RESUME_SNAP_SCROLL_DELTA_PX;
+    line_jump || scroll_jump
+}
+
+/// 精确无分配三次贝塞尔缓动求解器（对齐 AMLL `bezier-easing`：`cubic-bezier(x1, y1, x2, y2)`）。
+#[inline]
+pub fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+
+    let sample_x = |t: f64| ((ax * t + bx) * t + cx) * t;
+    let sample_dx = |t: f64| (3.0 * ax * t + 2.0 * bx) * t + cx;
+    let sample_y = |t: f64| ((ay * t + by) * t + cy) * t;
+
+    let mut t = x;
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+
+    for _ in 0..8 {
+        let err = sample_x(t) - x;
+        if err.abs() < 1e-6 {
+            return sample_y(t);
+        }
+        if err < 0.0 {
+            lo = t;
+        } else {
+            hi = t;
+        }
+        let d = sample_dx(t);
+        if d.abs() >= 1e-6 {
+            let next = t - err / d;
+            if next > lo && next < hi {
+                t = next;
+                continue;
+            }
+        }
+        t = 0.5 * (lo + hi);
+    }
+
+    for _ in 0..16 {
+        let err = sample_x(t) - x;
+        if err.abs() < 1e-6 || (hi - lo) < 1e-7 {
+            break;
+        }
+        if err < 0.0 {
+            lo = t;
+        } else {
+            hi = t;
+        }
+        t = 0.5 * (lo + hi);
+    }
+
+    sample_y(t)
+}
 
 /// SPlayer-Next AMLL 垂直滚动弹簧物理参数（关闭强制软弹簧，保留自然弹性回弹）。
 pub const SCROLL_SPRING_MASS: f64 = 1.0;
@@ -50,14 +153,32 @@ pub const ACTIVE_LINE_SCALE: f64 = 1.0;
 pub const HOVER_LINE_SCALE: f64 = 0.985;
 pub const INACTIVE_LINE_SCALE: f64 = 0.94;
 
-/// 歌词行结束后的高亮维持/淡出包络时间（约 420ms，消除播完瞬间切回灰色的生硬感）。
-pub const HIGHLIGHT_FADEOUT_SECS: f32 = 0.42;
-const HIGHLIGHT_ATTACK_RATE: f32 = 20.0;
+/// 歌词行结束或切行后的确定性高亮淡出时长（固定 350ms，不随帧率或偶发状态抖动）。
+pub const HIGHLIGHT_FADEOUT_SECS: f32 = 0.35;
+const HIGHLIGHT_ATTACK_RATE: f32 = 24.0;
 
+// AMLL `packages/core/src/lyric-player/base/interlude-dots.ts` 原生常量
 const INTRO_INTERLUDE_MIN_MS: u64 = 4_000;
 const MID_INTERLUDE_MIN_GAP_MS: u64 = 4_500;
 const INTERLUDE_SLOT_HEIGHT: f64 = 34.0;
 const INTERLUDE_FADE_MS: f64 = 350.0;
+
+const AMLL_DOT3_TRAILING_MS: f64 = 750.0;
+const AMLL_EXIT_PHASE1_MS: f64 = 750.0;
+const AMLL_EXIT_PHASE2_MS: f64 = 250.0;
+const AMLL_EXIT_TOTAL_MS: f64 = AMLL_EXIT_PHASE1_MS + AMLL_EXIT_PHASE2_MS;
+const AMLL_EXIT_FADE_MS: f64 = 250.0;
+const AMLL_ENTER_HOLD_MS: f64 = 500.0;
+const AMLL_ENTER_FADE_MS: f64 = 180.0;
+const AMLL_DOT_ENTER_FADE_MS: f64 = 750.0;
+const AMLL_DOT_ENTER_STAGGER_MS: f64 = 80.0;
+const AMLL_DOT_ENTER_TOTAL_MS: f64 = 2.0 * AMLL_DOT_ENTER_STAGGER_MS + AMLL_DOT_ENTER_FADE_MS;
+const AMLL_BREATHE_BASE_PERIOD_MS: f64 = 4_000.0;
+const AMLL_FALLBACK_HOLD_THRESHOLD_MS: f64 = 3_000.0;
+const AMLL_BREATHE_MAX_SCALE: f64 = 1.25;
+const AMLL_BREATHE_MIN_SCALE: f64 = 0.4;
+const AMLL_DOT_INACTIVE_OPACITY: f64 = 0.2;
+const AMLL_DOT_ACTIVE_OPACITY: f64 = 0.9;
 
 /// 弹簧阻尼自管滚动状态（全局滚动基准，用于用户滚轮浏览与首次定位）。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -92,11 +213,7 @@ impl SpringScrollState {
             self.velocity_y = 0.0;
             return;
         }
-        let clamped_dt = if dt_secs.is_finite() {
-            dt_secs.clamp(0.0, MAX_FRAME_DT_SECS)
-        } else {
-            0.0
-        };
+        let clamped_dt = clamp_frame_dt(dt_secs);
         if clamped_dt <= 0.0 {
             return;
         }
@@ -154,6 +271,220 @@ pub struct InterludeLayout {
     pub agent_role_right: bool,
 }
 
+/// AMLL `InterludeDotsBase` 间奏呼吸三点单帧渲染快照（整体呼吸缩放 + 三点按间奏进度依次充能 + 结束前弹性缩放淡出）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterludeDotsSnapshot {
+    pub is_active: bool,
+    pub dot_opacities: [f32; 3],
+    pub scale: f32,
+    pub opacity: f32,
+}
+
+impl Default for InterludeDotsSnapshot {
+    fn default() -> Self {
+        Self {
+            is_active: false,
+            dot_opacities: [0.0, 0.0, 0.0],
+            scale: 1.0,
+            opacity: 0.0,
+        }
+    }
+}
+
+/// AMLL `breathingProgress(t)` 容器呼吸缩放曲线。
+#[inline]
+fn amll_breathing_progress(t: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let angle = 4.0 * std::f64::consts::PI * t;
+    let s = angle.sin();
+    let c = angle.cos();
+    t - 0.084 * s + 0.008 * (1.0 - c) + 0.0046 * s * (c - s)
+}
+
+#[inline]
+fn amll_dot_opacity(fraction: f64) -> f64 {
+    AMLL_DOT_INACTIVE_OPACITY
+        + (AMLL_DOT_ACTIVE_OPACITY - AMLL_DOT_INACTIVE_OPACITY) * fraction.clamp(0.0, 1.0)
+}
+
+#[inline]
+fn amll_enter_opacity(internal_ms: f64) -> f64 {
+    cubic_bezier(
+        0.59,
+        0.02,
+        0.07,
+        1.0,
+        (internal_ms / AMLL_ENTER_FADE_MS).clamp(0.0, 1.0),
+    )
+}
+
+#[inline]
+fn amll_dot_enter_alpha(index: usize, internal_ms: f64) -> f64 {
+    let t = ((internal_ms - (index as f64) * AMLL_DOT_ENTER_STAGGER_MS) / AMLL_DOT_ENTER_FADE_MS)
+        .clamp(0.0, 1.0);
+    t * t
+}
+
+#[inline]
+fn amll_compute_dot_fraction(
+    start_delay: f64,
+    duration: f64,
+    internal_ms: f64,
+    target: f64,
+) -> f64 {
+    if internal_ms <= start_delay || duration <= 0.0 {
+        return 0.0;
+    }
+    let local_t = ((internal_ms - start_delay) / duration).clamp(0.0, 1.0);
+    cubic_bezier(0.56, 0.01, 0.45, 1.0, local_t) * target
+}
+
+/// 完整移植 AMLL `packages/core/src/lyric-player/base/interlude-dots.ts` 状态机：
+/// - 入场：`180ms` 容器淡入 + 三点 `80ms` 错峰 `750ms` 二次曲线淡入（非前奏保留 `500ms` 缓冲）；
+/// - 主阶段：按 `~4000ms` 基准周期自适应整数呼吸循环（`1.0 <-> 1.25` 缩放）+ 三点按间奏进度依次 `lightingEasing` 平滑充能；
+/// - 退场（最后 `1000ms`）：前 `750ms` 放大蓄力（`1.0 -> 1.25`）并补满第 3 点剩余亮度，最后 `250ms` 弹性缩小（`1.25 -> 0.4`）同步缓出淡隐。
+pub fn compute_interlude_dots_snapshot(
+    slot: &InterludeLayout,
+    effective_ms: f64,
+) -> InterludeDotsSnapshot {
+    if !effective_ms.is_finite() {
+        return InterludeDotsSnapshot::default();
+    }
+    let begin_ms = slot.begin_ms as f64;
+    let end_ms = slot.end_ms as f64;
+    let remaining_ms = (end_ms - begin_ms).max(0.0);
+    let elapsed_ms = effective_ms - begin_ms;
+
+    if elapsed_ms < 0.0 || elapsed_ms >= remaining_ms {
+        return InterludeDotsSnapshot::default();
+    }
+
+    let delay_end_ms = if slot.insert_before_line == 0 {
+        0.0
+    } else {
+        AMLL_ENTER_HOLD_MS
+    };
+    let body_ms = remaining_ms - delay_end_ms - AMLL_EXIT_TOTAL_MS;
+    if body_ms < AMLL_DOT_ENTER_TOTAL_MS {
+        return InterludeDotsSnapshot::default();
+    }
+
+    let body_end_ms = delay_end_ms + body_ms;
+    let total_end_ms = body_end_ms + AMLL_EXIT_TOTAL_MS;
+    if elapsed_ms >= total_end_ms {
+        return InterludeDotsSnapshot::default();
+    }
+
+    if elapsed_ms < delay_end_ms {
+        return InterludeDotsSnapshot {
+            is_active: true,
+            dot_opacities: [0.0, 0.0, 0.0],
+            scale: 1.0,
+            opacity: 0.0,
+        };
+    }
+
+    let internal_ms = elapsed_ms - delay_end_ms;
+    let fallback_hold = body_ms < AMLL_FALLBACK_HOLD_THRESHOLD_MS;
+
+    let (breathe_period_ms, segment_ms, dot3_duration_ms, dot3_target) = if fallback_hold {
+        (
+            AMLL_BREATHE_BASE_PERIOD_MS,
+            body_ms / 3.0,
+            body_ms / 3.0,
+            1.0,
+        )
+    } else {
+        let breathe_cycles = (body_ms / AMLL_BREATHE_BASE_PERIOD_MS).floor().max(1.0);
+        let breathe_period_ms = body_ms / breathe_cycles;
+        let segment_ms = ((body_ms + AMLL_DOT3_TRAILING_MS) / 3.0).round().max(1.0);
+        let dot3_duration_ms = (body_ms - segment_ms * 2.0).max(1.0);
+        let dot3_target = (dot3_duration_ms / segment_ms).clamp(0.0, 1.0);
+        (breathe_period_ms, segment_ms, dot3_duration_ms, dot3_target)
+    };
+
+    let write_dots = |fractions: [f64; 3]| -> [f32; 3] {
+        [
+            (amll_dot_opacity(fractions[0]) * amll_dot_enter_alpha(0, internal_ms)) as f32,
+            (amll_dot_opacity(fractions[1]) * amll_dot_enter_alpha(1, internal_ms)) as f32,
+            (amll_dot_opacity(fractions[2]) * amll_dot_enter_alpha(2, internal_ms)) as f32,
+        ]
+    };
+
+    // 退场阶段 [body_end_ms, total_end_ms)
+    if elapsed_ms >= body_end_ms {
+        let exit_elapsed_ms = elapsed_ms - body_end_ms;
+        let fade_t = ((exit_elapsed_ms - (AMLL_EXIT_TOTAL_MS - AMLL_EXIT_FADE_MS))
+            / AMLL_EXIT_FADE_MS)
+            .clamp(0.0, 1.0);
+        let exit_fade = cubic_bezier(0.43, 0.08, 0.83, 0.31, fade_t);
+        let opacity = (amll_enter_opacity(internal_ms) * (1.0 - exit_fade)).clamp(0.0, 1.0);
+
+        let scale = if exit_elapsed_ms < AMLL_EXIT_PHASE1_MS {
+            let p1 = cubic_bezier(
+                0.14,
+                0.06,
+                0.25,
+                1.0,
+                (exit_elapsed_ms / AMLL_EXIT_PHASE1_MS).clamp(0.0, 1.0),
+            );
+            1.0 + p1 * (AMLL_BREATHE_MAX_SCALE - 1.0)
+        } else {
+            let p2_t =
+                ((exit_elapsed_ms - AMLL_EXIT_PHASE1_MS) / AMLL_EXIT_PHASE2_MS).clamp(0.0, 1.0);
+            let p2 = cubic_bezier(0.29, 0.03, 1.0, 0.38, p2_t);
+            AMLL_BREATHE_MAX_SCALE - p2 * (AMLL_BREATHE_MAX_SCALE - AMLL_BREATHE_MIN_SCALE)
+        };
+
+        let trailing = (exit_elapsed_ms / AMLL_DOT3_TRAILING_MS).clamp(0.0, 1.0);
+        let dot_opacities = write_dots([1.0, 1.0, dot3_target + (1.0 - dot3_target) * trailing]);
+
+        return InterludeDotsSnapshot {
+            is_active: true,
+            dot_opacities,
+            scale: scale as f32,
+            opacity: opacity as f32,
+        };
+    }
+
+    // 主演出阶段 [delay_end_ms, body_end_ms)
+    let opacity = amll_enter_opacity(internal_ms).clamp(0.0, 1.0);
+    if fallback_hold {
+        return InterludeDotsSnapshot {
+            is_active: true,
+            dot_opacities: write_dots([1.0, 1.0, 1.0]),
+            scale: 1.0,
+            opacity: opacity as f32,
+        };
+    }
+
+    let cycle_t = (internal_ms % breathe_period_ms) / breathe_period_ms;
+    let progress = amll_breathing_progress(cycle_t);
+    let scale = if progress <= 0.5 {
+        1.0 + (progress / 0.5) * (AMLL_BREATHE_MAX_SCALE - 1.0)
+    } else {
+        AMLL_BREATHE_MAX_SCALE - ((progress - 0.5) / 0.5) * (AMLL_BREATHE_MAX_SCALE - 1.0)
+    };
+
+    let fractions = [
+        amll_compute_dot_fraction(0.0, segment_ms, internal_ms, 1.0),
+        amll_compute_dot_fraction(segment_ms, segment_ms, internal_ms, 1.0),
+        amll_compute_dot_fraction(segment_ms * 2.0, dot3_duration_ms, internal_ms, dot3_target),
+    ];
+
+    InterludeDotsSnapshot {
+        is_active: true,
+        dot_opacities: write_dots(fractions),
+        scale: scale as f32,
+        opacity: opacity as f32,
+    }
+}
+
 /// 计算当前时刻命中的长间奏槽位：返回 `(slot_idx, progress_0_1, visibility_alpha_0_1)`。
 pub fn compute_active_interlude(
     interludes: &[InterludeLayout],
@@ -178,7 +509,7 @@ pub fn compute_active_interlude(
     None
 }
 
-/// 单行歌词在 AMLL 物理系统中的实时动画状态（独立位置弹簧 + 独立缩放弹簧 + 平滑高亮 + 悬停 180ms 过渡）。
+/// 单行歌词在 AMLL 物理系统中的实时动画状态（独立位置弹簧 + 独立缩放弹簧 + 确定性 350ms 高亮淡出 + 悬停 180ms 过渡）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LineAnimState {
     pub y_screen: f64,
@@ -189,9 +520,12 @@ pub struct LineAnimState {
     pub scale: f64,
     pub target_scale: f64,
     pub scale_vel: f64,
-    /// `[0.0, 1.0]` 平滑高亮强度（含句末保持与 420ms 自然淡出）。
+    /// `[0.0, 1.0]` 平滑高亮强度（行结束或切行后严格按 `350ms` 确定性缓动淡出）。
     pub highlight_alpha: f32,
     pub target_highlight: f32,
+    highlight_fading: bool,
+    highlight_fade_start: f32,
+    highlight_fade_elapsed: f32,
     /// `[0.0, 1.0]` 悬停去模糊平滑因子（~180ms ease-out）。
     pub blur_suppress: f32,
     pub target_blur_suppress: f32,
@@ -212,6 +546,9 @@ impl Default for LineAnimState {
             scale_vel: 0.0,
             highlight_alpha: 0.0,
             target_highlight: 0.0,
+            highlight_fading: false,
+            highlight_fade_start: 0.0,
+            highlight_fade_elapsed: 0.0,
             blur_suppress: 0.0,
             target_blur_suppress: 0.0,
             hover_alpha: 0.0,
@@ -222,7 +559,8 @@ impl Default for LineAnimState {
 
 impl LineAnimState {
     pub fn is_settled(&self) -> bool {
-        (self.target_y - self.y_screen).abs() < 0.25
+        !self.highlight_fading
+            && (self.target_y - self.y_screen).abs() < 0.25
             && self.vel_y.abs() < 0.5
             && (self.target_scale - self.scale).abs() < 0.001
             && self.scale_vel.abs() < 0.01
@@ -238,12 +576,29 @@ impl LineAnimState {
         self.stagger_delay_secs = 0.0;
     }
 
+    /// 设定本行高亮目标：从活跃转为非活跃时启动一次不可重复重置的确定性 `350ms` 淡出。
+    pub fn set_target_highlight(&mut self, tgt_hl: f32, hard_reset: bool) {
+        let clamped = tgt_hl.clamp(0.0, 1.0);
+        self.target_highlight = clamped;
+        if hard_reset {
+            self.highlight_alpha = clamped;
+            self.highlight_fading = false;
+            self.highlight_fade_start = clamped;
+            self.highlight_fade_elapsed = 0.0;
+            return;
+        }
+        if clamped >= 0.5 {
+            self.highlight_fading = false;
+            self.highlight_fade_elapsed = 0.0;
+        } else if !self.highlight_fading && self.highlight_alpha > 0.004 {
+            self.highlight_fading = true;
+            self.highlight_fade_start = self.highlight_alpha;
+            self.highlight_fade_elapsed = 0.0;
+        }
+    }
+
     pub fn step(&mut self, dt_secs: f64) {
-        let dt = if dt_secs.is_finite() {
-            dt_secs.clamp(0.0, MAX_FRAME_DT_SECS)
-        } else {
-            0.0
-        };
+        let dt = clamp_frame_dt(dt_secs);
         if dt <= 0.0 {
             return;
         }
@@ -304,22 +659,43 @@ impl LineAnimState {
             self.scale_vel = 0.0;
         }
 
-        // 3. 高亮包络：快速点亮 + 切行后 ~420ms 平滑缓动淡出（绝不瞬间变灰）
+        // 3. 高亮包络：快速点亮 + 结束/切行后固定 350ms 确定性 cubic-bezier ease-out 淡出（帧率无关）
         let dt_f = dt as f32;
-        if (self.target_highlight - self.highlight_alpha).abs() < 0.004 {
-            self.highlight_alpha = self.target_highlight;
-        } else if self.target_highlight > self.highlight_alpha {
-            let k = 1.0 - (-dt_f * HIGHLIGHT_ATTACK_RATE).exp();
-            self.highlight_alpha = (self.highlight_alpha
-                + (self.target_highlight - self.highlight_alpha) * k)
-                .clamp(0.0, 1.0);
-        } else {
-            let step_down = dt_f / HIGHLIGHT_FADEOUT_SECS;
-            let next = (self.highlight_alpha - step_down).max(self.target_highlight);
-            self.highlight_alpha = next.clamp(0.0, 1.0);
-            if (self.highlight_alpha - self.target_highlight).abs() < 0.004 {
+        if self.target_highlight >= 0.5 {
+            self.highlight_fading = false;
+            if (self.target_highlight - self.highlight_alpha).abs() < 0.004 {
                 self.highlight_alpha = self.target_highlight;
+            } else {
+                let k = 1.0 - (-dt_f * HIGHLIGHT_ATTACK_RATE).exp();
+                self.highlight_alpha = (self.highlight_alpha
+                    + (self.target_highlight - self.highlight_alpha) * k)
+                    .clamp(0.0, 1.0);
             }
+        } else if self.highlight_fading {
+            self.highlight_fade_elapsed =
+                (self.highlight_fade_elapsed + dt_f).min(HIGHLIGHT_FADEOUT_SECS);
+            let t = (self.highlight_fade_elapsed / HIGHLIGHT_FADEOUT_SECS).clamp(0.0, 1.0);
+            let ease = cubic_bezier(0.0, 0.0, 0.58, 1.0, f64::from(t)) as f32;
+            self.highlight_alpha = (self.highlight_fade_start * (1.0 - ease)).clamp(0.0, 1.0);
+            if self.highlight_fade_elapsed >= HIGHLIGHT_FADEOUT_SECS || self.highlight_alpha < 0.004
+            {
+                self.highlight_alpha = 0.0;
+                self.highlight_fading = false;
+            }
+        } else if self.highlight_alpha > 0.004 {
+            self.highlight_fading = true;
+            self.highlight_fade_start = self.highlight_alpha;
+            self.highlight_fade_elapsed = dt_f.min(HIGHLIGHT_FADEOUT_SECS);
+            let t = (self.highlight_fade_elapsed / HIGHLIGHT_FADEOUT_SECS).clamp(0.0, 1.0);
+            let ease = cubic_bezier(0.0, 0.0, 0.58, 1.0, f64::from(t)) as f32;
+            self.highlight_alpha = (self.highlight_fade_start * (1.0 - ease)).clamp(0.0, 1.0);
+            if self.highlight_fade_elapsed >= HIGHLIGHT_FADEOUT_SECS || self.highlight_alpha < 0.004
+            {
+                self.highlight_alpha = 0.0;
+                self.highlight_fading = false;
+            }
+        } else {
+            self.highlight_alpha = 0.0;
         }
 
         // 4. 鼠标悬停去模糊与悬停底色平滑渐显/渐隐（~180ms ease-out）
@@ -347,7 +723,7 @@ impl LineAnimState {
     }
 }
 
-/// 整首曲目每行动画状态池（支持 stagger、 Seek 重置、渐隐保持、独立缩放与悬停平滑过渡）。
+/// 整首曲目每行动画状态池（支持 stagger、Seek 重置、确定性 350ms 淡出、独立缩放与悬停平滑过渡）。
 #[derive(Debug, Default)]
 pub struct LineAnimationBank {
     pub lines: Vec<LineAnimState>,
@@ -391,7 +767,38 @@ impl LineAnimationBank {
         }
     }
 
-    /// 刷新每行的目标屏幕 Y、交错 stagger、独立缩放目标、高亮（含句末保持）与悬停过渡目标。
+    /// 仅更新鼠标悬停相关目标（去模糊因子、悬停胶囊与非活跃行缩放），绝不扰动滚动弹簧、stagger 或高亮淡出状态。
+    pub fn update_hover_targets(
+        &mut self,
+        is_unsynced: bool,
+        is_pointer_hovering: bool,
+        hovered_line: Option<usize>,
+        suppress_all_blur: bool,
+    ) {
+        if is_unsynced || self.lines.is_empty() {
+            return;
+        }
+        for (idx, state) in self.lines.iter_mut().enumerate() {
+            let line_hovered = hovered_line == Some(idx);
+            state.target_hover_alpha = if line_hovered { 1.0 } else { 0.0 };
+            state.target_blur_suppress = if suppress_all_blur || line_hovered {
+                1.0
+            } else if is_pointer_hovering {
+                0.58
+            } else {
+                0.0
+            };
+            if state.target_highlight <= 0.5 {
+                state.target_scale = if line_hovered {
+                    HOVER_LINE_SCALE
+                } else {
+                    INACTIVE_LINE_SCALE
+                };
+            }
+        }
+    }
+
+    /// 刷新每行的目标屏幕 Y、交错 stagger、独立缩放目标、确定性 350ms 高亮淡出与悬停过渡目标。
     #[allow(clippy::too_many_arguments)]
     pub fn update_targets(
         &mut self,
@@ -401,7 +808,7 @@ impl LineAnimationBank {
         target_scroll_y: f64,
         scroll_focus_idx: usize,
         immediate_y: bool,
-        in_interlude: bool,
+        _in_interlude: bool,
         is_pointer_hovering: bool,
         hovered_line: Option<usize>,
         hard_reset_highlights: bool,
@@ -414,18 +821,14 @@ impl LineAnimationBank {
 
         let is_unsynced = timing_mode == LyricsTimingMode::Unsynced;
         let mut active_indices = Vec::new();
-        let active_focus = if is_unsynced {
-            None
-        } else {
-            compute_active_lines_from_metas_into(metas, effective_ms, &mut active_indices)
-        };
+        if !is_unsynced {
+            let _ = compute_active_lines_from_metas_into(metas, effective_ms, &mut active_indices);
+        }
         let focus_changed = !is_unsynced
             && self.initialized
             && self.last_scroll_focus_idx != Some(scroll_focus_idx);
         self.last_scroll_focus_idx = Some(scroll_focus_idx);
         self.initialized = true;
-
-        let now_opt = (effective_ms >= 0).then_some(effective_ms as u64);
 
         for (idx, (state, meta)) in self.lines.iter_mut().zip(metas.iter()).enumerate() {
             let next_y = meta.y_top - target_scroll_y;
@@ -444,12 +847,11 @@ impl LineAnimationBank {
             }
 
             if is_unsynced {
-                state.target_highlight = 1.0;
+                state.set_target_highlight(1.0, hard_reset_highlights || !self.initialized);
                 state.target_scale = ACTIVE_LINE_SCALE;
                 state.target_hover_alpha = 0.0;
                 state.target_blur_suppress = 1.0;
                 if hard_reset_highlights || !self.initialized {
-                    state.highlight_alpha = 1.0;
                     state.scale = ACTIVE_LINE_SCALE;
                     state.scale_vel = 0.0;
                     state.hover_alpha = 0.0;
@@ -458,17 +860,11 @@ impl LineAnimationBank {
                 continue;
             }
 
+            // 确定性高亮规则：仅在当前行实际演唱区间 [begin_ms, end_ms] 内保持高亮；
+            // 行结束或切行瞬间立即触发固定 350ms 平滑缓出，不再因句间空隙长短或间奏阈值产生偶发滞留。
             let is_singing_now = active_indices.contains(&idx);
-            let hold_after_end = !in_interlude
-                && active_focus == Some(idx)
-                && now_opt.is_some_and(|now| now >= meta.begin_ms);
-
-            let tgt_hl = if is_singing_now || hold_after_end {
-                1.0
-            } else {
-                0.0
-            };
-            state.target_highlight = tgt_hl;
+            let tgt_hl = if is_singing_now { 1.0 } else { 0.0 };
+            state.set_target_highlight(tgt_hl, hard_reset_highlights);
 
             let line_hovered = hovered_line == Some(idx);
             let tgt_scale = if tgt_hl > 0.5 {
@@ -490,7 +886,6 @@ impl LineAnimationBank {
             };
 
             if hard_reset_highlights {
-                state.highlight_alpha = tgt_hl;
                 state.scale = tgt_scale;
                 state.scale_vel = 0.0;
                 state.hover_alpha = state.target_hover_alpha;
@@ -670,8 +1065,146 @@ pub fn compute_active_lines(lines: &[LyricLine], effective_ms: i64) -> ActiveLin
     }
 }
 
-/// 计算正在演唱音节的平滑 Y 轴弹性上浮位移（复刻 AMLL `lyric-line.ts` `floatAnimation` 时序：
-/// `max(950ms, dur)` 缓动浮起至 `-0.052em..=-0.068em`，无起唱硬跳与句中回弹，并在 `hl` 淡出期柔顺落回 `0`）。
+/// AMLL 逐字上浮与强调动效单帧采样（移植自 `dom/animation/float/index.ts` 与 `emphasize/index.ts`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WordFloatMotion {
+    /// 亚像素垂直上浮位移（px，`<= 0.0` 表示向上浮起）。
+    pub lift_y_px: f32,
+    /// 强调词脉冲缩放因子（常规词恒为 `1.0`，强调词平滑浮至 `~1.01..1.07`）。
+    pub scale: f32,
+    /// 强调词辉光增益 `[0.0, 0.8]`。
+    pub glow_boost: f32,
+}
+
+impl Default for WordFloatMotion {
+    fn default() -> Self {
+        Self {
+            lift_y_px: 0.0,
+            scale: 1.0,
+            glow_boost: 0.0,
+        }
+    }
+}
+
+/// 判定字符串是否包含 CJK 字符（对齐 AMLL `utils/is-cjk.ts`）。
+#[inline]
+pub fn is_cjk_text(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{3040}'..='\u{30FF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{4E00}'..='\u{9FFF}'
+                | '\u{AC00}'..='\u{D7AF}'
+                | '\u{F900}'..='\u{FAFF}'
+        )
+    })
+}
+
+/// 判定单个音节/词是否应启用 AMLL 强调上浮与辉光动效（对齐 `LyricLineBase.shouldEmphasize`）。
+///
+/// - CJK 文本：持续时长 `>= 1000ms`；
+/// - 非 CJK 文本：持续时长 `>= 1000ms` 且去空白后字符数在 `2..=7` 之间。
+#[inline]
+pub fn should_emphasize_syllable(text: &str, duration_ms: u64) -> bool {
+    if duration_ms < 1_000 {
+        return false;
+    }
+    if is_cjk_text(text) {
+        return true;
+    }
+    let len = text.trim().chars().count();
+    (2..=7).contains(&len)
+}
+
+/// 完整移植 AMLL `createFloatAnimation` + `createEmphasizeAnimation` 逐字上浮关键帧与缓动曲线：
+/// - 常规词：`duration = max(1000ms, dur)`，CSS `ease-out` (`cubic-bezier(0, 0, 0.58, 1)`)，
+///   上浮幅度 `-0.05em`（背景人声 `2× = -0.10em`）；
+/// - 强调词（`dur >= 1000ms` 且满足 `shouldEmphasize`）：
+///   - `float` 关键帧（时长 `du * 1.4`）：`-(sin(x * π) * 0.05 + x * 0.05) * bg_mul` em；
+///   - `glow/scale` 关键帧（时长 `du`，`bezIn(0.2, 0.4, 0.58, 1)` / `1 - bezOut(0.3, 0, 0.58, 1)`）：
+///     附加 `-emp * 0.025 * amount` em 抬升、轻微脉冲缩放与辉光增益；
+/// - 当整行 `hl` 处于 350ms 淡出阶段时，通过 `ease-out(hl)` 柔顺归零。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_amll_word_float(
+    begin_ms: u64,
+    end_ms: u64,
+    effective_ms: f64,
+    font_px: f32,
+    hl: f32,
+    is_bg: bool,
+    is_emphasized: bool,
+    is_last_word: bool,
+) -> WordFloatMotion {
+    if hl <= 0.004 || !effective_ms.is_finite() || effective_ms < begin_ms as f64 {
+        return WordFloatMotion::default();
+    }
+
+    let elapsed = effective_ms - begin_ms as f64;
+    let raw_dur = end_ms.saturating_sub(begin_ms) as f64;
+    let hl_clamped = f64::from(hl.clamp(0.0, 1.0));
+    let hl_ease = cubic_bezier(0.0, 0.0, 0.58, 1.0, hl_clamped) as f32;
+    let bg_mul = if is_bg { 2.0_f64 } else { 1.0_f64 };
+
+    if !is_emphasized {
+        let duration = raw_dur.max(1_000.0);
+        let t = (elapsed / duration).clamp(0.0, 1.0);
+        let eased = cubic_bezier(0.0, 0.0, 0.58, 1.0, t);
+        let up_em = 0.05 * bg_mul;
+        return WordFloatMotion {
+            lift_y_px: -(up_em * eased) as f32 * font_px * hl_ease,
+            scale: 1.0,
+            glow_boost: 0.0,
+        };
+    }
+
+    let mut du = raw_dur.max(1_000.0);
+    let mut amount = du / 2_000.0;
+    amount = if amount > 1.0 {
+        amount.sqrt()
+    } else {
+        amount.powi(3)
+    } * 0.6;
+
+    let mut blur = du / 3_000.0;
+    blur = if blur > 1.0 {
+        blur.sqrt()
+    } else {
+        blur.powi(3)
+    } * 0.5;
+
+    if is_last_word {
+        amount *= 1.6;
+        blur *= 1.5;
+        du *= 1.2;
+    }
+    amount = amount.min(1.2);
+    blur = blur.min(0.8);
+
+    // emphasize/index.ts `generateFloatKeyframes`: duration = animateDu * 1.4
+    let float_dur = (du * 1.4).max(1.0);
+    let x_float = (elapsed / float_dur).clamp(0.0, 1.0);
+    let arc_y = (x_float * std::f64::consts::PI).sin() * bg_mul;
+    let up_em = 0.05 * bg_mul;
+    let float_em = -(arc_y * 0.05 + x_float * up_em);
+
+    // emphasize/index.ts `generateGlowKeyframes`: duration = animateDu
+    let x_glow = (elapsed / du.max(1.0)).clamp(0.0, 1.0);
+    let emp_t = if x_glow < 0.5 {
+        cubic_bezier(0.2, 0.4, 0.58, 1.0, (x_glow / 0.5).clamp(0.0, 1.0))
+    } else {
+        1.0 - cubic_bezier(0.3, 0.0, 0.58, 1.0, ((x_glow - 0.5) / 0.5).clamp(0.0, 1.0))
+    };
+    let emp_offset_y_em = -emp_t * 0.025 * amount;
+
+    WordFloatMotion {
+        lift_y_px: ((float_em + emp_offset_y_em) as f32) * font_px * hl_ease,
+        scale: 1.0 + (emp_t * 0.08 * amount) as f32 * hl_ease,
+        glow_boost: (emp_t * blur) as f32 * hl_ease,
+    }
+}
+
+/// 计算正在演唱音节的平滑 Y 轴 AMLL 弹性上浮位移（向后兼容入口，内部委托至 `compute_amll_word_float`）。
 pub fn compute_syllable_lift_y_f64(
     begin_ms: u64,
     end_ms: u64,
@@ -679,18 +1212,18 @@ pub fn compute_syllable_lift_y_f64(
     font_px: f32,
     hl: f32,
 ) -> f32 {
-    if hl <= 0.004 || !effective_ms.is_finite() || effective_ms < begin_ms as f64 {
-        return 0.0;
-    }
-    let dur_ms = end_ms.saturating_sub(begin_ms) as f64;
-    let base_ratio = if dur_ms >= 1_000.0 { 0.068 } else { 0.052 };
-    let max_lift = (font_px * base_ratio).clamp(1.8, 3.6);
-    let float_dur_ms = dur_ms.max(950.0);
-    let u = ((effective_ms - begin_ms as f64) / float_dur_ms).clamp(0.0, 1.0) as f32;
-    let rise = u * u * (3.0 - 2.0 * u);
-    let hl_clamped = hl.clamp(0.0, 1.0);
-    let hl_ease = hl_clamped * hl_clamped * (3.0 - 2.0 * hl_clamped);
-    -max_lift * rise * hl_ease
+    let is_emphasized = end_ms.saturating_sub(begin_ms) >= 1_000;
+    compute_amll_word_float(
+        begin_ms,
+        end_ms,
+        effective_ms,
+        font_px,
+        hl,
+        false,
+        is_emphasized,
+        false,
+    )
+    .lift_y_px
 }
 
 /// 兼容整数毫秒调用的音节 Y 轴平滑上浮位移接口。
@@ -809,11 +1342,7 @@ impl ClockTracker {
             self.smooth_ms = raw_ms;
             self.has_smooth = true;
         } else {
-            let dt = if dt_secs.is_finite() {
-                dt_secs.clamp(0.0, MAX_FRAME_DT_SECS)
-            } else {
-                0.0
-            };
+            let dt = clamp_frame_dt(dt_secs);
             let predicted = self.smooth_ms + dt * 1_000.0;
             let err = raw_ms - predicted;
             let corr = err * (1.0 - (-dt * 8.0).exp());
@@ -974,7 +1503,7 @@ pub struct SyllableByteSpan {
     pub end_ms: u64,
 }
 
-/// 预测量并缓存的单音节 Pango 布局与精确基线坐标（用于零重排 240Hz 逐字上浮 + 羽化扫光）。
+/// 预测量并缓存的单音节 Pango 布局与精确亚像素基线坐标（用于零重排 240Hz 逐字上浮 + 羽化扫光）。
 #[derive(Debug)]
 pub struct CachedSyllable {
     pub layout: pango::Layout,
@@ -984,6 +1513,8 @@ pub struct CachedSyllable {
     pub height: f32,
     pub begin_ms: u64,
     pub end_ms: u64,
+    pub is_emphasized: bool,
+    pub is_last_in_line: bool,
 }
 
 /// 缓存的 Pango 视觉行边界与字节区间。
@@ -1066,6 +1597,7 @@ impl LyricsLayoutCache {
     }
 
     pub fn ensure_placeholder(&mut self, pango_ctx: &pango::Context, width: i32) -> &pango::Layout {
+        pango_ctx.set_round_glyph_positions(false);
         let target_w = width.max(120);
         if self.placeholder_layout.is_none() || self.placeholder_width != target_w {
             let wrap_w = (target_w - 48).max(80);
@@ -1100,6 +1632,8 @@ impl LyricsLayoutCache {
         let ptr = lyrics
             .map(|l| l as *const ParsedLyrics as usize)
             .unwrap_or(0);
+        // 根治 3–5px 阶梯跳动感：对歌词 Pango Context 禁用整数像素字形取整，启用亚像素定位。
+        pango_ctx.set_round_glyph_positions(false);
         if self.cached_width == width
             && self.cached_height == viewport_height
             && self.cached_lyrics_ptr == ptr
@@ -1361,6 +1895,7 @@ impl LyricsLayoutCache {
         if !self.cached_word_mode {
             return;
         }
+        pango_ctx.set_round_glyph_positions(false);
         let Some(line) = self.lines.get_mut(line_idx) else {
             return;
         };
@@ -1514,14 +2049,34 @@ fn build_cached_syllables(
     syllables: &[SyllableByteSpan],
     font_desc: &pango::FontDescription,
 ) -> Vec<CachedSyllable> {
+    pango_ctx.set_round_glyph_positions(false);
     let mut out = Vec::with_capacity(syllables.len());
     let scale = pango::SCALE as f32;
     let pango_lines = full_layout.lines_readonly();
+    let last_syl_idx = syllables
+        .iter()
+        .rposition(|s| {
+            s.byte_end > s.byte_start
+                && s.byte_end <= full_text.len()
+                && full_text.is_char_boundary(s.byte_start)
+                && full_text.is_char_boundary(s.byte_end)
+                && !full_text[s.byte_start..s.byte_end].trim().is_empty()
+        })
+        .unwrap_or(usize::MAX);
 
-    for syl in syllables {
+    for (syl_idx, syl) in syllables.iter().enumerate() {
         if syl.byte_end <= syl.byte_start || syl.byte_end > full_text.len() {
             continue;
         }
+        let is_last_in_line = syl_idx == last_syl_idx;
+        let syl_dur_ms = syl.end_ms.saturating_sub(syl.begin_ms);
+        let syl_is_emphasized = if full_text.is_char_boundary(syl.byte_start)
+            && full_text.is_char_boundary(syl.byte_end)
+        {
+            should_emphasize_syllable(&full_text[syl.byte_start..syl.byte_end], syl_dur_ms)
+        } else {
+            false
+        };
         for vline in visual_lines {
             if syl.byte_end <= vline.byte_start || syl.byte_start >= vline.byte_end {
                 continue;
@@ -1550,9 +2105,9 @@ fn build_cached_syllables(
             syl_layout.set_font_description(Some(font_desc));
             syl_layout.set_width(-1);
             syl_layout.set_text(&full_text[c_start..c_end]);
-            let (_, syl_logical) = syl_layout.pixel_extents();
+            let (_, syl_logical) = syl_layout.extents();
             let syl_baseline = (syl_layout.iter().baseline() as f32) / scale;
-            let height = (syl_logical.height().max(1)) as f32;
+            let height = ((syl_logical.height() as f32) / scale).max(1.0);
             let y_top = vline.baseline_y - syl_baseline;
 
             out.push(CachedSyllable {
@@ -1563,6 +2118,8 @@ fn build_cached_syllables(
                 height,
                 begin_ms: syl.begin_ms,
                 end_ms: syl.end_ms,
+                is_emphasized: syl_is_emphasized,
+                is_last_in_line,
             });
         }
     }
@@ -1764,7 +2321,7 @@ mod tests {
     }
 
     #[test]
-    fn line_animation_holds_highlight_until_line_switch_and_fades_smoothly() {
+    fn line_animation_fades_deterministically_in_350ms_after_line_end_or_switch() {
         let metas = vec![
             MeasuredLineMeta {
                 line_index: 0,
@@ -1787,11 +2344,11 @@ mod tests {
         ];
         let mut bank = LineAnimationBank::default();
 
-        // 在第 0 句唱完后的句间停顿（3100ms，尚未到第 1 句 3600ms）仍应保持完整高亮，严禁瞬间变灰
+        // 在第 0 句演唱区间内（2500ms）第 0 句完整高亮，第 1 句未高亮
         bank.update_targets(
             &metas,
             LyricsTimingMode::Word,
-            3_100,
+            2_500,
             0.0,
             0,
             false,
@@ -1806,7 +2363,41 @@ mod tests {
         assert_eq!(bank.lines[1].highlight_alpha, 0.0);
         assert_eq!(bank.lines[1].scale, INACTIVE_LINE_SCALE);
 
-        // 第 1 句开始（3600ms）：第 0 句目标高亮变为 0，开始 ~420ms 平滑淡出并触发缩放弹簧 + 悬停过渡
+        // 第 0 句结束（3001ms，即使第 1 句尚未到 3600ms）立刻进入确定性 350ms 平滑淡出
+        bank.update_targets(
+            &metas,
+            LyricsTimingMode::Word,
+            3_001,
+            72.0,
+            1,
+            false,
+            false,
+            true,
+            Some(0),
+            false,
+            false,
+        );
+        assert_eq!(bank.lines[1].stagger_delay_secs, 0.0);
+        assert!(bank.lines[0].stagger_delay_secs > 0.03);
+
+        // 推进 175ms（42 帧 @ 240Hz）：第 0 句在 350ms 淡出中段平滑下降，悬停底色平滑渐显
+        for _ in 0..42 {
+            bank.step(1.0 / 240.0);
+        }
+        assert!(
+            bank.lines[0].highlight_alpha > 0.15 && bank.lines[0].highlight_alpha < 0.55,
+            "line 0 should fade smoothly at ~175ms of 350ms ease-out, got {}",
+            bank.lines[0].highlight_alpha
+        );
+        assert!(bank.lines[0].hover_alpha > 0.85 && bank.lines[0].hover_alpha <= 1.0);
+
+        // 推进另外 175ms（总计 350ms）：第 0 句严格归零
+        for _ in 0..42 {
+            bank.step(1.0 / 240.0);
+        }
+        assert_eq!(bank.lines[0].highlight_alpha, 0.0);
+
+        // 第 1 句开始（3600ms）后推进至收敛：第 1 句缩放弹簧趋近 1.0
         bank.update_targets(
             &metas,
             LyricsTimingMode::Word,
@@ -1820,30 +2411,347 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(bank.lines[1].stagger_delay_secs, 0.0);
-        assert!(bank.lines[0].stagger_delay_secs > 0.03);
-
-        // 推进 150ms：第 0 句仍在平稳淡出，悬停底色平滑渐显，第 1 句缩放弹簧向上趋近 1.0
-        for _ in 0..36 {
-            bank.step(1.0 / 240.0);
-        }
-        assert!(
-            bank.lines[0].highlight_alpha > 0.35 && bank.lines[0].highlight_alpha < 0.85,
-            "line 0 should fade smoothly around ~150ms, got {}",
-            bank.lines[0].highlight_alpha
-        );
-        assert!(bank.lines[0].hover_alpha > 0.80 && bank.lines[0].hover_alpha <= 1.0);
-        assert!(
-            bank.lines[1].scale > INACTIVE_LINE_SCALE && bank.lines[1].scale <= ACTIVE_LINE_SCALE
-        );
-
-        // 推进至收敛：缩放与悬停全部稳定收敛
         for _ in 0..360 {
             bank.step(1.0 / 240.0);
         }
         assert_eq!(bank.lines[0].highlight_alpha, 0.0);
         assert!((bank.lines[1].scale - ACTIVE_LINE_SCALE).abs() < 0.002);
         assert!(bank.is_settled());
+    }
+
+    #[test]
+    fn amll_word_float_regular_and_emphasized_curves() {
+        // 常规短词（dur=300ms -> AMLL 最小 1000ms，ease-out 升至 -0.05em，背景人声 2x = -0.10em）
+        assert!(!should_emphasize_syllable("hi", 300));
+        let m0 = compute_amll_word_float(1_000, 1_300, 1_000.0, 48.0, 1.0, false, false, false);
+        let m_mid = compute_amll_word_float(1_000, 1_300, 1_400.0, 48.0, 1.0, false, false, false);
+        let m_end = compute_amll_word_float(1_000, 1_300, 2_000.0, 48.0, 1.0, false, false, false);
+        let m_bg = compute_amll_word_float(1_000, 1_300, 2_000.0, 48.0, 1.0, true, false, false);
+        assert_eq!(m0.lift_y_px, 0.0);
+        assert_eq!(m0.scale, 1.0);
+        assert!(m_mid.lift_y_px < 0.0 && m_mid.lift_y_px > m_end.lift_y_px);
+        assert!((m_end.lift_y_px - (-48.0 * 0.05)).abs() < 0.02);
+        assert!((m_bg.lift_y_px - (-48.0 * 0.10)).abs() < 0.02);
+
+        // 强调词判定（CJK >= 1000ms，非 CJK 需 >= 1000ms 且 2..=7 字符）
+        assert!(should_emphasize_syllable("星", 1_200));
+        assert!(should_emphasize_syllable("bright", 1_500));
+        assert!(!should_emphasize_syllable("a", 1_500));
+        assert!(!should_emphasize_syllable("extraordinary", 1_500));
+
+        // 强调词抛物线上浮 + 脉冲缩放 + 辉光增益，且句末词增强
+        let emp_mid = compute_amll_word_float(1_000, 2_600, 1_800.0, 48.0, 1.0, false, true, false);
+        let emp_end = compute_amll_word_float(1_000, 2_600, 4_000.0, 48.0, 1.0, false, true, false);
+        let emp_last = compute_amll_word_float(1_000, 2_600, 1_800.0, 48.0, 1.0, false, true, true);
+        assert!(emp_mid.lift_y_px < emp_end.lift_y_px);
+        assert!(emp_mid.scale > 1.0);
+        assert!(emp_mid.glow_boost > 0.0);
+        assert!(emp_last.glow_boost > emp_mid.glow_boost);
+        assert!((emp_end.lift_y_px - (-48.0 * 0.05)).abs() < 0.05);
+    }
+
+    #[test]
+    fn amll_interlude_dots_breathe_sequential_charge_and_elastic_exit() {
+        // 8s 句间间奏：0..500ms 入场缓冲，500..7000ms 主呼吸与三点依次充能，7000..8000ms 弹性退场
+        let mid_slot = InterludeLayout {
+            begin_ms: 10_000,
+            end_ms: 18_000,
+            y_top: 100.0,
+            height: 34.0,
+            insert_before_line: 2,
+            agent_role_right: false,
+        };
+
+        // 500ms 缓冲期内透明占位
+        let hold = compute_interlude_dots_snapshot(&mid_slot, 10_250.0);
+        assert!(hold.is_active);
+        assert_eq!(hold.opacity, 0.0);
+
+        // 主阶段早期（internal = 1200ms）：第 1 颗点已明显充能，领先第 2、3 颗
+        let early = compute_interlude_dots_snapshot(&mid_slot, 11_700.0);
+        assert!(early.is_active);
+        assert!((early.opacity - 1.0).abs() < 1e-3);
+        assert!(early.scale >= 1.0 && early.scale <= 1.251);
+        assert!(early.dot_opacities[0] > early.dot_opacities[1]);
+        assert!(early.dot_opacities[1] >= early.dot_opacities[2]);
+
+        // 主阶段中段（internal = 3600ms）：第 1 颗接近满亮，第 2 颗超越第 3 颗
+        let middle = compute_interlude_dots_snapshot(&mid_slot, 14_100.0);
+        assert!(middle.dot_opacities[0] > 0.85);
+        assert!(middle.dot_opacities[1] > middle.dot_opacities[2]);
+
+        // 退场阶段 1（exit_elapsed = 600ms）：整体放大蓄力至接近 1.25 且保持不透明，第 3 颗补亮
+        let exit1 = compute_interlude_dots_snapshot(&mid_slot, 17_600.0);
+        assert!(exit1.is_active);
+        assert!((exit1.opacity - 1.0).abs() < 1e-3);
+        assert!(exit1.scale > 1.20 && exit1.scale <= 1.251);
+        assert!(exit1.dot_opacities[2] > 0.80);
+
+        // 退场阶段 2（exit_elapsed = 900ms -> 980ms）：按 ease-in 曲线先回落再快速弹性缩小至 0.4 并淡隐
+        let exit2_mid = compute_interlude_dots_snapshot(&mid_slot, 17_900.0);
+        let exit2_late = compute_interlude_dots_snapshot(&mid_slot, 17_980.0);
+        assert!(exit2_mid.is_active);
+        assert!(exit2_mid.scale < exit1.scale);
+        assert!(exit2_late.scale < 0.8 && exit2_late.scale >= 0.4);
+        assert!(exit2_mid.opacity > exit2_late.opacity && exit2_late.opacity > 0.0);
+
+        // 结束后自动隐藏
+        let done = compute_interlude_dots_snapshot(&mid_slot, 18_000.0);
+        assert!(!done.is_active);
+        assert_eq!(done.opacity, 0.0);
+
+        // 前奏（insert_before_line == 0）无 500ms 延迟，立即淡入
+        let intro_slot = InterludeLayout {
+            begin_ms: 0,
+            end_ms: 6_000,
+            y_top: 100.0,
+            height: 34.0,
+            insert_before_line: 0,
+            agent_role_right: false,
+        };
+        let intro_start = compute_interlude_dots_snapshot(&intro_slot, 150.0);
+        assert!(intro_start.is_active && intro_start.opacity > 0.5);
+    }
+
+    #[test]
+    fn workspace_resume_clamps_dt_to_33ms_and_snaps_on_large_gap() {
+        assert_eq!(clamp_frame_dt(5.0), MAX_FRAME_DT_SECS);
+        assert!((MAX_FRAME_DT_SECS - 0.033).abs() < 1e-9);
+        assert_eq!(clamp_frame_dt(0.004), 0.004);
+        assert_eq!(clamp_frame_dt(-1.0), 0.0);
+        assert_eq!(clamp_frame_dt(f64::NAN), 0.0);
+
+        // <= 0.5s 正常帧间隔绝不误触发 snap
+        assert!(!should_snap_on_resume(0.25, Some(0), 6, 0.0, 500.0));
+        // > 0.5s 但位置与行数几乎未变（例如短暂停顿）不触发 snap
+        assert!(!should_snap_on_resume(2.0, Some(3), 3, 200.0, 210.0));
+        // > 0.5s 且跨 >= 2 行或滚动跨度 >= 120px：首帧必须直接 snap
+        assert!(should_snap_on_resume(1.8, Some(1), 4, 100.0, 150.0));
+        assert!(should_snap_on_resume(0.8, Some(1), 2, 100.0, 260.0));
+
+        // 验证 snap 落地后弹簧与所有行状态立即归位且静止
+        let metas: Vec<MeasuredLineMeta> = (0..6)
+            .map(|i| MeasuredLineMeta {
+                line_index: i,
+                begin_ms: (i as u64) * 3_000,
+                enter_ms: (i as u64) * 3_000,
+                end_ms: (i as u64) * 3_000 + 2_500,
+                y_top: 200.0 + (i as f64) * 110.0,
+                height: 60.0,
+                agent_role: AgentRole::Primary,
+            })
+            .collect();
+        let mut spring = SpringScrollState::default();
+        let mut bank = LineAnimationBank::default();
+        bank.update_targets(
+            &metas,
+            LyricsTimingMode::Word,
+            500,
+            0.0,
+            0,
+            true,
+            false,
+            false,
+            None,
+            true,
+            false,
+        );
+
+        let target_after_switch = 440.0;
+        assert!(should_snap_on_resume(
+            6.5,
+            Some(0),
+            4,
+            spring.scroll_y,
+            target_after_switch
+        ));
+        spring.jump_to(target_after_switch);
+        bank.update_targets(
+            &metas,
+            LyricsTimingMode::Word,
+            12_500,
+            target_after_switch,
+            4,
+            true,
+            false,
+            false,
+            None,
+            true,
+            false,
+        );
+        assert!(spring.is_settled());
+        assert!(bank.is_settled());
+        assert_eq!(bank.lines[0].highlight_alpha, 0.0);
+        assert_eq!(bank.lines[4].highlight_alpha, 1.0);
+        assert!((bank.lines[4].y_screen - (metas[4].y_top - target_after_switch)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deterministic_350ms_fadeout_is_framerate_and_gap_independent() {
+        assert!((HIGHLIGHT_FADEOUT_SECS - 0.35).abs() < 1e-6);
+        let metas = vec![
+            MeasuredLineMeta {
+                line_index: 0,
+                begin_ms: 0,
+                enter_ms: 0,
+                end_ms: 3_000,
+                y_top: 100.0,
+                height: 48.0,
+                agent_role: AgentRole::Primary,
+            },
+            MeasuredLineMeta {
+                line_index: 1,
+                begin_ms: 5_800, // 2.8s 句间空隙（非间奏）
+                enter_ms: 4_800,
+                end_ms: 8_000,
+                y_top: 180.0,
+                height: 48.0,
+                agent_role: AgentRole::Primary,
+            },
+        ];
+
+        let run_at_hz = |hz: usize| -> (f32, f32) {
+            let mut bank = LineAnimationBank::default();
+            bank.update_targets(
+                &metas,
+                LyricsTimingMode::Word,
+                2_000,
+                0.0,
+                0,
+                true,
+                false,
+                false,
+                None,
+                true,
+                false,
+            );
+            assert_eq!(bank.lines[0].highlight_alpha, 1.0);
+
+            let dt = 1.0 / (hz as f64);
+            let half_steps = (0.175 * (hz as f64)).round() as usize;
+            let full_steps = (0.350 * (hz as f64)).round() as usize;
+            let mut mid_alpha = 0.0;
+            for step in 1..=full_steps {
+                // 每帧都重复刷新 targets，确认不会重置淡出计时器
+                bank.update_targets(
+                    &metas,
+                    LyricsTimingMode::Word,
+                    3_010 + (step as i64) * 4,
+                    0.0,
+                    0,
+                    false,
+                    false,
+                    false,
+                    None,
+                    false,
+                    false,
+                );
+                bank.step(dt);
+                if step == half_steps {
+                    mid_alpha = bank.lines[0].highlight_alpha;
+                }
+            }
+            (mid_alpha, bank.lines[0].highlight_alpha)
+        };
+
+        let (mid_240, end_240) = run_at_hz(240);
+        let (mid_120, end_120) = run_at_hz(120);
+        let (mid_60, end_60) = run_at_hz(60);
+
+        assert!((mid_240 - mid_120).abs() < 0.02);
+        assert!((mid_240 - mid_60).abs() < 0.04);
+        assert_eq!(end_240, 0.0);
+        assert_eq!(end_120, 0.0);
+        assert_eq!(end_60, 0.0);
+    }
+
+    #[test]
+    fn rapid_hover_sweep_preserves_scroll_fadeout_and_converges_cleanly() {
+        let metas: Vec<MeasuredLineMeta> = (0..6)
+            .map(|i| MeasuredLineMeta {
+                line_index: i,
+                begin_ms: (i as u64) * 3_000,
+                enter_ms: (i as u64) * 3_000,
+                end_ms: (i as u64) * 3_000 + 2_500,
+                y_top: 100.0 + (i as f64) * 90.0,
+                height: 52.0,
+                agent_role: AgentRole::Primary,
+            })
+            .collect();
+
+        let mut bank = LineAnimationBank::default();
+        bank.update_targets(
+            &metas,
+            LyricsTimingMode::Word,
+            1_000,
+            0.0,
+            0,
+            true,
+            false,
+            false,
+            None,
+            true,
+            false,
+        );
+        // 触发第 0 行 350ms 淡出与第 1 行切行滚动
+        bank.update_targets(
+            &metas,
+            LyricsTimingMode::Word,
+            3_100,
+            90.0,
+            1,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+        );
+        let target_y_snapshot: Vec<f64> = bank.lines.iter().map(|l| l.target_y).collect();
+
+        // 模拟鼠标在多行之间高频快速扫过
+        let sweep_seq = [
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(3),
+            Some(1),
+            None,
+            Some(4),
+            Some(2),
+            Some(0),
+        ];
+        for hovered in sweep_seq {
+            bank.update_hover_targets(false, hovered.is_some(), hovered, false);
+            bank.step(1.0 / 240.0);
+            for (idx, line) in bank.lines.iter().enumerate() {
+                assert_eq!(
+                    line.target_y, target_y_snapshot[idx],
+                    "hover sweep must not perturb scroll targets"
+                );
+                assert!(line.hover_alpha.is_finite() && (0.0..=1.0).contains(&line.hover_alpha));
+                assert!(
+                    line.blur_suppress.is_finite() && (0.0..=1.0).contains(&line.blur_suppress)
+                );
+                assert!(
+                    line.highlight_alpha.is_finite() && (0.0..=1.0).contains(&line.highlight_alpha)
+                );
+            }
+        }
+
+        // 鼠标移出后应平稳收敛，无残留 hover/blur
+        bank.update_hover_targets(false, false, None, false);
+        for _ in 0..400 {
+            bank.step(1.0 / 240.0);
+        }
+        assert!(bank.is_settled());
+        for line in &bank.lines {
+            assert_eq!(line.hover_alpha, 0.0);
+            assert_eq!(line.blur_suppress, 0.0);
+        }
     }
 
     #[test]

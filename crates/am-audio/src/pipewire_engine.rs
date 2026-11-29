@@ -1232,14 +1232,40 @@ impl LocalPlaybackEngine {
         ctrl: Arc<InteractiveTrackControl>,
         supports_in_place_seek: bool,
     ) -> Result<TrackEndReason, PlaybackError> {
+        let t5_start = Instant::now();
         let decode_cancel = ctrl.cancel_token();
-        let mut decoder = (source.open_decoder)(Arc::clone(&decode_cancel))?;
+        if ctrl.is_cancelled() || decode_cancel.load(Ordering::Acquire) {
+            return Ok(TrackEndReason::Cancelled);
+        }
+
+        let t_open = Instant::now();
+        let mut decoder = match (source.open_decoder)(Arc::clone(&decode_cancel)) {
+            Ok(dec) => dec,
+            Err(_) if ctrl.is_cancelled() || decode_cancel.load(Ordering::Acquire) => {
+                return Ok(TrackEndReason::Cancelled);
+            }
+            Err(err) => return Err(err),
+        };
+        let t5_decoder_open_ms = t_open.elapsed().as_millis() as u64;
+        if ctrl.is_cancelled() || decode_cancel.load(Ordering::Acquire) {
+            return Ok(TrackEndReason::Cancelled);
+        }
+
+        let t_seek = Instant::now();
         if let Some(seek_ms) = source.post_open_seek_ms
             && seek_ms > 0
         {
-            decoder
-                .seek_ms(seek_ms)
-                .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
+            match decoder.seek_ms(seek_ms) {
+                Ok(()) => {}
+                Err(crate::decoder::DecoderError::Cancelled) => {
+                    return Ok(TrackEndReason::Cancelled);
+                }
+                Err(e) => return Err(PlaybackError::AudioFailure(e.to_string())),
+            }
+        }
+        let t5_post_open_seek_ms = t_seek.elapsed().as_millis() as u64;
+        if ctrl.is_cancelled() || decode_cancel.load(Ordering::Acquire) {
+            return Ok(TrackEndReason::Cancelled);
         }
         let mut base_pts_ms = source
             .post_open_seek_ms
@@ -1421,7 +1447,28 @@ impl LocalPlaybackEngine {
             .event_tx
             .send(PlaybackEvent::TrackChanged(Some(track.clone())));
 
-        let mut telemetry = self.wait_for_streaming_and_query(Duration::from_secs(2))?;
+        let mut telemetry = match self.wait_for_streaming_and_query_cancellable(
+            Duration::from_secs(2),
+            Some(&decode_cancel),
+        )? {
+            Some(t) => t,
+            None => {
+                self.stop_and_drain();
+                return Ok(TrackEndReason::Cancelled);
+            }
+        };
+        tracing::debug!(
+            track_id = %track.track_id,
+            codec = %info.codec_name,
+            sample_rate_hz = info.sample_rate_hz,
+            bit_depth = info.bit_depth,
+            start_pts_ms = base_pts_ms,
+            prefilled_frames = total_pushed_frames,
+            t5_decoder_open_ms,
+            t5_post_open_seek_ms,
+            t5_first_frame_ms = t5_start.elapsed().as_millis() as u64,
+            "[timing] play_interactive_source t5(FFmpeg open + PipeWire streaming ready)"
+        );
         let verify_now = |tele: &PwRuntimeTelemetry, vol: f32, strict_flag: bool| {
             let sink_supports_rate = tele.sink_supported_rates.is_empty()
                 || tele.sink_supported_rates.contains(&info.sample_rate_hz);
@@ -2201,18 +2248,39 @@ impl LocalPlaybackEngine {
         &self,
         timeout: Duration,
     ) -> Result<PwRuntimeTelemetry, PlaybackError> {
+        Ok(self
+            .wait_for_streaming_and_query_cancellable(timeout, None)?
+            .expect("non-cancellable query always returns telemetry"))
+    }
+
+    fn wait_for_streaming_and_query_cancellable(
+        &self,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<PwRuntimeTelemetry>, PlaybackError> {
         let deadline = Instant::now() + timeout;
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(None);
+            }
             let tele = self
                 .query_telemetry()
                 .map_err(PlaybackError::AudioFailure)?;
             if tele.is_streaming && (tele.driver_rate_hz > 0 || tele.stream_graph_rate_hz > 0) {
-                // 等待一小个 graph 周期让 Sink Format 参数完成重协商收敛
-                std::thread::sleep(Duration::from_millis(30));
-                return self.query_telemetry().map_err(PlaybackError::AudioFailure);
+                // 等待一小个 graph 周期让 Sink Format 参数完成重协商收敛（可被取消令牌即时打断）
+                for _ in 0..3 {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return self
+                    .query_telemetry()
+                    .map(Some)
+                    .map_err(PlaybackError::AudioFailure);
             }
             if Instant::now() >= deadline {
-                return Ok(tele);
+                return Ok(Some(tele));
             }
             std::thread::sleep(Duration::from_millis(10));
         }

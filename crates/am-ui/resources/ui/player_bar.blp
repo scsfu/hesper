@@ -17,12 +17,16 @@ template $HesperPlayerBar: Gtk.Box {
     [start]
     Gtk.Button open_lyrics_button {
       tooltip-text: "Open / Close Fullscreen Lyrics";
+      hexpand: true;
+      halign: fill;
       valign: center;
       styles ["flat", "hesper-track-trigger-btn"]
 
       child: Gtk.Box track_info_box {
         orientation: horizontal;
         spacing: 10;
+        hexpand: true;
+        halign: fill;
         valign: center;
 
         $HesperArtworkFrame artwork_frame {
@@ -32,14 +36,16 @@ template $HesperPlayerBar: Gtk.Box {
 
         Gtk.Box track_meta_box {
           orientation: vertical;
+          hexpand: true;
+          halign: fill;
           valign: center;
           spacing: 2;
 
           Gtk.Label track_title_label {
             label: "Not Playing";
+            hexpand: true;
             xalign: 0.0;
-            width-chars: 3;
-            max-width-chars: 22;
+            width-chars: 6;
             ellipsize: end;
             single-line-mode: true;
             styles ["heading"]
@@ -47,9 +53,9 @@ template $HesperPlayerBar: Gtk.Box {
 
           Gtk.Label track_subtitle_label {
             label: "Select a track or import cookies";
+            hexpand: true;
             xalign: 0.0;
-            width-chars: 3;
-            max-width-chars: 24;
+            width-chars: 6;
             ellipsize: end;
             single-line-mode: true;
             styles ["caption", "dim-label"]

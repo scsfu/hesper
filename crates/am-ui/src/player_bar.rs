@@ -14,6 +14,7 @@ use crate::artwork::HesperArtworkFrame;
 use crate::badges::{
     BadgeDetails, BadgeTone, describe_badge, describe_playback_error, format_compact_badge_label,
 };
+use crate::seek::SeekScaleController;
 use crate::window::UiAction;
 
 /// 格式化毫秒为 `M:SS` 或 `H:MM:SS`。
@@ -132,6 +133,8 @@ mod imp {
         #[template_child]
         pub artwork_frame: TemplateChild<HesperArtworkFrame>,
         #[template_child]
+        pub track_meta_box: TemplateChild<gtk::Box>,
+        #[template_child]
         pub track_title_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub track_subtitle_label: TemplateChild<gtk::Label>,
@@ -180,7 +183,8 @@ mod imp {
 
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub suppress_signals: Cell<bool>,
-        pub duration_ms: Cell<u64>,
+        pub(crate) seek_controller: SeekScaleController,
+        pub current_track_id: RefCell<Option<String>>,
         pub last_nonzero_volume: Cell<f32>,
         pub controls: Cell<PlaybackControlState>,
     }
@@ -192,6 +196,7 @@ mod imp {
                 controls_right_box: Default::default(),
                 open_lyrics_button: Default::default(),
                 artwork_frame: Default::default(),
+                track_meta_box: Default::default(),
                 track_title_label: Default::default(),
                 track_subtitle_label: Default::default(),
                 prev_button: Default::default(),
@@ -217,7 +222,8 @@ mod imp {
                 volume_adjustment: Default::default(),
                 action_tx: RefCell::new(None),
                 suppress_signals: Cell::new(false),
-                duration_ms: Cell::new(0),
+                seek_controller: SeekScaleController::new(),
+                current_track_id: RefCell::new(None),
                 last_nonzero_volume: Cell::new(1.0),
                 controls: Cell::new(PlaybackControlState::default()),
             }
@@ -245,6 +251,11 @@ mod imp {
             self.parent_constructed();
             self.artwork_frame.set_fixed_size(52);
             self.obj().wire_signals();
+        }
+
+        fn dispose(&self) {
+            self.seek_controller.cancel_pending_timer();
+            self.dispose_template();
         }
     }
 
@@ -402,21 +413,22 @@ impl HesperPlayerBar {
         });
         imp.volume_box.add_controller(scroll_ctrl);
 
-        let bar_weak = self.downgrade();
-        imp.seek_scale
-            .connect_change_value(move |_, _scroll, value| {
-                if let Some(bar) = bar_weak.upgrade()
-                    && !bar.imp().suppress_signals.get()
-                {
-                    let duration = bar.imp().duration_ms.get();
-                    let clamped = value.clamp(0.0, duration.max(1) as f64) as u64;
-                    bar.imp()
-                        .position_label
-                        .set_label(&format_duration_ms(clamped));
-                    bar.emit_action(UiAction::SeekMs(clamped));
+        let bar_weak_sup = self.downgrade();
+        let bar_weak_commit = self.downgrade();
+        imp.seek_controller.attach(
+            &imp.seek_scale,
+            &imp.position_label,
+            move || {
+                bar_weak_sup
+                    .upgrade()
+                    .is_some_and(|bar| bar.imp().suppress_signals.get())
+            },
+            move |target_ms| {
+                if let Some(bar) = bar_weak_commit.upgrade() {
+                    bar.emit_action(UiAction::SeekMs(target_ms));
                 }
-                glib::Propagation::Proceed
-            });
+            },
+        );
     }
 
     fn update_volume_visuals(&self, volume: f32, locked: bool) {
@@ -500,6 +512,13 @@ impl HesperPlayerBar {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
 
+        let incoming_track_id = snap.current_track.as_ref().map(|t| t.track_id.clone());
+        let track_changed = *imp.current_track_id.borrow() != incoming_track_id;
+        if track_changed {
+            *imp.current_track_id.borrow_mut() = incoming_track_id;
+            imp.seek_controller.reset();
+        }
+
         if let Some(track) = &snap.current_track {
             imp.track_title_label.set_label(&track.title);
             let subtitle = if track.album.is_empty() {
@@ -508,7 +527,7 @@ impl HesperPlayerBar {
                 format!("{} — {}", track.artist, track.album)
             };
             imp.track_subtitle_label.set_label(&subtitle);
-            imp.duration_ms.set(track.duration_ms);
+            imp.seek_controller.set_duration_ms(track.duration_ms);
             imp.seek_adjustment
                 .set_upper(track.duration_ms.max(1) as f64);
             imp.duration_label
@@ -517,7 +536,7 @@ impl HesperPlayerBar {
             imp.track_title_label.set_label("Not Playing");
             imp.track_subtitle_label
                 .set_label("Select a track or import cookies");
-            imp.duration_ms.set(0);
+            imp.seek_controller.set_duration_ms(0);
             imp.seek_adjustment.set_upper(100.0);
             imp.seek_adjustment.set_value(0.0);
             imp.position_label.set_label("0:00");
@@ -572,18 +591,22 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 刷新当前播放进度条与时间标签（由 UI 时钟周期调用，不触发 Seek 回环）。
+    /// 刷新当前播放进度条与时间标签（由 UI 时钟周期调用，拖拽及松手收敛窗口内不覆盖本地预览）。
     pub fn set_position_ms(&self, position_ms: u64, duration_ms: u64) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
         let upper = duration_ms.max(1);
-        imp.duration_ms.set(duration_ms);
         imp.seek_adjustment.set_upper(upper as f64);
-        imp.seek_adjustment.set_value(position_ms.min(upper) as f64);
-        imp.position_label
-            .set_label(&format_duration_ms(position_ms.min(upper)));
         imp.duration_label
             .set_label(&format_duration_ms(duration_ms));
+        if let Some(accepted_ms) = imp
+            .seek_controller
+            .accept_clock_position(position_ms, duration_ms)
+        {
+            imp.seek_adjustment.set_value(accepted_ms as f64);
+            imp.position_label
+                .set_label(&format_duration_ms(accepted_ms));
+        }
         imp.suppress_signals.set(prev);
     }
 
@@ -625,6 +648,22 @@ impl HesperPlayerBar {
 
     pub fn artwork_frame(&self) -> &HesperArtworkFrame {
         &self.imp().artwork_frame
+    }
+
+    pub fn track_meta_box(&self) -> &gtk::Box {
+        &self.imp().track_meta_box
+    }
+
+    pub fn track_title_label(&self) -> &gtk::Label {
+        &self.imp().track_title_label
+    }
+
+    pub fn track_subtitle_label(&self) -> &gtk::Label {
+        &self.imp().track_subtitle_label
+    }
+
+    pub fn position_label(&self) -> &gtk::Label {
+        &self.imp().position_label
     }
 
     pub fn mode_cycle_button(&self) -> &gtk::Button {

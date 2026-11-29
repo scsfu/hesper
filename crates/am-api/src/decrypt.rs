@@ -9,11 +9,15 @@
 //! - `senc`/`saiz`/`saio` 原位改写为 `free` 保持 `moof` 长度与 `trun.data_offset` 完全有效。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aes::cipher::{BlockModeDecrypt, KeyIvInit};
 use cbc::Decryptor;
 use temari::rounds::{Template, decrypt_par};
 use temari::template::template_from_json;
+
+/// `Temari` 并行批大小：保持多核全速并行（零客户端全局锁），同时在批次边界即时响应取消令牌。
+const TEMARI_CANCEL_BATCH_SAMPLES: usize = 32;
 
 type Aes128CbcDec = Decryptor<aes::Aes128>;
 
@@ -33,6 +37,8 @@ pub enum DecryptError {
     MissingKey(u32),
     #[error("CBCS 解密异常：加密样本解密前后完全一致，疑似 FairPlay 租约已失效")]
     CiphertextUnchanged,
+    #[error("分片解密已取消")]
+    Cancelled,
 }
 
 /// 包装已解析的 `Temari` 模板，提供无全局锁的多核并行样本解密。
@@ -220,6 +226,20 @@ pub fn decrypt_cmaf_fragment(
     temari_ctx: Option<&TemariTrackContext>,
     options: FragmentPatchOptions,
 ) -> Result<DecryptedFragment, DecryptError> {
+    decrypt_cmaf_fragment_cancellable(raw_fragment, init, temari_ctx, options, None)
+}
+
+/// 支持取消令牌的 CMAF 单分片并行解密（绝不加客户端全局串行锁）。
+pub fn decrypt_cmaf_fragment_cancellable(
+    raw_fragment: &[u8],
+    init: &CmafInitContext,
+    temari_ctx: Option<&TemariTrackContext>,
+    options: FragmentPatchOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<DecryptedFragment, DecryptError> {
+    if is_cancelled(cancel) {
+        return Err(DecryptError::Cancelled);
+    }
     let boxes = parse_boxes(raw_fragment)?;
     let moof_box = boxes
         .iter()
@@ -255,7 +275,12 @@ pub fn decrypt_cmaf_fragment(
             &moof_meta.senc_entries,
             desc,
             &key_source,
+            cancel,
         )?;
+    }
+
+    if is_cancelled(cancel) {
+        return Err(DecryptError::Cancelled);
     }
 
     // 原位把 moof 内 senc/saiz/saio 改写为 free（严格维持字节长度，确保 trun.data_offset 不偏移）
@@ -272,6 +297,29 @@ pub fn decrypt_cmaf_fragment(
         sample_count: moof_meta.total_samples,
         sample_description_index: desc_idx,
     })
+}
+
+#[inline]
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+/// 仅原位覆写已解密 CMAF 分片中 `moof/mfhd.sequence_number`（O(1) 4 字节写入，无须重新解密）。
+pub fn patch_moof_sequence_number(
+    fragment_bytes: &mut [u8],
+    sequence_number: u32,
+) -> Result<(), DecryptError> {
+    let moof_span = {
+        let boxes = parse_boxes(fragment_bytes)?;
+        boxes
+            .iter()
+            .find(|b| &b.kind == b"moof")
+            .map(|b| (b.offset, b.offset + b.raw.len()))
+    };
+    if let Some((start, end)) = moof_span {
+        patch_moof_in_place(&mut fragment_bytes[start..end], Some(sequence_number))?;
+    }
+    Ok(())
 }
 
 fn select_fragment_key<'a>(
@@ -300,7 +348,11 @@ fn decrypt_samples_in_fragment(
     senc_entries: &[SencEntry],
     desc: &SampleDescriptionInfo,
     key_source: &FragmentKeySource<'_>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), DecryptError> {
+    if is_cancelled(cancel) {
+        return Err(DecryptError::Cancelled);
+    }
     if matches!(key_source, FragmentKeySource::None) {
         return Err(DecryptError::MissingKey(desc.index_1_based));
     }
@@ -308,7 +360,7 @@ fn decrypt_samples_in_fragment(
     let use_pattern = desc.crypt_byte_block > 0 && desc.skip_byte_block > 0;
 
     // 针对 Temari 非 pattern CBCS，先把每个 sample 内所有加密 subsample 区间收集/拼接为连续密文，
-    // 随后整批一次性交给 Temari 多核并行解密（绝不加客户端全局串行锁）！
+    // 随后按批次交给 Temari 多核并行解密（绝不加客户端全局串行锁，且在批次边界即时响应取消）！
     if !use_pattern && matches!(key_source, FragmentKeySource::Temari(_)) {
         let FragmentKeySource::Temari(temari) = key_source else {
             unreachable!()
@@ -319,6 +371,9 @@ fn decrypt_samples_in_fragment(
         let mut concat_ciphertexts: Vec<Vec<u8>> = Vec::with_capacity(sample_ranges.len());
 
         for (idx, &(s_start, s_end)) in sample_ranges.iter().enumerate() {
+            if is_cancelled(cancel) {
+                return Err(DecryptError::Cancelled);
+            }
             let subsamples = senc_entries
                 .get(idx)
                 .map(|e| e.subsamples.as_slice())
@@ -341,7 +396,21 @@ fn decrypt_samples_in_fragment(
             return Ok(());
         }
 
-        let plaintexts = temari.decrypt_samples_parallel(&refs);
+        let mut plaintexts = Vec::with_capacity(refs.len());
+        if cancel.is_some() && refs.len() > TEMARI_CANCEL_BATCH_SAMPLES {
+            for batch in refs.chunks(TEMARI_CANCEL_BATCH_SAMPLES) {
+                if is_cancelled(cancel) {
+                    return Err(DecryptError::Cancelled);
+                }
+                plaintexts.extend(temari.decrypt_samples_parallel(batch));
+            }
+        } else {
+            if is_cancelled(cancel) {
+                return Err(DecryptError::Cancelled);
+            }
+            plaintexts = temari.decrypt_samples_parallel(&refs);
+        }
+
         let mut pt_iter = plaintexts.into_iter();
         let mut checked_any = false;
         let mut any_changed = false;
@@ -374,6 +443,9 @@ fn decrypt_samples_in_fragment(
 
     // 第 0 片固定预取键（AES-128-CBC）或 pattern CBCS 解密
     for (idx, &(s_start, s_end)) in sample_ranges.iter().enumerate() {
+        if is_cancelled(cancel) {
+            return Err(DecryptError::Cancelled);
+        }
         let entry = senc_entries.get(idx);
         let iv_slice = entry
             .map(|e| e.iv.as_slice())
@@ -415,6 +487,9 @@ fn decrypt_samples_in_fragment(
             FragmentKeySource::Temari(temari) => {
                 // pattern CBCS：逐 subsample 独立调用 Temari
                 for &(a, b) in &spans {
+                    if is_cancelled(cancel) {
+                        return Err(DecryptError::Cancelled);
+                    }
                     let ct = buf[a..b].to_vec();
                     let pt = temari.decrypt_samples_parallel(&[&ct]);
                     if let Some(first) = pt.into_iter().next() {
@@ -1428,7 +1503,7 @@ mod tests {
 
         // 先计算 moof 大小以准确写第 1 个 trun 的 data_offset
         let mut truns_raw = Vec::new();
-        for i in 0..11usize {
+        for (i, ct) in sample_ciphertexts.iter().enumerate().take(11) {
             let mut tp = Vec::new();
             let flags: u32 = if i == 0 { 0x0301 } else { 0x0300 }; // duration + size (+ data_offset on first)
             tp.extend_from_slice(&flags.to_be_bytes());
@@ -1437,7 +1512,7 @@ mod tests {
                 tp.extend_from_slice(&0i32.to_be_bytes()); // placeholder data_offset
             }
             tp.extend_from_slice(&4_096u32.to_be_bytes()); // sample_duration
-            tp.extend_from_slice(&(sample_ciphertexts[i].len() as u32).to_be_bytes());
+            tp.extend_from_slice(&(ct.len() as u32).to_be_bytes());
             truns_raw.push(make_box(*b"trun", &tp));
         }
 
@@ -1560,13 +1635,13 @@ mod tests {
         let stsd = make_box(*b"stsd", &stsd_p);
         let stbl = make_box(*b"stbl", &stsd);
         let minf = make_box(*b"minf", &stbl);
-        let mdhd = make_box(*b"mdhd", &vec![0u8; 24]);
+        let mdhd = make_box(*b"mdhd", &[0u8; 24]);
         let mut mdia_p = Vec::new();
         mdia_p.extend_from_slice(&mdhd);
         mdia_p.extend_from_slice(&minf);
         let mdia = make_box(*b"mdia", &mdia_p);
         let trak = make_box(*b"trak", &mdia);
-        let mvhd = make_box(*b"mvhd", &vec![0u8; 96]);
+        let mvhd = make_box(*b"mvhd", &[0u8; 96]);
         let mut moov_p = Vec::new();
         moov_p.extend_from_slice(&mvhd);
         moov_p.extend_from_slice(&trak);
@@ -1627,5 +1702,41 @@ mod tests {
             parsed.is_ok(),
             "Wrapper v2 x86_64 profile context should parse cleanly"
         );
+    }
+
+    #[test]
+    fn cancellable_decryption_aborts_immediately_when_token_set() {
+        let raw_init = build_synthesized_init(true);
+        let init = parse_and_patch_init_segment(&raw_init, 5_000).expect("init");
+        let mfhd = make_box(*b"mfhd", &[0, 0, 0, 0, 0, 0, 0, 1]);
+        let mut tfhd_p = vec![0, 0, 0, 0x02];
+        tfhd_p.extend_from_slice(&1u32.to_be_bytes());
+        tfhd_p.extend_from_slice(&1u32.to_be_bytes());
+        let tfhd = make_box(*b"tfhd", &tfhd_p);
+        let mut trun_p = vec![0, 0, 0x02, 0];
+        trun_p.extend_from_slice(&1u32.to_be_bytes());
+        trun_p.extend_from_slice(&16u32.to_be_bytes());
+        let trun = make_box(*b"trun", &trun_p);
+        let mut traf_p = tfhd;
+        traf_p.extend_from_slice(&trun);
+        let mut moof_p = mfhd;
+        moof_p.extend_from_slice(&make_box(*b"traf", &traf_p));
+        let mut frag = make_box(*b"moof", &moof_p);
+        frag.extend_from_slice(&make_box(*b"mdat", &[0x55u8; 16]));
+
+        let cancel = AtomicBool::new(true);
+        let err = decrypt_cmaf_fragment_cancellable(
+            &frag,
+            &init,
+            None,
+            FragmentPatchOptions {
+                override_sequence_number: None,
+                force_prefetch_key_for_index_1: true,
+                unencrypted: false,
+            },
+            Some(&cancel),
+        )
+        .expect_err("cancelled token must abort immediately");
+        assert!(matches!(err, DecryptError::Cancelled));
     }
 }

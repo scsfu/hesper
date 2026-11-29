@@ -256,6 +256,7 @@ scale.hesper-volume-scale:active trough slider {
   border-radius: 9999px;
   min-width: 6px;
   min-height: 6px;
+  transition: background-color 220ms ease;
 }
 
 .hesper-dot-neutral {
@@ -444,11 +445,90 @@ button.hesper-lyrics-play-button {
   min-height: 48px;
 }
 
-.hesper-lyrics-quality-badge {
+button.hesper-lyrics-quality-badge {
   border-radius: 9999px;
-  padding: 4px 10px;
+  padding: 3px 10px;
   min-height: 24px;
+  font-weight: 600;
+  font-size: 0.80em;
+  border: none;
   background-color: alpha(currentColor, 0.08);
+  transition: background-color 220ms ease, color 220ms ease, opacity 220ms ease;
+}
+
+button.hesper-lyrics-quality-badge:hover {
+  background-color: alpha(currentColor, 0.14);
+}
+
+button.hesper-lyrics-quality-badge.hesper-quality-neutral {
+  color: var(--hesper-on-surface-muted);
+  opacity: 0.84;
+}
+
+.hesper-dark button.hesper-lyrics-quality-badge.hesper-quality-green {
+  background-color: rgba(46, 160, 67, 0.20);
+  color: rgb(125, 235, 145);
+}
+
+.hesper-light button.hesper-lyrics-quality-badge.hesper-quality-green {
+  background-color: rgba(34, 139, 58, 0.14);
+  color: rgb(20, 108, 46);
+}
+
+.hesper-dark button.hesper-lyrics-quality-badge.hesper-quality-yellow {
+  background-color: rgba(210, 153, 34, 0.22);
+  color: rgb(246, 200, 92);
+}
+
+.hesper-light button.hesper-lyrics-quality-badge.hesper-quality-yellow {
+  background-color: rgba(191, 135, 0, 0.14);
+  color: rgb(125, 78, 0);
+}
+
+.hesper-dark button.hesper-lyrics-quality-badge.hesper-quality-error {
+  background-color: rgba(248, 81, 73, 0.22);
+  color: rgb(255, 149, 143);
+}
+
+.hesper-light button.hesper-lyrics-quality-badge.hesper-quality-error {
+  background-color: rgba(207, 34, 46, 0.14);
+  color: rgb(164, 14, 38);
+}
+
+button.hesper-favorite-btn {
+  transition: color 180ms ease, background-color 180ms ease, transform 140ms ease;
+}
+
+button.hesper-favorite-btn.hesper-favorite-active {
+  color: rgb(255, 200, 72);
+  background-color: rgba(255, 200, 72, 0.16);
+}
+
+button.hesper-favorite-btn.hesper-favorite-active:hover {
+  background-color: rgba(255, 200, 72, 0.24);
+}
+
+.hesper-light button.hesper-favorite-btn.hesper-favorite-active {
+  color: rgb(196, 132, 0);
+  background-color: rgba(196, 132, 0, 0.14);
+}
+
+.hesper-track-more-menu {
+  min-width: 196px;
+}
+
+button.hesper-track-menu-item {
+  border-radius: 8px;
+  padding: 6px 10px;
+  min-height: 32px;
+}
+
+button.hesper-track-menu-item:hover {
+  background-color: alpha(currentColor, 0.08);
+}
+
+button.hesper-track-menu-item.hesper-menu-item-active {
+  color: var(--accent-bg-color);
 }
 
 /* 右侧柔和半透明播放列表抽屉（消除 Adwaita 边栏外框与内部盒子双层色差，统一单层连贯半透明面板） */

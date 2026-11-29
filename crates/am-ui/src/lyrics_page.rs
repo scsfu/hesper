@@ -2,7 +2,10 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 
-use am_core::{DynamicPalette, PlaybackControlState, PlaybackSnapshot, PlaybackState, RepeatMode};
+use am_core::{
+    BitPerfectBadge, DynamicPalette, NonBitPerfectReason, PlaybackControlState, PlaybackError,
+    PlaybackSnapshot, PlaybackState,
+};
 use am_lyrics::{FluidBackgroundView, LyricsView};
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
@@ -12,10 +15,201 @@ use libadwaita as adw;
 use crate::artwork::HesperArtworkFrame;
 use crate::badges::{BadgeTone, describe_badge, describe_playback_error};
 use crate::player_bar::{
-    dot_css_class, format_duration_ms, quality_btn_css_class, repeat_mode_icon_name,
-    repeat_mode_tooltip, volume_icon_name,
+    dot_css_class, format_duration_ms, quality_btn_css_class, quick_mode_icon_and_tooltip,
+    quick_mode_next_state, volume_icon_name,
 };
+use crate::seek::SeekScaleController;
 use crate::window::UiAction;
+
+/// 全屏歌词页第 5 行 `⋮` 更多菜单支持的曲目操作项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrackMenuAction {
+    AddToLibrary,
+    AddToPlaylist,
+    CopyLink,
+    TrackInfo,
+    CreateStation,
+    SleepTimer,
+    Favorite,
+    SuggestLess,
+}
+
+impl TrackMenuAction {
+    pub const ALL: [Self; 8] = [
+        Self::AddToLibrary,
+        Self::AddToPlaylist,
+        Self::CopyLink,
+        Self::TrackInfo,
+        Self::CreateStation,
+        Self::SleepTimer,
+        Self::Favorite,
+        Self::SuggestLess,
+    ];
+}
+
+/// 显式声明宿主已接通的曲目菜单能力集合。
+///
+/// 未开启的动作会自动隐藏，绝不展示点击无反应的空壳菜单项；
+/// 若所有项均未接通，则整颗 `⋮` 按钮也会自动隐藏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrackMenuCapabilities {
+    pub add_to_library: bool,
+    pub add_to_playlist: bool,
+    pub copy_link: bool,
+    pub track_info: bool,
+    pub create_station: bool,
+    pub sleep_timer: bool,
+    pub favorite: bool,
+    pub suggest_less: bool,
+}
+
+impl TrackMenuCapabilities {
+    pub const fn none() -> Self {
+        Self {
+            add_to_library: false,
+            add_to_playlist: false,
+            copy_link: false,
+            track_info: false,
+            create_station: false,
+            sleep_timer: false,
+            favorite: false,
+            suggest_less: false,
+        }
+    }
+
+    pub const fn all() -> Self {
+        Self {
+            add_to_library: true,
+            add_to_playlist: true,
+            copy_link: true,
+            track_info: true,
+            create_station: true,
+            sleep_timer: true,
+            favorite: true,
+            suggest_less: true,
+        }
+    }
+
+    pub const fn is_enabled(self, action: TrackMenuAction) -> bool {
+        match action {
+            TrackMenuAction::AddToLibrary => self.add_to_library,
+            TrackMenuAction::AddToPlaylist => self.add_to_playlist,
+            TrackMenuAction::CopyLink => self.copy_link,
+            TrackMenuAction::TrackInfo => self.track_info,
+            TrackMenuAction::CreateStation => self.create_station,
+            TrackMenuAction::SleepTimer => self.sleep_timer,
+            TrackMenuAction::Favorite => self.favorite,
+            TrackMenuAction::SuggestLess => self.suggest_less,
+        }
+    }
+
+    pub fn set_enabled(&mut self, action: TrackMenuAction, enabled: bool) {
+        match action {
+            TrackMenuAction::AddToLibrary => self.add_to_library = enabled,
+            TrackMenuAction::AddToPlaylist => self.add_to_playlist = enabled,
+            TrackMenuAction::CopyLink => self.copy_link = enabled,
+            TrackMenuAction::TrackInfo => self.track_info = enabled,
+            TrackMenuAction::CreateStation => self.create_station = enabled,
+            TrackMenuAction::SleepTimer => self.sleep_timer = enabled,
+            TrackMenuAction::Favorite => self.favorite = enabled,
+            TrackMenuAction::SuggestLess => self.suggest_less = enabled,
+        }
+    }
+
+    pub const fn any_enabled(self) -> bool {
+        self.add_to_library
+            || self.add_to_playlist
+            || self.copy_link
+            || self.track_info
+            || self.create_station
+            || self.sleep_timer
+            || self.favorite
+            || self.suggest_less
+    }
+
+    pub fn enabled_actions(self) -> Vec<TrackMenuAction> {
+        TrackMenuAction::ALL
+            .into_iter()
+            .filter(|&a| self.is_enabled(a))
+            .collect()
+    }
+
+    pub const fn has_library_group(self) -> bool {
+        self.add_to_library || self.add_to_playlist
+    }
+
+    pub const fn has_utility_group(self) -> bool {
+        self.copy_link || self.track_info || self.create_station || self.sleep_timer
+    }
+
+    pub const fn has_taste_group(self) -> bool {
+        self.favorite || self.suggest_less
+    }
+
+    /// 资料库分组与后续分组之间是否需要分隔线（避免空分组产生孤立/双分隔线）。
+    pub const fn show_sep_after_library(self) -> bool {
+        self.has_library_group() && (self.has_utility_group() || self.has_taste_group())
+    }
+
+    /// 口味分组之前是否需要分隔线。
+    pub const fn show_sep_before_taste(self) -> bool {
+        self.has_taste_group() && self.has_utility_group()
+    }
+}
+
+/// 根据窗口宽高计算宽屏歌词页左栏封面边长（同步用于封面与下方 5 行控件等宽对齐）。
+pub fn compute_lyrics_cover_side(width: i32, height: i32) -> i32 {
+    let by_h = ((height as f64) * 0.45).round() as i32;
+    let by_w = ((width as f64) * 0.32).round() as i32;
+    by_h.min(by_w).clamp(280, 420)
+}
+
+/// 为歌词页第 1 行右侧不收缩音质徽章生成紧凑、高信息密度的短文本。
+pub fn format_lyrics_badge_label(
+    badge: &BitPerfectBadge,
+    playback_error: Option<&PlaybackError>,
+) -> String {
+    if let Some(err) = playback_error {
+        return match err {
+            PlaybackError::ClockMismatch { .. } => "Mismatch".to_string(),
+            PlaybackError::AuthExpired(_) => "Auth Expired".to_string(),
+            PlaybackError::DrmFailure(_) => "DRM Error".to_string(),
+            PlaybackError::AudioFailure(_) => "Audio Error".to_string(),
+        };
+    }
+    match badge {
+        BitPerfectBadge::BitPerfect { rate_hz, bit_depth } => {
+            format!("Bit-Perfect · {bit_depth}/{}", format_khz_short(*rate_hz))
+        }
+        BitPerfectBadge::NonBitPerfect {
+            reason: NonBitPerfectReason::SoftwareVolumeActive,
+            track_hz,
+            ..
+        } => format!("Vol · {} kHz", format_khz_short(*track_hz)),
+        BitPerfectBadge::NonBitPerfect {
+            track_hz,
+            output_hz,
+            ..
+        } => format!(
+            "{}→{} kHz",
+            format_khz_short(*track_hz),
+            format_khz_short(*output_hz)
+        ),
+        BitPerfectBadge::PassthroughIec61937 { carrier_hz } => {
+            format!("IEC · {} kHz", format_khz_short(*carrier_hz))
+        }
+        BitPerfectBadge::AtmosRendered { .. } => "Atmos".to_string(),
+        BitPerfectBadge::Inactive => "Idle".to_string(),
+    }
+}
+
+fn format_khz_short(hz: u32) -> String {
+    if hz.is_multiple_of(1000) {
+        format!("{}", hz / 1000)
+    } else {
+        format!("{:.1}", hz as f64 / 1000.0)
+    }
+}
 
 mod imp {
     use super::*;
@@ -62,15 +256,21 @@ mod imp {
         #[template_child]
         pub meta_text_box: TemplateChild<gtk::Box>,
         #[template_child]
-        pub title_label: TemplateChild<gtk::Label>,
+        pub title_badge_row: TemplateChild<gtk::Box>,
         #[template_child]
-        pub subtitle_label: TemplateChild<gtk::Label>,
+        pub title_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub quality_badge_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub quality_dot: TemplateChild<gtk::Box>,
         #[template_child]
-        pub quality_label: TemplateChild<gtk::Label>,
+        pub quality_label_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub quality_label_a: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub quality_label_b: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub subtitle_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub seek_scale: TemplateChild<gtk::Scale>,
         #[template_child]
@@ -80,7 +280,7 @@ mod imp {
         #[template_child]
         pub duration_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub shuffle_button: TemplateChild<gtk::ToggleButton>,
+        pub mode_cycle_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub prev_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -88,7 +288,7 @@ mod imp {
         #[template_child]
         pub next_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub repeat_button: TemplateChild<gtk::Button>,
+        pub favorite_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub volume_row: TemplateChild<gtk::Box>,
         #[template_child]
@@ -98,12 +298,49 @@ mod imp {
         #[template_child]
         pub volume_adjustment: TemplateChild<gtk::Adjustment>,
         #[template_child]
+        pub track_more_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub track_more_popover: TemplateChild<gtk::Popover>,
+        #[template_child]
+        pub menu_add_to_library_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub menu_add_to_playlist_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub menu_sep_library: TemplateChild<gtk::Separator>,
+        #[template_child]
+        pub menu_copy_link_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub menu_track_info_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub menu_create_station_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub menu_sleep_timer_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub menu_sep_taste: TemplateChild<gtk::Separator>,
+        #[template_child]
+        pub menu_favorite_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub menu_favorite_icon: TemplateChild<gtk::Image>,
+        #[template_child]
+        pub menu_favorite_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub menu_suggest_less_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub menu_suggest_less_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub lyrics_slot: TemplateChild<gtk::Box>,
 
         pub fluid_bg: OnceCell<FluidBackgroundView>,
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub suppress_signals: Cell<bool>,
-        pub duration_ms: Cell<u64>,
+        pub(crate) seek_controller: SeekScaleController,
+        pub current_track_id: RefCell<Option<String>>,
+        pub controls: Cell<PlaybackControlState>,
+        pub track_favorite: Cell<bool>,
+        pub track_disliked: Cell<bool>,
+        pub menu_capabilities: Cell<TrackMenuCapabilities>,
+        pub quality_label_slot_a: Cell<bool>,
+        pub last_quality_text: RefCell<String>,
         pub last_nonzero_volume: Cell<f32>,
         pub narrow: Cell<bool>,
         pub last_cover_side: Cell<i32>,
@@ -132,29 +369,54 @@ mod imp {
                 meta_header_box: Default::default(),
                 cover_frame: Default::default(),
                 meta_text_box: Default::default(),
+                title_badge_row: Default::default(),
                 title_label: Default::default(),
-                subtitle_label: Default::default(),
                 quality_badge_button: Default::default(),
                 quality_dot: Default::default(),
-                quality_label: Default::default(),
+                quality_label_stack: Default::default(),
+                quality_label_a: Default::default(),
+                quality_label_b: Default::default(),
+                subtitle_label: Default::default(),
                 seek_scale: Default::default(),
                 seek_adjustment: Default::default(),
                 position_label: Default::default(),
                 duration_label: Default::default(),
-                shuffle_button: Default::default(),
+                mode_cycle_button: Default::default(),
                 prev_button: Default::default(),
                 play_pause_button: Default::default(),
                 next_button: Default::default(),
-                repeat_button: Default::default(),
+                favorite_button: Default::default(),
                 volume_row: Default::default(),
                 mute_button: Default::default(),
                 volume_scale: Default::default(),
                 volume_adjustment: Default::default(),
+                track_more_button: Default::default(),
+                track_more_popover: Default::default(),
+                menu_add_to_library_btn: Default::default(),
+                menu_add_to_playlist_btn: Default::default(),
+                menu_sep_library: Default::default(),
+                menu_copy_link_btn: Default::default(),
+                menu_track_info_btn: Default::default(),
+                menu_create_station_btn: Default::default(),
+                menu_sleep_timer_btn: Default::default(),
+                menu_sep_taste: Default::default(),
+                menu_favorite_btn: Default::default(),
+                menu_favorite_icon: Default::default(),
+                menu_favorite_label: Default::default(),
+                menu_suggest_less_btn: Default::default(),
+                menu_suggest_less_label: Default::default(),
                 lyrics_slot: Default::default(),
                 fluid_bg: OnceCell::new(),
                 action_tx: RefCell::new(None),
                 suppress_signals: Cell::new(false),
-                duration_ms: Cell::new(0),
+                seek_controller: SeekScaleController::new(),
+                current_track_id: RefCell::new(None),
+                controls: Cell::new(PlaybackControlState::default()),
+                track_favorite: Cell::new(false),
+                track_disliked: Cell::new(false),
+                menu_capabilities: Cell::new(TrackMenuCapabilities::none()),
+                quality_label_slot_a: Cell::new(true),
+                last_quality_text: RefCell::new("Idle".to_string()),
                 last_nonzero_volume: Cell::new(1.0),
                 narrow: Cell::new(false),
                 last_cover_side: Cell::new(0),
@@ -186,9 +448,16 @@ mod imp {
             self.root_overlay.set_child(Some(&fluid_bg));
             let _ = self.fluid_bg.set(fluid_bg);
 
-            self.cover_frame.set_responsive_size(120, 420);
+            self.cover_frame.set_responsive_size(120, 400);
             self.cover_frame.add_css_class("hesper-cover-paused");
+            self.obj().apply_menu_capabilities();
+            self.obj().sync_track_rating_visuals();
             self.obj().wire_signals();
+        }
+
+        fn dispose(&self) {
+            self.seek_controller.cancel_pending_timer();
+            self.dispose_template();
         }
     }
 
@@ -196,9 +465,7 @@ mod imp {
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
             if !self.narrow.get() && width >= 760 && height >= 480 {
-                let by_h = ((height as f64) * 0.48).round() as i32;
-                let by_w = ((width as f64) * 0.35).round() as i32;
-                let target_side = by_h.min(by_w).clamp(300, 460);
+                let target_side = compute_lyrics_cover_side(width, height);
                 if (target_side - self.last_cover_side.get()).abs() >= 12
                     && !self.pending_cover_resize.replace(true)
                 {
@@ -223,7 +490,7 @@ mod imp {
 }
 
 glib::wrapper! {
-    /// SPlayer-Next 风格全屏沉浸歌词页组件（含 `< 760sp` 窄屏单栏自适应、全页流体背景与轻量设置浮层）。
+    /// SPlayer-Next 风格全屏沉浸歌词页组件（含 `< 760sp` 窄屏单栏自适应、左栏 5 行等宽对齐与能力过滤更多菜单）。
     pub struct HesperLyricsPage(ObjectSubclass<imp::HesperLyricsPage>)
         @extends gtk::Box, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
@@ -247,9 +514,7 @@ impl HesperLyricsPage {
             let _ = bg.ensure_texture_clone();
         }
         if !imp.narrow.get() && width >= 760 && height >= 480 {
-            let by_h = ((height as f64) * 0.48).round() as i32;
-            let by_w = ((width as f64) * 0.35).round() as i32;
-            let target_side = by_h.min(by_w).clamp(300, 460);
+            let target_side = compute_lyrics_cover_side(width, height);
             if imp.last_cover_side.get() != target_side {
                 imp.pending_cover_resize.set(false);
                 imp.last_cover_side.set(target_side);
@@ -279,6 +544,10 @@ impl HesperLyricsPage {
         if let Some(tx) = self.imp().action_tx.borrow().as_ref() {
             let _ = tx.try_send(action);
         }
+    }
+
+    fn current_track_id(&self) -> Option<String> {
+        self.imp().current_track_id.borrow().clone()
     }
 
     fn wire_signals(&self) {
@@ -318,6 +587,21 @@ impl HesperLyricsPage {
             }
         });
 
+        // 第 4 行左端：单颗播放模式循环键（顺序 -> 列表循环 -> 单曲循环 -> 随机，不触碰独立的 ∞ Autoplay）
+        let page_weak = self.downgrade();
+        imp.mode_cycle_button.connect_clicked(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                let cur = page.imp().controls.get();
+                let (next_shuffle, next_repeat) = quick_mode_next_state(cur);
+                if next_shuffle != cur.shuffle {
+                    page.emit_action(UiAction::SetShuffle(next_shuffle));
+                }
+                if next_repeat != cur.repeat {
+                    page.emit_action(UiAction::SetRepeatMode(next_repeat));
+                }
+            }
+        });
+
         let page_weak = self.downgrade();
         imp.play_pause_button.connect_clicked(move |_| {
             if let Some(page) = page_weak.upgrade() {
@@ -339,37 +623,31 @@ impl HesperLyricsPage {
             }
         });
 
+        // 第 4 行右端：⭐ 喜爱/取消喜爱按钮
         let page_weak = self.downgrade();
-        imp.shuffle_button.connect_toggled(move |btn| {
-            if let Some(page) = page_weak.upgrade()
-                && !page.imp().suppress_signals.get()
-            {
-                page.emit_action(UiAction::SetShuffle(btn.is_active()));
-            }
-        });
-
-        let page_weak = self.downgrade();
-        imp.repeat_button.connect_clicked(move |_| {
+        imp.favorite_button.connect_clicked(move |_| {
             if let Some(page) = page_weak.upgrade() {
-                page.emit_action(UiAction::CycleRepeatMode);
+                page.toggle_favorite_action();
             }
         });
 
-        let page_weak = self.downgrade();
-        imp.seek_scale
-            .connect_change_value(move |_, _scroll, value| {
-                if let Some(page) = page_weak.upgrade()
-                    && !page.imp().suppress_signals.get()
-                {
-                    let duration = page.imp().duration_ms.get();
-                    let clamped = value.clamp(0.0, duration.max(1) as f64) as u64;
-                    page.imp()
-                        .position_label
-                        .set_label(&format_duration_ms(clamped));
-                    page.emit_action(UiAction::SeekMs(clamped));
+        // 第 3 行：进度条防抖控制器（拖动期间仅预览，松手或键盘防抖收敛后发一次 SeekMs）
+        let page_weak_sup = self.downgrade();
+        let page_weak_commit = self.downgrade();
+        imp.seek_controller.attach(
+            &imp.seek_scale,
+            &imp.position_label,
+            move || {
+                page_weak_sup
+                    .upgrade()
+                    .is_some_and(|page| page.imp().suppress_signals.get())
+            },
+            move |target_ms| {
+                if let Some(page) = page_weak_commit.upgrade() {
+                    page.emit_action(UiAction::SeekMs(target_ms));
                 }
-                glib::Propagation::Proceed
-            });
+            },
+        );
 
         let page_weak = self.downgrade();
         imp.volume_scale.connect_value_changed(move |scale| {
@@ -402,6 +680,83 @@ impl HesperLyricsPage {
             };
             page.imp().volume_adjustment.set_value(f64::from(next));
         });
+
+        // 第 5 行右端 `⋮` 更多菜单项事件绑定
+        let wire_track_menu_btn = |btn: &gtk::Button, build_action: fn(String) -> UiAction| {
+            let page_weak = self.downgrade();
+            btn.connect_clicked(move |_| {
+                if let Some(page) = page_weak.upgrade() {
+                    page.imp().track_more_popover.popdown();
+                    if let Some(track_id) = page.current_track_id() {
+                        page.emit_action(build_action(track_id));
+                    }
+                }
+            });
+        };
+
+        wire_track_menu_btn(&imp.menu_add_to_library_btn, |track_id| {
+            UiAction::AddTrackToLibrary { track_id }
+        });
+        wire_track_menu_btn(&imp.menu_add_to_playlist_btn, |track_id| {
+            UiAction::AddTrackToPlaylist { track_id }
+        });
+        wire_track_menu_btn(&imp.menu_copy_link_btn, |track_id| {
+            UiAction::CopyTrackLink { track_id }
+        });
+        wire_track_menu_btn(&imp.menu_track_info_btn, |track_id| {
+            UiAction::OpenTrackInfo { track_id }
+        });
+        wire_track_menu_btn(&imp.menu_create_station_btn, |track_id| {
+            UiAction::CreateTrackStation { track_id }
+        });
+
+        let page_weak = self.downgrade();
+        imp.menu_sleep_timer_btn.connect_clicked(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                page.imp().track_more_popover.popdown();
+                page.emit_action(UiAction::OpenSleepTimer);
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.menu_favorite_btn.connect_clicked(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                page.imp().track_more_popover.popdown();
+                page.toggle_favorite_action();
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.menu_suggest_less_btn.connect_clicked(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                page.imp().track_more_popover.popdown();
+                page.toggle_disliked_action();
+            }
+        });
+    }
+
+    fn toggle_favorite_action(&self) {
+        let Some(track_id) = self.current_track_id() else {
+            return;
+        };
+        let next = !self.is_track_favorite();
+        self.set_track_favorite(next);
+        self.emit_action(UiAction::SetTrackFavorite {
+            track_id,
+            favorite: next,
+        });
+    }
+
+    fn toggle_disliked_action(&self) {
+        let Some(track_id) = self.current_track_id() else {
+            return;
+        };
+        let next = !self.is_track_disliked();
+        self.set_track_disliked(next);
+        self.emit_action(UiAction::SetTrackDisliked {
+            track_id,
+            disliked: next,
+        });
     }
 
     fn update_volume_visuals(&self, volume: f32, locked: bool) {
@@ -418,6 +773,163 @@ impl HesperLyricsPage {
         }
     }
 
+    fn sync_track_rating_visuals(&self) {
+        let imp = self.imp();
+        let has_track = imp.current_track_id.borrow().is_some();
+        let fav = imp.track_favorite.get();
+        let disliked = imp.track_disliked.get();
+
+        imp.favorite_button.set_sensitive(has_track);
+        imp.favorite_button.set_icon_name(if fav {
+            "starred-symbolic"
+        } else {
+            "non-starred-symbolic"
+        });
+        imp.favorite_button.set_tooltip_text(Some(if fav {
+            "Remove from Favorites"
+        } else {
+            "Favorite Track"
+        }));
+        if fav {
+            imp.favorite_button.add_css_class("hesper-favorite-active");
+        } else {
+            imp.favorite_button
+                .remove_css_class("hesper-favorite-active");
+        }
+
+        imp.menu_favorite_icon.set_icon_name(Some(if fav {
+            "starred-symbolic"
+        } else {
+            "non-starred-symbolic"
+        }));
+        imp.menu_favorite_label.set_label(if fav {
+            "Remove from Favorites"
+        } else {
+            "Favorite"
+        });
+        if fav {
+            imp.menu_favorite_btn
+                .add_css_class("hesper-menu-item-active");
+        } else {
+            imp.menu_favorite_btn
+                .remove_css_class("hesper-menu-item-active");
+        }
+
+        imp.menu_suggest_less_label.set_label(if disliked {
+            "Undo Suggest Less"
+        } else {
+            "Suggest Less"
+        });
+        if disliked {
+            imp.menu_suggest_less_btn
+                .add_css_class("hesper-menu-item-active");
+        } else {
+            imp.menu_suggest_less_btn
+                .remove_css_class("hesper-menu-item-active");
+        }
+
+        for btn in [
+            &*imp.menu_add_to_library_btn,
+            &*imp.menu_add_to_playlist_btn,
+            &*imp.menu_copy_link_btn,
+            &*imp.menu_track_info_btn,
+            &*imp.menu_create_station_btn,
+            &*imp.menu_favorite_btn,
+            &*imp.menu_suggest_less_btn,
+        ] {
+            btn.set_sensitive(has_track);
+        }
+    }
+
+    fn apply_menu_capabilities(&self) {
+        let imp = self.imp();
+        let caps = imp.menu_capabilities.get();
+
+        imp.menu_add_to_library_btn.set_visible(caps.add_to_library);
+        imp.menu_add_to_playlist_btn
+            .set_visible(caps.add_to_playlist);
+        imp.menu_sep_library
+            .set_visible(caps.show_sep_after_library());
+        imp.menu_copy_link_btn.set_visible(caps.copy_link);
+        imp.menu_track_info_btn.set_visible(caps.track_info);
+        imp.menu_create_station_btn.set_visible(caps.create_station);
+        imp.menu_sleep_timer_btn.set_visible(caps.sleep_timer);
+        imp.menu_sep_taste.set_visible(caps.show_sep_before_taste());
+        imp.menu_favorite_btn.set_visible(caps.favorite);
+        imp.menu_suggest_less_btn.set_visible(caps.suggest_less);
+
+        let any_enabled = caps.any_enabled();
+        imp.track_more_button.set_visible(any_enabled);
+        if !any_enabled {
+            imp.track_more_popover.popdown();
+        }
+
+        if imp.narrow.get() {
+            imp.volume_row.set_visible(any_enabled);
+        } else {
+            imp.volume_row.set_visible(true);
+        }
+    }
+
+    fn update_quality_badge_text_smooth(&self, next_text: &str) {
+        let imp = self.imp();
+        let mut last = imp.last_quality_text.borrow_mut();
+        if last.as_str() == next_text {
+            return;
+        }
+        *last = next_text.to_string();
+        drop(last);
+
+        let showing_a = imp.quality_label_slot_a.get();
+        if showing_a {
+            imp.quality_label_b.set_label(next_text);
+            imp.quality_label_stack.set_visible_child_name("b");
+            imp.quality_label_slot_a.set(false);
+        } else {
+            imp.quality_label_a.set_label(next_text);
+            imp.quality_label_stack.set_visible_child_name("a");
+            imp.quality_label_slot_a.set(true);
+        }
+    }
+
+    /// 配置 `⋮` 更多菜单已接通的能力集合（未接通项自动隐藏，绝不展示空壳按钮）。
+    pub fn set_track_menu_capabilities(&self, capabilities: TrackMenuCapabilities) {
+        self.imp().menu_capabilities.set(capabilities);
+        self.apply_menu_capabilities();
+    }
+
+    pub fn track_menu_capabilities(&self) -> TrackMenuCapabilities {
+        self.imp().menu_capabilities.get()
+    }
+
+    /// 同步当前曲目的喜爱态（与第 4 行 ⭐ 按钮及 `⋮` 菜单项双向联动）。
+    pub fn set_track_favorite(&self, favorite: bool) {
+        let imp = self.imp();
+        imp.track_favorite.set(favorite);
+        if favorite {
+            imp.track_disliked.set(false);
+        }
+        self.sync_track_rating_visuals();
+    }
+
+    pub fn is_track_favorite(&self) -> bool {
+        self.imp().track_favorite.get()
+    }
+
+    /// 同步当前曲目的「减少推荐」状态（与喜爱态互斥）。
+    pub fn set_track_disliked(&self, disliked: bool) {
+        let imp = self.imp();
+        imp.track_disliked.set(disliked);
+        if disliked {
+            imp.track_favorite.set(false);
+        }
+        self.sync_track_rating_visuals();
+    }
+
+    pub fn is_track_disliked(&self) -> bool {
+        self.imp().track_disliked.get()
+    }
+
     /// 窄屏（`< 760sp`）自动回退为干净的单栏竖排布局，防止左右平铺裁切。
     pub fn set_narrow(&self, narrow: bool) {
         let imp = self.imp();
@@ -429,8 +941,12 @@ impl HesperLyricsPage {
             imp.foreground_box.set_margin_end(14);
             imp.foreground_box.set_margin_top(10);
             imp.foreground_box.set_margin_bottom(12);
+            imp.foreground_box.set_spacing(10);
             imp.body_box.set_orientation(gtk::Orientation::Vertical);
             imp.body_box.set_spacing(12);
+            imp.body_box.set_margin_start(0);
+            imp.body_box.set_margin_end(0);
+            imp.left_column.set_hexpand(false);
             imp.left_column.set_halign(gtk::Align::Fill);
             imp.left_column.set_valign(gtk::Align::Start);
             imp.left_clamp.set_maximum_size(760);
@@ -444,32 +960,43 @@ impl HesperLyricsPage {
                 .remove_css_class("hesper-lyrics-artwork-frame");
             imp.cover_frame
                 .add_css_class("hesper-lyrics-artwork-compact");
-            imp.volume_row.set_visible(false);
+            imp.mute_button.set_visible(false);
+            imp.volume_scale.set_visible(false);
+            imp.volume_row.set_halign(gtk::Align::End);
+            imp.volume_row
+                .set_visible(imp.menu_capabilities.get().any_enabled());
         } else {
-            imp.foreground_box.set_margin_start(32);
-            imp.foreground_box.set_margin_end(28);
-            imp.foreground_box.set_margin_top(16);
-            imp.foreground_box.set_margin_bottom(22);
+            imp.foreground_box.set_margin_start(40);
+            imp.foreground_box.set_margin_end(40);
+            imp.foreground_box.set_margin_top(20);
+            imp.foreground_box.set_margin_bottom(26);
+            imp.foreground_box.set_spacing(16);
             imp.body_box.set_orientation(gtk::Orientation::Horizontal);
-            imp.body_box.set_spacing(44);
-            imp.left_column.set_halign(gtk::Align::Center);
+            imp.body_box.set_spacing(56);
+            imp.body_box.set_margin_start(16);
+            imp.body_box.set_margin_end(12);
+            imp.left_column.set_hexpand(true);
+            imp.left_column.set_halign(gtk::Align::Fill);
             imp.left_column.set_valign(gtk::Align::Center);
             let raw_side = imp.last_cover_side.get();
             let side = if raw_side == 0 {
-                420
+                400
             } else {
-                raw_side.clamp(300, 460)
+                raw_side.clamp(280, 420)
             };
             imp.left_clamp.set_maximum_size(side);
             imp.left_clamp.set_halign(gtk::Align::Center);
             imp.meta_header_box
                 .set_orientation(gtk::Orientation::Vertical);
             imp.meta_header_box.set_halign(gtk::Align::Fill);
-            imp.meta_header_box.set_spacing(24);
+            imp.meta_header_box.set_spacing(22);
             imp.cover_frame.set_responsive_size(120, side);
             imp.cover_frame
                 .remove_css_class("hesper-lyrics-artwork-compact");
             imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
+            imp.mute_button.set_visible(true);
+            imp.volume_scale.set_visible(true);
+            imp.volume_row.set_halign(gtk::Align::Fill);
             imp.volume_row.set_visible(true);
         }
     }
@@ -482,6 +1009,16 @@ impl HesperLyricsPage {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
 
+        let incoming_track_id = snap.current_track.as_ref().map(|t| t.track_id.clone());
+        let track_changed = *imp.current_track_id.borrow() != incoming_track_id;
+        if track_changed {
+            *imp.current_track_id.borrow_mut() = incoming_track_id;
+            imp.seek_controller.reset();
+            imp.track_favorite.set(false);
+            imp.track_disliked.set(false);
+            self.sync_track_rating_visuals();
+        }
+
         if let Some(track) = &snap.current_track {
             imp.title_label.set_label(&track.title);
             let sub = if track.album.is_empty() {
@@ -490,7 +1027,7 @@ impl HesperLyricsPage {
                 format!("{} — {}", track.artist, track.album)
             };
             imp.subtitle_label.set_label(&sub);
-            imp.duration_ms.set(track.duration_ms);
+            imp.seek_controller.set_duration_ms(track.duration_ms);
             imp.seek_adjustment
                 .set_upper(track.duration_ms.max(1) as f64);
             imp.duration_label
@@ -498,7 +1035,7 @@ impl HesperLyricsPage {
         } else {
             imp.title_label.set_label("Not Playing");
             imp.subtitle_label.set_label("Select a track to play");
-            imp.duration_ms.set(0);
+            imp.seek_controller.set_duration_ms(0);
             imp.seek_adjustment.set_upper(100.0);
             imp.seek_adjustment.set_value(0.0);
             imp.position_label.set_label("0:00");
@@ -535,10 +1072,16 @@ impl HesperLyricsPage {
             self.update_volume_visuals(clamped, false);
         }
 
-        let details = if let PlaybackState::Error(err) = &snap.state {
-            describe_playback_error(err)
+        let (details, short_label) = if let PlaybackState::Error(err) = &snap.state {
+            (
+                describe_playback_error(err),
+                format_lyrics_badge_label(&BitPerfectBadge::Inactive, Some(err)),
+            )
         } else {
-            describe_badge(&snap.badge)
+            (
+                describe_badge(&snap.badge),
+                format_lyrics_badge_label(&snap.badge, None),
+            )
         };
         for tone in [
             BadgeTone::Green,
@@ -553,24 +1096,29 @@ impl HesperLyricsPage {
         imp.quality_dot.add_css_class(dot_css_class(details.tone));
         imp.quality_badge_button
             .add_css_class(quality_btn_css_class(details.tone));
-        imp.quality_label.set_label(&details.pill_text);
+        self.update_quality_badge_text_smooth(&short_label);
         imp.quality_badge_button
             .set_tooltip_text(Some(&details.headline));
 
         imp.suppress_signals.set(prev);
     }
 
+    /// 刷新当前播放进度条与时间标签（拖拽及松手收敛窗口内不覆盖本地预览）。
     pub fn set_position_ms(&self, position_ms: u64, duration_ms: u64) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
         let upper = duration_ms.max(1);
-        imp.duration_ms.set(duration_ms);
         imp.seek_adjustment.set_upper(upper as f64);
-        imp.seek_adjustment.set_value(position_ms.min(upper) as f64);
-        imp.position_label
-            .set_label(&format_duration_ms(position_ms.min(upper)));
         imp.duration_label
             .set_label(&format_duration_ms(duration_ms));
+        if let Some(accepted_ms) = imp
+            .seek_controller
+            .accept_clock_position(position_ms, duration_ms)
+        {
+            imp.seek_adjustment.set_value(accepted_ms as f64);
+            imp.position_label
+                .set_label(&format_duration_ms(accepted_ms));
+        }
         imp.suppress_signals.set(prev);
     }
 
@@ -584,31 +1132,19 @@ impl HesperLyricsPage {
         }
     }
 
+    /// 同步播放模式状态到第 4 行左端单颗模式循环键（与底栏及抽屉保持一致）。
     pub fn set_playback_controls(&self, controls: PlaybackControlState) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
+        imp.controls.set(controls);
 
-        imp.shuffle_button.set_active(controls.shuffle);
-        imp.shuffle_button
-            .set_tooltip_text(Some(if controls.shuffle {
-                "Shuffle: On"
-            } else {
-                "Shuffle: Off"
-            }));
-        if controls.shuffle {
-            imp.shuffle_button.add_css_class("hesper-mode-active");
+        let (icon, tooltip, active) = quick_mode_icon_and_tooltip(controls);
+        imp.mode_cycle_button.set_icon_name(icon);
+        imp.mode_cycle_button.set_tooltip_text(Some(tooltip));
+        if active {
+            imp.mode_cycle_button.add_css_class("hesper-mode-active");
         } else {
-            imp.shuffle_button.remove_css_class("hesper-mode-active");
-        }
-
-        imp.repeat_button
-            .set_icon_name(repeat_mode_icon_name(controls.repeat));
-        imp.repeat_button
-            .set_tooltip_text(Some(repeat_mode_tooltip(controls.repeat)));
-        if controls.repeat == RepeatMode::Off {
-            imp.repeat_button.remove_css_class("hesper-mode-active");
-        } else {
-            imp.repeat_button.add_css_class("hesper-mode-active");
+            imp.mode_cycle_button.remove_css_class("hesper-mode-active");
         }
 
         imp.suppress_signals.set(prev);
@@ -645,8 +1181,59 @@ impl HesperLyricsPage {
         &self.imp().cover_frame
     }
 
+    pub fn title_label(&self) -> &gtk::Label {
+        &self.imp().title_label
+    }
+
+    pub fn subtitle_label(&self) -> &gtk::Label {
+        &self.imp().subtitle_label
+    }
+
     pub fn quality_badge_button(&self) -> &gtk::Button {
         &self.imp().quality_badge_button
+    }
+
+    pub fn quality_badge_text(&self) -> String {
+        self.imp().last_quality_text.borrow().clone()
+    }
+
+    pub fn seek_scale(&self) -> &gtk::Scale {
+        &self.imp().seek_scale
+    }
+
+    pub fn position_label(&self) -> &gtk::Label {
+        &self.imp().position_label
+    }
+
+    pub fn mode_cycle_button(&self) -> &gtk::Button {
+        &self.imp().mode_cycle_button
+    }
+
+    pub fn favorite_button(&self) -> &gtk::Button {
+        &self.imp().favorite_button
+    }
+
+    pub fn track_more_button(&self) -> &gtk::MenuButton {
+        &self.imp().track_more_button
+    }
+
+    pub fn track_menu_item_button(&self, action: TrackMenuAction) -> &gtk::Button {
+        let imp = self.imp();
+        match action {
+            TrackMenuAction::AddToLibrary => &imp.menu_add_to_library_btn,
+            TrackMenuAction::AddToPlaylist => &imp.menu_add_to_playlist_btn,
+            TrackMenuAction::CopyLink => &imp.menu_copy_link_btn,
+            TrackMenuAction::TrackInfo => &imp.menu_track_info_btn,
+            TrackMenuAction::CreateStation => &imp.menu_create_station_btn,
+            TrackMenuAction::SleepTimer => &imp.menu_sleep_timer_btn,
+            TrackMenuAction::Favorite => &imp.menu_favorite_btn,
+            TrackMenuAction::SuggestLess => &imp.menu_suggest_less_btn,
+        }
+    }
+
+    pub fn is_track_menu_action_visible(&self, action: TrackMenuAction) -> bool {
+        self.track_menu_item_button(action)
+            .property::<bool>("visible")
     }
 
     pub fn lyrics_settings_button(&self) -> &gtk::MenuButton {
@@ -671,5 +1258,94 @@ impl HesperLyricsPage {
 
     pub fn offset_plus_btn(&self) -> &gtk::Button {
         &self.imp().offset_plus_btn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_menu_capabilities_default_hides_all_unwired_shells() {
+        let caps = TrackMenuCapabilities::default();
+        assert!(!caps.any_enabled());
+        assert!(caps.enabled_actions().is_empty());
+        assert!(!caps.show_sep_after_library());
+        assert!(!caps.show_sep_before_taste());
+        for action in TrackMenuAction::ALL {
+            assert!(!caps.is_enabled(action));
+        }
+    }
+
+    #[test]
+    fn track_menu_capabilities_filters_items_and_separators_cleanly() {
+        let mut caps = TrackMenuCapabilities::none();
+        caps.set_enabled(TrackMenuAction::AddToLibrary, true);
+        assert!(caps.any_enabled());
+        assert!(!caps.show_sep_after_library());
+        assert!(!caps.show_sep_before_taste());
+
+        // 仅资料库 + 口味分组时，只显示一个分隔线，不产生双分隔线
+        caps.set_enabled(TrackMenuAction::Favorite, true);
+        assert!(caps.show_sep_after_library());
+        assert!(!caps.show_sep_before_taste());
+
+        // 三组都非空时，两个分隔线都显示
+        caps.set_enabled(TrackMenuAction::CreateStation, true);
+        assert!(caps.show_sep_after_library());
+        assert!(caps.show_sep_before_taste());
+
+        assert_eq!(
+            caps.enabled_actions(),
+            vec![
+                TrackMenuAction::AddToLibrary,
+                TrackMenuAction::CreateStation,
+                TrackMenuAction::Favorite,
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_compact_lyrics_badge_labels_and_cover_side() {
+        assert_eq!(
+            format_lyrics_badge_label(
+                &BitPerfectBadge::BitPerfect {
+                    rate_hz: 96_000,
+                    bit_depth: 24,
+                },
+                None
+            ),
+            "Bit-Perfect · 24/96"
+        );
+        assert_eq!(
+            format_lyrics_badge_label(
+                &BitPerfectBadge::NonBitPerfect {
+                    track_hz: 44_100,
+                    output_hz: 48_000,
+                    reason: NonBitPerfectReason::AllowedRatesNotConfigured,
+                },
+                None
+            ),
+            "44.1→48 kHz"
+        );
+        assert_eq!(
+            format_lyrics_badge_label(
+                &BitPerfectBadge::Inactive,
+                Some(&PlaybackError::ClockMismatch {
+                    requested_hz: 96_000,
+                    actual_hz: 48_000,
+                    reason: NonBitPerfectReason::AllowedRatesNotConfigured,
+                })
+            ),
+            "Mismatch"
+        );
+        assert_eq!(
+            format_lyrics_badge_label(&BitPerfectBadge::Inactive, None),
+            "Idle"
+        );
+
+        assert!((280..=420).contains(&compute_lyrics_cover_side(1280, 800)));
+        assert_eq!(compute_lyrics_cover_side(800, 500), 280);
+        assert_eq!(compute_lyrics_cover_side(2560, 1440), 420);
     }
 }
