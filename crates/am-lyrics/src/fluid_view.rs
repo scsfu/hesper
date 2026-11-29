@@ -122,6 +122,21 @@ impl FluidBackgroundView {
         self.queue_draw();
     }
 
+    /// 零拷贝克隆当前 64×64 `GdkMemoryTexture` 引用（供内层 `LyricsView` 在 Vulkan `Screen` 混合通道对齐叠加）。
+    pub fn ensure_texture_clone(&self) -> gdk::MemoryTexture {
+        self.imp().fluid_bg.borrow_mut().ensure_texture().clone()
+    }
+
+    /// 返回当前纹理递增代号，用于同步 `LyricsView` 重绘。
+    pub fn texture_generation(&self) -> u64 {
+        self.imp().fluid_bg.borrow().generation()
+    }
+
+    /// 色板四停靠点是否已完成向目标曲目颜色的缓动收敛。
+    pub fn is_palette_settled(&self) -> bool {
+        self.imp().fluid_bg.borrow().is_palette_settled()
+    }
+
     fn sync_tick_state(&self) {
         let imp = self.imp();
         let palette_animating = !imp.fluid_bg.borrow().is_palette_settled();

@@ -38,7 +38,7 @@ template $HesperPlayerBar: Gtk.Box {
           Gtk.Label track_title_label {
             label: "Not Playing";
             xalign: 0.0;
-            width-chars: 6;
+            width-chars: 3;
             max-width-chars: 22;
             ellipsize: end;
             single-line-mode: true;
@@ -48,7 +48,7 @@ template $HesperPlayerBar: Gtk.Box {
           Gtk.Label track_subtitle_label {
             label: "Select a track or import cookies";
             xalign: 0.0;
-            width-chars: 6;
+            width-chars: 3;
             max-width-chars: 24;
             ellipsize: end;
             single-line-mode: true;
@@ -61,7 +61,7 @@ template $HesperPlayerBar: Gtk.Box {
     [center]
     Adw.Clamp {
       maximum-size: 460;
-      tightening-threshold: 320;
+      tightening-threshold: 300;
       hexpand: true;
       halign: fill;
       valign: center;
@@ -73,21 +73,12 @@ template $HesperPlayerBar: Gtk.Box {
         valign: center;
         spacing: 2;
 
+        // 中区仅保留「上一首 / 播放暂停 / 下一首」与进度条
         Gtk.Box transport_buttons_box {
           orientation: horizontal;
           halign: center;
           valign: center;
-          spacing: 8;
-
-          Gtk.Button mode_button {
-            icon-name: "media-playlist-consecutive-symbolic";
-            tooltip-text: "Playback Mode: Sequential (click to cycle)";
-            halign: center;
-            valign: center;
-            width-request: 30;
-            height-request: 30;
-            styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
-          }
+          spacing: 10;
 
           Gtk.Button prev_button {
             icon-name: "media-skip-backward-symbolic";
@@ -137,7 +128,7 @@ template $HesperPlayerBar: Gtk.Box {
           Gtk.Scale seek_scale {
             orientation: horizontal;
             hexpand: true;
-            width-request: 110;
+            width-request: 72;
             draw-value: false;
             valign: center;
             styles ["hesper-seek-scale"]
@@ -165,7 +156,7 @@ template $HesperPlayerBar: Gtk.Box {
       orientation: horizontal;
       halign: end;
       valign: center;
-      spacing: 6;
+      spacing: 4;
 
       Gtk.MenuButton quality_menu_button {
         tooltip-text: "Audio Quality & Bit-Perfect Controls";
@@ -258,32 +249,66 @@ template $HesperPlayerBar: Gtk.Box {
         };
       }
 
+      // 三项独立播控与播放列表按钮统一放在底栏右侧
+      Gtk.Box mode_controls_box {
+        orientation: horizontal;
+        spacing: 2;
+        valign: center;
+
+        Gtk.ToggleButton shuffle_button {
+          icon-name: "media-playlist-shuffle-symbolic";
+          tooltip-text: "Shuffle: Off";
+          valign: center;
+          width-request: 26;
+          height-request: 26;
+          styles ["flat", "circular", "hesper-mode-btn", "hesper-compact-btn"]
+        }
+
+        Gtk.Button repeat_button {
+          icon-name: "media-playlist-repeat-symbolic";
+          tooltip-text: "Repeat: Off";
+          valign: center;
+          width-request: 26;
+          height-request: 26;
+          styles ["flat", "circular", "hesper-mode-btn", "hesper-compact-btn"]
+        }
+
+        Gtk.ToggleButton autoplay_button {
+          icon-name: "hesper-autoplay-symbolic";
+          tooltip-text: "∞ Autoplay: Off";
+          valign: center;
+          width-request: 26;
+          height-request: 26;
+          styles ["flat", "circular", "hesper-mode-btn", "hesper-compact-btn"]
+        }
+      }
+
       Gtk.ToggleButton queue_drawer_button {
         icon-name: "view-list-symbolic";
         tooltip-text: "Up Next & Playback History";
         valign: center;
-        width-request: 32;
-        height-request: 32;
+        width-request: 28;
+        height-request: 28;
         styles ["flat", "circular", "hesper-icon-button", "hesper-drawer-toggle"]
       }
 
       Gtk.Box volume_box {
         orientation: horizontal;
-        spacing: 4;
+        spacing: 2;
         valign: center;
 
         Gtk.Button mute_button {
           icon-name: "audio-volume-high-symbolic";
           tooltip-text: "Mute / Unmute (scroll to adjust)";
           valign: center;
-          width-request: 30;
-          height-request: 30;
+          width-request: 28;
+          height-request: 28;
           styles ["flat", "circular", "hesper-icon-button"]
         }
 
         Gtk.Scale volume_scale {
           orientation: horizontal;
-          width-request: 64;
+          width-request: 48;
           draw-value: false;
           valign: center;
           tooltip-text: "Software Volume (scroll to adjust; locked to 100% in Strict Bit-Perfect mode)";

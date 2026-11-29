@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use am_core::{
-    AudioClockReader, PlaybackCommand, PlaybackController, PlaybackEvent, PlaybackMode,
-    PlaybackSnapshot, PlaybackState, TrackMetadata,
+    AudioClockReader, PlaybackCommand, PlaybackControlState, PlaybackController, PlaybackEvent,
+    PlaybackSnapshot, PlaybackState, RepeatMode, TrackMetadata,
 };
 use tracing::{debug, info, warn};
 use zbus::fdo;
@@ -24,7 +24,7 @@ pub struct MprisSharedData {
     pub snapshot: PlaybackSnapshot,
     pub track: Option<TrackMetadata>,
     pub artwork_uri: Option<String>,
-    pub playback_mode: PlaybackMode,
+    pub controls: PlaybackControlState,
     pub can_go_next: bool,
     pub can_go_previous: bool,
     pub can_seek: bool,
@@ -35,7 +35,8 @@ pub enum MprisUiControl {
     RaiseWindow,
     QuitApp,
     ResumeOrStartQueue,
-    SetPlaybackMode(PlaybackMode),
+    SetRepeatMode(RepeatMode),
+    SetShuffle(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -52,7 +53,7 @@ pub enum MprisUpdate {
         can_go_previous: bool,
         can_seek: bool,
     },
-    PlaybackMode(PlaybackMode),
+    PlaybackControls(PlaybackControlState),
 }
 
 struct MprisRoot {
@@ -227,7 +228,8 @@ impl MprisPlayer {
         self.shared
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .playback_mode
+            .controls
+            .repeat
             .mpris_loop_status()
             .to_string()
     }
@@ -238,12 +240,14 @@ impl MprisPlayer {
             .shared
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .playback_mode;
-        let next = PlaybackMode::from_mpris_loop_status(current, status.trim());
-        if next != current {
+            .controls
+            .repeat;
+        if let Some(next) = RepeatMode::from_mpris_loop_status(status.trim())
+            && next != current
+        {
             let _ = self
                 .ui_ctrl_tx
-                .try_send(MprisUiControl::SetPlaybackMode(next));
+                .try_send(MprisUiControl::SetRepeatMode(next));
         }
         Ok(())
     }
@@ -258,8 +262,8 @@ impl MprisPlayer {
         self.shared
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .playback_mode
-            .mpris_shuffle()
+            .controls
+            .shuffle
     }
 
     #[zbus(property)]
@@ -268,12 +272,12 @@ impl MprisPlayer {
             .shared
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .playback_mode;
-        let next = PlaybackMode::from_mpris_shuffle(current, shuffle);
-        if next != current {
+            .controls
+            .shuffle;
+        if shuffle != current {
             let _ = self
                 .ui_ctrl_tx
-                .try_send(MprisUiControl::SetPlaybackMode(next));
+                .try_send(MprisUiControl::SetShuffle(shuffle));
         }
         Ok(())
     }
@@ -552,14 +556,14 @@ async fn handle_mpris_update(
                 let _ = iface.can_seek_changed(emitter).await;
             }
         }
-        MprisUpdate::PlaybackMode(mode) => {
+        MprisUpdate::PlaybackControls(controls) => {
             let (loop_ch, shuf_ch) = {
                 let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
-                let prev = guard.playback_mode;
-                guard.playback_mode = mode;
+                let prev = guard.controls;
+                guard.controls = controls;
                 (
-                    prev.mpris_loop_status() != mode.mpris_loop_status(),
-                    prev.mpris_shuffle() != mode.mpris_shuffle(),
+                    prev.repeat.mpris_loop_status() != controls.repeat.mpris_loop_status(),
+                    prev.shuffle != controls.shuffle,
                 )
             };
             let iface = iface_ref.get().await;
@@ -722,11 +726,15 @@ mod tests {
         assert!(meta.contains_key("xesam:album"));
         assert!(meta.contains_key("mpris:artUrl"));
 
-        assert_eq!(PlaybackMode::Sequential.mpris_loop_status(), "None");
-        assert!(!PlaybackMode::Sequential.mpris_shuffle());
-        assert_eq!(PlaybackMode::RepeatAll.mpris_loop_status(), "Playlist");
-        assert_eq!(PlaybackMode::RepeatOne.mpris_loop_status(), "Track");
-        assert!(PlaybackMode::Shuffle.mpris_shuffle());
-        assert_eq!(PlaybackMode::Autoplay.mpris_loop_status(), "None");
+        assert_eq!(RepeatMode::Off.mpris_loop_status(), "None");
+        assert_eq!(RepeatMode::All.mpris_loop_status(), "Playlist");
+        assert_eq!(RepeatMode::One.mpris_loop_status(), "Track");
+        let ctrl = PlaybackControlState {
+            shuffle: true,
+            repeat: RepeatMode::All,
+            autoplay: true,
+        };
+        assert_eq!(ctrl.repeat.mpris_loop_status(), "Playlist");
+        assert!(ctrl.shuffle);
     }
 }

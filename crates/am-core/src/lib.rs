@@ -24,6 +24,7 @@ pub use playback::{
     evaluate_bit_perfect_badge,
 };
 pub use queue::{
-    PlaybackMode, PlaybackQueueEngine, QueueAdvance, QueueTrackId, RemoveQueueOutcome,
+    PlaybackControlState, PlaybackQueueEngine, QueueAdvance, QueueEntryOrigin, QueueSource,
+    QueueTrackId, RemoveQueueOutcome, RepeatMode,
 };
 pub use theme::{DynamicPalette, RgbaColor};

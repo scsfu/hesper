@@ -2,18 +2,18 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 
-use am_core::{DynamicPalette, PlaybackMode, PlaybackSnapshot, PlaybackState};
+use am_core::{DynamicPalette, PlaybackControlState, PlaybackSnapshot, PlaybackState, RepeatMode};
 use am_lyrics::{FluidBackgroundView, LyricsView};
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
 use gtk4::{CompositeTemplate, gdk, glib, prelude::*};
+use libadwaita as adw;
 
 use crate::artwork::HesperArtworkFrame;
 use crate::badges::{BadgeTone, describe_badge, describe_playback_error};
-use crate::dialogs::OFFSET_STEP_MS;
 use crate::player_bar::{
-    dot_css_class, format_duration_ms, playback_mode_icon_name, playback_mode_tooltip,
-    quality_btn_css_class, volume_icon_name,
+    dot_css_class, format_duration_ms, quality_btn_css_class, repeat_mode_icon_name,
+    repeat_mode_tooltip, volume_icon_name,
 };
 use crate::window::UiAction;
 
@@ -30,17 +30,29 @@ mod imp {
         #[template_child]
         pub collapse_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub lyrics_settings_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub lyrics_settings_popover: TemplateChild<gtk::Popover>,
+        #[template_child]
+        pub offset_value_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub offset_minus_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub offset_indicator_btn: TemplateChild<gtk::Button>,
+        pub offset_reset_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub offset_plus_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub blend_mode_switch: TemplateChild<gtk::Switch>,
+        #[template_child]
+        pub translations_switch: TemplateChild<gtk::Switch>,
         #[template_child]
         pub drawer_toggle_button: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub body_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub left_column: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub left_clamp: TemplateChild<adw::Clamp>,
         #[template_child]
         pub meta_header_box: TemplateChild<gtk::Box>,
         #[template_child]
@@ -66,7 +78,7 @@ mod imp {
         #[template_child]
         pub duration_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub mode_button: TemplateChild<gtk::Button>,
+        pub shuffle_button: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub prev_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -74,7 +86,7 @@ mod imp {
         #[template_child]
         pub next_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub queue_button: TemplateChild<gtk::ToggleButton>,
+        pub repeat_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub volume_row: TemplateChild<gtk::Box>,
         #[template_child]
@@ -100,12 +112,18 @@ mod imp {
                 root_overlay: Default::default(),
                 foreground_box: Default::default(),
                 collapse_button: Default::default(),
+                lyrics_settings_button: Default::default(),
+                lyrics_settings_popover: Default::default(),
+                offset_value_label: Default::default(),
                 offset_minus_btn: Default::default(),
-                offset_indicator_btn: Default::default(),
+                offset_reset_btn: Default::default(),
                 offset_plus_btn: Default::default(),
+                blend_mode_switch: Default::default(),
+                translations_switch: Default::default(),
                 drawer_toggle_button: Default::default(),
                 body_box: Default::default(),
                 left_column: Default::default(),
+                left_clamp: Default::default(),
                 meta_header_box: Default::default(),
                 cover_frame: Default::default(),
                 meta_text_box: Default::default(),
@@ -118,11 +136,11 @@ mod imp {
                 seek_adjustment: Default::default(),
                 position_label: Default::default(),
                 duration_label: Default::default(),
-                mode_button: Default::default(),
+                shuffle_button: Default::default(),
                 prev_button: Default::default(),
                 play_pause_button: Default::default(),
                 next_button: Default::default(),
-                queue_button: Default::default(),
+                repeat_button: Default::default(),
                 volume_row: Default::default(),
                 mute_button: Default::default(),
                 volume_scale: Default::default(),
@@ -161,7 +179,8 @@ mod imp {
             self.root_overlay.set_child(Some(&fluid_bg));
             let _ = self.fluid_bg.set(fluid_bg);
 
-            self.cover_frame.set_responsive_size(120, 300);
+            self.cover_frame.set_responsive_size(120, 340);
+            self.cover_frame.add_css_class("hesper-cover-paused");
             self.obj().wire_signals();
         }
     }
@@ -171,7 +190,7 @@ mod imp {
 }
 
 glib::wrapper! {
-    /// SPlayer-Next 风格全屏沉浸歌词页组件（含 `< 760sp` 窄屏单栏自适应与全页流体背景）。
+    /// SPlayer-Next 风格全屏沉浸歌词页组件（含 `< 760sp` 窄屏单栏自适应、全页流体背景与轻量设置浮层）。
     pub struct HesperLyricsPage(ObjectSubclass<imp::HesperLyricsPage>)
         @extends gtk::Box, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
@@ -188,9 +207,13 @@ impl HesperLyricsPage {
         Self::default()
     }
 
-    /// 将冻结契约下的 [`LyricsView`] 挂载进右栏槽位，并关闭其内部重复背景绘制以共用顶层 `FluidBackgroundView`。
+    /// 将冻结契约下的 [`LyricsView`] 挂载进右栏槽位，并绑定外层共享 `FluidBackgroundView` 以启用 `Screen` 融合。
     pub fn mount_lyrics_view(&self, lv: &LyricsView) {
-        lv.set_render_background(false);
+        if let Some(bg) = self.imp().fluid_bg.get() {
+            lv.bind_shared_background(bg);
+        } else {
+            lv.set_render_background(false);
+        }
         lv.set_immersive_style(true);
         self.imp().lyrics_slot.append(lv);
     }
@@ -225,11 +248,20 @@ impl HesperLyricsPage {
         });
 
         let page_weak = self.downgrade();
-        imp.queue_button.connect_toggled(move |btn| {
+        imp.blend_mode_switch.connect_active_notify(move |sw| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
             {
-                page.emit_action(UiAction::ToggleQueueDrawer(btn.is_active()));
+                page.emit_action(UiAction::SetLyricsBlendPlusLighter(sw.is_active()));
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.translations_switch.connect_active_notify(move |sw| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetLyricsShowTranslations(sw.is_active()));
             }
         });
 
@@ -255,9 +287,18 @@ impl HesperLyricsPage {
         });
 
         let page_weak = self.downgrade();
-        imp.mode_button.connect_clicked(move |_| {
+        imp.shuffle_button.connect_toggled(move |btn| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetShuffle(btn.is_active()));
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.repeat_button.connect_clicked(move |_| {
             if let Some(page) = page_weak.upgrade() {
-                page.emit_action(UiAction::CyclePlaybackMode);
+                page.emit_action(UiAction::CycleRepeatMode);
             }
         });
 
@@ -308,16 +349,6 @@ impl HesperLyricsPage {
             };
             page.imp().volume_adjustment.set_value(f64::from(next));
         });
-
-        let page_weak = self.downgrade();
-        imp.offset_indicator_btn.connect_clicked(move |_| {
-            if let Some(page) = page_weak.upgrade() {
-                page.emit_action(UiAction::OpenSettings);
-            }
-        });
-
-        // `-10ms` / `+10ms` 信号由 `HesperWindow` 直接连线以共享 `OffsetState`
-        let _ = OFFSET_STEP_MS;
     }
 
     fn update_volume_visuals(&self, volume: f32, locked: bool) {
@@ -345,8 +376,10 @@ impl HesperLyricsPage {
             imp.foreground_box.set_margin_bottom(12);
             imp.body_box.set_orientation(gtk::Orientation::Vertical);
             imp.body_box.set_spacing(12);
-            imp.left_column.set_width_request(-1);
-            imp.left_column.set_valign(gtk::Align::Fill);
+            imp.left_column.set_halign(gtk::Align::Fill);
+            imp.left_column.set_valign(gtk::Align::Start);
+            imp.left_clamp.set_maximum_size(760);
+            imp.left_clamp.set_halign(gtk::Align::Fill);
             imp.meta_header_box
                 .set_orientation(gtk::Orientation::Horizontal);
             imp.meta_header_box.set_halign(gtk::Align::Fill);
@@ -356,36 +389,26 @@ impl HesperLyricsPage {
                 .remove_css_class("hesper-lyrics-artwork-frame");
             imp.cover_frame
                 .add_css_class("hesper-lyrics-artwork-compact");
-            imp.meta_text_box.set_halign(gtk::Align::Fill);
-            imp.title_label.set_xalign(0.0);
-            imp.title_label.set_justify(gtk::Justification::Left);
-            imp.subtitle_label.set_xalign(0.0);
-            imp.subtitle_label.set_justify(gtk::Justification::Left);
-            imp.quality_badge_button.set_halign(gtk::Align::Start);
             imp.volume_row.set_visible(false);
         } else {
-            imp.foreground_box.set_margin_start(18);
-            imp.foreground_box.set_margin_end(18);
+            imp.foreground_box.set_margin_start(20);
+            imp.foreground_box.set_margin_end(20);
             imp.foreground_box.set_margin_top(14);
             imp.foreground_box.set_margin_bottom(18);
             imp.body_box.set_orientation(gtk::Orientation::Horizontal);
-            imp.body_box.set_spacing(24);
-            imp.left_column.set_width_request(-1);
+            imp.body_box.set_spacing(28);
+            imp.left_column.set_halign(gtk::Align::Center);
             imp.left_column.set_valign(gtk::Align::Center);
+            imp.left_clamp.set_maximum_size(340);
+            imp.left_clamp.set_halign(gtk::Align::Center);
             imp.meta_header_box
                 .set_orientation(gtk::Orientation::Vertical);
-            imp.meta_header_box.set_halign(gtk::Align::Center);
+            imp.meta_header_box.set_halign(gtk::Align::Fill);
             imp.meta_header_box.set_spacing(14);
-            imp.cover_frame.set_responsive_size(120, 300);
+            imp.cover_frame.set_responsive_size(120, 340);
             imp.cover_frame
                 .remove_css_class("hesper-lyrics-artwork-compact");
             imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
-            imp.meta_text_box.set_halign(gtk::Align::Center);
-            imp.title_label.set_xalign(0.5);
-            imp.title_label.set_justify(gtk::Justification::Center);
-            imp.subtitle_label.set_xalign(0.5);
-            imp.subtitle_label.set_justify(gtk::Justification::Center);
-            imp.quality_badge_button.set_halign(gtk::Align::Center);
             imp.volume_row.set_visible(true);
         }
     }
@@ -429,10 +452,12 @@ impl HesperLyricsPage {
             imp.play_pause_button
                 .set_icon_name("media-playback-pause-symbolic");
             imp.play_pause_button.remove_css_class("hesper-play-paused");
+            imp.cover_frame.remove_css_class("hesper-cover-paused");
         } else {
             imp.play_pause_button
                 .set_icon_name("media-playback-start-symbolic");
             imp.play_pause_button.add_css_class("hesper-play-paused");
+            imp.cover_frame.add_css_class("hesper-cover-paused");
         }
 
         imp.volume_scale.set_sensitive(!snap.strict_bit_perfect);
@@ -498,29 +523,60 @@ impl HesperLyricsPage {
         }
     }
 
-    pub fn set_playback_mode(&self, mode: PlaybackMode) {
+    pub fn set_playback_controls(&self, controls: PlaybackControlState) {
         let imp = self.imp();
-        imp.mode_button.set_icon_name(playback_mode_icon_name(mode));
-        imp.mode_button
-            .set_tooltip_text(Some(playback_mode_tooltip(mode)));
-        if mode == PlaybackMode::Sequential {
-            imp.mode_button.remove_css_class("hesper-mode-active");
+        let prev = imp.suppress_signals.replace(true);
+
+        imp.shuffle_button.set_active(controls.shuffle);
+        imp.shuffle_button
+            .set_tooltip_text(Some(if controls.shuffle {
+                "Shuffle: On"
+            } else {
+                "Shuffle: Off"
+            }));
+        if controls.shuffle {
+            imp.shuffle_button.add_css_class("hesper-mode-active");
         } else {
-            imp.mode_button.add_css_class("hesper-mode-active");
+            imp.shuffle_button.remove_css_class("hesper-mode-active");
         }
+
+        imp.repeat_button
+            .set_icon_name(repeat_mode_icon_name(controls.repeat));
+        imp.repeat_button
+            .set_tooltip_text(Some(repeat_mode_tooltip(controls.repeat)));
+        if controls.repeat == RepeatMode::Off {
+            imp.repeat_button.remove_css_class("hesper-mode-active");
+        } else {
+            imp.repeat_button.add_css_class("hesper-mode-active");
+        }
+
+        imp.suppress_signals.set(prev);
     }
 
     pub fn set_offset_ms(&self, offset_ms: i32) {
         self.imp()
-            .offset_indicator_btn
+            .offset_value_label
             .set_label(&format!("{offset_ms:+} ms"));
+    }
+
+    pub fn set_blend_plus_lighter(&self, enabled: bool) {
+        let imp = self.imp();
+        let prev = imp.suppress_signals.replace(true);
+        imp.blend_mode_switch.set_active(enabled);
+        imp.suppress_signals.set(prev);
+    }
+
+    pub fn set_show_translations(&self, show: bool) {
+        let imp = self.imp();
+        let prev = imp.suppress_signals.replace(true);
+        imp.translations_switch.set_active(show);
+        imp.suppress_signals.set(prev);
     }
 
     pub fn set_queue_drawer_open(&self, open: bool) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
         imp.drawer_toggle_button.set_active(open);
-        imp.queue_button.set_active(open);
         imp.suppress_signals.set(prev);
     }
 
@@ -532,8 +588,24 @@ impl HesperLyricsPage {
         &self.imp().quality_badge_button
     }
 
+    pub fn lyrics_settings_button(&self) -> &gtk::MenuButton {
+        &self.imp().lyrics_settings_button
+    }
+
+    pub fn blend_mode_switch(&self) -> &gtk::Switch {
+        &self.imp().blend_mode_switch
+    }
+
+    pub fn translations_switch(&self) -> &gtk::Switch {
+        &self.imp().translations_switch
+    }
+
     pub fn offset_minus_btn(&self) -> &gtk::Button {
         &self.imp().offset_minus_btn
+    }
+
+    pub fn offset_reset_btn(&self) -> &gtk::Button {
+        &self.imp().offset_reset_btn
     }
 
     pub fn offset_plus_btn(&self) -> &gtk::Button {

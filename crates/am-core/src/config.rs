@@ -9,7 +9,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::offset::LyricsOffsetStore;
-use crate::queue::PlaybackMode;
+use crate::queue::{PlaybackControlState, RepeatMode};
 
 /// 环境变量覆盖 `developer-token` 的逃生口名称。
 pub const ENV_HESPER_DEV_TOKEN: &str = "HESPER_DEV_TOKEN";
@@ -44,8 +44,22 @@ pub struct HesperConfig {
     pub lyrics_offsets: LyricsOffsetStore,
     /// 播放期间启用 Wayland `zwp_idle_inhibit_manager_v1` 防休眠（默认 false，以免意外阻断 `hypridle`）。
     pub idle_inhibit_enabled: bool,
-    /// 队列播放模式（默认顺序播放 `sequential`）。
-    pub playback_mode: PlaybackMode,
+    /// 独立随机播放开关（持久化）。
+    pub shuffle: bool,
+    /// 独立循环模式（关闭 / 列表循环 / 单曲循环，持久化）。
+    pub repeat: RepeatMode,
+    /// 独立 `∞` 自动播放开关（持久化）。
+    pub autoplay: bool,
+    /// 记忆上次关闭前所在的顶层页面（`"search"` / `"library"` / `"settings"`）。
+    pub last_page: String,
+    /// 歌词背景融合（SPlayer-Next `Plus-Lighter` 风格 `Screen` 混合）开关（默认开启）。
+    pub lyrics_blend_plus_lighter: bool,
+    /// 全屏歌词页是否显示翻译/音译行（默认开启）。
+    pub lyrics_show_translations: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for HesperConfig {
@@ -58,12 +72,32 @@ impl Default for HesperConfig {
             developer_token_override: None,
             lyrics_offsets: LyricsOffsetStore::default(),
             idle_inhibit_enabled: false,
-            playback_mode: PlaybackMode::default(),
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            autoplay: false,
+            last_page: "search".to_string(),
+            lyrics_blend_plus_lighter: default_true(),
+            lyrics_show_translations: default_true(),
         }
     }
 }
 
 impl HesperConfig {
+    /// 读取持久化三独立播控状态。
+    pub fn playback_controls(&self) -> PlaybackControlState {
+        PlaybackControlState {
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+            autoplay: self.autoplay,
+        }
+    }
+
+    /// 写入三独立播控状态。
+    pub fn set_playback_controls(&mut self, controls: PlaybackControlState) {
+        self.shuffle = controls.shuffle;
+        self.repeat = controls.repeat;
+        self.autoplay = controls.autoplay;
+    }
     /// 解析标准 XDG 配置路径：`$XDG_CONFIG_HOME/hesper/config.toml`。
     pub fn default_config_path() -> Result<PathBuf, std::io::Error> {
         let dirs = ProjectDirs::from("io", "hesper", "hesper").ok_or_else(|| {
@@ -234,16 +268,40 @@ mod tests {
         let reloaded = HesperConfig::load_or_init_at(&path).expect("reload");
         assert!(reloaded.idle_inhibit_enabled);
 
-        // 向后兼容缺少 idle_inhibit_enabled / playback_mode 字段的旧配置
-        fs::write(&path, "device_id = \"0123456789abcdef\"\n").expect("write legacy");
+        // 向后兼容包含旧 `playback_mode` 字段的配置文件（必须无损反序列化并使用独立开关默认值）
+        fs::write(
+            &path,
+            "device_id = \"0123456789abcdef\"\nplayback_mode = \"autoplay\"\n",
+        )
+        .expect("write legacy");
         let legacy = HesperConfig::load_or_init_at(&path).expect("legacy");
         assert!(!legacy.idle_inhibit_enabled);
-        assert_eq!(legacy.playback_mode, PlaybackMode::Sequential);
+        assert_eq!(legacy.playback_controls(), PlaybackControlState::default());
+        assert_eq!(legacy.last_page, "search");
+        assert!(legacy.lyrics_blend_plus_lighter);
+        assert!(legacy.lyrics_show_translations);
 
-        cfg.playback_mode = PlaybackMode::Autoplay;
-        cfg.save_at(&path).expect("save autoplay");
-        let reloaded_mode = HesperConfig::load_or_init_at(&path).expect("reload autoplay");
-        assert_eq!(reloaded_mode.playback_mode, PlaybackMode::Autoplay);
+        cfg.set_playback_controls(PlaybackControlState {
+            shuffle: true,
+            repeat: RepeatMode::All,
+            autoplay: true,
+        });
+        cfg.last_page = "library".to_string();
+        cfg.lyrics_blend_plus_lighter = false;
+        cfg.lyrics_show_translations = false;
+        cfg.save_at(&path).expect("save b2 fields");
+        let reloaded_mode = HesperConfig::load_or_init_at(&path).expect("reload b2 fields");
+        assert_eq!(
+            reloaded_mode.playback_controls(),
+            PlaybackControlState {
+                shuffle: true,
+                repeat: RepeatMode::All,
+                autoplay: true,
+            }
+        );
+        assert_eq!(reloaded_mode.last_page, "library");
+        assert!(!reloaded_mode.lyrics_blend_plus_lighter);
+        assert!(!reloaded_mode.lyrics_show_translations);
 
         let _ = fs::remove_dir_all(&dir);
     }

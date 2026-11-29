@@ -2,7 +2,10 @@
 
 use std::cell::{Cell, RefCell};
 
-use am_core::{BitPerfectBadge, PlaybackError, PlaybackMode, PlaybackSnapshot, PlaybackState};
+use am_core::{
+    BitPerfectBadge, PlaybackControlState, PlaybackError, PlaybackSnapshot, PlaybackState,
+    RepeatMode,
+};
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
 use gtk4::{CompositeTemplate, gdk, glib, prelude::*};
@@ -26,23 +29,18 @@ pub fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-pub fn playback_mode_icon_name(mode: PlaybackMode) -> &'static str {
-    match mode {
-        PlaybackMode::Sequential => "media-playlist-consecutive-symbolic",
-        PlaybackMode::RepeatAll => "media-playlist-repeat-symbolic",
-        PlaybackMode::RepeatOne => "media-playlist-repeat-song-symbolic",
-        PlaybackMode::Shuffle => "media-playlist-shuffle-symbolic",
-        PlaybackMode::Autoplay => "hesper-autoplay-symbolic",
+pub fn repeat_mode_icon_name(repeat: RepeatMode) -> &'static str {
+    match repeat {
+        RepeatMode::Off | RepeatMode::All => "media-playlist-repeat-symbolic",
+        RepeatMode::One => "media-playlist-repeat-song-symbolic",
     }
 }
 
-pub fn playback_mode_tooltip(mode: PlaybackMode) -> &'static str {
-    match mode {
-        PlaybackMode::Sequential => "Playback Mode: Sequential (click to cycle)",
-        PlaybackMode::RepeatAll => "Playback Mode: Repeat All (click to cycle)",
-        PlaybackMode::RepeatOne => "Playback Mode: Repeat One (click to cycle)",
-        PlaybackMode::Shuffle => "Playback Mode: Shuffle (click to cycle)",
-        PlaybackMode::Autoplay => "Playback Mode: ∞ Autoplay (click to cycle)",
+pub fn repeat_mode_tooltip(repeat: RepeatMode) -> &'static str {
+    match repeat {
+        RepeatMode::Off => "Repeat: Off (click for Repeat All)",
+        RepeatMode::All => "Repeat: All (click for Repeat One)",
+        RepeatMode::One => "Repeat: One (click to turn Off)",
     }
 }
 
@@ -95,8 +93,6 @@ mod imp {
         #[template_child]
         pub track_subtitle_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub mode_button: TemplateChild<gtk::Button>,
-        #[template_child]
         pub prev_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub play_pause_button: TemplateChild<gtk::Button>,
@@ -127,6 +123,14 @@ mod imp {
         #[template_child]
         pub badge_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub mode_controls_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub shuffle_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub repeat_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub autoplay_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
         pub queue_drawer_button: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub volume_box: TemplateChild<gtk::Box>,
@@ -152,7 +156,6 @@ mod imp {
                 artwork_frame: Default::default(),
                 track_title_label: Default::default(),
                 track_subtitle_label: Default::default(),
-                mode_button: Default::default(),
                 prev_button: Default::default(),
                 play_pause_button: Default::default(),
                 next_button: Default::default(),
@@ -168,6 +171,10 @@ mod imp {
                 quality_explanation_label: Default::default(),
                 strict_switch: Default::default(),
                 badge_button: Default::default(),
+                mode_controls_box: Default::default(),
+                shuffle_button: Default::default(),
+                repeat_button: Default::default(),
+                autoplay_button: Default::default(),
                 queue_drawer_button: Default::default(),
                 volume_box: Default::default(),
                 mute_button: Default::default(),
@@ -249,9 +256,27 @@ impl HesperPlayerBar {
         });
 
         let bar_weak = self.downgrade();
-        imp.mode_button.connect_clicked(move |_| {
+        imp.shuffle_button.connect_toggled(move |btn| {
+            if let Some(bar) = bar_weak.upgrade()
+                && !bar.imp().suppress_signals.get()
+            {
+                bar.emit_action(UiAction::SetShuffle(btn.is_active()));
+            }
+        });
+
+        let bar_weak = self.downgrade();
+        imp.repeat_button.connect_clicked(move |_| {
             if let Some(bar) = bar_weak.upgrade() {
-                bar.emit_action(UiAction::CyclePlaybackMode);
+                bar.emit_action(UiAction::CycleRepeatMode);
+            }
+        });
+
+        let bar_weak = self.downgrade();
+        imp.autoplay_button.connect_toggled(move |btn| {
+            if let Some(bar) = bar_weak.upgrade()
+                && !bar.imp().suppress_signals.get()
+            {
+                bar.emit_action(UiAction::SetAutoplay(btn.is_active()));
             }
         });
 
@@ -504,17 +529,48 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 同步播放模式图标与激活态。
-    pub fn set_playback_mode(&self, mode: PlaybackMode) {
+    /// 同步三独立播控（Shuffle / Repeat / ∞ Autoplay）状态到右侧控件。
+    pub fn set_playback_controls(&self, controls: PlaybackControlState) {
         let imp = self.imp();
-        imp.mode_button.set_icon_name(playback_mode_icon_name(mode));
-        imp.mode_button
-            .set_tooltip_text(Some(playback_mode_tooltip(mode)));
-        if mode == PlaybackMode::Sequential {
-            imp.mode_button.remove_css_class("hesper-mode-active");
+        let prev = imp.suppress_signals.replace(true);
+
+        imp.shuffle_button.set_active(controls.shuffle);
+        imp.shuffle_button
+            .set_tooltip_text(Some(if controls.shuffle {
+                "Shuffle: On"
+            } else {
+                "Shuffle: Off"
+            }));
+        if controls.shuffle {
+            imp.shuffle_button.add_css_class("hesper-mode-active");
         } else {
-            imp.mode_button.add_css_class("hesper-mode-active");
+            imp.shuffle_button.remove_css_class("hesper-mode-active");
         }
+
+        imp.repeat_button
+            .set_icon_name(repeat_mode_icon_name(controls.repeat));
+        imp.repeat_button
+            .set_tooltip_text(Some(repeat_mode_tooltip(controls.repeat)));
+        if controls.repeat == RepeatMode::Off {
+            imp.repeat_button.remove_css_class("hesper-mode-active");
+        } else {
+            imp.repeat_button.add_css_class("hesper-mode-active");
+        }
+
+        imp.autoplay_button.set_active(controls.autoplay);
+        imp.autoplay_button
+            .set_tooltip_text(Some(if controls.autoplay {
+                "∞ Autoplay: On"
+            } else {
+                "∞ Autoplay: Off"
+            }));
+        if controls.autoplay {
+            imp.autoplay_button.add_css_class("hesper-mode-active");
+        } else {
+            imp.autoplay_button.remove_css_class("hesper-mode-active");
+        }
+
+        imp.suppress_signals.set(prev);
     }
 
     /// 刷新当前播放进度条与时间标签（由 UI 时钟周期调用，不触发 Seek 回环）。
@@ -545,16 +601,16 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 窄屏（半屏平铺）紧凑模式切换：收起内联音量滑块与模式键并收紧左右边距。
+    /// 窄屏（半屏平铺）紧凑模式切换：收起内联音量滑块与独立模式键并收紧左右边距。
     pub fn set_compact(&self, compact: bool) {
         let imp = self.imp();
         imp.volume_scale.set_visible(!compact);
-        imp.mode_button.set_visible(!compact);
+        imp.mode_controls_box.set_visible(!compact);
         let margin = if compact { 8 } else { 14 };
         imp.main_row_box.set_margin_start(margin);
         imp.main_row_box.set_margin_end(margin);
         imp.controls_right_box
-            .set_spacing(if compact { 4 } else { 6 });
+            .set_spacing(if compact { 2 } else { 4 });
     }
 
     pub fn badge_button(&self) -> &gtk::Button {
@@ -573,8 +629,16 @@ impl HesperPlayerBar {
         &self.imp().artwork_frame
     }
 
-    pub fn mode_button(&self) -> &gtk::Button {
-        &self.imp().mode_button
+    pub fn shuffle_button(&self) -> &gtk::ToggleButton {
+        &self.imp().shuffle_button
+    }
+
+    pub fn repeat_button(&self) -> &gtk::Button {
+        &self.imp().repeat_button
+    }
+
+    pub fn autoplay_button(&self) -> &gtk::ToggleButton {
+        &self.imp().autoplay_button
     }
 
     pub fn queue_drawer_button(&self) -> &gtk::ToggleButton {
@@ -622,16 +686,10 @@ mod tests {
     }
 
     #[test]
-    fn maps_all_playback_modes_to_icons_and_tooltips() {
-        for mode in [
-            PlaybackMode::Sequential,
-            PlaybackMode::RepeatAll,
-            PlaybackMode::RepeatOne,
-            PlaybackMode::Shuffle,
-            PlaybackMode::Autoplay,
-        ] {
-            assert!(!playback_mode_icon_name(mode).is_empty());
-            assert!(!playback_mode_tooltip(mode).is_empty());
+    fn maps_all_repeat_modes_to_icons_and_tooltips() {
+        for repeat in [RepeatMode::Off, RepeatMode::All, RepeatMode::One] {
+            assert!(!repeat_mode_icon_name(repeat).is_empty());
+            assert!(!repeat_mode_tooltip(repeat).is_empty());
         }
     }
 }

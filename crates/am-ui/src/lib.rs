@@ -27,13 +27,13 @@ pub use dialogs::{
 };
 pub use lyrics_page::HesperLyricsPage;
 pub use palette::{
-    DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK, THEME_CLASS_LIGHT,
-    THEME_CLASS_OPAQUE, default_palette_for_scheme, extract_palette_from_image_bytes,
-    extract_palette_pair_from_image_bytes, generate_palette_css, palette_pair_from_seed,
-    sync_window_opaque_class, sync_window_theme_class,
+    DecodedRgbaImage, DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK,
+    THEME_CLASS_LIGHT, THEME_CLASS_OPAQUE, decode_thumbnail_rgba, default_palette_for_scheme,
+    extract_palette_from_image_bytes, extract_palette_pair_from_image_bytes, generate_palette_css,
+    palette_pair_from_seed, sync_window_opaque_class, sync_window_theme_class,
 };
 pub use player_bar::{
-    HesperPlayerBar, format_duration_ms, playback_mode_icon_name, playback_mode_tooltip,
+    HesperPlayerBar, format_duration_ms, repeat_mode_icon_name, repeat_mode_tooltip,
 };
 pub use window::{
     CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel, SearchResultItem,
@@ -113,6 +113,8 @@ mod tests {
         assert!(css.contains(".hesper-nav-icon"));
         assert!(css.contains("hesper-play-paused"));
         assert!(css.contains(".hesper-queue-drawer"));
+        assert!(css.contains(".hesper-drawer-list"));
+        assert!(css.contains(".hesper-drawer-mode-pill"));
         assert!(css.contains(".hesper-lyrics-page-fg"));
 
         // 校验 window.ui 与 lyrics_page.ui 契约：主窗顶层 GtkStack + AdwOverlaySplitView，严禁外套 GtkScrolledWindow 包裹 lyrics_slot
@@ -126,6 +128,10 @@ mod tests {
         assert!(win_ui.contains("id=\"lyrics_page\""));
         assert!(win_ui.contains("id=\"nav_library_row\""));
         assert!(win_ui.contains("id=\"library_tabs_stack\""));
+        assert!(win_ui.contains("id=\"drawer_shuffle_btn\""));
+        assert!(win_ui.contains("id=\"drawer_repeat_btn\""));
+        assert!(win_ui.contains("id=\"drawer_autoplay_btn\""));
+        assert!(!win_ui.contains("id=\"nav_queue_row\""));
         assert!(!win_ui.contains("id=\"nav_collection_row\""));
         assert!(!win_ui.contains("id=\"nav_account_row\""));
         assert!(!win_ui.contains("id=\"sidebar_status_card\""));
@@ -142,6 +148,8 @@ mod tests {
         .expect("lookup lyrics_page.ui");
         let lyrics_ui = std::str::from_utf8(&lyrics_ui_bytes).expect("utf-8 lyrics_page.ui");
         assert!(lyrics_ui.contains("id=\"lyrics_slot\""));
+        assert!(lyrics_ui.contains("id=\"lyrics_settings_button\""));
+        assert!(lyrics_ui.contains("id=\"blend_mode_switch\""));
         assert!(lyrics_ui.contains("HesperArtworkFrame"));
 
         let settings_ui_bytes = gio::resources_lookup_data(

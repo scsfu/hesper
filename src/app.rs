@@ -33,9 +33,10 @@ use am_audio::{
     TrackEndReason,
 };
 use am_core::{
-    AudioClockReader, HesperConfig, OutputRouteMode, PlaybackCommand, PlaybackError, PlaybackEvent,
-    PlaybackMode, PlaybackQueueEngine, PlaybackSnapshot, PlaybackState, QueueAdvance, QueueTrackId,
-    RemoveQueueOutcome, XdgCacheStore, format_human_size,
+    AudioClockReader, HesperConfig, OutputRouteMode, PlaybackCommand, PlaybackControlState,
+    PlaybackError, PlaybackEvent, PlaybackQueueEngine, PlaybackSnapshot, PlaybackState,
+    QueueAdvance, QueueEntryOrigin, QueueSource, QueueTrackId, RemoveQueueOutcome, RepeatMode,
+    XdgCacheStore, format_human_size,
 };
 use am_lyrics::ParsedLyrics;
 use am_ui::{
@@ -44,7 +45,10 @@ use am_ui::{
     WrapperHealth, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
 #[cfg(feature = "online")]
-use am_ui::{AuthTokenState, WrapperHealthState, extract_palette_pair_from_image_bytes};
+use am_ui::{
+    AuthTokenState, WrapperHealthState, decode_thumbnail_rgba,
+    extract_palette_pair_from_image_bytes,
+};
 use gtk4::{gdk, glib, prelude::*};
 use libadwaita as adw;
 #[cfg(feature = "online")]
@@ -147,12 +151,18 @@ enum BackendAction {
     PlayCollection {
         collection_id: String,
     },
+    PlayCollectionTrack {
+        collection_id: String,
+        track_index: usize,
+    },
     EnqueueCollection {
         collection_id: String,
     },
     ClearQueue,
-    CyclePlaybackMode,
-    SetPlaybackMode(PlaybackMode),
+    SetShuffle(bool),
+    CycleRepeatMode,
+    SetRepeatMode(RepeatMode),
+    SetAutoplay(bool),
     PlayQueueIndex(usize),
     RemoveQueueIndex(usize),
     ReplayHistoryTrack {
@@ -163,6 +173,12 @@ enum BackendAction {
     PrefetchLibrary,
     LoadLibraryMore {
         tab: LibraryTab,
+    },
+    PersistLastPage(String),
+    SetLyricsBlendPlusLighter(bool),
+    SetLyricsShowTranslations(bool),
+    RequestArtworkThumbnail {
+        url: String,
     },
     ResumeOrStartQueue,
     ImportCookieFile(PathBuf),
@@ -208,9 +224,12 @@ enum UiUpdate {
     },
     LibraryLoaded(LibraryViewModel),
     CollectionLoaded(CollectionViewModel),
-    QueueUpdated(Vec<TrackListItem>),
+    QueueUpdated {
+        tracks: Vec<TrackListItem>,
+        source_header: Option<String>,
+    },
     HistoryUpdated(Vec<TrackListItem>),
-    PlaybackMode(PlaybackMode),
+    PlaybackControls(PlaybackControlState),
     LyricsLoaded {
         track_id: String,
         lyrics: Option<Arc<ParsedLyrics>>,
@@ -223,6 +242,12 @@ enum UiUpdate {
     ArtworkCleared {
         track_id: String,
     },
+    ThumbnailDecoded {
+        url: String,
+        width: i32,
+        height: i32,
+        pixels: Vec<u8>,
+    },
     AuthStatus(AuthStatus),
     WrapperHealth(WrapperHealth),
     OffsetState(OffsetState),
@@ -231,8 +256,15 @@ enum UiUpdate {
         strict: bool,
         volume: f32,
         idle_inhibit: bool,
+        last_page: String,
+        controls: PlaybackControlState,
+        lyrics_blend_plus_lighter: bool,
+        lyrics_show_translations: bool,
     },
     IdleInhibitEnabled(bool),
+    LyricsBlendPlusLighter(bool),
+    LyricsShowTranslations(bool),
+    CacheCleared,
     CacheSummary {
         summary: String,
         can_clear: bool,
@@ -321,9 +353,14 @@ pub fn run_gui() -> anyhow::Result<()> {
                         .send(BackendAction::ResumeOrStartQueue)
                         .await;
                 }
-                MprisUiControl::SetPlaybackMode(mode) => {
+                MprisUiControl::SetRepeatMode(repeat) => {
                     let _ = backend_tx_mpris
-                        .send(BackendAction::SetPlaybackMode(mode))
+                        .send(BackendAction::SetRepeatMode(repeat))
+                        .await;
+                }
+                MprisUiControl::SetShuffle(shuffle) => {
+                    let _ = backend_tx_mpris
+                        .send(BackendAction::SetShuffle(shuffle))
                         .await;
                 }
             }
@@ -515,6 +552,15 @@ fn wire_glib_event_loops(
                 UiAction::PlayCollection { collection_id } => {
                     let _ = backend_act.try_send(BackendAction::PlayCollection { collection_id });
                 }
+                UiAction::PlayCollectionTrack {
+                    collection_id,
+                    track_index,
+                } => {
+                    let _ = backend_act.try_send(BackendAction::PlayCollectionTrack {
+                        collection_id,
+                        track_index,
+                    });
+                }
                 UiAction::EnqueueCollection { collection_id } => {
                     let _ =
                         backend_act.try_send(BackendAction::EnqueueCollection { collection_id });
@@ -611,11 +657,17 @@ fn wire_glib_event_loops(
                 UiAction::ToggleQueueDrawer(open) => {
                     win.set_queue_drawer_open(open);
                 }
-                UiAction::CyclePlaybackMode => {
-                    let _ = backend_act.try_send(BackendAction::CyclePlaybackMode);
+                UiAction::SetShuffle(enabled) => {
+                    let _ = backend_act.try_send(BackendAction::SetShuffle(enabled));
                 }
-                UiAction::SetPlaybackMode(mode) => {
-                    let _ = backend_act.try_send(BackendAction::SetPlaybackMode(mode));
+                UiAction::CycleRepeatMode => {
+                    let _ = backend_act.try_send(BackendAction::CycleRepeatMode);
+                }
+                UiAction::SetRepeatMode(repeat) => {
+                    let _ = backend_act.try_send(BackendAction::SetRepeatMode(repeat));
+                }
+                UiAction::SetAutoplay(enabled) => {
+                    let _ = backend_act.try_send(BackendAction::SetAutoplay(enabled));
                 }
                 UiAction::PlayQueueIndex(idx) => {
                     let _ = backend_act.try_send(BackendAction::PlayQueueIndex(idx));
@@ -637,6 +689,20 @@ fn wire_glib_event_loops(
                 }
                 UiAction::LoadLibraryMore { tab } => {
                     let _ = backend_act.try_send(BackendAction::LoadLibraryMore { tab });
+                }
+                UiAction::PersistLastPage(page) => {
+                    let _ = backend_act.try_send(BackendAction::PersistLastPage(page));
+                }
+                UiAction::SetLyricsBlendPlusLighter(enabled) => {
+                    win.set_lyrics_blend_plus_lighter(enabled);
+                    let _ = backend_act.try_send(BackendAction::SetLyricsBlendPlusLighter(enabled));
+                }
+                UiAction::SetLyricsShowTranslations(show) => {
+                    win.set_lyrics_show_translations(show);
+                    let _ = backend_act.try_send(BackendAction::SetLyricsShowTranslations(show));
+                }
+                UiAction::RequestArtworkThumbnail { url } => {
+                    let _ = backend_act.try_send(BackendAction::RequestArtworkThumbnail { url });
                 }
             }
         }
@@ -751,14 +817,17 @@ fn wire_glib_event_loops(
                         col.tracks.len()
                     ));
                 }
-                UiUpdate::QueueUpdated(tracks) => {
-                    win.set_queue(&tracks);
+                UiUpdate::QueueUpdated {
+                    tracks,
+                    source_header,
+                } => {
+                    win.set_queue(&tracks, source_header.as_deref());
                 }
                 UiUpdate::HistoryUpdated(tracks) => {
                     win.set_history(&tracks);
                 }
-                UiUpdate::PlaybackMode(mode) => {
-                    win.set_playback_mode(mode);
+                UiUpdate::PlaybackControls(controls) => {
+                    win.set_playback_controls(controls);
                 }
                 UiUpdate::LyricsLoaded { track_id, lyrics } => {
                     if state_upd.borrow().active_track_id.as_deref() == Some(&track_id)
@@ -789,6 +858,23 @@ fn wire_glib_event_loops(
                         win.set_palette_pair(None);
                     }
                 }
+                UiUpdate::ThumbnailDecoded {
+                    url,
+                    width,
+                    height,
+                    pixels,
+                } => {
+                    let gbytes = glib::Bytes::from_owned(pixels);
+                    let tex: gdk::Texture = gdk::MemoryTexture::new(
+                        width,
+                        height,
+                        gdk::MemoryFormat::R8g8b8a8,
+                        &gbytes,
+                        (width as usize) * 4,
+                    )
+                    .upcast();
+                    win.set_artwork_thumbnail(&url, &tex);
+                }
                 UiUpdate::AuthStatus(status) => {
                     win.set_auth_status(&status);
                 }
@@ -805,18 +891,35 @@ fn wire_glib_event_loops(
                     strict,
                     volume,
                     idle_inhibit,
+                    last_page,
+                    controls,
+                    lyrics_blend_plus_lighter,
+                    lyrics_show_translations,
                 } => {
                     win.player_bar().bind_snapshot(&PlaybackSnapshot {
                         strict_bit_perfect: strict,
                         volume,
                         ..PlaybackSnapshot::default()
                     });
+                    win.set_playback_controls(controls);
                     win.set_idle_inhibit_enabled(idle_inhibit);
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);
+                    win.set_lyrics_blend_plus_lighter(lyrics_blend_plus_lighter);
+                    win.set_lyrics_show_translations(lyrics_show_translations);
+                    win.restore_startup_page(SidebarPage::from_persist_key(&last_page));
                 }
                 UiUpdate::IdleInhibitEnabled(enabled) => {
                     win.set_idle_inhibit_enabled(enabled);
                     inhib_upd.borrow_mut().set_enabled(&win, enabled);
+                }
+                UiUpdate::LyricsBlendPlusLighter(enabled) => {
+                    win.set_lyrics_blend_plus_lighter(enabled);
+                }
+                UiUpdate::LyricsShowTranslations(show) => {
+                    win.set_lyrics_show_translations(show);
+                }
+                UiUpdate::CacheCleared => {
+                    win.clear_thumbnail_cache();
                 }
                 UiUpdate::CacheSummary { summary, can_clear } => {
                     win.set_cache_summary(&summary, can_clear);
@@ -920,18 +1023,20 @@ async fn run_backend_coordinator(
         s.route_mode = active_route_mode;
     });
 
+    let controls = config.playback_controls();
     let _ = ui_tx
         .send(UiUpdate::InitialSettings {
             strict,
             volume,
             idle_inhibit: config.idle_inhibit_enabled,
+            last_page: config.last_page.clone(),
+            controls,
+            lyrics_blend_plus_lighter: config.lyrics_blend_plus_lighter,
+            lyrics_show_translations: config.lyrics_show_translations,
         })
         .await;
-    let _ = ui_tx
-        .send(UiUpdate::PlaybackMode(config.playback_mode))
-        .await;
     let _ = mpris_upd_tx
-        .send(MprisUpdate::PlaybackMode(config.playback_mode))
+        .send(MprisUpdate::PlaybackControls(controls))
         .await;
     push_cache_summary(cache_store.as_ref(), &ui_tx).await;
     let _ = ui_tx
@@ -944,8 +1049,7 @@ async fn run_backend_coordinator(
     );
     let _ = ui_tx.send(UiUpdate::OffsetState(initial_offset)).await;
 
-    let mut queue_engine: PlaybackQueueEngine<QueueTrack> =
-        PlaybackQueueEngine::new(config.playback_mode);
+    let mut queue_engine: PlaybackQueueEngine<QueueTrack> = PlaybackQueueEngine::new(controls);
     #[cfg_attr(not(feature = "online"), allow(unused_mut))]
     let mut search_song_cache: HashMap<String, QueueTrack> = HashMap::new();
     #[cfg_attr(not(feature = "online"), allow(unused_mut))]
@@ -968,6 +1072,12 @@ async fn run_backend_coordinator(
     let mut autoplay_in_flight = false;
     #[cfg_attr(not(feature = "online"), allow(unused_mut, unused_variables))]
     let mut autoplay_play_when_ready = false;
+    #[cfg(feature = "online")]
+    let mut last_autoplay_empty_seed: Option<String> = None;
+    #[cfg(feature = "online")]
+    let thumb_in_flight = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+    #[cfg(feature = "online")]
+    let thumb_sem = Arc::new(tokio::sync::Semaphore::new(4));
 
     #[cfg(feature = "online")]
     let mut storefront = "us".to_string();
@@ -1212,8 +1322,9 @@ async fn run_backend_coordinator(
                             }
                         }
                         let first_new_idx = queue_engine.len();
-                        let added = queue_engine.extend(new_tracks);
+                        let added = queue_engine.extend_autoplay(new_tracks);
                         if added > 0 {
+                            last_autoplay_empty_seed = None;
                             if play_now
                                 && let Some(track) = queue_engine.select_index(first_new_idx).cloned()
                             {
@@ -1254,14 +1365,18 @@ async fn run_backend_coordinator(
                                     "∞ Autoplay added {added} related tracks"
                                 )))
                                 .await;
-                        } else if play_now {
-                            let eng = Arc::clone(&engine);
-                            let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
-                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
-                            let _ = ui_tx.send(UiUpdate::Status("∞ Autoplay found no more related tracks".to_string())).await;
+                        } else {
+                            last_autoplay_empty_seed = Some(ap_outcome.seed_track_id);
+                            if play_now {
+                                let eng = Arc::clone(&engine);
+                                let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                                push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
+                                let _ = ui_tx.send(UiUpdate::Status("∞ Autoplay found no more related tracks".to_string())).await;
+                            }
                         }
                     }
                     Err(e) => {
+                        last_autoplay_empty_seed = Some(ap_outcome.seed_track_id);
                         if play_now {
                             let eng = Arc::clone(&engine);
                             let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
@@ -1393,11 +1508,12 @@ async fn run_backend_coordinator(
                                             &mpris_upd_tx,
                                             &worker_done_tx,
                                         ).await;
-                                        maybe_spawn_autoplay_prefetch(
+                                        maybe_spawn_autoplay_prefill(
                                             &queue_engine,
                                             &mut autoplay_in_flight,
                                             false,
                                             &mut autoplay_play_when_ready,
+                                            &mut last_autoplay_empty_seed,
                                             amp_client.as_ref(),
                                             &storefront,
                                             Some(&track),
@@ -1416,11 +1532,12 @@ async fn run_backend_coordinator(
                                         .and_then(|id| search_song_cache.get(id))
                                         .or_else(|| queue_engine.current_track())
                                         .or_else(|| queue_engine.history().first());
-                                    if !maybe_spawn_autoplay_prefetch(
+                                    if !maybe_spawn_autoplay_prefill(
                                         &queue_engine,
                                         &mut autoplay_in_flight,
                                         true,
                                         &mut autoplay_play_when_ready,
+                                        &mut last_autoplay_empty_seed,
                                         amp_client.as_ref(),
                                         &storefront,
                                         seed_track,
@@ -1568,11 +1685,12 @@ async fn run_backend_coordinator(
                                                     &mpris_upd_tx,
                                                     &worker_done_tx,
                                                 ).await;
-                                                maybe_spawn_autoplay_prefetch(
+                                                maybe_spawn_autoplay_prefill(
                                                     &queue_engine,
                                                     &mut autoplay_in_flight,
                                                     false,
                                                     &mut autoplay_play_when_ready,
+                                                    &mut last_autoplay_empty_seed,
                                                     amp_client.as_ref(),
                                                     &storefront,
                                                     Some(&track),
@@ -1591,11 +1709,12 @@ async fn run_backend_coordinator(
                                                 .and_then(|id| search_song_cache.get(id))
                                                 .or_else(|| queue_engine.current_track())
                                                 .or_else(|| queue_engine.history().first());
-                                            if maybe_spawn_autoplay_prefetch(
+                                            if maybe_spawn_autoplay_prefill(
                                                 &queue_engine,
                                                 &mut autoplay_in_flight,
                                                 true,
                                                 &mut autoplay_play_when_ready,
+                                                &mut last_autoplay_empty_seed,
                                                 amp_client.as_ref(),
                                                 &storefront,
                                                 seed_track,
@@ -1721,7 +1840,12 @@ async fn run_backend_coordinator(
                         match item.kind {
                             SearchResultKind::Song => {
                                 if let Some(track) = search_song_cache.get(&item.id).cloned() {
-                                    queue_engine.enqueue_or_focus(track.clone());
+                                    #[cfg(feature = "online")]
+                                    {
+                                        last_autoplay_empty_seed = None;
+                                    }
+                                    // 搜索结果内点播单曲：仅将该单曲入队
+                                    queue_engine.replace_single_track(track.clone(), QueueSource::SearchSingle);
                                     queue_engine.record_history(track.clone());
                                     push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                                     #[cfg(feature = "online")]
@@ -1748,11 +1872,13 @@ async fn run_backend_coordinator(
                                             &mpris_upd_tx,
                                             &worker_done_tx,
                                         ).await;
-                                        maybe_spawn_autoplay_prefetch(
+                                        // 搜索单曲开播时若开启了 ∞ 自动播放，立即在后台预填类似歌曲进「继续播放」
+                                        maybe_spawn_autoplay_prefill(
                                             &queue_engine,
                                             &mut autoplay_in_flight,
                                             false,
                                             &mut autoplay_play_when_ready,
+                                            &mut last_autoplay_empty_seed,
                                             amp_client.as_ref(),
                                             &storefront,
                                             Some(&track),
@@ -1940,7 +2066,31 @@ async fn run_backend_coordinator(
                                 let resolved_track = search_song_cache.get(&item.id).cloned();
 
                                 if let Some(track) = resolved_track {
-                                    queue_engine.enqueue_or_focus(track.clone());
+                                    #[cfg(feature = "online")]
+                                    {
+                                        last_autoplay_empty_seed = None;
+                                    }
+                                    // 在资料库「Songs」视图点播时，将已加载的资料库曲目上下文自动入队
+                                    let lib_tracks: Vec<QueueTrack> = library_pages
+                                        [library_tab_index(LibraryTab::Songs)]
+                                    .items
+                                    .iter()
+                                    .filter_map(|it| search_song_cache.get(&it.id).cloned())
+                                    .collect();
+                                    if let Some(pos) =
+                                        lib_tracks.iter().position(|t| t.id == track.id)
+                                    {
+                                        queue_engine.replace_queue_with_source(
+                                            lib_tracks,
+                                            Some(pos),
+                                            QueueSource::LibrarySongs,
+                                        );
+                                    } else {
+                                        queue_engine.replace_single_track(
+                                            track.clone(),
+                                            QueueSource::LibrarySongs,
+                                        );
+                                    }
                                     queue_engine.record_history(track.clone());
                                     push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                                     #[cfg(feature = "online")]
@@ -1967,11 +2117,12 @@ async fn run_backend_coordinator(
                                             &mpris_upd_tx,
                                             &worker_done_tx,
                                         ).await;
-                                        maybe_spawn_autoplay_prefetch(
+                                        maybe_spawn_autoplay_prefill(
                                             &queue_engine,
                                             &mut autoplay_in_flight,
                                             false,
                                             &mut autoplay_play_when_ready,
+                                            &mut last_autoplay_empty_seed,
                                             amp_client.as_ref(),
                                             &storefront,
                                             Some(&track),
@@ -2062,11 +2213,12 @@ async fn run_backend_coordinator(
                                     &mpris_upd_tx,
                                     &worker_done_tx,
                                 ).await;
-                                maybe_spawn_autoplay_prefetch(
+                                maybe_spawn_autoplay_prefill(
                                     &queue_engine,
                                     &mut autoplay_in_flight,
                                     false,
                                     &mut autoplay_play_when_ready,
+                                    &mut last_autoplay_empty_seed,
                                     amp_client.as_ref(),
                                     &storefront,
                                     Some(&track),
@@ -2076,6 +2228,10 @@ async fn run_backend_coordinator(
                             #[cfg(not(feature = "online"))]
                             let _ = track;
                         } else if let Some(track) = search_song_cache.get(&track_id).cloned() {
+                            #[cfg(feature = "online")]
+                            {
+                                last_autoplay_empty_seed = None;
+                            }
                             queue_engine.enqueue_or_focus(track.clone());
                             queue_engine.record_history(track.clone());
                             push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
@@ -2103,11 +2259,12 @@ async fn run_backend_coordinator(
                                     &mpris_upd_tx,
                                     &worker_done_tx,
                                 ).await;
-                                maybe_spawn_autoplay_prefetch(
+                                maybe_spawn_autoplay_prefill(
                                     &queue_engine,
                                     &mut autoplay_in_flight,
                                     false,
                                     &mut autoplay_play_when_ready,
+                                    &mut last_autoplay_empty_seed,
                                     amp_client.as_ref(),
                                     &storefront,
                                     Some(&track),
@@ -2129,9 +2286,16 @@ async fn run_backend_coordinator(
                         if let Some(col) = collection_cache.get(&collection_id)
                             && !col.tracks.is_empty()
                         {
+                            last_autoplay_empty_seed = None;
                             let tracks: Vec<QueueTrack> =
                                 col.tracks.iter().map(QueueTrack::from_catalog_song).collect();
-                            queue_engine.replace_queue(tracks, Some(0));
+                            let source = match col.kind {
+                                CatalogCollectionKind::Album => QueueSource::Album(col.name.clone()),
+                                CatalogCollectionKind::Playlist => {
+                                    QueueSource::Playlist(col.name.clone())
+                                }
+                            };
+                            queue_engine.replace_queue_with_source(tracks, Some(0), source);
                             let first = queue_engine.current_track().cloned().expect("non-empty");
                             queue_engine.record_history(first.clone());
                             push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
@@ -2157,11 +2321,12 @@ async fn run_backend_coordinator(
                                 &mpris_upd_tx,
                                 &worker_done_tx,
                             ).await;
-                            maybe_spawn_autoplay_prefetch(
+                            maybe_spawn_autoplay_prefill(
                                 &queue_engine,
                                 &mut autoplay_in_flight,
                                 false,
                                 &mut autoplay_play_when_ready,
+                                &mut last_autoplay_empty_seed,
                                 amp_client.as_ref(),
                                 &storefront,
                                 Some(&first),
@@ -2170,6 +2335,65 @@ async fn run_backend_coordinator(
                         }
                         #[cfg(not(feature = "online"))]
                         let _ = collection_id;
+                    }
+                    BackendAction::PlayCollectionTrack {
+                        collection_id,
+                        track_index,
+                    } => {
+                        #[cfg(feature = "online")]
+                        if let Some(col) = collection_cache.get(&collection_id)
+                            && !col.tracks.is_empty()
+                        {
+                            last_autoplay_empty_seed = None;
+                            let tracks: Vec<QueueTrack> =
+                                col.tracks.iter().map(QueueTrack::from_catalog_song).collect();
+                            let idx = track_index.min(tracks.len().saturating_sub(1));
+                            let source = match col.kind {
+                                CatalogCollectionKind::Album => QueueSource::Album(col.name.clone()),
+                                CatalogCollectionKind::Playlist => {
+                                    QueueSource::Playlist(col.name.clone())
+                                }
+                            };
+                            queue_engine.replace_queue_with_source(tracks, Some(idx), source);
+                            let chosen = queue_engine.current_track().cloned().expect("valid idx");
+                            queue_engine.record_history(chosen.clone());
+                            push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
+                            active_session_id = active_session_id.wrapping_add(1);
+                            start_track_session(
+                                active_session_id,
+                                chosen.clone(),
+                                0,
+                                strict,
+                                volume,
+                                Arc::clone(&engine),
+                                &mut active_ctrl,
+                                &mut current_online_plan,
+                                &storefront,
+                                amp_client.as_ref(),
+                                http_client.as_ref(),
+                                wrapper_client.as_ref(),
+                                prefetch_coord.as_ref(),
+                                wrapper_online,
+                                &queue_engine,
+                                cache_store.as_ref(),
+                                &ui_tx,
+                                &mpris_upd_tx,
+                                &worker_done_tx,
+                            ).await;
+                            maybe_spawn_autoplay_prefill(
+                                &queue_engine,
+                                &mut autoplay_in_flight,
+                                false,
+                                &mut autoplay_play_when_ready,
+                                &mut last_autoplay_empty_seed,
+                                amp_client.as_ref(),
+                                &storefront,
+                                Some(&chosen),
+                                &autoplay_tx,
+                            );
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = (collection_id, track_index);
                     }
                     BackendAction::EnqueueCollection { collection_id } => {
                         #[cfg(feature = "online")]
@@ -2182,6 +2406,10 @@ async fn run_backend_coordinator(
                         let _ = collection_id;
                     }
                     BackendAction::ClearQueue => {
+                        #[cfg(feature = "online")]
+                        {
+                            last_autoplay_empty_seed = None;
+                        }
                         queue_engine.clear();
                         active_session_id = active_session_id.wrapping_add(1);
                         if let Some(ctrl) = active_ctrl.take() {
@@ -2192,17 +2420,15 @@ async fn run_backend_coordinator(
                         push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, false).await;
                         let _ = ui_tx.send(UiUpdate::Toast("Cleared queue".to_string())).await;
                     }
-                    BackendAction::CyclePlaybackMode | BackendAction::SetPlaybackMode(_) => {
-                        let next_mode = match action {
-                            BackendAction::CyclePlaybackMode => queue_engine.mode().next_mode(),
-                            BackendAction::SetPlaybackMode(m) => m,
-                            _ => unreachable!(),
-                        };
-                        queue_engine.set_mode(next_mode);
-                        config.playback_mode = next_mode;
+                    BackendAction::SetShuffle(enabled) => {
+                        queue_engine.set_shuffle(enabled);
+                        let next_controls = queue_engine.controls();
+                        config.set_playback_controls(next_controls);
                         persist_config_async(&config, &config_path);
-                        let _ = ui_tx.send(UiUpdate::PlaybackMode(next_mode)).await;
-                        let _ = mpris_upd_tx.send(MprisUpdate::PlaybackMode(next_mode)).await;
+                        let _ = ui_tx.send(UiUpdate::PlaybackControls(next_controls)).await;
+                        let _ = mpris_upd_tx
+                            .send(MprisUpdate::PlaybackControls(next_controls))
+                            .await;
                         push_queue_and_history(
                             &ui_tx,
                             &mpris_upd_tx,
@@ -2212,17 +2438,89 @@ async fn run_backend_coordinator(
                         .await;
                         let _ = ui_tx
                             .send(UiUpdate::Status(format!(
-                                "Playback mode: {}",
-                                next_mode.display_label()
+                                "Shuffle: {}",
+                                if enabled { "On" } else { "Off" }
                             )))
+                            .await;
+                    }
+                    BackendAction::CycleRepeatMode | BackendAction::SetRepeatMode(_) => {
+                        let next_repeat = match action {
+                            BackendAction::CycleRepeatMode => queue_engine.controls().repeat.next_mode(),
+                            BackendAction::SetRepeatMode(r) => r,
+                            _ => unreachable!(),
+                        };
+                        queue_engine.set_repeat(next_repeat);
+                        let next_controls = queue_engine.controls();
+                        config.set_playback_controls(next_controls);
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx.send(UiUpdate::PlaybackControls(next_controls)).await;
+                        let _ = mpris_upd_tx
+                            .send(MprisUpdate::PlaybackControls(next_controls))
+                            .await;
+                        push_queue_and_history(
+                            &ui_tx,
+                            &mpris_upd_tx,
+                            &queue_engine,
+                            active_ctrl.is_some(),
+                        )
+                        .await;
+                        let _ = ui_tx
+                            .send(UiUpdate::Status(next_repeat.display_label().to_string()))
                             .await;
                         #[cfg(feature = "online")]
                         if let Some(cur) = queue_engine.current_track().cloned() {
-                            maybe_spawn_autoplay_prefetch(
+                            maybe_spawn_autoplay_prefill(
                                 &queue_engine,
                                 &mut autoplay_in_flight,
                                 false,
                                 &mut autoplay_play_when_ready,
+                                &mut last_autoplay_empty_seed,
+                                amp_client.as_ref(),
+                                &storefront,
+                                Some(&cur),
+                                &autoplay_tx,
+                            );
+                        }
+                    }
+                    BackendAction::SetAutoplay(enabled) => {
+                        #[cfg(feature = "online")]
+                        {
+                            last_autoplay_empty_seed = None;
+                        }
+                        let trimmed = queue_engine.set_autoplay(enabled);
+                        let next_controls = queue_engine.controls();
+                        config.set_playback_controls(next_controls);
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx.send(UiUpdate::PlaybackControls(next_controls)).await;
+                        let _ = mpris_upd_tx
+                            .send(MprisUpdate::PlaybackControls(next_controls))
+                            .await;
+                        push_queue_and_history(
+                            &ui_tx,
+                            &mpris_upd_tx,
+                            &queue_engine,
+                            active_ctrl.is_some(),
+                        )
+                        .await;
+                        let _ = ui_tx
+                            .send(UiUpdate::Status(if enabled {
+                                "∞ Autoplay: On".to_string()
+                            } else if trimmed > 0 {
+                                format!("∞ Autoplay: Off (removed {trimmed} queued suggestions)")
+                            } else {
+                                "∞ Autoplay: Off".to_string()
+                            }))
+                            .await;
+                        #[cfg(feature = "online")]
+                        if enabled
+                            && let Some(cur) = queue_engine.current_track().cloned()
+                        {
+                            maybe_spawn_autoplay_prefill(
+                                &queue_engine,
+                                &mut autoplay_in_flight,
+                                false,
+                                &mut autoplay_play_when_ready,
+                                &mut last_autoplay_empty_seed,
                                 amp_client.as_ref(),
                                 &storefront,
                                 Some(&cur),
@@ -2258,11 +2556,12 @@ async fn run_backend_coordinator(
                                     &mpris_upd_tx,
                                     &worker_done_tx,
                                 ).await;
-                                maybe_spawn_autoplay_prefetch(
+                                maybe_spawn_autoplay_prefill(
                                     &queue_engine,
                                     &mut autoplay_in_flight,
                                     false,
                                     &mut autoplay_play_when_ready,
+                                    &mut last_autoplay_empty_seed,
                                     amp_client.as_ref(),
                                     &storefront,
                                     Some(&track),
@@ -2284,7 +2583,7 @@ async fn run_backend_coordinator(
                                         active_session_id = active_session_id.wrapping_add(1);
                                         start_track_session(
                                             active_session_id,
-                                            track,
+                                            track.clone(),
                                             0,
                                             strict,
                                             volume,
@@ -2303,6 +2602,17 @@ async fn run_backend_coordinator(
                                             &mpris_upd_tx,
                                             &worker_done_tx,
                                         ).await;
+                                        maybe_spawn_autoplay_prefill(
+                                            &queue_engine,
+                                            &mut autoplay_in_flight,
+                                            false,
+                                            &mut autoplay_play_when_ready,
+                                            &mut last_autoplay_empty_seed,
+                                            amp_client.as_ref(),
+                                            &storefront,
+                                            Some(&track),
+                                            &autoplay_tx,
+                                        );
                                     }
                                     #[cfg(not(feature = "online"))]
                                     let _ = track;
@@ -2325,6 +2635,20 @@ async fn run_backend_coordinator(
                                     active_ctrl.is_some(),
                                 )
                                 .await;
+                                #[cfg(feature = "online")]
+                                if let Some(cur) = queue_engine.current_track().cloned() {
+                                    maybe_spawn_autoplay_prefill(
+                                        &queue_engine,
+                                        &mut autoplay_in_flight,
+                                        false,
+                                        &mut autoplay_play_when_ready,
+                                        &mut last_autoplay_empty_seed,
+                                        amp_client.as_ref(),
+                                        &storefront,
+                                        Some(&cur),
+                                        &autoplay_tx,
+                                    );
+                                }
                             }
                             RemoveQueueOutcome::OutOfBounds => {}
                         }
@@ -2343,10 +2667,11 @@ async fn run_backend_coordinator(
                             push_queue_and_history(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                             #[cfg(feature = "online")]
                             {
+                                last_autoplay_empty_seed = None;
                                 active_session_id = active_session_id.wrapping_add(1);
                                 start_track_session(
                                     active_session_id,
-                                    track,
+                                    track.clone(),
                                     0,
                                     strict,
                                     volume,
@@ -2365,6 +2690,17 @@ async fn run_backend_coordinator(
                                     &mpris_upd_tx,
                                     &worker_done_tx,
                                 ).await;
+                                maybe_spawn_autoplay_prefill(
+                                    &queue_engine,
+                                    &mut autoplay_in_flight,
+                                    false,
+                                    &mut autoplay_play_when_ready,
+                                    &mut last_autoplay_empty_seed,
+                                    amp_client.as_ref(),
+                                    &storefront,
+                                    Some(&track),
+                                    &autoplay_tx,
+                                );
                             }
                         }
                     }
@@ -2843,6 +3179,7 @@ async fn run_backend_coordinator(
                             let s = Arc::clone(store);
                             match tokio::task::spawn_blocking(move || s.clear_media_cache()).await {
                                 Ok(Ok(cleared)) => {
+                                    let _ = ui_tx.send(UiUpdate::CacheCleared).await;
                                     let _ = ui_tx
                                         .send(UiUpdate::Toast(format!(
                                             "Cleared {} ({} cached files)",
@@ -2864,6 +3201,43 @@ async fn run_backend_coordinator(
                             }
                         }
                         push_cache_summary(cache_store.as_ref(), &ui_tx).await;
+                    }
+                    BackendAction::PersistLastPage(page) => {
+                        let normalized = SidebarPage::from_persist_key(&page)
+                            .persist_key()
+                            .unwrap_or("search")
+                            .to_string();
+                        if config.last_page != normalized {
+                            config.last_page = normalized;
+                            persist_config_async(&config, &config_path);
+                        }
+                    }
+                    BackendAction::SetLyricsBlendPlusLighter(enabled) => {
+                        config.lyrics_blend_plus_lighter = enabled;
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx
+                            .send(UiUpdate::LyricsBlendPlusLighter(enabled))
+                            .await;
+                    }
+                    BackendAction::SetLyricsShowTranslations(show) => {
+                        config.lyrics_show_translations = show;
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx.send(UiUpdate::LyricsShowTranslations(show)).await;
+                    }
+                    BackendAction::RequestArtworkThumbnail { url } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref() {
+                            spawn_artwork_thumbnail_task(
+                                Arc::clone(amp),
+                                cache_store.clone(),
+                                url,
+                                Arc::clone(&thumb_in_flight),
+                                Arc::clone(&thumb_sem),
+                                ui_tx.clone(),
+                            );
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = url;
                     }
                     BackendAction::SetLyricsOffset {
                         sink_node_name,
@@ -2928,6 +3302,7 @@ struct LibraryFetchOutcome {
 
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
 struct AutoplayFetchOutcome {
+    seed_track_id: String,
     #[cfg(feature = "online")]
     result: Result<Vec<CatalogSong>, am_api::amp::AmpError>,
     #[cfg(not(feature = "online"))]
@@ -3060,21 +3435,25 @@ fn spawn_library_prefetch_all(
 }
 
 #[cfg(feature = "online")]
+const AUTOPLAY_PREFILL_THRESHOLD: usize = 3;
+
+#[cfg(feature = "online")]
 #[allow(clippy::too_many_arguments)]
-fn maybe_spawn_autoplay_prefetch(
+fn maybe_spawn_autoplay_prefill(
     queue_engine: &PlaybackQueueEngine<QueueTrack>,
     in_flight: &mut bool,
     play_when_ready: bool,
     play_flag_slot: &mut bool,
+    last_empty_seed: &mut Option<String>,
     amp_client: Option<&Arc<AmpClient<KeyringStore>>>,
     storefront: &str,
     seed_track: Option<&QueueTrack>,
     tx: &tokio::sync::mpsc::Sender<AutoplayFetchOutcome>,
 ) -> bool {
     let should_trigger = if play_when_ready {
-        queue_engine.mode() == PlaybackMode::Autoplay
+        queue_engine.controls().autoplay
     } else {
-        queue_engine.is_at_tail_for_autoplay()
+        queue_engine.needs_autoplay_prefill(AUTOPLAY_PREFILL_THRESHOLD)
     };
     if !should_trigger {
         return false;
@@ -3097,6 +3476,9 @@ fn maybe_spawn_autoplay_prefetch(
         *play_flag_slot = false;
         return false;
     };
+    if !play_when_ready && last_empty_seed.as_deref() == Some(seed.id.as_str()) {
+        return false;
+    }
 
     *in_flight = true;
     let amp_bg = Arc::clone(amp);
@@ -3112,12 +3494,83 @@ fn maybe_spawn_autoplay_prefetch(
         let result = amp_bg
             .fetch_autoplay_tracks(&sf_bg, &seed_id, &seed_artist, &exclude, 8)
             .await;
-        let _ = tx_bg.send(AutoplayFetchOutcome { result }).await;
+        let _ = tx_bg
+            .send(AutoplayFetchOutcome {
+                seed_track_id: seed_id,
+                result,
+            })
+            .await;
     });
     true
 }
 
 #[cfg(feature = "online")]
+fn spawn_artwork_thumbnail_task(
+    amp: Arc<AmpClient<KeyringStore>>,
+    cache_store: Option<Arc<XdgCacheStore>>,
+    url: String,
+    in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
+    sem: Arc<tokio::sync::Semaphore>,
+    ui_tx: async_channel::Sender<UiUpdate>,
+) {
+    let trimmed = url.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(trimmed.clone())
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let _permit = sem.acquire_owned().await;
+        let cached = if let Some(store) = cache_store.as_ref() {
+            let st = Arc::clone(store);
+            let u = trimmed.clone();
+            tokio::task::spawn_blocking(move || st.read_artwork(&u).map(|(b, _)| b))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        let bytes_opt = if let Some(bytes) = cached {
+            Some(bytes)
+        } else if let Ok(bytes) = amp.download_bytes(&trimmed).await {
+            if let Some(store) = cache_store.as_ref() {
+                let st = Arc::clone(store);
+                let u = trimmed.clone();
+                let b = bytes.clone();
+                let _ = tokio::task::spawn_blocking(move || st.write_artwork(&u, &b)).await;
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+
+        if let Some(bytes) = bytes_opt
+            && let Ok(Some(decoded)) =
+                tokio::task::spawn_blocking(move || decode_thumbnail_rgba(&bytes, 80)).await
+        {
+            let _ = ui_tx
+                .send(UiUpdate::ThumbnailDecoded {
+                    url: trimmed.clone(),
+                    width: decoded.width as i32,
+                    height: decoded.height as i32,
+                    pixels: decoded.pixels,
+                })
+                .await;
+        }
+        in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&trimmed);
+    });
+}
+
 fn library_tab_index(tab: LibraryTab) -> usize {
     match tab {
         LibraryTab::Songs => 0,
@@ -3247,7 +3700,13 @@ fn persist_config_async(config: &HesperConfig, path: &Path) {
     });
 }
 
-fn track_to_list_item(t: &QueueTrack, is_current: bool, is_playing: bool) -> TrackListItem {
+fn track_to_list_item(
+    t: &QueueTrack,
+    queue_index: usize,
+    is_current: bool,
+    is_playing: bool,
+    is_autoplay: bool,
+) -> TrackListItem {
     TrackListItem {
         track_id: t.id.clone(),
         title: t.title.clone(),
@@ -3259,6 +3718,9 @@ fn track_to_list_item(t: &QueueTrack, is_current: bool, is_playing: bool) -> Tra
         bit_depth: t.estimated_bit_depth(),
         is_playing: is_current && is_playing,
         is_current,
+        artwork_url: t.artwork_url.clone(),
+        queue_index,
+        is_autoplay,
     }
 }
 
@@ -3270,15 +3732,25 @@ async fn push_queue_and_history(
 ) {
     let cur = queue_engine.current_index();
     let queue_items: Vec<TrackListItem> = queue_engine
-        .queue()
-        .iter()
-        .enumerate()
-        .map(|(idx, t)| track_to_list_item(t, cur == Some(idx), is_playing))
+        .ordered_display_indices()
+        .into_iter()
+        .filter_map(|idx| {
+            queue_engine.queue().get(idx).map(|t| {
+                track_to_list_item(
+                    t,
+                    idx,
+                    cur == Some(idx),
+                    is_playing,
+                    queue_engine.origin_at(idx) == QueueEntryOrigin::Autoplay,
+                )
+            })
+        })
         .collect();
     let history_items: Vec<TrackListItem> = queue_engine
         .history()
         .iter()
-        .map(|t| track_to_list_item(t, false, false))
+        .enumerate()
+        .map(|(idx, t)| track_to_list_item(t, idx, false, false, false))
         .collect();
 
     let _ = mpris_upd_tx
@@ -3288,7 +3760,12 @@ async fn push_queue_and_history(
             can_seek: !queue_engine.is_empty(),
         })
         .await;
-    let _ = ui_tx.send(UiUpdate::QueueUpdated(queue_items)).await;
+    let _ = ui_tx
+        .send(UiUpdate::QueueUpdated {
+            tracks: queue_items,
+            source_header: queue_engine.source().display_header(),
+        })
+        .await;
     let _ = ui_tx.send(UiUpdate::HistoryUpdated(history_items)).await;
 }
 
@@ -3804,7 +4281,8 @@ fn collection_to_ui(
         tracks: col
             .tracks
             .iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(idx, t)| {
                 let qt = QueueTrack::from_catalog_song(t);
                 TrackListItem {
                     track_id: t.id.clone(),
@@ -3817,6 +4295,9 @@ fn collection_to_ui(
                     bit_depth: qt.estimated_bit_depth(),
                     is_playing: false,
                     is_current: current_track_id == Some(t.id.as_str()),
+                    artwork_url: t.artwork_url.clone(),
+                    queue_index: idx,
+                    is_autoplay: false,
                 }
             })
             .collect(),

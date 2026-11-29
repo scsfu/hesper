@@ -111,27 +111,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                         }
                       }
 
-                      Gtk.ListBoxRow nav_queue_row {
-                        name: "queue";
-                        Gtk.Box {
-                          orientation: horizontal;
-                          spacing: 12;
-                          valign: center;
-                          Gtk.Image {
-                            icon-name: "view-list-symbolic";
-                            pixel-size: 16;
-                            valign: center;
-                            styles ["hesper-nav-icon"]
-                          }
-                          Gtk.Label {
-                            label: "Queue";
-                            xalign: 0.0;
-                            valign: center;
-                            styles ["hesper-nav-label"]
-                          }
-                        }
-                      }
-
                       Gtk.ListBoxRow nav_settings_row {
                         name: "settings";
                         Gtk.Box {
@@ -535,58 +514,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                       }
 
                       Gtk.StackPage {
-                        name: "queue";
-                        child: Gtk.Box queue_page_box {
-                          orientation: vertical;
-                          spacing: 12;
-
-                          Gtk.Box queue_header_box {
-                            orientation: horizontal;
-                            spacing: 12;
-
-                            Gtk.Label queue_summary_label {
-                              label: "Playback Queue (0 tracks)";
-                              hexpand: true;
-                              xalign: 0.0;
-                              ellipsize: end;
-                              styles ["title-3"]
-                            }
-
-                            Gtk.Button clear_queue_button {
-                              label: "Clear Queue";
-                              styles ["destructive-action", "pill"]
-                            }
-                          }
-
-                          Gtk.Stack queue_stack {
-                            vexpand: true;
-
-                            Gtk.StackPage {
-                              name: "empty";
-                              child: Adw.StatusPage queue_empty_status {
-                                icon-name: "view-list-symbolic";
-                                title: "Queue is Empty";
-                                description: "Play or enqueue tracks from Search or an Album/Playlist.";
-                              };
-                            }
-
-                            Gtk.StackPage {
-                              name: "list";
-                              child: Gtk.ScrolledWindow {
-                                vexpand: true;
-                                hscrollbar-policy: never;
-
-                                Gtk.ListBox queue_tracks_list {
-                                  selection-mode: none;
-                                  styles ["boxed-list"]
-                                }
-                              };
-                            }
-                          }
-                        };
-                      }
-
-                      Gtk.StackPage {
                         name: "settings";
                         child: $HesperSettingsPage settings_page {};
                       }
@@ -660,11 +587,94 @@ template $HesperWindow: Adw.ApplicationWindow {
           }
         }
 
-        Gtk.Label drawer_subtitle_label {
-          label: "Sequential · 0 tracks";
-          xalign: 0.0;
-          ellipsize: end;
-          styles ["caption", "dim-label"]
+        // 顶部三颗独立播控胶囊：🔀 Shuffle · 🔁 Repeat · ∞ Autoplay
+        Gtk.Box drawer_modes_box {
+          orientation: horizontal;
+          spacing: 6;
+          homogeneous: true;
+
+          Gtk.ToggleButton drawer_shuffle_btn {
+            tooltip-text: "Shuffle: Off";
+            styles ["flat", "pill", "hesper-drawer-mode-pill", "hesper-mode-btn"]
+
+            child: Gtk.Box {
+              orientation: horizontal;
+              spacing: 6;
+              halign: center;
+              valign: center;
+
+              Gtk.Image {
+                icon-name: "media-playlist-shuffle-symbolic";
+                pixel-size: 14;
+              }
+              Gtk.Label {
+                label: "Shuffle";
+                styles ["caption-heading"]
+              }
+            };
+          }
+
+          Gtk.Button drawer_repeat_btn {
+            tooltip-text: "Repeat: Off";
+            styles ["flat", "pill", "hesper-drawer-mode-pill", "hesper-mode-btn"]
+
+            child: Gtk.Box {
+              orientation: horizontal;
+              spacing: 6;
+              halign: center;
+              valign: center;
+
+              Gtk.Image drawer_repeat_icon {
+                icon-name: "media-playlist-repeat-symbolic";
+                pixel-size: 14;
+              }
+              Gtk.Label drawer_repeat_label {
+                label: "Repeat";
+                styles ["caption-heading"]
+              }
+            };
+          }
+
+          Gtk.ToggleButton drawer_autoplay_btn {
+            tooltip-text: "∞ Autoplay: Off";
+            styles ["flat", "pill", "hesper-drawer-mode-pill", "hesper-mode-btn"]
+
+            child: Gtk.Box {
+              orientation: horizontal;
+              spacing: 6;
+              halign: center;
+              valign: center;
+
+              Gtk.Image {
+                icon-name: "hesper-autoplay-symbolic";
+                pixel-size: 14;
+              }
+              Gtk.Label {
+                label: "Autoplay";
+                styles ["caption-heading"]
+              }
+            };
+          }
+        }
+
+        Gtk.Box drawer_meta_box {
+          orientation: vertical;
+          spacing: 2;
+
+          Gtk.Label drawer_source_label {
+            label: "";
+            visible: false;
+            xalign: 0.0;
+            ellipsize: end;
+            styles ["caption-heading"]
+          }
+
+          Gtk.Label drawer_subtitle_label {
+            label: "Standard · 0 tracks";
+            xalign: 0.0;
+            ellipsize: end;
+            styles ["caption", "dim-label"]
+          }
         }
 
         Gtk.Stack drawer_stack {
@@ -693,7 +703,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                   Gtk.ListBox drawer_up_next_list {
                     selection-mode: none;
-                    styles ["boxed-list"]
+                    styles ["hesper-drawer-list"]
                   }
                 };
               }
@@ -722,7 +732,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                   Gtk.ListBox drawer_history_list {
                     selection-mode: none;
-                    styles ["boxed-list"]
+                    styles ["hesper-drawer-list"]
                   }
                 };
               }

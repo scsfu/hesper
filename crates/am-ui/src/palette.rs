@@ -38,6 +38,33 @@ pub struct PalettePair {
     pub light: DynamicPalette,
 }
 
+/// 后台线程解码并居中裁剪缩放后的正方形 RGBA8 缩略图数据（供右侧播放列表抽屉直接上传 `gdk::MemoryTexture`）。
+#[derive(Debug, Clone)]
+pub struct DecodedRgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// 在后台线程将封面字节解码并居中裁剪缩放为正方形 RGBA8 缩略图（严禁在 GTK 主线程同步解码）。
+pub fn decode_thumbnail_rgba(bytes: &[u8], target_px: u32) -> Option<DecodedRgbaImage> {
+    let size = target_px.clamp(16, 256);
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    if decoded.width() == 0 || decoded.height() == 0 {
+        return None;
+    }
+    let resized = decoded.resize_to_fill(size, size, image::imageops::FilterType::Triangle);
+    let rgba = resized.to_rgba8();
+    Some(DecodedRgbaImage {
+        width: rgba.width(),
+        height: rgba.height(),
+        pixels: rgba.into_raw(),
+    })
+}
+
 impl PalettePair {
     pub fn for_scheme(&self, is_dark: bool) -> &DynamicPalette {
         if is_dark { &self.dark } else { &self.light }

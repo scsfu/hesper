@@ -11,8 +11,9 @@ pub use fluid_view::FluidBackgroundView;
 
 pub use layout::{
     BLUR_DOWNGRADE_THRESHOLD_MS, ClockTracker, FrameLatencyStats, FrameLatencyTracker,
-    HitTestResult, MeasuredLineMeta, SpringScrollState, TARGET_FRAME_BUDGET_MS, TARGET_RENDER_MS,
-    compute_active_lines, compute_syllable_progress, hit_test_line,
+    HIGHLIGHT_FADEOUT_SECS, HitTestResult, InterludeLayout, LineAnimState, LineAnimationBank,
+    MeasuredLineMeta, SpringScrollState, TARGET_FRAME_BUDGET_MS, TARGET_RENDER_MS,
+    compute_active_interlude, compute_active_lines, compute_syllable_progress, hit_test_line,
 };
 pub use ttml::{
     AgentRole, LyricLine, LyricSyllable, LyricsTimingMode, ParsedLyrics, TtmlError, parse_ttml,

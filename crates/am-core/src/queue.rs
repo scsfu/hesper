@@ -1,4 +1,4 @@
-//! 播放模式（顺序/列表循环/单曲循环/随机/∞ 自动播放）与待播队列/历史记录状态机。
+//! Apple Music 官方三独立播控（Shuffle / Repeat / ∞ Autoplay）与待播队列/历史记录状态机。
 
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
@@ -8,83 +8,141 @@ pub trait QueueTrackId {
     fn track_id(&self) -> &str;
 }
 
-/// 播放器队列模式。
+/// 独立循环模式（关闭 → 列表循环 → 单曲循环）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PlaybackMode {
-    /// 顺序播放（播完队尾停止）。
+pub enum RepeatMode {
+    /// 关闭循环（队尾停止或由独立的 `∞` Autoplay 接续）。
     #[default]
-    Sequential,
+    Off,
     /// 列表循环。
-    RepeatAll,
+    All,
     /// 单曲循环。
-    RepeatOne,
-    /// 随机播放。
-    Shuffle,
-    /// `∞` 自动播放（到达队尾自动拉取相关推荐/电台曲目续播）。
-    Autoplay,
+    One,
 }
 
-impl PlaybackMode {
-    /// 在 5 种播放模式间循环切换：`Sequential -> RepeatAll -> RepeatOne -> Shuffle -> Autoplay -> Sequential`。
+impl RepeatMode {
+    /// 三态循环切换：`Off -> All -> One -> Off`。
     pub fn next_mode(self) -> Self {
         match self {
-            Self::Sequential => Self::RepeatAll,
-            Self::RepeatAll => Self::RepeatOne,
-            Self::RepeatOne => Self::Shuffle,
-            Self::Shuffle => Self::Autoplay,
-            Self::Autoplay => Self::Sequential,
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
         }
     }
 
     /// 供 UI 显示的模式名称。
     pub fn display_label(self) -> &'static str {
         match self {
-            Self::Sequential => "Sequential",
-            Self::RepeatAll => "Repeat All",
-            Self::RepeatOne => "Repeat One",
-            Self::Shuffle => "Shuffle",
-            Self::Autoplay => "∞ Autoplay",
+            Self::Off => "Repeat Off",
+            Self::All => "Repeat All",
+            Self::One => "Repeat One",
         }
     }
 
     /// 映射至 MPRIS2 `org.mpris.MediaPlayer2.Player.LoopStatus`。
     pub fn mpris_loop_status(self) -> &'static str {
         match self {
-            Self::RepeatAll => "Playlist",
-            Self::RepeatOne => "Track",
-            Self::Sequential | Self::Shuffle | Self::Autoplay => "None",
+            Self::Off => "None",
+            Self::All => "Playlist",
+            Self::One => "Track",
         }
     }
 
-    /// 映射至 MPRIS2 `org.mpris.MediaPlayer2.Player.Shuffle`。
-    pub fn mpris_shuffle(self) -> bool {
-        matches!(self, Self::Shuffle)
-    }
-
-    /// 根据外部 MPRIS2 `LoopStatus` 属性写入推导新的播放模式。
-    pub fn from_mpris_loop_status(current: Self, status: &str) -> Self {
+    /// 从 MPRIS2 `LoopStatus` 字符串解析循环模式。
+    pub fn from_mpris_loop_status(status: &str) -> Option<Self> {
         match status {
-            "Playlist" => Self::RepeatAll,
-            "Track" => Self::RepeatOne,
-            "None" => match current {
-                Self::RepeatAll | Self::RepeatOne => Self::Sequential,
-                other => other,
-            },
-            _ => current,
+            "None" => Some(Self::Off),
+            "Playlist" => Some(Self::All),
+            "Track" => Some(Self::One),
+            _ => None,
         }
+    }
+}
+
+/// Apple Music 官方三项独立播控状态（互不排斥，可自由组合并独立持久化）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackControlState {
+    /// 随机播放开关。
+    pub shuffle: bool,
+    /// 循环模式（Off / All / One）。
+    pub repeat: RepeatMode,
+    /// `∞` 自动播放开关（独立常开/常关）。
+    pub autoplay: bool,
+}
+
+impl PlaybackControlState {
+    pub fn toggle_shuffle(&mut self) -> bool {
+        self.shuffle = !self.shuffle;
+        self.shuffle
     }
 
-    /// 根据外部 MPRIS2 `Shuffle` 属性写入推导新的播放模式。
-    pub fn from_mpris_shuffle(current: Self, shuffle: bool) -> Self {
-        if shuffle {
-            Self::Shuffle
-        } else if current == Self::Shuffle {
-            Self::Sequential
+    pub fn cycle_repeat(&mut self) -> RepeatMode {
+        self.repeat = self.repeat.next_mode();
+        self.repeat
+    }
+
+    pub fn toggle_autoplay(&mut self) -> bool {
+        self.autoplay = !self.autoplay;
+        self.autoplay
+    }
+
+    /// 摘要标签，供抽屉副标题展示。
+    pub fn summary_label(&self) -> String {
+        let mut parts = Vec::with_capacity(3);
+        if self.shuffle {
+            parts.push("Shuffle");
+        }
+        match self.repeat {
+            RepeatMode::Off => {}
+            RepeatMode::All => parts.push("Repeat All"),
+            RepeatMode::One => parts.push("Repeat One"),
+        }
+        if self.autoplay {
+            parts.push("∞ Autoplay");
+        }
+        if parts.is_empty() {
+            "Standard".to_string()
         } else {
-            current
+            parts.join(" · ")
         }
     }
+}
+
+/// 待播队列上下文来源（用于在抽屉头部展示 `来自 <歌单/专辑>`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueSource {
+    #[default]
+    None,
+    Playlist(String),
+    Album(String),
+    LibrarySongs,
+    SearchSingle,
+}
+
+impl QueueSource {
+    /// 返回队列头部来源提示文案；单曲点播或空队列返回 `None`。
+    pub fn display_header(&self) -> Option<String> {
+        match self {
+            Self::Playlist(name) if !name.trim().is_empty() => {
+                Some(format!("来自 {}", name.trim()))
+            }
+            Self::Album(name) if !name.trim().is_empty() => Some(format!("来自 {}", name.trim())),
+            Self::LibrarySongs => Some("来自 资料库歌曲".to_string()),
+            Self::None | Self::SearchSingle | Self::Playlist(_) | Self::Album(_) => None,
+        }
+    }
+}
+
+/// 队列条目的来源类型：用户/合集入队 vs `∞` 自动播放预填。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueEntryOrigin {
+    #[default]
+    Manual,
+    Autoplay,
 }
 
 /// 队列步进或自然播完后的状态转移决策。
@@ -92,9 +150,9 @@ impl PlaybackMode {
 pub enum QueueAdvance {
     /// 切换或重播队列中指定索引的曲目。
     PlayIndex(usize),
-    /// 到达队列末尾且当前模式不应续播，停止播放。
+    /// 到达队列末尾且当前控制状态不应续播，停止播放。
     Stop,
-    /// `Autoplay` 模式下到达队尾，需要按种子曲目拉取相关推荐续播。
+    /// `∞` 自动播放开启且非循环模式下到达队尾，需要按种子曲目拉取相关推荐续播。
     NeedAutoplay { seed_track_id: Option<String> },
 }
 
@@ -113,12 +171,14 @@ pub enum RemoveQueueOutcome {
 
 const DEFAULT_MAX_HISTORY: usize = 200;
 
-/// 维护待播队列、播放模式、Fisher-Yates 洗牌序与最近播放历史的通用队列引擎。
+/// 维护待播队列、来源标记、三独立播控状态、Fisher-Yates 洗牌序与最近播放历史的通用队列引擎。
 #[derive(Debug, Clone)]
 pub struct PlaybackQueueEngine<T> {
     queue: Vec<T>,
+    origins: Vec<QueueEntryOrigin>,
+    source: QueueSource,
     current_index: Option<usize>,
-    mode: PlaybackMode,
+    controls: PlaybackControlState,
     shuffle_order: Vec<usize>,
     shuffle_cursor: Option<usize>,
     history: Vec<T>,
@@ -130,7 +190,7 @@ where
     T: Clone + QueueTrackId,
 {
     fn default() -> Self {
-        Self::new(PlaybackMode::default())
+        Self::new(PlaybackControlState::default())
     }
 }
 
@@ -138,11 +198,13 @@ impl<T> PlaybackQueueEngine<T>
 where
     T: Clone + QueueTrackId,
 {
-    pub fn new(mode: PlaybackMode) -> Self {
+    pub fn new(controls: PlaybackControlState) -> Self {
         Self {
             queue: Vec::new(),
+            origins: Vec::new(),
+            source: QueueSource::None,
             current_index: None,
-            mode,
+            controls,
             shuffle_order: Vec::new(),
             shuffle_cursor: None,
             history: Vec::new(),
@@ -150,8 +212,16 @@ where
         }
     }
 
-    pub fn mode(&self) -> PlaybackMode {
-        self.mode
+    pub fn controls(&self) -> PlaybackControlState {
+        self.controls
+    }
+
+    pub fn source(&self) -> &QueueSource {
+        &self.source
+    }
+
+    pub fn origin_at(&self, idx: usize) -> QueueEntryOrigin {
+        self.origins.get(idx).copied().unwrap_or_default()
     }
 
     pub fn queue(&self) -> &[T] {
@@ -178,19 +248,30 @@ where
         self.queue.len()
     }
 
-    /// 切换播放模式；切入 `Shuffle` 时基于当前曲目构建 Fisher-Yates 洗牌序。
-    pub fn set_mode(&mut self, mode: PlaybackMode) {
-        self.mode = mode;
-        if mode == PlaybackMode::Shuffle {
-            self.rebuild_shuffle_order(self.current_index);
+    /// 整体设置三独立播控状态（保持状态一致性，不互相覆盖）。
+    pub fn set_controls(&mut self, controls: PlaybackControlState) {
+        let shuffle_changed = self.controls.shuffle != controls.shuffle;
+        self.controls = controls;
+        if shuffle_changed {
+            if controls.shuffle {
+                self.rebuild_shuffle_order(self.current_index);
+            } else {
+                self.shuffle_order.clear();
+                self.shuffle_cursor = None;
+            }
+        }
+        if !controls.autoplay {
+            self.trim_unplayed_autoplay();
         }
     }
 
-    /// 替换整条待播队列并选中初始播放索引。
-    pub fn replace_queue(&mut self, tracks: Vec<T>, start_index: Option<usize>) {
-        self.queue = tracks;
-        self.current_index = start_index.filter(|&i| i < self.queue.len());
-        if self.mode == PlaybackMode::Shuffle {
+    /// 独立切换随机播放开关。
+    pub fn set_shuffle(&mut self, enabled: bool) {
+        if self.controls.shuffle == enabled {
+            return;
+        }
+        self.controls.shuffle = enabled;
+        if enabled {
             self.rebuild_shuffle_order(self.current_index);
         } else {
             self.shuffle_order.clear();
@@ -198,26 +279,122 @@ where
         }
     }
 
-    /// 在队列尾部追加单首曲目。
+    /// 独立切换循环模式。
+    pub fn set_repeat(&mut self, repeat: RepeatMode) {
+        self.controls.repeat = repeat;
+    }
+
+    /// 独立开关 `∞` 自动播放；关闭时移除尚未播放的自动填充曲目，返回移除数量。
+    pub fn set_autoplay(&mut self, enabled: bool) -> usize {
+        self.controls.autoplay = enabled;
+        if !enabled {
+            self.trim_unplayed_autoplay()
+        } else {
+            0
+        }
+    }
+
+    /// 使用来源上下文与完整曲目列表替换队列并选中初始播放索引。
+    pub fn replace_queue_with_source(
+        &mut self,
+        tracks: Vec<T>,
+        start_index: Option<usize>,
+        source: QueueSource,
+    ) {
+        self.origins = vec![QueueEntryOrigin::Manual; tracks.len()];
+        self.queue = tracks;
+        self.source = source;
+        self.current_index = start_index.filter(|&i| i < self.queue.len());
+        if self.controls.shuffle {
+            self.rebuild_shuffle_order(self.current_index);
+        } else {
+            self.shuffle_order.clear();
+            self.shuffle_cursor = None;
+        }
+    }
+
+    /// 替换队列并保留原有无标签来源（兼容旧调用）。
+    pub fn replace_queue(&mut self, tracks: Vec<T>, start_index: Option<usize>) {
+        self.replace_queue_with_source(tracks, start_index, QueueSource::None);
+    }
+
+    /// 在搜索结果内点播单曲时仅将该单曲入队。
+    pub fn replace_single_track(&mut self, track: T, source: QueueSource) {
+        self.replace_queue_with_source(vec![track], Some(0), source);
+    }
+
+    /// 在队列尾部追加单首手动曲目。
     pub fn push(&mut self, track: T) {
         let new_idx = self.queue.len();
         self.queue.push(track);
-        if self.mode == PlaybackMode::Shuffle {
+        self.origins.push(QueueEntryOrigin::Manual);
+        if self.controls.shuffle {
             self.insert_into_shuffle(new_idx);
         }
     }
 
-    /// 批量追加多首曲目（返回实际新增数量）。
+    /// 批量追加多首手动曲目（返回实际新增数量）。
     pub fn extend(&mut self, tracks: impl IntoIterator<Item = T>) -> usize {
         let before = self.queue.len();
         self.queue.extend(tracks);
         let after = self.queue.len();
-        if self.mode == PlaybackMode::Shuffle && after > before {
+        self.origins.resize(after, QueueEntryOrigin::Manual);
+        if self.controls.shuffle && after > before {
             for idx in before..after {
                 self.insert_into_shuffle(idx);
             }
         }
         after - before
+    }
+
+    /// 批量追加 `∞` 自动播放推荐曲目（标记为 `QueueEntryOrigin::Autoplay`）。
+    pub fn extend_autoplay(&mut self, tracks: impl IntoIterator<Item = T>) -> usize {
+        let before = self.queue.len();
+        self.queue.extend(tracks);
+        let after = self.queue.len();
+        self.origins.resize(after, QueueEntryOrigin::Autoplay);
+        if self.controls.shuffle && after > before {
+            for idx in before..after {
+                self.insert_into_shuffle(idx);
+            }
+        }
+        after - before
+    }
+
+    /// 移除尚未播放到的 `∞` 自动播放曲目（保留当前正在播放条目与历史）。
+    pub fn trim_unplayed_autoplay(&mut self) -> usize {
+        if self.queue.is_empty() {
+            return 0;
+        }
+
+        let upcoming_set: Vec<usize> =
+            if self.controls.shuffle && self.shuffle_order.len() == self.queue.len() {
+                let start = self.shuffle_cursor.map(|c| c + 1).unwrap_or(0);
+                self.shuffle_order.get(start..).unwrap_or(&[]).to_vec()
+            } else {
+                let start = self.current_index.map(|i| i + 1).unwrap_or(0);
+                (start..self.queue.len()).collect()
+            };
+
+        let mut remove_indices: Vec<usize> = upcoming_set
+            .into_iter()
+            .filter(|&idx| {
+                Some(idx) != self.current_index
+                    && self.origins.get(idx).copied() == Some(QueueEntryOrigin::Autoplay)
+            })
+            .collect();
+
+        if remove_indices.is_empty() {
+            return 0;
+        }
+        remove_indices.sort_unstable();
+        remove_indices.dedup();
+        let removed_count = remove_indices.len();
+
+        for &idx in remove_indices.iter().rev() {
+            self.remove_at(idx);
+        }
+        removed_count
     }
 
     /// 若曲目已在队列中则聚焦并返回其索引，否则追加到队尾并聚焦。
@@ -234,9 +411,11 @@ where
         }
     }
 
-    /// 清空待播队列（保留历史记录）。
+    /// 清空待播队列与来源标题（保留历史记录）。
     pub fn clear(&mut self) {
         self.queue.clear();
+        self.origins.clear();
+        self.source = QueueSource::None;
         self.current_index = None;
         self.shuffle_order.clear();
         self.shuffle_cursor = None;
@@ -248,7 +427,7 @@ where
             return None;
         }
         self.current_index = Some(idx);
-        if self.mode == PlaybackMode::Shuffle {
+        if self.controls.shuffle {
             if let Some(pos) = self.shuffle_order.iter().position(|&q| q == idx) {
                 self.shuffle_cursor = Some(pos);
             } else {
@@ -285,17 +464,21 @@ where
         self.history.clear();
     }
 
-    /// 从待播队列移除指定位置并安全维护 `current_index` 与 `shuffle_order`。
+    /// 从待播队列移除指定位置并安全维护 `current_index`、`origins` 与 `shuffle_order`。
     pub fn remove_at(&mut self, idx: usize) -> RemoveQueueOutcome {
         if idx >= self.queue.len() {
             return RemoveQueueOutcome::OutOfBounds;
         }
         self.queue.remove(idx);
+        if idx < self.origins.len() {
+            self.origins.remove(idx);
+        }
 
         if self.queue.is_empty() {
             self.current_index = None;
             self.shuffle_order.clear();
             self.shuffle_cursor = None;
+            self.source = QueueSource::None;
             return RemoveQueueOutcome::RemovedCurrentEmpty;
         }
 
@@ -317,72 +500,57 @@ where
             _ => RemoveQueueOutcome::RemovedOther,
         };
 
-        if self.mode == PlaybackMode::Shuffle {
+        if self.controls.shuffle {
             self.update_shuffle_after_remove(idx);
         }
 
         outcome
     }
 
-    /// 自然播完当前曲目时的下一首决策（遵守单曲循环、列表循环、随机与 `∞` 自动播放）。
-    pub fn advance_on_complete(&mut self) -> QueueAdvance {
+    /// 计算当前位置之后的剩余待播曲目数（尊重 `Shuffle` 游标）。
+    pub fn remaining_up_next_count(&self) -> usize {
         if self.queue.is_empty() {
-            return if self.mode == PlaybackMode::Autoplay {
-                QueueAdvance::NeedAutoplay {
-                    seed_track_id: self.history.first().map(|t| t.track_id().to_string()),
-                }
-            } else {
-                QueueAdvance::Stop
-            };
+            return 0;
         }
-
-        match self.mode {
-            PlaybackMode::RepeatOne => {
-                let idx = self.current_index.unwrap_or(0).min(self.queue.len() - 1);
-                self.current_index = Some(idx);
-                QueueAdvance::PlayIndex(idx)
+        if self.controls.shuffle && self.shuffle_order.len() == self.queue.len() {
+            match self.shuffle_cursor {
+                Some(c) => self.shuffle_order.len().saturating_sub(c + 1),
+                None => self.shuffle_order.len(),
             }
-            PlaybackMode::Sequential => {
-                let next = self.current_index.map(|i| i + 1).unwrap_or(0);
-                if next < self.queue.len() {
-                    self.current_index = Some(next);
-                    QueueAdvance::PlayIndex(next)
-                } else {
-                    QueueAdvance::Stop
-                }
-            }
-            PlaybackMode::RepeatAll => {
-                let next = self
-                    .current_index
-                    .map(|i| (i + 1) % self.queue.len())
-                    .unwrap_or(0);
-                self.current_index = Some(next);
-                QueueAdvance::PlayIndex(next)
-            }
-            PlaybackMode::Shuffle => self.advance_shuffle_next(),
-            PlaybackMode::Autoplay => {
-                let next = self.current_index.map(|i| i + 1).unwrap_or(0);
-                if next < self.queue.len() {
-                    self.current_index = Some(next);
-                    QueueAdvance::PlayIndex(next)
-                } else {
-                    let seed = self
-                        .current_track()
-                        .or_else(|| self.queue.last())
-                        .or_else(|| self.history.first())
-                        .map(|t| t.track_id().to_string());
-                    QueueAdvance::NeedAutoplay {
-                        seed_track_id: seed,
-                    }
-                }
+        } else {
+            match self.current_index {
+                Some(i) => self.queue.len().saturating_sub(i + 1),
+                None => self.queue.len(),
             }
         }
     }
 
-    /// 用户手动点击「下一首」（即使当前处于 `RepeatOne` 也切向下一首）。
-    pub fn step_next(&mut self) -> QueueAdvance {
+    /// 判断是否需要触发 `∞` 自动播放后台预填（例如搜索单曲开播时剩余为 0，或队列剩余 `<= threshold`）。
+    pub fn needs_autoplay_prefill(&self, threshold: usize) -> bool {
+        self.controls.autoplay
+            && self.controls.repeat == RepeatMode::Off
+            && !self.queue.is_empty()
+            && self.remaining_up_next_count() <= threshold
+    }
+
+    /// 返回 Up Next 列表按实际播放顺序排列的队列索引（当前正在播放 + 后续待播）。
+    pub fn ordered_display_indices(&self) -> Vec<usize> {
         if self.queue.is_empty() {
-            return if self.mode == PlaybackMode::Autoplay {
+            return Vec::new();
+        }
+        if self.controls.shuffle && self.shuffle_order.len() == self.queue.len() {
+            let start = self.shuffle_cursor.unwrap_or(0);
+            self.shuffle_order[start.min(self.shuffle_order.len())..].to_vec()
+        } else {
+            let start = self.current_index.unwrap_or(0);
+            (start..self.queue.len()).collect()
+        }
+    }
+
+    /// 自然播完当前曲目时的下一首决策（三独立播控正交组合）。
+    pub fn advance_on_complete(&mut self) -> QueueAdvance {
+        if self.queue.is_empty() {
+            return if self.controls.autoplay {
                 QueueAdvance::NeedAutoplay {
                     seed_track_id: self.history.first().map(|t| t.track_id().to_string()),
                 }
@@ -391,41 +559,61 @@ where
             };
         }
 
-        match self.mode {
-            PlaybackMode::Shuffle => self.advance_shuffle_next(),
-            PlaybackMode::RepeatAll | PlaybackMode::RepeatOne => {
-                let next = self
-                    .current_index
-                    .map(|i| (i + 1) % self.queue.len())
-                    .unwrap_or(0);
-                self.current_index = Some(next);
-                QueueAdvance::PlayIndex(next)
+        if self.controls.repeat == RepeatMode::One {
+            let idx = self.current_index.unwrap_or(0).min(self.queue.len() - 1);
+            self.current_index = Some(idx);
+            return QueueAdvance::PlayIndex(idx);
+        }
+
+        if self.controls.shuffle {
+            return self.advance_shuffle_next(true);
+        }
+
+        let next = self.current_index.map(|i| i + 1).unwrap_or(0);
+        if next < self.queue.len() {
+            self.current_index = Some(next);
+            QueueAdvance::PlayIndex(next)
+        } else if self.controls.repeat == RepeatMode::All {
+            self.current_index = Some(0);
+            QueueAdvance::PlayIndex(0)
+        } else if self.controls.autoplay {
+            QueueAdvance::NeedAutoplay {
+                seed_track_id: self.tail_seed_track_id(),
             }
-            PlaybackMode::Sequential => {
-                let next = self.current_index.map(|i| i + 1).unwrap_or(0);
-                if next < self.queue.len() {
-                    self.current_index = Some(next);
-                    QueueAdvance::PlayIndex(next)
-                } else {
-                    QueueAdvance::Stop
+        } else {
+            QueueAdvance::Stop
+        }
+    }
+
+    /// 用户手动点击「下一首」（即使当前处于 `RepeatMode::One` 也切向下一首）。
+    pub fn step_next(&mut self) -> QueueAdvance {
+        if self.queue.is_empty() {
+            return if self.controls.autoplay {
+                QueueAdvance::NeedAutoplay {
+                    seed_track_id: self.history.first().map(|t| t.track_id().to_string()),
                 }
+            } else {
+                QueueAdvance::Stop
+            };
+        }
+
+        if self.controls.shuffle {
+            return self.advance_shuffle_next(false);
+        }
+
+        let next = self.current_index.map(|i| i + 1).unwrap_or(0);
+        if next < self.queue.len() {
+            self.current_index = Some(next);
+            QueueAdvance::PlayIndex(next)
+        } else if self.controls.repeat != RepeatMode::Off {
+            self.current_index = Some(0);
+            QueueAdvance::PlayIndex(0)
+        } else if self.controls.autoplay {
+            QueueAdvance::NeedAutoplay {
+                seed_track_id: self.tail_seed_track_id(),
             }
-            PlaybackMode::Autoplay => {
-                let next = self.current_index.map(|i| i + 1).unwrap_or(0);
-                if next < self.queue.len() {
-                    self.current_index = Some(next);
-                    QueueAdvance::PlayIndex(next)
-                } else {
-                    let seed = self
-                        .current_track()
-                        .or_else(|| self.queue.last())
-                        .or_else(|| self.history.first())
-                        .map(|t| t.track_id().to_string());
-                    QueueAdvance::NeedAutoplay {
-                        seed_track_id: seed,
-                    }
-                }
-            }
+        } else {
+            QueueAdvance::Stop
         }
     }
 
@@ -435,38 +623,31 @@ where
             return QueueAdvance::Stop;
         }
 
-        match self.mode {
-            PlaybackMode::Shuffle => {
-                self.ensure_shuffle_valid();
-                if self.shuffle_order.is_empty() {
-                    return QueueAdvance::Stop;
-                }
-                let prev_cursor = match self.shuffle_cursor {
-                    Some(c) if c > 0 => c - 1,
-                    Some(_) => self.shuffle_order.len() - 1,
-                    None => 0,
-                };
-                self.shuffle_cursor = Some(prev_cursor);
-                let idx = self.shuffle_order[prev_cursor];
-                self.current_index = Some(idx);
-                QueueAdvance::PlayIndex(idx)
+        if self.controls.shuffle {
+            self.ensure_shuffle_valid();
+            if self.shuffle_order.is_empty() {
+                return QueueAdvance::Stop;
             }
-            PlaybackMode::RepeatAll | PlaybackMode::RepeatOne => {
-                let len = self.queue.len();
-                let prev = match self.current_index {
-                    Some(0) => len - 1,
-                    Some(i) => i - 1,
-                    None => 0,
-                };
-                self.current_index = Some(prev);
-                QueueAdvance::PlayIndex(prev)
-            }
-            PlaybackMode::Sequential | PlaybackMode::Autoplay => {
-                let prev = self.current_index.map(|i| i.saturating_sub(1)).unwrap_or(0);
-                self.current_index = Some(prev);
-                QueueAdvance::PlayIndex(prev)
-            }
+            let prev_cursor = match self.shuffle_cursor {
+                Some(c) if c > 0 => c - 1,
+                Some(_) if self.controls.repeat != RepeatMode::Off => self.shuffle_order.len() - 1,
+                Some(_) | None => 0,
+            };
+            self.shuffle_cursor = Some(prev_cursor);
+            let idx = self.shuffle_order[prev_cursor];
+            self.current_index = Some(idx);
+            return QueueAdvance::PlayIndex(idx);
         }
+
+        let len = self.queue.len();
+        let prev = match self.current_index {
+            Some(0) if self.controls.repeat != RepeatMode::Off => len - 1,
+            Some(0) => 0,
+            Some(i) => i - 1,
+            None => 0,
+        };
+        self.current_index = Some(prev);
+        QueueAdvance::PlayIndex(prev)
     }
 
     /// 预判下一首索引（供 P1 后台预热缓冲；不会改动任何内部游标）。
@@ -474,61 +655,59 @@ where
         if self.queue.is_empty() {
             return None;
         }
-        match self.mode {
-            PlaybackMode::RepeatOne => self.current_index.or(Some(0)),
-            PlaybackMode::Sequential | PlaybackMode::Autoplay => {
-                let next = self.current_index.map(|i| i + 1).unwrap_or(0);
-                (next < self.queue.len()).then_some(next)
+        if self.controls.repeat == RepeatMode::One {
+            return self.current_index.or(Some(0));
+        }
+        if self.controls.shuffle {
+            if self.shuffle_order.len() != self.queue.len() {
+                return None;
             }
-            PlaybackMode::RepeatAll => self
-                .current_index
-                .map(|i| (i + 1) % self.queue.len())
-                .or(Some(0)),
-            PlaybackMode::Shuffle => {
-                if self.shuffle_order.len() != self.queue.len() {
-                    return None;
-                }
-                let next_c = self.shuffle_cursor.map(|c| c + 1).unwrap_or(0);
-                self.shuffle_order.get(next_c).copied()
+            let next_c = self.shuffle_cursor.map(|c| c + 1).unwrap_or(0);
+            if next_c < self.shuffle_order.len() {
+                return self.shuffle_order.get(next_c).copied();
             }
+            return (self.controls.repeat == RepeatMode::All)
+                .then(|| self.shuffle_order.first().copied())
+                .flatten();
+        }
+        let next = self.current_index.map(|i| i + 1).unwrap_or(0);
+        if next < self.queue.len() {
+            Some(next)
+        } else if self.controls.repeat == RepeatMode::All {
+            Some(0)
+        } else {
+            None
         }
     }
 
     pub fn can_go_next(&self) -> bool {
         if self.queue.is_empty() {
-            return false;
+            return self.controls.autoplay && !self.history.is_empty();
         }
-        match self.mode {
-            PlaybackMode::Sequential => self
-                .current_index
-                .map(|i| i + 1 < self.queue.len())
-                .unwrap_or(true),
-            PlaybackMode::RepeatAll
-            | PlaybackMode::RepeatOne
-            | PlaybackMode::Shuffle
-            | PlaybackMode::Autoplay => true,
+        if self.controls.repeat != RepeatMode::Off || self.controls.autoplay {
+            return true;
         }
+        self.remaining_up_next_count() > 0 || self.current_index.is_none()
     }
 
     pub fn can_go_previous(&self) -> bool {
         if self.queue.is_empty() {
             return false;
         }
-        match self.mode {
-            PlaybackMode::Sequential | PlaybackMode::Autoplay => {
-                self.current_index.is_some_and(|i| i > 0)
-            }
-            PlaybackMode::RepeatAll | PlaybackMode::RepeatOne | PlaybackMode::Shuffle => {
-                self.queue.len() > 1 || self.current_index.is_some()
-            }
+        if self.controls.repeat != RepeatMode::Off {
+            return self.queue.len() > 1 || self.current_index.is_some();
         }
+        if self.controls.shuffle {
+            return self.shuffle_cursor.is_some_and(|c| c > 0);
+        }
+        self.current_index.is_some_and(|i| i > 0)
     }
 
-    /// 当处于 `∞` 自动播放且当前位于最后一首时返回 `true`，提示后台静默提前拉取推荐。
-    pub fn is_at_tail_for_autoplay(&self) -> bool {
-        self.mode == PlaybackMode::Autoplay
-            && !self.queue.is_empty()
-            && self.current_index == Some(self.queue.len() - 1)
+    fn tail_seed_track_id(&self) -> Option<String> {
+        self.current_track()
+            .or_else(|| self.queue.last())
+            .or_else(|| self.history.first())
+            .map(|t| t.track_id().to_string())
     }
 
     fn rebuild_shuffle_order(&mut self, anchor_idx: Option<usize>) {
@@ -600,7 +779,7 @@ where
             });
     }
 
-    fn advance_shuffle_next(&mut self) -> QueueAdvance {
+    fn advance_shuffle_next(&mut self, respect_repeat_off_stop: bool) -> QueueAdvance {
         self.ensure_shuffle_valid();
         if self.shuffle_order.is_empty() {
             return QueueAdvance::Stop;
@@ -613,8 +792,15 @@ where
             self.shuffle_cursor = Some(next_cursor);
             let idx = self.shuffle_order[next_cursor];
             self.current_index = Some(idx);
-            QueueAdvance::PlayIndex(idx)
+            return QueueAdvance::PlayIndex(idx);
+        }
+
+        let wraps = if respect_repeat_off_stop {
+            self.controls.repeat == RepeatMode::All
         } else {
+            self.controls.repeat != RepeatMode::Off
+        };
+        if wraps {
             // 新一轮洗牌：当队列长度 > 1 时确保首曲不与刚播完曲目重复
             let last_idx = self.current_index;
             let mut indices: Vec<usize> = (0..self.queue.len()).collect();
@@ -631,6 +817,12 @@ where
             let idx = self.shuffle_order[0];
             self.current_index = Some(idx);
             QueueAdvance::PlayIndex(idx)
+        } else if self.controls.autoplay {
+            QueueAdvance::NeedAutoplay {
+                seed_track_id: self.tail_seed_track_id(),
+            }
+        } else {
+            QueueAdvance::Stop
         }
     }
 }
@@ -653,69 +845,73 @@ mod tests {
     }
 
     #[test]
-    fn cycles_five_modes_and_maps_mpris() {
-        let mut m = PlaybackMode::Sequential;
-        assert_eq!(m.mpris_loop_status(), "None");
-        assert!(!m.mpris_shuffle());
+    fn independent_controls_map_mpris_and_cycle_repeat() {
+        let mut ctrl = PlaybackControlState::default();
+        assert!(!ctrl.shuffle);
+        assert_eq!(ctrl.repeat, RepeatMode::Off);
+        assert!(!ctrl.autoplay);
+        assert_eq!(ctrl.repeat.mpris_loop_status(), "None");
 
-        m = m.next_mode();
-        assert_eq!(m, PlaybackMode::RepeatAll);
-        assert_eq!(m.mpris_loop_status(), "Playlist");
+        assert_eq!(ctrl.cycle_repeat(), RepeatMode::All);
+        assert_eq!(ctrl.repeat.mpris_loop_status(), "Playlist");
 
-        m = m.next_mode();
-        assert_eq!(m, PlaybackMode::RepeatOne);
-        assert_eq!(m.mpris_loop_status(), "Track");
+        ctrl.toggle_shuffle();
+        ctrl.toggle_autoplay();
+        // 三项独立开关绝不互相覆盖
+        assert!(ctrl.shuffle);
+        assert_eq!(ctrl.repeat, RepeatMode::All);
+        assert!(ctrl.autoplay);
 
-        m = m.next_mode();
-        assert_eq!(m, PlaybackMode::Shuffle);
-        assert_eq!(m.mpris_loop_status(), "None");
-        assert!(m.mpris_shuffle());
+        assert_eq!(ctrl.cycle_repeat(), RepeatMode::One);
+        assert_eq!(ctrl.repeat.mpris_loop_status(), "Track");
+        assert!(ctrl.shuffle);
+        assert!(ctrl.autoplay);
 
-        m = m.next_mode();
-        assert_eq!(m, PlaybackMode::Autoplay);
-        assert_eq!(m.mpris_loop_status(), "None");
-        assert!(!m.mpris_shuffle());
-
-        assert_eq!(m.next_mode(), PlaybackMode::Sequential);
-
+        assert_eq!(ctrl.cycle_repeat(), RepeatMode::Off);
         assert_eq!(
-            PlaybackMode::from_mpris_loop_status(PlaybackMode::Sequential, "Track"),
-            PlaybackMode::RepeatOne
+            RepeatMode::from_mpris_loop_status("Playlist"),
+            Some(RepeatMode::All)
         );
         assert_eq!(
-            PlaybackMode::from_mpris_loop_status(PlaybackMode::RepeatOne, "None"),
-            PlaybackMode::Sequential
+            RepeatMode::from_mpris_loop_status("Track"),
+            Some(RepeatMode::One)
         );
         assert_eq!(
-            PlaybackMode::from_mpris_shuffle(PlaybackMode::Autoplay, true),
-            PlaybackMode::Shuffle
+            RepeatMode::from_mpris_loop_status("None"),
+            Some(RepeatMode::Off)
         );
-        assert_eq!(
-            PlaybackMode::from_mpris_shuffle(PlaybackMode::Shuffle, false),
-            PlaybackMode::Sequential
-        );
+        assert_eq!(RepeatMode::from_mpris_loop_status("Bad"), None);
     }
 
     #[test]
     fn sequential_repeat_all_repeat_one_and_autoplay_advance_correctly() {
-        let mut eng = PlaybackQueueEngine::new(PlaybackMode::Sequential);
-        eng.replace_queue(tracks(&["a", "b"]), Some(0));
+        let mut eng = PlaybackQueueEngine::new(PlaybackControlState::default());
+        eng.replace_queue_with_source(
+            tracks(&["a", "b"]),
+            Some(0),
+            QueueSource::Album("Test Album".to_string()),
+        );
+        assert_eq!(
+            eng.source().display_header().as_deref(),
+            Some("来自 Test Album")
+        );
         assert_eq!(eng.advance_on_complete(), QueueAdvance::PlayIndex(1));
         assert_eq!(eng.advance_on_complete(), QueueAdvance::Stop);
 
-        eng.set_mode(PlaybackMode::RepeatAll);
+        eng.set_repeat(RepeatMode::All);
         eng.select_index(1);
         assert_eq!(eng.advance_on_complete(), QueueAdvance::PlayIndex(0));
         assert_eq!(eng.step_previous(), QueueAdvance::PlayIndex(1));
 
-        eng.set_mode(PlaybackMode::RepeatOne);
+        eng.set_repeat(RepeatMode::One);
         eng.select_index(1);
         assert_eq!(eng.advance_on_complete(), QueueAdvance::PlayIndex(1));
         assert_eq!(eng.step_next(), QueueAdvance::PlayIndex(0));
 
-        eng.set_mode(PlaybackMode::Autoplay);
+        eng.set_repeat(RepeatMode::Off);
+        eng.set_autoplay(true);
         eng.select_index(1);
-        assert!(eng.is_at_tail_for_autoplay());
+        assert!(eng.needs_autoplay_prefill(3));
         assert_eq!(
             eng.advance_on_complete(),
             QueueAdvance::NeedAutoplay {
@@ -725,11 +921,27 @@ mod tests {
     }
 
     #[test]
-    fn shuffle_keeps_anchor_avoids_immediate_repeat_and_steps_back() {
-        let mut eng = PlaybackQueueEngine::new(PlaybackMode::Sequential);
-        eng.replace_queue(tracks(&["a", "b", "c", "d"]), Some(2));
-        eng.set_mode(PlaybackMode::Shuffle);
+    fn shuffle_and_repeat_all_and_autoplay_trim_work_independently() {
+        let mut eng = PlaybackQueueEngine::new(PlaybackControlState {
+            shuffle: true,
+            repeat: RepeatMode::All,
+            autoplay: true,
+        });
+        eng.replace_queue_with_source(
+            tracks(&["a", "b", "c", "d"]),
+            Some(2),
+            QueueSource::Playlist("Favorites".to_string()),
+        );
+        assert_eq!(
+            eng.source().display_header().as_deref(),
+            Some("来自 Favorites")
+        );
         assert_eq!(eng.current_index(), Some(2));
+        assert_eq!(eng.ordered_display_indices().len(), 4);
+        assert_eq!(eng.ordered_display_indices()[0], 2);
+
+        // Repeat != Off 时不自动触发推荐拉取，防止无限追加与循环冲突
+        assert!(!eng.needs_autoplay_prefill(3));
 
         let mut seen = vec![2];
         for _ in 0..3 {
@@ -742,21 +954,38 @@ mod tests {
         seen.sort();
         assert_eq!(seen, vec![0, 1, 2, 3]);
 
-        // 下一轮洗牌首曲不得与上轮最后一首直接撞车
+        // Repeat All 开启下，下一轮洗牌首曲不得与上轮最后一首直接撞车
         let QueueAdvance::PlayIndex(next_round) = eng.step_next() else {
             panic!("expected PlayIndex");
         };
         assert_ne!(next_round, last_round1);
 
-        // 回退再前进可往返
-        let back = eng.step_previous();
-        assert!(matches!(back, QueueAdvance::PlayIndex(_)));
+        // 关闭 Repeat 后，追加自动播放曲目并在关闭 ∞ 时安全裁剪未播部分
+        eng.set_repeat(RepeatMode::Off);
+        let added = eng.extend_autoplay(tracks(&["ap1", "ap2"]));
+        assert_eq!(added, 2);
+        assert_eq!(eng.len(), 6);
+        assert_eq!(eng.origin_at(4), QueueEntryOrigin::Autoplay);
+
+        let trimmed = eng.set_autoplay(false);
+        assert_eq!(trimmed, 2);
+        assert_eq!(eng.len(), 4);
     }
 
     #[test]
-    fn removing_items_and_recording_history_maintain_consistency() {
-        let mut eng = PlaybackQueueEngine::new(PlaybackMode::Sequential);
+    fn search_single_track_and_queue_removal_and_history_maintain_consistency() {
+        let mut eng = PlaybackQueueEngine::new(PlaybackControlState {
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            autoplay: true,
+        });
+        eng.replace_single_track(DummyTrack("s1".to_string()), QueueSource::SearchSingle);
+        assert_eq!(eng.len(), 1);
+        assert_eq!(eng.source().display_header(), None);
+        assert!(eng.needs_autoplay_prefill(3));
+
         eng.replace_queue(tracks(&["a", "b", "c"]), Some(1));
+        assert_eq!(eng.ordered_display_indices(), vec![1, 2]);
         assert_eq!(eng.remove_at(0), RemoveQueueOutcome::RemovedOther);
         assert_eq!(eng.current_index(), Some(0));
         assert_eq!(eng.current_track().unwrap().track_id(), "b");

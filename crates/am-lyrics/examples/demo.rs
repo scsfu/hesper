@@ -100,24 +100,24 @@ const SAMPLE_TTML: &str = r#"
         <span begin="00:16.400" end="00:17.200">in the </span>
         <span begin="00:17.200" end="00:18.000">wind</span>
       </p>
-      <p begin="00:18.200" end="00:21.400" itunes:key="L6" ttm:agent="v1">
-        <span begin="00:21.400" end="00:21.400"></span>
-        <span begin="00:18.200" end="00:19.000">Waves </span>
-        <span begin="00:19.000" end="00:19.800">of color </span>
-        <span begin="00:19.800" end="00:20.600">fill </span>
-        <span begin="00:20.600" end="00:21.400">the dark</span>
+      <!-- 5.5s 长间奏空隙测试呼吸三点 -->
+      <p begin="00:23.500" end="00:26.700" itunes:key="L6" ttm:agent="v1">
+        <span begin="00:23.500" end="00:24.300">Waves </span>
+        <span begin="00:24.300" end="00:25.100">of color </span>
+        <span begin="00:25.100" end="00:25.900">fill </span>
+        <span begin="00:25.900" end="00:26.700">the dark</span>
       </p>
-      <p begin="00:21.600" end="00:25.000" itunes:key="L7" ttm:agent="v1">
-        <span begin="00:21.600" end="00:22.400">Depth </span>
-        <span begin="00:22.400" end="00:23.300">of focus </span>
-        <span begin="00:23.300" end="00:24.200">softly </span>
-        <span begin="00:24.200" end="00:25.000">fades</span>
+      <p begin="00:26.900" end="00:30.300" itunes:key="L7" ttm:agent="v1">
+        <span begin="00:26.900" end="00:27.700">Depth </span>
+        <span begin="00:27.700" end="00:28.600">of focus </span>
+        <span begin="00:28.600" end="00:29.500">softly </span>
+        <span begin="00:29.500" end="00:30.300">fades</span>
       </p>
-      <p begin="00:25.200" end="00:28.500" itunes:key="L8" ttm:agent="v2">
-        <span begin="00:25.200" end="00:26.100">Clear </span>
-        <span begin="00:26.100" end="00:27.000">and sharp </span>
-        <span begin="00:27.000" end="00:27.800">at 240 </span>
-        <span begin="00:27.800" end="00:28.500">hertz</span>
+      <p begin="00:30.500" end="00:33.800" itunes:key="L8" ttm:agent="v2">
+        <span begin="00:30.500" end="00:31.400">Clear </span>
+        <span begin="00:31.400" end="00:32.300">and sharp </span>
+        <span begin="00:32.300" end="00:33.100">at 240 </span>
+        <span begin="00:33.100" end="00:33.800">hertz</span>
       </p>
     </div>
   </body>
@@ -226,6 +226,8 @@ fn main() -> anyhow::Result<()> {
 
         let lyrics_view = LyricsView::new(clock.clone());
         lyrics_view.set_palette(&palette);
+        lyrics_view.set_immersive_style(true);
+        lyrics_view.set_blend_plus_lighter(true);
         lyrics_view.set_lyrics(Some(Arc::clone(&parsed)));
         lyrics_view.set_playing(true);
 
@@ -283,7 +285,7 @@ fn main() -> anyhow::Result<()> {
             let s = lv_stats.frame_latency_stats();
             if s.count > 0 {
                 println!(
-                    "[demo] fluid=64x64 frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms over_target={} over_budget={} blur_downgraded={}",
+                    "[demo] fluid=64x64 blend=screen blur=progressive frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms over_target={} over_budget={} blur_downgraded={}",
                     s.count,
                     s.avg_ms,
                     s.p95_ms,
@@ -331,7 +333,7 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(s) = final_stats.get() {
         println!(
-            "[demo-final] fluid=64x64 frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms (target<{:.3}ms, budget<{:.3}ms) over_target={} over_budget={} blur_downgraded={}",
+            "[demo-final] fluid=64x64 blend=screen blur=progressive frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms (target<{:.3}ms, budget<{:.3}ms) over_target={} over_budget={} blur_downgraded={}",
             s.count,
             s.avg_ms,
             s.p95_ms,

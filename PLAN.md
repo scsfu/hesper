@@ -338,7 +338,8 @@ pub struct LyricsOffsetStore {
 ```
 
 - 持久化路径：`$XDG_CONFIG_HOME/hesper/config.toml`；查询顺序：`精确 (sink, mode)` → `同 sink 下 PcmStandard` → `0 ms`。
-- **持久化随机 `device_id` 与桌面配置（`crates/am-core/src/config.rs`）**：首次启动时以 `0600` 权限原子生成并持久化独立随机 64-bit `device_id`（及设备上下文标识），仅在用户主动触发“忘记设备”时轮换，避免固定 ID 引发 Apple 风控或会话互踢；同时持久化 `idle_inhibit_enabled`（默认 `false`，避免影响 `hypridle` 默认休眠策略）。
+- **持久化随机 `device_id` 与桌面配置（`crates/am-core/src/config.rs`）**：首次启动时以 `0600` 权限原子生成并持久化独立随机 64-bit `device_id`（及设备上下文标识），仅在用户主动触发“忘记设备”时轮换，避免固定 ID 引发 Apple 风控或会话互踢；同时持久化 `idle_inhibit_enabled`（默认 `false`）、三独立播控状态（`shuffle`、`repeat: RepeatMode`、`autoplay`）、上次打开顶层页面 `last_page`（默认 `"search"`）以及全屏歌词视觉设置 `lyrics_blend_plus_lighter`（默认 `true`）与 `lyrics_show_translations`（默认 `true`）。
+- **三独立播控与来源队列状态机（`crates/am-core/src/queue.rs`）**：`RepeatMode`（`Off` / `All` / `One`）、`PlaybackControlState`（正交 `shuffle` / `repeat` / `autoplay`）、`QueueSource`（`Playlist` / `Album` / `LibrarySongs` / `SearchSingle`）、`QueueEntryOrigin`（`Manual` / `Autoplay`）与 `PlaybackQueueEngine`（负责独立 Fisher-Yates 洗牌序、`needs_autoplay_prefill`、`trim_unplayed_autoplay`、`ordered_display_indices` 与 MPRIS2 `Shuffle` / `LoopStatus` 映射）。
 - **XDG 磁盘缓存（`crates/am-core/src/cache.rs`）**：`$XDG_CACHE_HOME/hesper/{artwork,lyrics}` 原子落盘封面图与 TTML 歌词，`clear_media_cache()` 仅清理媒体缓存并保留 `developer_token.json`。
 
 ### 3.4 M3 动态色板结构体（`crates/am-core/src/theme.rs`）
@@ -396,6 +397,10 @@ pub struct DynamicPalette {
        pub fn set_offset_ms(&self, offset_ms: i32);
        pub fn set_playing(&self, playing: bool);
        pub fn connect_seek_requested<F: Fn(u64) + 'static>(&self, f: F);
+       // Phase B2 扩展控制方法（非破坏性新增）
+       pub fn set_blend_plus_lighter(&self, enabled: bool);
+       pub fn set_show_translations(&self, show: bool);
+       pub fn bind_shared_background(&self, bg: &FluidBackgroundView);
    }
    ```
 

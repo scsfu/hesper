@@ -22,6 +22,7 @@ pub struct FluidBackground {
     last_regen_us: Option<i64>,
     pixel_buf: Vec<u8>,
     cached_texture: Option<gdk::MemoryTexture>,
+    generation: u64,
 }
 
 impl Default for FluidBackground {
@@ -35,11 +36,16 @@ impl Default for FluidBackground {
             last_regen_us: None,
             pixel_buf: vec![0u8; FLUID_TEXTURE_SIZE * FLUID_TEXTURE_SIZE * 4],
             cached_texture: None,
+            generation: 0,
         }
     }
 }
 
 impl FluidBackground {
+    /// 最近一次生成离屏纹理的递增版本号（供共享该纹理的 `LyricsView` 精确同步重绘）。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
     /// 设定目标色板：首次立即贴合，后续切换时在帧回调中平滑缓动并使缓存按需刷新。
     pub fn set_palette(&mut self, palette: &DynamicPalette) {
         self.target_stops = palette.fluid_stops;
@@ -132,6 +138,7 @@ impl FluidBackground {
     }
 
     fn render_rgba_buffer(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         let t = self.phase_secs as f32;
         // 每帧仅调用 8 次三角函数计算 4 个流体核中心轨道
         let cx = [

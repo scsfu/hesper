@@ -58,10 +58,19 @@ fn lyrics_view_preserves_frozen_mount_contract() {
 
     view.set_render_background(false);
     view.set_immersive_style(true);
+    assert!(view.blend_plus_lighter());
+    assert!(view.show_translations());
+    view.set_blend_plus_lighter(false);
+    assert!(!view.blend_plus_lighter());
+    view.set_blend_plus_lighter(true);
+    view.set_show_translations(false);
+    assert!(!view.show_translations());
+
     let bg = FluidBackgroundView::new();
     bg.set_palette(&light);
     bg.set_playing(true);
     assert!(bg.hexpands());
     assert!(bg.vexpands());
     assert_eq!(bg.overflow(), gtk::Overflow::Hidden);
+    view.bind_shared_background(&bg);
 }
