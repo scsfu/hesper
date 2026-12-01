@@ -1436,7 +1436,7 @@ impl OnlineFragmentReader {
     fn fetch_next_segment_blocking(&mut self) -> io::Result<bool> {
         if self.cancel.load(Ordering::Acquire) {
             self.abort_lookahead_tasks();
-            return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
+            return Err(io::Error::other("cancelled")));
         }
         if self.next_to_fetch_idx >= self.plan.playlist.segments.len() {
             return Ok(false);
@@ -1608,7 +1608,7 @@ impl OnlineFragmentReader {
             }
             Err(StreamError::Cancelled) => {
                 self.abort_lookahead_tasks();
-                Err(io::Error::new(ErrorKind::Interrupted, "cancelled"))
+                Err(io::Error::other("cancelled"))
             }
             Err(e) => {
                 tracing::error!(
@@ -1634,7 +1634,7 @@ impl Read for OnlineFragmentReader {
         loop {
             if self.cancel.load(Ordering::Acquire) {
                 self.abort_lookahead_tasks();
-                return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
+                return Err(io::Error::other("cancelled"));
             }
             if self.pos < self.total_len {
                 let n = self.read_from_chunks(buf);
@@ -1653,7 +1653,7 @@ impl Seek for OnlineFragmentReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         if self.cancel.load(Ordering::Acquire) {
             self.abort_lookahead_tasks();
-            return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
+            return Err(io::Error::other("cancelled"));
         }
         let target: i64 = match pos {
             SeekFrom::Start(p) => i64::try_from(p)
@@ -2415,7 +2415,7 @@ seg.m4a
                 cancel,
             );
             let mut skip_init = vec![0u8; init_len];
-            reader.read_exact(&mut skip_init).expect("read init");
+            reader.read_exact(&mut skip_init)?;
             let mut body_buf = [0u8; 64];
             reader.read(&mut body_buf)
         })
@@ -2424,8 +2424,8 @@ seg.m4a
 
         let elapsed = t0.elapsed();
         assert!(
-            matches!(read_res, Err(ref e) if e.kind() == ErrorKind::Interrupted),
-            "expected Interrupted on cancel, got {read_res:?}"
+            matches!(read_res, Err(ref e) if e.kind() == ErrorKind::Other && e.to_string().contains("cancelled")),
+            "expected Other(cancelled) on cancel, got {read_res:?}"
         );
         assert!(
             elapsed < Duration::from_millis(400),
