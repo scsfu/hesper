@@ -16,13 +16,13 @@ template $HesperLyricsPage: Gtk.Box {
     [overlay]
     Gtk.Box foreground_box {
       orientation: vertical;
-      spacing: 16;
+      spacing: 12;
       hexpand: true;
       vexpand: true;
-      margin-top: 20;
-      margin-bottom: 26;
-      margin-start: 40;
-      margin-end: 40;
+      margin-top: 16;
+      margin-bottom: 20;
+      margin-start: 24;
+      margin-end: 24;
       styles ["hesper-lyrics-page-fg"]
 
       Gtk.CenterBox top_bar {
@@ -185,19 +185,26 @@ template $HesperLyricsPage: Gtk.Box {
 
       Gtk.Box body_box {
         orientation: horizontal;
-        spacing: 56;
+        spacing: 44;
         hexpand: true;
         vexpand: true;
-        margin-start: 16;
-        margin-end: 12;
+        margin-start: 0;
+        margin-end: 0;
 
-        // 左栏（宽屏平衡留白、封面与下方 5 行控件等宽对齐）/ 顶栏（< 760sp 窄屏）
+        // 左栏（约占宽屏 39%，左留白克制，封面垂直居中）/ 顶栏（< 760sp 窄屏）
         Gtk.Box left_column {
           orientation: vertical;
-          hexpand: true;
+          hexpand: false;
           valign: center;
           halign: fill;
           styles ["hesper-lyrics-left-column"]
+
+          Gtk.DrawingArea left_width_guide {
+            content-width: 460;
+            content-height: 0;
+            can-target: false;
+            focusable: false;
+          }
 
           Adw.Clamp left_clamp {
             maximum-size: 400;
@@ -311,8 +318,16 @@ template $HesperLyricsPage: Gtk.Box {
                 }
               }
 
-              // 第 3 行：进度条（拖拽防抖）+ 左右时间戳
-              Gtk.Box seek_section_box {
+              // 固定高度播放控制容器（常态播放 2.5s 后 200ms 仅透明度淡出至 0，封面/歌名位置零跳动）
+              Gtk.Box controls_reveal_box {
+                orientation: vertical;
+                spacing: 12;
+                hexpand: true;
+                halign: fill;
+                styles ["hesper-lyrics-controls-wrap"]
+
+                // 第 3 行：进度条（拖拽防抖）+ 左右时间戳
+                Gtk.Box seek_section_box {
                 orientation: vertical;
                 spacing: 4;
                 margin-top: 2;
@@ -665,6 +680,7 @@ template $HesperLyricsPage: Gtk.Box {
                     };
                   };
                 }
+              }
               }
             };
           }

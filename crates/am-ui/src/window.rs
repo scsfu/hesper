@@ -749,11 +749,16 @@ impl HesperWindow {
         let css_manager = DynamicCssManager::new();
         let _ = window.imp().css_manager.set(css_manager.clone());
 
-        let lyrics_view = LyricsView::new(clock_reader);
+        let lyrics_view = LyricsView::new(Arc::clone(&clock_reader));
         // 冻结契约：直接加入普通 Box 槽位，严禁外套 GtkScrolledWindow，且保留 hexpand/vexpand/Overflow::Hidden。
         window.imp().lyrics_page.mount_lyrics_view(&lyrics_view);
         let _ = window.imp().lyrics_view.set(lyrics_view.clone());
 
+        window
+            .imp()
+            .player_bar
+            .set_clock_reader(Arc::clone(&clock_reader));
+        window.imp().lyrics_page.set_clock_reader(clock_reader);
         window
             .imp()
             .player_bar
@@ -2548,6 +2553,16 @@ mod tests {
                 win.lyrics_page().subtitle_label().label(),
                 "Berliner Philharmoniker & Herbert von Karajan — Beethoven: Complete Symphonies"
             );
+            assert!(
+                win.lyrics_page()
+                    .controls_reveal_box()
+                    .property::<bool>("visible")
+            );
+            assert!(win.lyrics_page().is_controls_revealed());
+            assert!(
+                (480..=540).contains(&win.lyrics_page().imp().left_width_guide.content_width())
+            );
+            assert!((40..=56).contains(&win.lyrics_page().imp().body_box.spacing()));
 
             // 底栏曲目卡片与纯点击触发按钮禁用 click 焦点残留
             assert!(

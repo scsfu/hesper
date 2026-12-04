@@ -1,25 +1,30 @@
 //! SPlayer-Next 风格全屏沉浸歌词页 (`resources/ui/lyrics_page.blp`)。
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::sync::Arc;
+use std::time::Duration;
 
 use am_core::{
-    BitPerfectBadge, DynamicPalette, NonBitPerfectReason, PlaybackControlState, PlaybackError,
-    PlaybackSnapshot, PlaybackState,
+    AudioClockReader, BitPerfectBadge, DynamicPalette, NonBitPerfectReason, PlaybackControlState,
+    PlaybackError, PlaybackSnapshot, PlaybackState,
 };
 use am_lyrics::{FluidBackgroundView, LyricsView};
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
-use gtk4::{CompositeTemplate, gdk, glib, prelude::*};
+use gtk4::{CompositeTemplate, gdk, glib, graphene, prelude::*};
 use libadwaita as adw;
 
 use crate::artwork::HesperArtworkFrame;
 use crate::badges::{BadgeTone, describe_badge, describe_playback_error};
 use crate::player_bar::{
-    dot_css_class, format_duration_ms, quality_btn_css_class, quick_mode_icon_and_tooltip,
-    quick_mode_next_state, volume_icon_name,
+    dot_css_class, quality_btn_css_class, quick_mode_icon_and_tooltip, quick_mode_next_state,
+    volume_icon_name,
 };
-use crate::seek::SeekScaleController;
+use crate::seek::{SeekScaleController, SmoothClockSampler};
 use crate::window::UiAction;
+
+/// 播放期间鼠标未悬停控制区时保持显示后的静止自动隐藏延迟（毫秒）。
+pub const CONTROLS_IDLE_HIDE_DELAY_MS: u64 = 2_500;
 
 /// 未喜爱空心圆角五角星内置符号图标名称（registered via `/io/github/hesper/Hesper/icons`）。
 pub const STAR_OUTLINE_ICON: &str = "hesper-star-outline-symbolic";
@@ -164,9 +169,160 @@ impl TrackMenuCapabilities {
 
 /// 根据窗口宽高计算宽屏歌词页左栏封面边长（同步用于封面与下方 5 行控件等宽对齐）。
 pub fn compute_lyrics_cover_side(width: i32, height: i32) -> i32 {
-    let by_h = ((height as f64) * 0.45).round() as i32;
-    let by_w = ((width as f64) * 0.32).round() as i32;
-    by_h.min(by_w).clamp(280, 420)
+    let by_h = ((height as f64) * 0.50).round() as i32;
+    let by_w = ((width as f64) * 0.34).round() as i32;
+    by_h.min(by_w).clamp(280, 480)
+}
+
+/// 宽屏全屏歌词页分栏几何尺寸（左栏约 `38%–42%`，中缝 `40–56px`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenLayoutMetrics {
+    pub left_column_width: i32,
+    pub cover_side: i32,
+    pub column_gap: i32,
+}
+
+/// 根据窗口宽高计算 SPlayer-Next 比例左栏宽、封面尺寸与中缝呼吸间距。
+pub fn compute_fullscreen_layout_metrics(width: i32, height: i32) -> FullscreenLayoutMetrics {
+    let w = f64::from(width.max(760));
+    let cover_side = compute_lyrics_cover_side(width, height);
+    let column_gap = (w * 0.036).round().clamp(40.0, 56.0) as i32;
+    let left_column_width = (w * 0.39).round().clamp(f64::from(cover_side + 16), 760.0) as i32;
+    FullscreenLayoutMetrics {
+        left_column_width,
+        cover_side,
+        column_gap,
+    }
+}
+
+/// 控制区自动显隐状态机对空闲隐藏定时器的动作指令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevealTimerAction {
+    Keep,
+    Arm(u64),
+    Cancel,
+}
+
+/// 全屏歌词页左栏播放控制区「常态沉浸隐藏 + 鼠标交互淡入」纯状态机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlsRevealState {
+    is_playing: bool,
+    pointer_in_controls: bool,
+    dragging_seek: bool,
+    dragging_volume: bool,
+    popover_open: bool,
+    revealed: bool,
+}
+
+impl Default for ControlsRevealState {
+    fn default() -> Self {
+        Self {
+            is_playing: false,
+            pointer_in_controls: false,
+            dragging_seek: false,
+            dragging_volume: false,
+            popover_open: false,
+            revealed: true,
+        }
+    }
+}
+
+impl ControlsRevealState {
+    pub fn is_revealed(&self) -> bool {
+        self.revealed
+    }
+
+    pub fn should_stay_visible(&self) -> bool {
+        !self.is_playing
+            || self.pointer_in_controls
+            || self.dragging_seek
+            || self.dragging_volume
+            || self.popover_open
+    }
+
+    fn refresh_for_activity(&mut self) -> RevealTimerAction {
+        self.revealed = true;
+        if self.should_stay_visible() {
+            RevealTimerAction::Cancel
+        } else {
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        }
+    }
+
+    pub fn on_page_mapped(&mut self) -> RevealTimerAction {
+        self.refresh_for_activity()
+    }
+
+    pub fn on_pointer_motion(&mut self, in_controls: bool) -> RevealTimerAction {
+        self.pointer_in_controls = in_controls;
+        self.refresh_for_activity()
+    }
+
+    pub fn on_pointer_leave(&mut self) -> RevealTimerAction {
+        self.pointer_in_controls = false;
+        if self.should_stay_visible() {
+            self.revealed = true;
+            RevealTimerAction::Cancel
+        } else {
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        }
+    }
+
+    pub fn on_playing_changed(&mut self, playing: bool) -> RevealTimerAction {
+        if self.is_playing == playing {
+            return RevealTimerAction::Keep;
+        }
+        self.is_playing = playing;
+        if !playing || self.should_stay_visible() {
+            self.revealed = true;
+            RevealTimerAction::Cancel
+        } else {
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        }
+    }
+
+    pub fn set_dragging_seek(&mut self, dragging: bool) -> RevealTimerAction {
+        self.dragging_seek = dragging;
+        if dragging || self.should_stay_visible() {
+            self.revealed = true;
+            RevealTimerAction::Cancel
+        } else {
+            self.revealed = true;
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        }
+    }
+
+    pub fn set_dragging_volume(&mut self, dragging: bool) -> RevealTimerAction {
+        self.dragging_volume = dragging;
+        if dragging || self.should_stay_visible() {
+            self.revealed = true;
+            RevealTimerAction::Cancel
+        } else {
+            self.revealed = true;
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        }
+    }
+
+    pub fn set_popover_open(&mut self, open: bool) -> RevealTimerAction {
+        self.popover_open = open;
+        if open || self.should_stay_visible() {
+            self.revealed = true;
+            RevealTimerAction::Cancel
+        } else {
+            self.revealed = true;
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        }
+    }
+
+    pub fn on_idle_timeout(&mut self) -> bool {
+        if self.should_stay_visible() {
+            self.revealed = true;
+            false
+        } else {
+            self.revealed = false;
+            true
+        }
+    }
 }
 
 /// 为歌词页第 1 行右侧不收缩音质徽章生成紧凑、高信息密度的短文本。
@@ -251,11 +407,15 @@ mod imp {
         #[template_child]
         pub left_column: TemplateChild<gtk::Box>,
         #[template_child]
+        pub left_width_guide: TemplateChild<gtk::DrawingArea>,
+        #[template_child]
         pub left_clamp: TemplateChild<adw::Clamp>,
         #[template_child]
         pub left_inner_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub meta_header_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub controls_reveal_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub cover_frame: TemplateChild<HesperArtworkFrame>,
         #[template_child]
@@ -351,7 +511,18 @@ mod imp {
         pub last_nonzero_volume: Cell<f32>,
         pub narrow: Cell<bool>,
         pub last_cover_side: Cell<i32>,
+        pub last_left_col_w: Cell<i32>,
+        pub last_col_gap: Cell<i32>,
         pub pending_cover_resize: Cell<bool>,
+        pub reveal_state: RefCell<ControlsRevealState>,
+        pub idle_hide_source: RefCell<Option<glib::SourceId>>,
+        pub last_pointer_xy: Cell<Option<(f64, f64)>>,
+        pub clock_reader: RefCell<Option<Arc<dyn AudioClockReader>>>,
+        pub clock_sampler: RefCell<SmoothClockSampler>,
+        pub is_playing: Cell<bool>,
+        pub duration_ms: Cell<u64>,
+        pub has_valid_clock_sample: Cell<bool>,
+        pub seek_tick_id: RefCell<Option<gtk::TickCallbackId>>,
     }
 
     impl Default for HesperLyricsPage {
@@ -371,9 +542,11 @@ mod imp {
                 drawer_toggle_button: Default::default(),
                 body_box: Default::default(),
                 left_column: Default::default(),
+                left_width_guide: Default::default(),
                 left_clamp: Default::default(),
                 left_inner_box: Default::default(),
                 meta_header_box: Default::default(),
+                controls_reveal_box: Default::default(),
                 cover_frame: Default::default(),
                 meta_text_box: Default::default(),
                 title_badge_row: Default::default(),
@@ -428,7 +601,18 @@ mod imp {
                 last_nonzero_volume: Cell::new(1.0),
                 narrow: Cell::new(false),
                 last_cover_side: Cell::new(0),
+                last_left_col_w: Cell::new(0),
+                last_col_gap: Cell::new(0),
                 pending_cover_resize: Cell::new(false),
+                reveal_state: RefCell::new(ControlsRevealState::default()),
+                idle_hide_source: RefCell::new(None),
+                last_pointer_xy: Cell::new(None),
+                clock_reader: RefCell::new(None),
+                clock_sampler: RefCell::new(SmoothClockSampler::new()),
+                is_playing: Cell::new(false),
+                duration_ms: Cell::new(0),
+                has_valid_clock_sample: Cell::new(false),
+                seek_tick_id: RefCell::new(None),
             }
         }
     }
@@ -464,17 +648,48 @@ mod imp {
         }
 
         fn dispose(&self) {
+            if let Some(id) = self.seek_tick_id.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(src) = self.idle_hide_source.borrow_mut().take() {
+                src.remove();
+            }
             self.seek_controller.cancel_pending_timer();
             self.dispose_template();
         }
     }
 
     impl WidgetImpl for HesperLyricsPage {
+        fn map(&self) {
+            self.parent_map();
+            self.clock_sampler.borrow_mut().reset();
+            self.has_valid_clock_sample.set(false);
+            let page = self.obj();
+            let action = self.reveal_state.borrow_mut().on_page_mapped();
+            page.apply_reveal_timer_action(action);
+            page.sync_seek_tick_state();
+        }
+
+        fn unmap(&self) {
+            if let Some(id) = self.seek_tick_id.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(src) = self.idle_hide_source.borrow_mut().take() {
+                src.remove();
+            }
+            self.clock_sampler.borrow_mut().reset();
+            self.has_valid_clock_sample.set(false);
+            self.last_pointer_xy.set(None);
+            self.parent_unmap();
+        }
+
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
             if !self.narrow.get() && width >= 760 && height >= 480 {
-                let target_side = compute_lyrics_cover_side(width, height);
-                if (target_side - self.last_cover_side.get()).abs() >= 12
+                let target = compute_fullscreen_layout_metrics(width, height);
+                if ((target.cover_side - self.last_cover_side.get()).abs() >= 12
+                    || (target.left_column_width - self.last_left_col_w.get()).abs() >= 16
+                    || (target.column_gap - self.last_col_gap.get()).abs() >= 4)
                     && !self.pending_cover_resize.replace(true)
                 {
                     let page_weak = self.obj().downgrade();
@@ -483,10 +698,7 @@ mod imp {
                             let imp = page.imp();
                             imp.pending_cover_resize.set(false);
                             if !imp.narrow.get() {
-                                imp.last_cover_side.set(target_side);
-                                imp.left_clamp.set_maximum_size(target_side);
-                                imp.cover_frame.set_responsive_size(120, target_side);
-                                imp.left_inner_box.set_size_request(target_side, -1);
+                                page.apply_wide_metrics(target);
                             }
                         }
                     });
@@ -522,15 +734,36 @@ impl HesperLyricsPage {
             let _ = bg.ensure_texture_clone();
         }
         if !imp.narrow.get() && width >= 760 && height >= 480 {
-            let target_side = compute_lyrics_cover_side(width, height);
-            if imp.last_cover_side.get() != target_side {
+            let metrics = compute_fullscreen_layout_metrics(width, height);
+            if imp.last_cover_side.get() != metrics.cover_side
+                || imp.last_left_col_w.get() != metrics.left_column_width
+                || imp.last_col_gap.get() != metrics.column_gap
+            {
                 imp.pending_cover_resize.set(false);
-                imp.last_cover_side.set(target_side);
-                imp.left_clamp.set_maximum_size(target_side);
-                imp.cover_frame.set_responsive_size(120, target_side);
-                imp.left_inner_box.set_size_request(target_side, -1);
+                self.apply_wide_metrics(metrics);
             }
         }
+    }
+
+    fn apply_wide_metrics(&self, metrics: FullscreenLayoutMetrics) {
+        let imp = self.imp();
+        imp.last_cover_side.set(metrics.cover_side);
+        imp.last_left_col_w.set(metrics.left_column_width);
+        imp.last_col_gap.set(metrics.column_gap);
+        imp.body_box.set_spacing(metrics.column_gap);
+        imp.left_width_guide
+            .set_content_width(metrics.left_column_width);
+        imp.left_clamp.set_maximum_size(metrics.cover_side);
+        imp.cover_frame.set_responsive_size(120, metrics.cover_side);
+        imp.left_inner_box.set_size_request(metrics.cover_side, -1);
+    }
+
+    /// 注入无锁 PipeWire 音频时钟接口，驱动全屏进度条按 VSync 帧级平滑推进。
+    pub fn set_clock_reader(&self, reader: Arc<dyn AudioClockReader>) {
+        *self.imp().clock_reader.borrow_mut() = Some(reader);
+        self.imp().clock_sampler.borrow_mut().reset();
+        self.imp().has_valid_clock_sample.set(false);
+        self.sync_seek_tick_state();
     }
 
     /// 将冻结契约下的 [`LyricsView`] 挂载进右栏槽位，并绑定外层共享 `FluidBackgroundView` 以启用 `Screen` 融合。
@@ -741,6 +974,219 @@ impl HesperLyricsPage {
                 page.toggle_disliked_action();
             }
         });
+
+        // 鼠标移动/悬停显隐与拖动/弹出菜单保持控制区可见（200ms 仅透明度过渡）
+        let page_weak_drag = self.downgrade();
+        imp.seek_controller
+            .set_drag_state_callback(move |dragging| {
+                if let Some(page) = page_weak_drag.upgrade() {
+                    let action = page
+                        .imp()
+                        .reveal_state
+                        .borrow_mut()
+                        .set_dragging_seek(dragging);
+                    page.apply_reveal_timer_action(action);
+                }
+            });
+
+        let vol_legacy = gtk::EventControllerLegacy::new();
+        vol_legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let page_weak_vol = self.downgrade();
+        vol_legacy.connect_event(move |_, ev| {
+            if let Some(page) = page_weak_vol.upgrade() {
+                match ev.event_type() {
+                    gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => {
+                        let action = page
+                            .imp()
+                            .reveal_state
+                            .borrow_mut()
+                            .set_dragging_volume(true);
+                        page.apply_reveal_timer_action(action);
+                    }
+                    gdk::EventType::ButtonRelease
+                    | gdk::EventType::TouchEnd
+                    | gdk::EventType::TouchCancel
+                    | gdk::EventType::GrabBroken => {
+                        let action = page
+                            .imp()
+                            .reveal_state
+                            .borrow_mut()
+                            .set_dragging_volume(false);
+                        page.apply_reveal_timer_action(action);
+                    }
+                    _ => {}
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        imp.volume_scale.add_controller(vol_legacy);
+
+        let page_weak_pop = self.downgrade();
+        imp.track_more_popover.connect_visible_notify(move |pop| {
+            if let Some(page) = page_weak_pop.upgrade() {
+                let action = page
+                    .imp()
+                    .reveal_state
+                    .borrow_mut()
+                    .set_popover_open(pop.is_visible());
+                page.apply_reveal_timer_action(action);
+            }
+        });
+
+        let motion_ctrl = gtk::EventControllerMotion::new();
+        let page_weak_enter = self.downgrade();
+        motion_ctrl.connect_enter(move |_, x, y| {
+            if let Some(page) = page_weak_enter.upgrade() {
+                page.imp().last_pointer_xy.set(Some((x, y)));
+                let in_controls = page.point_in_controls_box(x, y);
+                let action = page
+                    .imp()
+                    .reveal_state
+                    .borrow_mut()
+                    .on_pointer_motion(in_controls);
+                page.apply_reveal_timer_action(action);
+            }
+        });
+        let page_weak_motion = self.downgrade();
+        motion_ctrl.connect_motion(move |_, x, y| {
+            if let Some(page) = page_weak_motion.upgrade() {
+                let moved = page
+                    .imp()
+                    .last_pointer_xy
+                    .get()
+                    .is_none_or(|(px, py)| (x - px).abs() >= 1.0 || (y - py).abs() >= 1.0);
+                if moved {
+                    page.imp().last_pointer_xy.set(Some((x, y)));
+                    let in_controls = page.point_in_controls_box(x, y);
+                    let action = page
+                        .imp()
+                        .reveal_state
+                        .borrow_mut()
+                        .on_pointer_motion(in_controls);
+                    page.apply_reveal_timer_action(action);
+                }
+            }
+        });
+        let page_weak_leave = self.downgrade();
+        motion_ctrl.connect_leave(move |_| {
+            if let Some(page) = page_weak_leave.upgrade() {
+                page.imp().last_pointer_xy.set(None);
+                let action = page.imp().reveal_state.borrow_mut().on_pointer_leave();
+                page.apply_reveal_timer_action(action);
+            }
+        });
+        imp.foreground_box.add_controller(motion_ctrl);
+    }
+
+    fn point_in_controls_box(&self, fg_x: f64, fg_y: f64) -> bool {
+        let imp = self.imp();
+        let w = imp.controls_reveal_box.width() as f32;
+        let h = imp.controls_reveal_box.height() as f32;
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        imp.foreground_box
+            .compute_point(
+                &*imp.controls_reveal_box,
+                &graphene::Point::new(fg_x as f32, fg_y as f32),
+            )
+            .is_some_and(|pt| pt.x() >= 0.0 && pt.x() <= w && pt.y() >= 0.0 && pt.y() <= h)
+    }
+
+    fn apply_controls_reveal_visuals(&self) {
+        let imp = self.imp();
+        let revealed = imp.reveal_state.borrow().is_revealed();
+        if revealed {
+            imp.controls_reveal_box
+                .remove_css_class("is-immersive-hidden");
+            imp.controls_reveal_box.set_can_target(true);
+        } else {
+            imp.controls_reveal_box.add_css_class("is-immersive-hidden");
+            imp.controls_reveal_box.set_can_target(false);
+        }
+    }
+
+    fn apply_reveal_timer_action(&self, action: RevealTimerAction) {
+        let imp = self.imp();
+        self.apply_controls_reveal_visuals();
+        match action {
+            RevealTimerAction::Keep => {}
+            RevealTimerAction::Cancel => {
+                if let Some(src) = imp.idle_hide_source.borrow_mut().take() {
+                    src.remove();
+                }
+            }
+            RevealTimerAction::Arm(delay_ms) => {
+                if let Some(src) = imp.idle_hide_source.borrow_mut().take() {
+                    src.remove();
+                }
+                let page_weak = self.downgrade();
+                let source_id =
+                    glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                        if let Some(page) = page_weak.upgrade() {
+                            *page.imp().idle_hide_source.borrow_mut() = None;
+                            let changed = page.imp().reveal_state.borrow_mut().on_idle_timeout();
+                            if changed {
+                                page.apply_controls_reveal_visuals();
+                            }
+                        }
+                    });
+                *imp.idle_hide_source.borrow_mut() = Some(source_id);
+            }
+        }
+    }
+
+    fn sync_seek_tick_state(&self) {
+        let imp = self.imp();
+        let need_tick = self.is_mapped()
+            && imp.is_playing.get()
+            && imp.duration_ms.get() > 0
+            && imp.clock_reader.borrow().is_some();
+
+        if need_tick && imp.seek_tick_id.borrow().is_none() {
+            let tick_id = self
+                .add_tick_callback(|widget, frame_clock| widget.on_seek_frame_tick(frame_clock));
+            *imp.seek_tick_id.borrow_mut() = Some(tick_id);
+        } else if !need_tick && let Some(id) = imp.seek_tick_id.borrow_mut().take() {
+            id.remove();
+            imp.has_valid_clock_sample.set(false);
+        }
+    }
+
+    fn on_seek_frame_tick(&self, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
+        let imp = self.imp();
+        if !self.is_mapped() || !imp.is_playing.get() || imp.duration_ms.get() == 0 {
+            *imp.seek_tick_id.borrow_mut() = None;
+            imp.has_valid_clock_sample.set(false);
+            return glib::ControlFlow::Break;
+        }
+
+        let frame_time_ns = (frame_clock.frame_time().max(0) as u64).saturating_mul(1_000);
+        let dur_ms = imp.duration_ms.get();
+        let sampled = imp
+            .clock_reader
+            .borrow()
+            .as_deref()
+            .and_then(|r| imp.clock_sampler.borrow_mut().sample(r, frame_time_ns));
+
+        if let Some((pos_f64, _pos_u64, _clock_playing)) = sampled {
+            imp.has_valid_clock_sample.set(true);
+            if let Some(accepted_f64) = imp
+                .seek_controller
+                .accept_clock_position_f64(pos_f64, dur_ms)
+            {
+                let prev = imp.suppress_signals.replace(true);
+                if (imp.seek_adjustment.value() - accepted_f64).abs() > 0.05 {
+                    imp.seek_adjustment.set_value(accepted_f64);
+                }
+                imp.seek_controller.sync_position_label_if_changed(
+                    &imp.position_label,
+                    accepted_f64.round() as u64,
+                );
+                imp.suppress_signals.set(prev);
+            }
+        }
+        glib::ControlFlow::Continue
     }
 
     fn toggle_favorite_action(&self) {
@@ -916,6 +1362,8 @@ impl HesperLyricsPage {
         if *imp.current_track_id.borrow() != next {
             *imp.current_track_id.borrow_mut() = next;
             imp.seek_controller.reset();
+            imp.clock_sampler.borrow_mut().reset();
+            imp.has_valid_clock_sample.set(false);
             imp.track_favorite.set(false);
             imp.track_disliked.set(false);
             self.sync_track_rating_visuals();
@@ -956,6 +1404,9 @@ impl HesperLyricsPage {
         imp.narrow.set(narrow);
         if narrow {
             imp.last_cover_side.set(0);
+            imp.last_left_col_w.set(0);
+            imp.last_col_gap.set(0);
+            imp.left_width_guide.set_content_width(0);
             imp.left_inner_box.set_size_request(-1, -1);
             imp.foreground_box.set_margin_start(14);
             imp.foreground_box.set_margin_end(14);
@@ -986,31 +1437,30 @@ impl HesperLyricsPage {
             imp.volume_row
                 .set_visible(imp.menu_capabilities.get().any_enabled());
         } else {
-            imp.foreground_box.set_margin_start(40);
-            imp.foreground_box.set_margin_end(40);
-            imp.foreground_box.set_margin_top(20);
-            imp.foreground_box.set_margin_bottom(26);
-            imp.foreground_box.set_spacing(16);
+            imp.foreground_box.set_margin_start(24);
+            imp.foreground_box.set_margin_end(24);
+            imp.foreground_box.set_margin_top(16);
+            imp.foreground_box.set_margin_bottom(20);
+            imp.foreground_box.set_spacing(12);
             imp.body_box.set_orientation(gtk::Orientation::Horizontal);
-            imp.body_box.set_spacing(56);
-            imp.body_box.set_margin_start(16);
-            imp.body_box.set_margin_end(12);
-            imp.left_column.set_hexpand(true);
+            imp.body_box.set_margin_start(0);
+            imp.body_box.set_margin_end(0);
+            imp.left_column.set_hexpand(false);
             imp.left_column.set_halign(gtk::Align::Fill);
             imp.left_column.set_valign(gtk::Align::Center);
-            let raw_side = imp.last_cover_side.get();
-            let side = if raw_side == 0 {
-                400
-            } else {
-                raw_side.clamp(280, 420)
-            };
-            imp.left_clamp.set_maximum_size(side);
             imp.left_clamp.set_halign(gtk::Align::Center);
+            let w = self.width();
+            let h = self.height();
+            let metrics = if w >= 760 && h >= 480 {
+                compute_fullscreen_layout_metrics(w, h)
+            } else {
+                compute_fullscreen_layout_metrics(1280, 800)
+            };
+            self.apply_wide_metrics(metrics);
             imp.meta_header_box
                 .set_orientation(gtk::Orientation::Vertical);
             imp.meta_header_box.set_halign(gtk::Align::Fill);
             imp.meta_header_box.set_spacing(22);
-            imp.cover_frame.set_responsive_size(120, side);
             imp.cover_frame
                 .remove_css_class("hesper-lyrics-artwork-compact");
             imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
@@ -1034,6 +1484,8 @@ impl HesperLyricsPage {
         if track_changed {
             *imp.current_track_id.borrow_mut() = incoming_track_id;
             imp.seek_controller.reset();
+            imp.clock_sampler.borrow_mut().reset();
+            imp.has_valid_clock_sample.set(false);
             imp.track_favorite.set(false);
             imp.track_disliked.set(false);
             self.sync_track_rating_visuals();
@@ -1047,22 +1499,28 @@ impl HesperLyricsPage {
                 format!("{} — {}", track.artist, track.album)
             };
             imp.subtitle_label.set_label(&sub);
+            imp.duration_ms.set(track.duration_ms);
             imp.seek_controller.set_duration_ms(track.duration_ms);
             imp.seek_adjustment
                 .set_upper(track.duration_ms.max(1) as f64);
-            imp.duration_label
-                .set_label(&format_duration_ms(track.duration_ms));
+            imp.seek_controller
+                .sync_duration_label_if_changed(&imp.duration_label, track.duration_ms);
         } else {
             imp.title_label.set_label("Not Playing");
             imp.subtitle_label.set_label("Select a track to play");
+            imp.duration_ms.set(0);
+            imp.has_valid_clock_sample.set(false);
             imp.seek_controller.set_duration_ms(0);
             imp.seek_adjustment.set_upper(100.0);
             imp.seek_adjustment.set_value(0.0);
-            imp.position_label.set_label("0:00");
-            imp.duration_label.set_label("0:00");
+            imp.seek_controller
+                .sync_position_label_if_changed(&imp.position_label, 0);
+            imp.seek_controller
+                .sync_duration_label_if_changed(&imp.duration_label, 0);
         }
 
         let is_playing = matches!(snap.state, PlaybackState::Playing);
+        imp.is_playing.set(is_playing);
         if let Some(bg) = imp.fluid_bg.get() {
             bg.set_playing(is_playing);
         }
@@ -1077,6 +1535,9 @@ impl HesperLyricsPage {
             imp.play_pause_button.add_css_class("hesper-play-paused");
             imp.cover_frame.add_css_class("hesper-cover-paused");
         }
+        let reveal_action = imp.reveal_state.borrow_mut().on_playing_changed(is_playing);
+        self.apply_reveal_timer_action(reveal_action);
+        self.sync_seek_tick_state();
 
         imp.volume_scale.set_sensitive(!snap.strict_bit_perfect);
         imp.mute_button.set_sensitive(!snap.strict_bit_perfect);
@@ -1123,21 +1584,26 @@ impl HesperLyricsPage {
         imp.suppress_signals.set(prev);
     }
 
-    /// 刷新当前播放进度条与时间标签（拖拽及松手收敛窗口内不覆盖本地预览）。
+    /// 刷新当前播放进度条与时间标签（拖拽及松手收敛窗口内不覆盖本地预览；播放且已挂载帧时钟时仅补齐时长，不抢写滑块）。
     pub fn set_position_ms(&self, position_ms: u64, duration_ms: u64) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
+        imp.duration_ms.set(duration_ms);
         let upper = duration_ms.max(1);
         imp.seek_adjustment.set_upper(upper as f64);
-        imp.duration_label
-            .set_label(&format_duration_ms(duration_ms));
-        if let Some(accepted_ms) = imp
-            .seek_controller
-            .accept_clock_position(position_ms, duration_ms)
+        imp.seek_controller
+            .sync_duration_label_if_changed(&imp.duration_label, duration_ms);
+
+        let frame_clock_active =
+            imp.seek_tick_id.borrow().is_some() && imp.has_valid_clock_sample.get();
+        if !frame_clock_active
+            && let Some(accepted_ms) = imp
+                .seek_controller
+                .accept_clock_position(position_ms, duration_ms)
         {
             imp.seek_adjustment.set_value(accepted_ms as f64);
-            imp.position_label
-                .set_label(&format_duration_ms(accepted_ms));
+            imp.seek_controller
+                .sync_position_label_if_changed(&imp.position_label, accepted_ms);
         }
         imp.suppress_signals.set(prev);
     }
@@ -1283,6 +1749,14 @@ impl HesperLyricsPage {
     pub fn offset_plus_btn(&self) -> &gtk::Button {
         &self.imp().offset_plus_btn
     }
+
+    pub fn controls_reveal_box(&self) -> &gtk::Box {
+        &self.imp().controls_reveal_box
+    }
+
+    pub fn is_controls_revealed(&self) -> bool {
+        self.imp().reveal_state.borrow().is_revealed()
+    }
 }
 
 #[cfg(test)]
@@ -1368,8 +1842,59 @@ mod tests {
             "Idle"
         );
 
-        assert!((280..=420).contains(&compute_lyrics_cover_side(1280, 800)));
+        assert!((280..=480).contains(&compute_lyrics_cover_side(1280, 800)));
         assert_eq!(compute_lyrics_cover_side(800, 500), 280);
-        assert_eq!(compute_lyrics_cover_side(2560, 1440), 420);
+        assert_eq!(compute_lyrics_cover_side(2560, 1440), 480);
+
+        let m = compute_fullscreen_layout_metrics(1280, 800);
+        assert!((480..=540).contains(&m.left_column_width));
+        assert!((40..=56).contains(&m.column_gap));
+        assert!((280..=480).contains(&m.cover_side));
+    }
+
+    #[test]
+    fn controls_reveal_state_hides_after_idle_while_playing_and_reveals_on_interaction() {
+        let mut st = ControlsRevealState::default();
+        assert!(st.is_revealed());
+
+        // 暂停态始终常亮不隐藏
+        assert_eq!(st.on_pointer_leave(), RevealTimerAction::Cancel);
+        assert!(!st.on_idle_timeout());
+        assert!(st.is_revealed());
+
+        // 开始播放且鼠标不在控制区 -> 预约 2.5s 自动隐藏
+        assert_eq!(
+            st.on_playing_changed(true),
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        );
+        assert!(st.is_revealed());
+        assert!(st.on_idle_timeout());
+        assert!(!st.is_revealed());
+
+        // 鼠标移动回全屏页但未进入控制区 -> 立即淡入 200ms 并重新计 2.5s
+        assert_eq!(
+            st.on_pointer_motion(false),
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        );
+        assert!(st.is_revealed());
+
+        // 鼠标进入控制区 / 拖动进度条 / 拖动音量 / 打开菜单 -> 取消隐藏并常亮
+        assert_eq!(st.on_pointer_motion(true), RevealTimerAction::Cancel);
+        assert!(!st.on_idle_timeout());
+        assert!(st.is_revealed());
+
+        assert_eq!(st.set_dragging_seek(true), RevealTimerAction::Cancel);
+        assert_eq!(st.on_pointer_leave(), RevealTimerAction::Cancel);
+        assert!(st.is_revealed());
+        assert_eq!(
+            st.set_dragging_seek(false),
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        );
+        assert!(st.on_idle_timeout());
+        assert!(!st.is_revealed());
+
+        // 暂停恢复显示
+        assert_eq!(st.on_playing_changed(false), RevealTimerAction::Cancel);
+        assert!(st.is_revealed());
     }
 }

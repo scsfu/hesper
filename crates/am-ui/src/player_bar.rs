@@ -1,10 +1,11 @@
 //! 模块化底部 M3 Tonal 播放控制栏 (`resources/ui/player_bar.blp`)。
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use am_core::{
-    BitPerfectBadge, PlaybackControlState, PlaybackError, PlaybackSnapshot, PlaybackState,
-    RepeatMode,
+    AudioClockReader, BitPerfectBadge, PlaybackControlState, PlaybackError, PlaybackSnapshot,
+    PlaybackState, RepeatMode,
 };
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
@@ -14,7 +15,7 @@ use crate::artwork::HesperArtworkFrame;
 use crate::badges::{
     BadgeDetails, BadgeTone, describe_badge, describe_playback_error, format_compact_badge_label,
 };
-use crate::seek::SeekScaleController;
+use crate::seek::{SeekScaleController, SmoothClockSampler};
 use crate::window::UiAction;
 
 /// 格式化毫秒为 `M:SS` 或 `H:MM:SS`。
@@ -187,6 +188,12 @@ mod imp {
         pub current_track_id: RefCell<Option<String>>,
         pub last_nonzero_volume: Cell<f32>,
         pub controls: Cell<PlaybackControlState>,
+        pub clock_reader: RefCell<Option<Arc<dyn AudioClockReader>>>,
+        pub clock_sampler: RefCell<SmoothClockSampler>,
+        pub is_playing: Cell<bool>,
+        pub duration_ms: Cell<u64>,
+        pub has_valid_clock_sample: Cell<bool>,
+        pub seek_tick_id: RefCell<Option<gtk::TickCallbackId>>,
     }
 
     impl Default for HesperPlayerBar {
@@ -226,6 +233,12 @@ mod imp {
                 current_track_id: RefCell::new(None),
                 last_nonzero_volume: Cell::new(1.0),
                 controls: Cell::new(PlaybackControlState::default()),
+                clock_reader: RefCell::new(None),
+                clock_sampler: RefCell::new(SmoothClockSampler::new()),
+                is_playing: Cell::new(false),
+                duration_ms: Cell::new(0),
+                has_valid_clock_sample: Cell::new(false),
+                seek_tick_id: RefCell::new(None),
             }
         }
     }
@@ -254,12 +267,31 @@ mod imp {
         }
 
         fn dispose(&self) {
+            if let Some(id) = self.seek_tick_id.borrow_mut().take() {
+                id.remove();
+            }
             self.seek_controller.cancel_pending_timer();
             self.dispose_template();
         }
     }
 
-    impl WidgetImpl for HesperPlayerBar {}
+    impl WidgetImpl for HesperPlayerBar {
+        fn map(&self) {
+            self.parent_map();
+            self.clock_sampler.borrow_mut().reset();
+            self.has_valid_clock_sample.set(false);
+            self.obj().sync_seek_tick_state();
+        }
+
+        fn unmap(&self) {
+            if let Some(id) = self.seek_tick_id.borrow_mut().take() {
+                id.remove();
+            }
+            self.clock_sampler.borrow_mut().reset();
+            self.has_valid_clock_sample.set(false);
+            self.parent_unmap();
+        }
+    }
     impl BoxImpl for HesperPlayerBar {}
 }
 
@@ -279,6 +311,67 @@ impl Default for HesperPlayerBar {
 impl HesperPlayerBar {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 注入无锁 PipeWire 音频时钟接口，驱动底栏进度条按 VSync 帧级平滑推进。
+    pub fn set_clock_reader(&self, reader: Arc<dyn AudioClockReader>) {
+        *self.imp().clock_reader.borrow_mut() = Some(reader);
+        self.imp().clock_sampler.borrow_mut().reset();
+        self.imp().has_valid_clock_sample.set(false);
+        self.sync_seek_tick_state();
+    }
+
+    fn sync_seek_tick_state(&self) {
+        let imp = self.imp();
+        let need_tick = self.is_mapped()
+            && imp.is_playing.get()
+            && imp.duration_ms.get() > 0
+            && imp.clock_reader.borrow().is_some();
+
+        if need_tick && imp.seek_tick_id.borrow().is_none() {
+            let tick_id = self
+                .add_tick_callback(|widget, frame_clock| widget.on_seek_frame_tick(frame_clock));
+            *imp.seek_tick_id.borrow_mut() = Some(tick_id);
+        } else if !need_tick && let Some(id) = imp.seek_tick_id.borrow_mut().take() {
+            id.remove();
+            imp.has_valid_clock_sample.set(false);
+        }
+    }
+
+    fn on_seek_frame_tick(&self, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
+        let imp = self.imp();
+        if !self.is_mapped() || !imp.is_playing.get() || imp.duration_ms.get() == 0 {
+            *imp.seek_tick_id.borrow_mut() = None;
+            imp.has_valid_clock_sample.set(false);
+            return glib::ControlFlow::Break;
+        }
+
+        let frame_time_ns = (frame_clock.frame_time().max(0) as u64).saturating_mul(1_000);
+        let dur_ms = imp.duration_ms.get();
+        let sampled = imp
+            .clock_reader
+            .borrow()
+            .as_deref()
+            .and_then(|r| imp.clock_sampler.borrow_mut().sample(r, frame_time_ns));
+
+        if let Some((pos_f64, _pos_u64, _clock_playing)) = sampled {
+            imp.has_valid_clock_sample.set(true);
+            if let Some(accepted_f64) = imp
+                .seek_controller
+                .accept_clock_position_f64(pos_f64, dur_ms)
+            {
+                let prev = imp.suppress_signals.replace(true);
+                if (imp.seek_adjustment.value() - accepted_f64).abs() > 0.05 {
+                    imp.seek_adjustment.set_value(accepted_f64);
+                }
+                imp.seek_controller.sync_position_label_if_changed(
+                    &imp.position_label,
+                    accepted_f64.round() as u64,
+                );
+                imp.suppress_signals.set(prev);
+            }
+        }
+        glib::ControlFlow::Continue
     }
 
     /// 绑定 `UiAction` 发送端（供 `HesperWindow` 注入）。
@@ -517,6 +610,8 @@ impl HesperPlayerBar {
         if track_changed {
             *imp.current_track_id.borrow_mut() = incoming_track_id;
             imp.seek_controller.reset();
+            imp.clock_sampler.borrow_mut().reset();
+            imp.has_valid_clock_sample.set(false);
         }
 
         if let Some(track) = &snap.current_track {
@@ -527,23 +622,29 @@ impl HesperPlayerBar {
                 format!("{} — {}", track.artist, track.album)
             };
             imp.track_subtitle_label.set_label(&subtitle);
+            imp.duration_ms.set(track.duration_ms);
             imp.seek_controller.set_duration_ms(track.duration_ms);
             imp.seek_adjustment
                 .set_upper(track.duration_ms.max(1) as f64);
-            imp.duration_label
-                .set_label(&format_duration_ms(track.duration_ms));
+            imp.seek_controller
+                .sync_duration_label_if_changed(&imp.duration_label, track.duration_ms);
         } else {
             imp.track_title_label.set_label("Not Playing");
             imp.track_subtitle_label
                 .set_label("Select a track or import cookies");
+            imp.duration_ms.set(0);
+            imp.has_valid_clock_sample.set(false);
             imp.seek_controller.set_duration_ms(0);
             imp.seek_adjustment.set_upper(100.0);
             imp.seek_adjustment.set_value(0.0);
-            imp.position_label.set_label("0:00");
-            imp.duration_label.set_label("0:00");
+            imp.seek_controller
+                .sync_position_label_if_changed(&imp.position_label, 0);
+            imp.seek_controller
+                .sync_duration_label_if_changed(&imp.duration_label, 0);
         }
 
         let is_playing = matches!(snap.state, PlaybackState::Playing);
+        imp.is_playing.set(is_playing);
         if is_playing {
             imp.play_pause_button
                 .set_icon_name("media-playback-pause-symbolic");
@@ -553,6 +654,7 @@ impl HesperPlayerBar {
                 .set_icon_name("media-playback-start-symbolic");
             imp.play_pause_button.add_css_class("hesper-play-paused");
         }
+        self.sync_seek_tick_state();
 
         imp.strict_switch.set_active(snap.strict_bit_perfect);
         if !snap.strict_bit_perfect {
@@ -591,21 +693,26 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 刷新当前播放进度条与时间标签（由 UI 时钟周期调用，拖拽及松手收敛窗口内不覆盖本地预览）。
+    /// 刷新当前播放进度条与时间标签（拖拽及松手收敛窗口内不覆盖本地预览；播放且帧时钟有效时不抢写滑块）。
     pub fn set_position_ms(&self, position_ms: u64, duration_ms: u64) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
+        imp.duration_ms.set(duration_ms);
         let upper = duration_ms.max(1);
         imp.seek_adjustment.set_upper(upper as f64);
-        imp.duration_label
-            .set_label(&format_duration_ms(duration_ms));
-        if let Some(accepted_ms) = imp
-            .seek_controller
-            .accept_clock_position(position_ms, duration_ms)
+        imp.seek_controller
+            .sync_duration_label_if_changed(&imp.duration_label, duration_ms);
+
+        let frame_clock_active =
+            imp.seek_tick_id.borrow().is_some() && imp.has_valid_clock_sample.get();
+        if !frame_clock_active
+            && let Some(accepted_ms) = imp
+                .seek_controller
+                .accept_clock_position(position_ms, duration_ms)
         {
             imp.seek_adjustment.set_value(accepted_ms as f64);
-            imp.position_label
-                .set_label(&format_duration_ms(accepted_ms));
+            imp.seek_controller
+                .sync_position_label_if_changed(&imp.position_label, accepted_ms);
         }
         imp.suppress_signals.set(prev);
     }

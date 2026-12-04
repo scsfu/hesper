@@ -9,10 +9,82 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use am_core::clock::MAX_EXTRAPOLATION_DELTA_NS;
+use am_core::{AudioClockReader, AudioClockSnapshot};
 use gtk4 as gtk;
 use gtk4::{gdk, glib, prelude::*};
 
 use crate::player_bar::format_duration_ms;
+
+/// 配合 `GdkFrameClock` 实现 240Hz 亚毫秒平滑外推的无锁时钟采样器（对齐 `am-lyrics` 时钟域桥接）。
+#[derive(Debug, Default)]
+pub struct SmoothClockSampler {
+    last_snap_key: (u64, i64, u64),
+    snap_observed_mono_ns: u64,
+}
+
+impl SmoothClockSampler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.last_snap_key = (0, 0, 0);
+        self.snap_observed_mono_ns = 0;
+    }
+
+    /// 按当前 VSync 帧时刻外推播放进度，返回 `(position_ms_f64, position_ms_u64, is_playing)`。
+    pub fn sample(
+        &mut self,
+        reader: &dyn AudioClockReader,
+        frame_time_ns: u64,
+    ) -> Option<(f64, u64, bool)> {
+        let snap: AudioClockSnapshot = reader.read_snapshot();
+        if snap.generation == 0 || snap.pw_rate_denom == 0 || snap.sample_rate_hz == 0 {
+            return None;
+        }
+
+        let snap_key = (snap.generation, snap.pw_now_ns, snap.pw_ticks);
+        if snap_key != self.last_snap_key {
+            self.last_snap_key = snap_key;
+            self.snap_observed_mono_ns = frame_time_ns;
+        }
+
+        let effective_now_pw_ns = if snap.pw_now_ns > 0 {
+            let pw_ns = snap.pw_now_ns as u64;
+            if frame_time_ns >= pw_ns && frame_time_ns - pw_ns < 5_000_000_000 {
+                frame_time_ns
+            } else {
+                pw_ns.saturating_add(frame_time_ns.saturating_sub(self.snap_observed_mono_ns))
+            }
+        } else {
+            frame_time_ns
+        };
+
+        let played_ticks = (snap.pw_ticks as i128 - snap.pw_base_ticks as i128).max(0);
+        let played_ns = played_ticks * (snap.pw_rate_num.max(1) as i128) * 1_000_000_000
+            / (snap.pw_rate_denom as i128);
+
+        let delta_ns = if snap.is_playing {
+            (effective_now_pw_ns as i128 - snap.pw_now_ns as i128)
+                .clamp(0, MAX_EXTRAPOLATION_DELTA_NS)
+        } else {
+            0
+        };
+
+        let buffered_ns =
+            (snap.pw_buffered_frames as i128) * 1_000_000_000 / (snap.sample_rate_hz as i128);
+
+        let audible_pts_ns = (snap.logical_base_pts_ns as i128 + played_ns + delta_ns
+            - snap.pw_delay_ns as i128
+            - buffered_ns)
+            .max(0);
+
+        let pos_f64 = (audible_pts_ns as f64) / 1_000_000.0;
+        let pos_u64 = (audible_pts_ns / 1_000_000) as u64;
+        Some((pos_f64, pos_u64, snap.is_playing))
+    }
+}
 
 /// 键盘方向键 / 翻页 / 非拖拽点击收敛防抖延迟（毫秒）。
 pub const SEEK_KEYBOARD_DEBOUNCE_MS: u64 = 120;
@@ -154,6 +226,27 @@ impl SeekDebounceState {
         }
     }
 
+    fn check_clock_gate(&mut self, clamped_ms: u64, duration_ms: u64, now: Instant) -> bool {
+        self.duration_ms = duration_ms;
+
+        if self.is_scrubbing_or_pending() {
+            return false;
+        }
+
+        if let Some((target_ms, committed_at)) = self.settled_seek {
+            let caught_up = clamped_ms.abs_diff(target_ms) <= SEEK_SETTLE_TOLERANCE_MS;
+            let expired = now.saturating_duration_since(committed_at)
+                >= Duration::from_millis(SEEK_SETTLE_HOLD_MS);
+            if caught_up || expired {
+                self.settled_seek = None;
+                return true;
+            }
+            return false;
+        }
+
+        true
+    }
+
     /// 过滤后台定时进度刷新：
     /// - 拖拽中或防抖等待中返回 `None`，避免滑块被拉回旧值；
     /// - 刚松手后若后台仍在上报旧时间戳，保持新位置直到时钟追上或超时；
@@ -164,33 +257,39 @@ impl SeekDebounceState {
         duration_ms: u64,
         now: Instant,
     ) -> Option<u64> {
-        self.duration_ms = duration_ms;
         let upper = duration_ms.max(1);
         let clamped = position_ms.min(upper);
+        self.check_clock_gate(clamped, duration_ms, now)
+            .then_some(clamped)
+    }
 
-        if self.is_scrubbing_or_pending() {
-            return None;
-        }
-
-        if let Some((target_ms, committed_at)) = self.settled_seek {
-            let caught_up = clamped.abs_diff(target_ms) <= SEEK_SETTLE_TOLERANCE_MS;
-            let expired = now.saturating_duration_since(committed_at)
-                >= Duration::from_millis(SEEK_SETTLE_HOLD_MS);
-            if caught_up || expired {
-                self.settled_seek = None;
-                return Some(clamped);
-            }
-            return None;
-        }
-
-        Some(clamped)
+    /// 供 `GdkFrameClock` 亚毫秒进度推进使用的浮点位置准入判定（保留小数毫秒供 `GtkAdjustment` 丝滑插值）。
+    pub fn accept_clock_position_f64(
+        &mut self,
+        position_ms: f64,
+        duration_ms: u64,
+        now: Instant,
+    ) -> Option<f64> {
+        let upper = duration_ms.max(1) as f64;
+        let clamped = if position_ms.is_finite() {
+            position_ms.clamp(0.0, upper)
+        } else {
+            0.0
+        };
+        self.check_clock_gate(clamped.round() as u64, duration_ms, now)
+            .then_some(clamped)
     }
 }
 
-/// 挂接在具体 `GtkScale` 上的防抖控制器（内部维护状态机与单发 GLib 计时器句柄）。
+type DragStateCallback = Box<dyn Fn(bool)>;
+
+/// 挂接在具体 `GtkScale` 上的防抖控制器（内部维护状态机、整秒标签缓存与单发 GLib 计时器句柄）。
 pub(crate) struct SeekScaleController {
     state: Rc<RefCell<SeekDebounceState>>,
     debounce_source: Rc<Cell<Option<glib::SourceId>>>,
+    drag_cb: Rc<RefCell<Option<DragStateCallback>>>,
+    last_pos_sec: Rc<Cell<Option<u64>>>,
+    last_dur_sec: Rc<Cell<Option<u64>>>,
 }
 
 impl Default for SeekScaleController {
@@ -204,6 +303,9 @@ impl SeekScaleController {
         Self {
             state: Rc::new(RefCell::new(SeekDebounceState::new())),
             debounce_source: Rc::new(Cell::new(None)),
+            drag_cb: Rc::new(RefCell::new(None)),
+            last_pos_sec: Rc::new(Cell::new(None)),
+            last_dur_sec: Rc::new(Cell::new(None)),
         }
     }
 
@@ -216,16 +318,46 @@ impl SeekScaleController {
     pub fn reset(&self) {
         self.cancel_pending_timer();
         self.state.borrow_mut().reset();
+        self.last_pos_sec.set(None);
+        self.last_dur_sec.set(None);
     }
 
     pub fn set_duration_ms(&self, duration_ms: u64) {
         self.state.borrow_mut().set_duration_ms(duration_ms);
     }
 
+    pub fn set_drag_state_callback<F: Fn(bool) + 'static>(&self, cb: F) {
+        *self.drag_cb.borrow_mut() = Some(Box::new(cb));
+    }
+
     pub fn accept_clock_position(&self, position_ms: u64, duration_ms: u64) -> Option<u64> {
         self.state
             .borrow_mut()
             .accept_clock_position(position_ms, duration_ms, Instant::now())
+    }
+
+    pub fn accept_clock_position_f64(&self, position_ms: f64, duration_ms: u64) -> Option<f64> {
+        self.state
+            .borrow_mut()
+            .accept_clock_position_f64(position_ms, duration_ms, Instant::now())
+    }
+
+    /// 仅在整秒变化时刷新左侧时间文本，避免 240Hz 帧循环触发 Pango 重排。
+    pub fn sync_position_label_if_changed(&self, lbl: &gtk::Label, position_ms: u64) {
+        let sec = position_ms / 1000;
+        if self.last_pos_sec.get() != Some(sec) {
+            self.last_pos_sec.set(Some(sec));
+            lbl.set_label(&format_duration_ms(position_ms));
+        }
+    }
+
+    /// 仅在整秒变化时刷新右侧总时长文本。
+    pub fn sync_duration_label_if_changed(&self, lbl: &gtk::Label, duration_ms: u64) {
+        let sec = duration_ms / 1000;
+        if self.last_dur_sec.get() != Some(sec) {
+            self.last_dur_sec.set(Some(sec));
+            lbl.set_label(&format_duration_ms(duration_ms));
+        }
     }
 
     #[cfg(test)]
@@ -252,6 +384,7 @@ impl SeekScaleController {
         let state_ev = Rc::clone(&self.state);
         let timer_ev = Rc::clone(&self.debounce_source);
         let commit_ev = Rc::clone(&on_commit);
+        let drag_cb_ev = Rc::clone(&self.drag_cb);
         legacy.connect_event(move |_, event| {
             match event.event_type() {
                 gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => {
@@ -259,6 +392,9 @@ impl SeekScaleController {
                         source_id.remove();
                     }
                     state_ev.borrow_mut().on_pointer_press();
+                    if let Some(cb) = drag_cb_ev.borrow().as_ref() {
+                        cb(true);
+                    }
                 }
                 gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd => {
                     if let Some(source_id) = timer_ev.take() {
@@ -268,12 +404,18 @@ impl SeekScaleController {
                     if let SeekDecision::CommitSeek { target_ms } = decision {
                         commit_ev(target_ms);
                     }
+                    if let Some(cb) = drag_cb_ev.borrow().as_ref() {
+                        cb(false);
+                    }
                 }
                 gdk::EventType::TouchCancel | gdk::EventType::GrabBroken => {
                     if let Some(source_id) = timer_ev.take() {
                         source_id.remove();
                     }
                     state_ev.borrow_mut().on_pointer_cancel();
+                    if let Some(cb) = drag_cb_ev.borrow().as_ref() {
+                        cb(false);
+                    }
                 }
                 _ => {}
             }
@@ -285,6 +427,7 @@ impl SeekScaleController {
         let timer_chg = Rc::clone(&self.debounce_source);
         let commit_chg = Rc::clone(&on_commit);
         let pos_lbl_weak = position_label.downgrade();
+        let last_pos_sec_chg = Rc::clone(&self.last_pos_sec);
         scale.connect_change_value(move |_, _scroll, value| {
             if is_suppressed() {
                 return glib::Propagation::Proceed;
@@ -292,6 +435,7 @@ impl SeekScaleController {
             let decision = state_chg.borrow_mut().on_change_value(value);
             match decision {
                 SeekDecision::PreviewOnly { preview_ms } => {
+                    last_pos_sec_chg.set(Some(preview_ms / 1000));
                     if let Some(lbl) = pos_lbl_weak.upgrade() {
                         lbl.set_label(&format_duration_ms(preview_ms));
                     }
@@ -300,6 +444,7 @@ impl SeekScaleController {
                     preview_ms,
                     delay_ms,
                 } => {
+                    last_pos_sec_chg.set(Some(preview_ms / 1000));
                     if let Some(lbl) = pos_lbl_weak.upgrade() {
                         lbl.set_label(&format_duration_ms(preview_ms));
                     }
@@ -320,6 +465,7 @@ impl SeekScaleController {
                     timer_chg.set(Some(source_id));
                 }
                 SeekDecision::CommitSeek { target_ms } => {
+                    last_pos_sec_chg.set(Some(target_ms / 1000));
                     if let Some(lbl) = pos_lbl_weak.upgrade() {
                         lbl.set_label(&format_duration_ms(target_ms));
                     }
@@ -482,5 +628,83 @@ mod tests {
 
         st.reset();
         assert_eq!(st.accept_clock_position(0, 210_000, t0), Some(0));
+    }
+
+    #[test]
+    fn smooth_clock_sampler_advances_fractionally_and_freezes_when_paused() {
+        let store = am_core::AtomicClockStore::new();
+        let mut sampler = SmoothClockSampler::new();
+
+        // 模拟 PipeWire 与宿主单调钟偏移 > 5s 的独立 epoch
+        store.publish(AudioClockSnapshot {
+            generation: 1,
+            logical_base_pts_ns: 10_000_000_000,
+            pw_base_ticks: 0,
+            pw_now_ns: 60_000_000_000,
+            pw_delay_ns: 0,
+            pw_ticks: 0,
+            pw_rate_num: 1,
+            pw_rate_denom: 48_000,
+            pw_buffered_frames: 0,
+            sample_rate_hz: 48_000,
+            is_playing: true,
+        });
+
+        let mono0 = 1_000_000_000u64;
+        let step = 4_166_667u64;
+        let (f0, _, play0) = sampler.sample(&store, mono0).expect("f0");
+        let (f1, _, _) = sampler.sample(&store, mono0 + step).expect("f1");
+        let (f2, _, _) = sampler.sample(&store, mono0 + step * 2).expect("f2");
+        assert!(play0);
+        assert!((f0 - 10_000.0).abs() < 1e-4);
+        assert!((f1 - 10_004.166_667).abs() < 0.01);
+        assert!((f2 - 10_008.333_334).abs() < 0.01);
+
+        // 暂停冻结期间进度不外推
+        store.publish(AudioClockSnapshot {
+            generation: 2,
+            logical_base_pts_ns: 10_020_000_000,
+            pw_base_ticks: 0,
+            pw_now_ns: 60_020_000_000,
+            pw_delay_ns: 0,
+            pw_ticks: 0,
+            pw_rate_num: 1,
+            pw_rate_denom: 48_000,
+            pw_buffered_frames: 0,
+            sample_rate_hz: 48_000,
+            is_playing: false,
+        });
+        let (p0, _, is_play0) = sampler.sample(&store, mono0 + 50_000_000).expect("p0");
+        let (p1, _, is_play1) = sampler.sample(&store, mono0 + 150_000_000).expect("p1");
+        assert!(!is_play0 && !is_play1);
+        assert!((p0 - 10_020.0).abs() < 1e-4);
+        assert!((p1 - 10_020.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn f64_clock_acceptance_preserves_fractional_ms_and_honors_drag_hold() {
+        let mut st = SeekDebounceState::new();
+        st.set_duration_ms(180_000);
+        let t0 = Instant::now();
+
+        let accepted = st
+            .accept_clock_position_f64(12_345.67, 180_000, t0)
+            .expect("accepted");
+        assert!((accepted - 12_345.67).abs() < 1e-6);
+
+        st.on_pointer_press();
+        assert_eq!(st.accept_clock_position_f64(12_350.0, 180_000, t0), None);
+        let _ = st.on_change_value(90_000.0);
+        let _ = st.on_pointer_release(t0);
+
+        // 收敛窗内旧时钟被拦截，新位置追上后恢复浮点精度
+        assert_eq!(
+            st.accept_clock_position_f64(12_360.0, 180_000, t0 + Duration::from_millis(80)),
+            None
+        );
+        let resumed = st
+            .accept_clock_position_f64(90_123.45, 180_000, t0 + Duration::from_millis(120))
+            .expect("resumed");
+        assert!((resumed - 90_123.45).abs() < 1e-6);
     }
 }

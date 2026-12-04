@@ -27,8 +27,10 @@ pub use dialogs::{
     present_clock_mismatch_dialog, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
 pub use lyrics_page::{
-    HesperLyricsPage, STAR_FILLED_BADGE_ICON, STAR_OUTLINE_ICON, TrackMenuAction,
-    TrackMenuCapabilities, compute_lyrics_cover_side, format_lyrics_badge_label,
+    CONTROLS_IDLE_HIDE_DELAY_MS, ControlsRevealState, FullscreenLayoutMetrics, HesperLyricsPage,
+    RevealTimerAction, STAR_FILLED_BADGE_ICON, STAR_OUTLINE_ICON, TrackMenuAction,
+    TrackMenuCapabilities, compute_fullscreen_layout_metrics, compute_lyrics_cover_side,
+    format_lyrics_badge_label,
 };
 pub use palette::{
     DecodedRgbaImage, DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK,
@@ -41,7 +43,7 @@ pub use player_bar::{
 };
 pub use seek::{
     SEEK_KEYBOARD_DEBOUNCE_MS, SEEK_SETTLE_HOLD_MS, SEEK_SETTLE_TOLERANCE_MS, SeekDebounceState,
-    SeekDecision,
+    SeekDecision, SmoothClockSampler,
 };
 pub use window::{
     CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel, SearchResultItem,

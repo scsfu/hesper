@@ -1176,7 +1176,7 @@ fn wire_glib_event_loops(
         }
     });
 
-    // 3. 轻量级 250ms (4 Hz) 进度条标签刷新（非 60Hz；LyricsView 自行由 240Hz GdkFrameClock 驱动）
+    // 3. 轻量级 250ms (4 Hz) 状态汇总定时器（播放中进度条由 HesperPlayerBar / HesperLyricsPage 的 GdkFrameClock 帧回调平滑驱动）
     let win_weak = window.downgrade();
     let clock_pos = Arc::clone(clock_reader);
     let state_pos = std::rc::Rc::clone(&bridge_state);
