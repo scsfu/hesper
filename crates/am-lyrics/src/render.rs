@@ -7,13 +7,16 @@
 //!   `gsk::Shadow` 柔和辉光、以及确定性双层亮度交叉淡出；
 //! - 严密内扩裁剪景深 `push_blur` 与悬停平滑去模糊。
 
+use std::time::Instant;
+
 use am_core::{DynamicPalette, RgbaColor};
 use gtk4 as gtk;
 use gtk4::{gdk, graphene, gsk, prelude::*};
 
 use crate::interlude::InterludeDotsSnapshot;
 use crate::layout_engine::{
-    BlurCacheKey, CachedLineVisuals, CharUnit, LineAnimEntry, LyricsLayoutEngine, WordUnit,
+    BlurCacheKey, CachedLineVisuals, CharUnit, GlyphTexture, LineAnimEntry, LyricsLayoutEngine,
+    WordUnit,
 };
 use crate::timeline::ProcessedLine;
 use crate::word_anim::{DEFAULT_WORD_FADE_WIDTH, WordCharTransform, compute_line_wave_pos};
@@ -26,7 +29,19 @@ const GTK_SHADOW_RADIUS_SCALE: f32 = 2.0;
 /// 活跃正在扫光 / 已唱亮词的克制环境辉光强度与 CSS 半径（em）。
 const AMBIENT_GLOW_ALPHA: f32 = 0.24;
 const AMBIENT_GLOW_RADIUS_EM: f32 = 0.28;
-const MAX_BLUR_BAKES_PER_FRAME: usize = 2;
+const MAX_BLUR_BAKES_PER_FRAME: usize = 1;
+/// 逐词/逐字 GPU 白字形纹理四周扩展透明内边距（逻辑 px），防止双线性采样边缘裁切。
+const GLYPH_TEX_PAD_PX: f32 = 2.0;
+const MAX_WORD_TEX_BAKES_PER_FRAME: usize = 2;
+const MAX_FRAME_BAKE_BUDGET_MS: f64 = 1.6;
+/// 翻译/音译副行柔和透底透明度（保持次要层次，避免悬停纯白刺眼）。
+const SUB_ALPHA_INACTIVE: f32 = 0.24;
+const SUB_ALPHA_ACTIVE: f32 = 0.46;
+
+#[inline]
+fn bake_budget_exhausted(frame_start: Instant) -> bool {
+    frame_start.elapsed().as_secs_f64() * 1_000.0 >= MAX_FRAME_BAKE_BUDGET_MS
+}
 
 #[derive(Clone, Copy)]
 pub struct LyricsColorSet {
@@ -192,8 +207,9 @@ pub fn prepare_blurred_line_caches(
     is_playing: bool,
     is_unsynced: bool,
     show_translations: bool,
+    frame_start: Instant,
 ) {
-    if !blur_allowed || is_unsynced || hover_unblur > 0.001 {
+    if !blur_allowed || is_unsynced || hover_unblur > 0.001 || bake_budget_exhausted(frame_start) {
         return;
     }
     let Some(ref proc_lyrics) = engine.processed else {
@@ -205,7 +221,7 @@ pub fn prepare_blurred_line_caches(
     let mut bakes = 0usize;
 
     for &idx in visible_indices {
-        if bakes >= MAX_BLUR_BAKES_PER_FRAME {
+        if bakes >= MAX_BLUR_BAKES_PER_FRAME || bake_budget_exhausted(frame_start) {
             break;
         }
         let Some(line) = proc_lyrics.lines.get(idx) else {
@@ -281,7 +297,7 @@ pub fn prepare_blurred_line_caches(
         cur_y += cached.main_height;
 
         if show_translations {
-            let sub_color = with_alpha(colors.sub_active, 0.30);
+            let sub_color = with_alpha(colors.sub_active, SUB_ALPHA_INACTIVE);
             if let Some(ref tr) = cached.trans_layout {
                 cur_y += sub_gap;
                 tmp.save();
@@ -306,6 +322,183 @@ pub fn prepare_blurred_line_caches(
             let tex = renderer.render_texture(&node, Some(&render_rect));
             cached.blurred_cache = Some((key, tex, render_rect));
             bakes += 1;
+        }
+    }
+}
+
+#[inline]
+#[must_use]
+pub fn compute_secondary_line_alpha(bright_mix: f32, hover_boost: f32, is_unsynced: bool) -> f32 {
+    if is_unsynced {
+        0.58
+    } else {
+        let base = lerp_f32(SUB_ALPHA_INACTIVE, SUB_ALPHA_ACTIVE, bright_mix);
+        lerp_f32(base, SUB_ALPHA_ACTIVE, hover_boost * 0.55)
+    }
+}
+
+#[must_use]
+pub fn compute_glyph_texture_logical_rect(
+    layout: &gtk::pango::Layout,
+    logical_w: f32,
+    logical_h: f32,
+) -> graphene::Rect {
+    let scale = gtk::pango::SCALE as f32;
+    let (ink, log) = layout.extents();
+    let mut min_x = 0.0f32.min((log.x() as f32) / scale);
+    let mut min_y = 0.0f32.min((log.y() as f32) / scale);
+    let mut max_x = logical_w.max(((log.x() + log.width()) as f32) / scale);
+    let mut max_y = logical_h.max(((log.y() + log.height()) as f32) / scale);
+    if ink.width() > 0 && ink.height() > 0 {
+        min_x = min_x.min((ink.x() as f32) / scale);
+        min_y = min_y.min((ink.y() as f32) / scale);
+        max_x = max_x.max(((ink.x() + ink.width()) as f32) / scale);
+        max_y = max_y.max(((ink.y() + ink.height()) as f32) / scale);
+    }
+    let rx = (min_x - GLYPH_TEX_PAD_PX).floor();
+    let ry = (min_y - GLYPH_TEX_PAD_PX).floor();
+    let rw = ((max_x + GLYPH_TEX_PAD_PX).ceil() - rx).max(1.0);
+    let rh = ((max_y + GLYPH_TEX_PAD_PX).ceil() - ry).max(1.0);
+    graphene::Rect::new(rx, ry, rw, rh)
+}
+
+fn bake_glyph_texture(
+    renderer: &gsk::Renderer,
+    layout: &gtk::pango::Layout,
+    logical_w: f32,
+    logical_h: f32,
+    scale_factor: i32,
+) -> Option<GlyphTexture> {
+    let logical_rect = compute_glyph_texture_logical_rect(layout, logical_w, logical_h);
+    let sf_i = scale_factor.clamp(1, 4);
+    let sf = sf_i as f32;
+
+    let tmp = gtk::Snapshot::new();
+    if sf > 1.0 {
+        tmp.scale(sf, sf);
+    }
+    tmp.append_layout(layout, &gdk::RGBA::WHITE);
+    let node = tmp.to_node()?;
+
+    let render_vp = graphene::Rect::new(
+        logical_rect.x() * sf,
+        logical_rect.y() * sf,
+        logical_rect.width() * sf,
+        logical_rect.height() * sf,
+    );
+    let texture = renderer.render_texture(&node, Some(&render_vp));
+    Some(GlyphTexture {
+        texture,
+        logical_rect,
+        scale_factor: sf_i,
+    })
+}
+
+fn bake_word_list(
+    renderer: &gsk::Renderer,
+    words: &mut [WordUnit],
+    sf_i: i32,
+    bakes: &mut usize,
+    frame_start: Instant,
+) {
+    for word in words {
+        if *bakes >= MAX_WORD_TEX_BAKES_PER_FRAME || bake_budget_exhausted(frame_start) {
+            return;
+        }
+        if word.emp_chars.is_empty() {
+            let need = word
+                .glyph_tex
+                .as_ref()
+                .is_none_or(|gt| gt.scale_factor != sf_i);
+            if need
+                && let Some(tex) =
+                    bake_glyph_texture(renderer, &word.layout, word.width, word.height, sf_i)
+            {
+                word.glyph_tex = Some(tex);
+                *bakes += 1;
+            }
+        } else {
+            for ch in &mut word.emp_chars {
+                if *bakes >= MAX_WORD_TEX_BAKES_PER_FRAME || bake_budget_exhausted(frame_start) {
+                    return;
+                }
+                let need = ch
+                    .glyph_tex
+                    .as_ref()
+                    .is_none_or(|gt| gt.scale_factor != sf_i);
+                if need
+                    && let Some(tex) =
+                        bake_glyph_texture(renderer, &ch.layout, ch.width, ch.height, sf_i)
+                {
+                    ch.glyph_tex = Some(tex);
+                    *bakes += 1;
+                }
+            }
+        }
+    }
+}
+
+/// 为活跃窗口内的 `WordUnit` / `CharUnit` 按需烘焙 HiDPI 纯白字形纹理，使 GPU 双线性插值实现真亚像素 Y 上浮。
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_word_glyph_caches(
+    renderer: &gsk::Renderer,
+    engine: &mut LyricsLayoutEngine,
+    win_from: usize,
+    win_to: usize,
+    scale_factor: i32,
+    is_unsynced: bool,
+    is_non_dynamic: bool,
+    frame_start: Instant,
+) {
+    if is_unsynced || is_non_dynamic || bake_budget_exhausted(frame_start) {
+        return;
+    }
+    let sf_i = scale_factor.clamp(1, 4);
+    let mut bakes = 0usize;
+
+    // 优先烘焙正在激活或退出的行，随后预热亮度窗口其余邻近行
+    for pass in 0..2 {
+        for (idx, (cached, anim)) in engine
+            .cached_lines
+            .iter_mut()
+            .zip(engine.anims.iter())
+            .enumerate()
+        {
+            if bakes >= MAX_WORD_TEX_BAKES_PER_FRAME || bake_budget_exhausted(frame_start) {
+                return;
+            }
+            let is_hot = anim.is_active
+                || anim.main_anim.bright_mix > 0.002
+                || anim.main_anim.settling_words
+                || anim.bg_anim.bright_mix > 0.002
+                || anim.bg_anim.settling_words;
+            let in_window = idx >= win_from && idx <= win_to;
+            let selected = if pass == 0 {
+                is_hot
+            } else {
+                !is_hot && in_window
+            };
+            if !selected {
+                continue;
+            }
+            if cached.main_words_built {
+                bake_word_list(
+                    renderer,
+                    &mut cached.main_words,
+                    sf_i,
+                    &mut bakes,
+                    frame_start,
+                );
+            }
+            if cached.bg_words_built {
+                bake_word_list(
+                    renderer,
+                    &mut cached.bg_words,
+                    sf_i,
+                    &mut bakes,
+                    frame_start,
+                );
+            }
         }
     }
 }
@@ -616,14 +809,13 @@ fn draw_single_line_group(
     );
     cur_y += cached.main_height;
 
-    // 翻译与音译副行
+    // 翻译与音译副行（位于同一 Screen/Multiply 混合通道内，保持柔和次要层次）
     if show_translations {
-        let sub_alpha_factor = if is_unsynced {
-            0.82
-        } else {
-            let base = lerp_f32(0.30, 0.78, anim.main_anim.bright_mix as f32);
-            lerp_f32(base, 0.80, hover_boost * 0.55)
-        };
+        let sub_alpha_factor = compute_secondary_line_alpha(
+            anim.main_anim.bright_mix as f32,
+            hover_boost,
+            is_unsynced,
+        );
         let sub_color = with_alpha(colors.sub_active, sub_alpha_factor);
 
         if let Some(ref tr) = cached.trans_layout {
@@ -863,8 +1055,33 @@ fn draw_word_units(
             0.0,
             ambient_radius,
         )]);
+        let has_tex = words
+            .iter()
+            .any(|w| is_fully_sung_normal(w) && w.glyph_tex.is_some());
+        if has_tex {
+            let (mat, off) = tint_color_matrix(&bright_rgba);
+            snapshot.push_color_matrix(&mat, &off);
+            for word in words {
+                if !is_fully_sung_normal(word) {
+                    continue;
+                }
+                let Some(ref gt) = word.glyph_tex else {
+                    continue;
+                };
+                let float_y_px = word
+                    .float_runtime_idx
+                    .and_then(|idx| floats.get(idx))
+                    .map(|r| r.offset_y_em() * font_px)
+                    .unwrap_or(0.0);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(word.x_left, word.y_top + float_y_px));
+                snapshot.append_texture(&gt.texture, &gt.logical_rect);
+                snapshot.restore();
+            }
+            snapshot.pop();
+        }
         for word in words {
-            if !is_fully_sung_normal(word) {
+            if !is_fully_sung_normal(word) || word.glyph_tex.is_some() {
                 continue;
             }
             let float_y_px = word
@@ -928,6 +1145,7 @@ fn draw_word_units(
         draw_swept_layout(
             snapshot,
             &word.layout,
+            word.glyph_tex.as_ref(),
             word.width,
             word.height,
             word.width_before,
@@ -1005,6 +1223,7 @@ fn draw_char_unit(
     draw_swept_layout(
         snapshot,
         &ch.layout,
+        ch.glyph_tex.as_ref(),
         ch.width,
         ch.height,
         ch.width_before,
@@ -1020,10 +1239,51 @@ fn draw_char_unit(
     snapshot.restore();
 }
 
+#[inline]
+fn tint_color_matrix(color: &gdk::RGBA) -> (graphene::Matrix, graphene::Vec4) {
+    let mat = graphene::Matrix::from_float([
+        color.red(),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        color.green(),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        color.blue(),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        color.alpha(),
+    ]);
+    (mat, graphene::Vec4::from_float([0.0; 4]))
+}
+
+#[inline]
+fn append_tinted_glyph(
+    snapshot: &gtk::Snapshot,
+    layout: &gtk::pango::Layout,
+    glyph_tex: Option<&GlyphTexture>,
+    color: &gdk::RGBA,
+) {
+    if let Some(gt) = glyph_tex {
+        let (mat, off) = tint_color_matrix(color);
+        snapshot.push_color_matrix(&mat, &off);
+        snapshot.append_texture(&gt.texture, &gt.logical_rect);
+        snapshot.pop();
+    } else {
+        snapshot.append_layout(layout, color);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_swept_layout(
     snapshot: &gtk::Snapshot,
     layout: &gtk::pango::Layout,
+    glyph_tex: Option<&GlyphTexture>,
     width: f32,
     height: f32,
     width_before: f32,
@@ -1037,15 +1297,17 @@ fn draw_swept_layout(
     let grad_x1 = local_front;
 
     if grad_x0 >= width {
-        snapshot.append_layout(layout, &bright_rgba);
+        append_tinted_glyph(snapshot, layout, glyph_tex, &bright_rgba);
         return;
     }
     if grad_x1 <= 0.0 {
-        snapshot.append_layout(layout, &dark_rgba);
+        append_tinted_glyph(snapshot, layout, glyph_tex, &dark_rgba);
         return;
     }
 
-    let bounds = graphene::Rect::new(-2.0, -4.0, width + 4.0, height + 8.0);
+    let bounds = glyph_tex
+        .map(|gt| gt.logical_rect)
+        .unwrap_or_else(|| graphene::Rect::new(-2.0, -4.0, width + 4.0, height + 8.0));
     snapshot.push_mask(gsk::MaskMode::Alpha);
     snapshot.append_linear_gradient(
         &bounds,
@@ -1057,7 +1319,11 @@ fn draw_swept_layout(
         ],
     );
     snapshot.pop();
-    snapshot.append_layout(layout, &gdk::RGBA::WHITE);
+    if let Some(gt) = glyph_tex {
+        snapshot.append_texture(&gt.texture, &gt.logical_rect);
+    } else {
+        snapshot.append_layout(layout, &gdk::RGBA::WHITE);
+    }
     snapshot.pop();
 }
 
@@ -1101,4 +1367,22 @@ fn draw_interlude_dots(
     }
 
     snapshot.restore();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_line_alpha_is_softened_at_rest_active_and_hover() {
+        let inactive = compute_secondary_line_alpha(0.0, 0.0, false);
+        let active = compute_secondary_line_alpha(1.0, 0.0, false);
+        let active_hover = compute_secondary_line_alpha(1.0, 1.0, false);
+        let inactive_hover = compute_secondary_line_alpha(0.0, 1.0, false);
+
+        assert!((inactive - 0.24).abs() < 1e-5);
+        assert!((active - 0.46).abs() < 1e-5);
+        assert!((active_hover - 0.46).abs() < 1e-5);
+        assert!(inactive_hover > inactive && inactive_hover < active);
+    }
 }

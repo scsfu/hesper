@@ -27,7 +27,8 @@ use crate::metrics::{
     ClockTracker, FrameLatencyStats, FrameLatencyTracker, MAX_FRAME_DT_SECS, RESUME_SNAP_GAP_SECS,
 };
 use crate::render::{
-    build_lyrics_color_set, prepare_blurred_line_caches, render_lyrics_foreground,
+    build_lyrics_color_set, prepare_blurred_line_caches, prepare_word_glyph_caches,
+    render_lyrics_foreground,
 };
 use crate::spring::pos_y_spring_policy;
 use crate::timeline::{
@@ -418,22 +419,31 @@ mod imp {
                     }
                 }
                 engine.trim_far_word_caches(win_from.saturating_sub(2), win_to.saturating_add(2));
-                if blur_allowed
-                    && !is_unsynced
-                    && self.hover_unblur.get() <= 0.001
-                    && let Some(renderer) = widget.native().and_then(|n| n.renderer())
-                {
-                    prepare_blurred_line_caches(
+                if let Some(renderer) = widget.native().and_then(|n| n.renderer()) {
+                    prepare_word_glyph_caches(
                         &renderer,
                         &mut engine,
-                        &visible_buf,
-                        &colors,
-                        self.hover_unblur.get(),
-                        blur_allowed,
-                        self.is_playing.get(),
+                        win_from,
+                        win_to,
+                        widget.scale_factor(),
                         is_unsynced,
-                        self.show_translations.get(),
+                        is_non_dynamic,
+                        frame_start,
                     );
+                    if blur_allowed && !is_unsynced && self.hover_unblur.get() <= 0.001 {
+                        prepare_blurred_line_caches(
+                            &renderer,
+                            &mut engine,
+                            &visible_buf,
+                            &colors,
+                            self.hover_unblur.get(),
+                            blur_allowed,
+                            self.is_playing.get(),
+                            is_unsynced,
+                            self.show_translations.get(),
+                            frame_start,
+                        );
+                    }
                 }
             }
 

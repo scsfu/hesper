@@ -36,8 +36,17 @@ pub struct VisualLineMetrics {
 }
 
 #[derive(Debug, Clone)]
+pub struct GlyphTexture {
+    pub texture: gdk::Texture,
+    /// 逻辑坐标下相对 layout 原点 `(0, 0)` 的绘制矩形（含四边 `>= 2px` 透明防裁切边距）。
+    pub logical_rect: graphene::Rect,
+    pub scale_factor: i32,
+}
+
+#[derive(Debug, Clone)]
 pub struct CharUnit {
     pub layout: pango::Layout,
+    pub glyph_tex: Option<GlyphTexture>,
     pub x_left: f32,
     pub y_top: f32,
     pub width: f32,
@@ -52,6 +61,7 @@ pub struct CharUnit {
 #[derive(Debug, Clone)]
 pub struct WordUnit {
     pub layout: pango::Layout,
+    pub glyph_tex: Option<GlyphTexture>,
     pub x_left: f32,
     pub y_top: f32,
     pub width: f32,
@@ -975,6 +985,7 @@ fn build_word_units(
 
                     unit_emp_chars.push(CharUnit {
                         layout: char_layout,
+                        glyph_tex: None,
                         x_left: cx_left,
                         y_top: char_y_top,
                         width: c_width,
@@ -1000,6 +1011,7 @@ fn build_word_units(
 
             words.push(WordUnit {
                 layout: word_layout,
+                glyph_tex: None,
                 x_left,
                 y_top: word_y_top,
                 width: word_width,
