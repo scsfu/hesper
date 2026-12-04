@@ -110,7 +110,7 @@ impl PlaybackControlState {
     }
 }
 
-/// 待播队列上下文来源（用于在抽屉头部展示 `来自 <歌单/专辑>`）。
+/// 待播队列上下文来源（用于在抽屉头部展示 `来自 <歌单/专辑/电台>`）。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueSource {
@@ -120,18 +120,34 @@ pub enum QueueSource {
     Album(String),
     LibrarySongs,
     SearchSingle,
+    Station {
+        id: String,
+        name: String,
+    },
+    Artist(String),
+    Chart(String),
 }
 
 impl QueueSource {
     /// 返回队列头部来源提示文案；单曲点播或空队列返回 `None`。
     pub fn display_header(&self) -> Option<String> {
         match self {
-            Self::Playlist(name) if !name.trim().is_empty() => {
+            Self::Playlist(name) | Self::Album(name) | Self::Artist(name) | Self::Chart(name)
+                if !name.trim().is_empty() =>
+            {
                 Some(format!("来自 {}", name.trim()))
             }
-            Self::Album(name) if !name.trim().is_empty() => Some(format!("来自 {}", name.trim())),
+            Self::Station { name, .. } if !name.trim().is_empty() => {
+                Some(format!("来自电台 {}", name.trim()))
+            }
+            Self::Station { .. } => Some("来自电台".to_string()),
             Self::LibrarySongs => Some("来自 资料库歌曲".to_string()),
-            Self::None | Self::SearchSingle | Self::Playlist(_) | Self::Album(_) => None,
+            Self::None
+            | Self::SearchSingle
+            | Self::Playlist(_)
+            | Self::Album(_)
+            | Self::Artist(_)
+            | Self::Chart(_) => None,
         }
     }
 }
@@ -1009,5 +1025,68 @@ mod tests {
         assert_eq!(eng.history()[0].track_id(), "t103");
         eng.clear_history();
         assert!(eng.history().is_empty());
+    }
+
+    #[test]
+    fn queue_source_display_header_and_serde_cover_phase_c_variants() {
+        let station = QueueSource::Station {
+            id: "ra.686227433".to_string(),
+            name: "Pop Radio".to_string(),
+        };
+        assert_eq!(
+            station.display_header().as_deref(),
+            Some("来自电台 Pop Radio")
+        );
+        let empty_station = QueueSource::Station {
+            id: "ra.1".to_string(),
+            name: "   ".to_string(),
+        };
+        assert_eq!(empty_station.display_header().as_deref(), Some("来自电台"));
+
+        let artist = QueueSource::Artist("Artist One".to_string());
+        assert_eq!(artist.display_header().as_deref(), Some("来自 Artist One"));
+        assert_eq!(QueueSource::Artist(" ".to_string()).display_header(), None);
+
+        let chart = QueueSource::Chart("Top 100".to_string());
+        assert_eq!(chart.display_header().as_deref(), Some("来自 Top 100"));
+        assert_eq!(QueueSource::Chart(String::new()).display_header(), None);
+
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct Wrapper {
+            source: QueueSource,
+        }
+        let wrapped = Wrapper {
+            source: station.clone(),
+        };
+        let encoded = toml::to_string(&wrapped).expect("serialize QueueSource");
+        let decoded: Wrapper = toml::from_str(&encoded).expect("deserialize QueueSource");
+        assert_eq!(decoded.source, station);
+    }
+
+    #[test]
+    fn shuffle_and_repeat_all_or_one_coexist_orthogonally() {
+        let mut eng = PlaybackQueueEngine::new(PlaybackControlState {
+            shuffle: true,
+            repeat: RepeatMode::One,
+            autoplay: false,
+        });
+        eng.replace_queue(tracks(&["t1", "t2", "t3"]), Some(1));
+        assert!(eng.controls().shuffle);
+        assert_eq!(eng.controls().repeat, RepeatMode::One);
+        assert_eq!(eng.controls().repeat.mpris_loop_status(), "Track");
+
+        // RepeatMode::One + Shuffle: natural completion stays on current track
+        assert_eq!(eng.advance_on_complete(), QueueAdvance::PlayIndex(1));
+        // Manual step_next still advances along the shuffled order
+        let QueueAdvance::PlayIndex(next_idx) = eng.step_next() else {
+            panic!("expected PlayIndex");
+        };
+        assert_ne!(next_idx, 1);
+
+        // Switching to RepeatMode::All preserves shuffle == true
+        eng.set_repeat(RepeatMode::All);
+        assert!(eng.controls().shuffle);
+        assert_eq!(eng.controls().repeat, RepeatMode::All);
+        assert_eq!(eng.controls().repeat.mpris_loop_status(), "Playlist");
     }
 }

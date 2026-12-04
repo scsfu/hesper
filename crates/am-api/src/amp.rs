@@ -78,7 +78,7 @@ pub struct LibraryPage<T> {
     pub has_more: bool,
 }
 
-/// 搜索结果中的专辑/歌单摘要条目。
+/// 搜索结果或资料库中的专辑/歌单摘要条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogCollectionSummary {
     pub id: String,
@@ -86,6 +86,31 @@ pub struct CatalogCollectionSummary {
     pub name: String,
     pub subtitle: String,
     pub artwork_url: Option<String>,
+    pub is_favorite_songs: bool,
+}
+
+/// 个人资料库或目录中的艺人摘要条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryArtistSummary {
+    pub id: String,
+    pub catalog_id: Option<String>,
+    pub name: String,
+    pub genre: String,
+    pub artwork_url: Option<String>,
+}
+
+/// 艺人详情页完整数据（兼顾个人资料库专辑与目录热门单曲/专辑/单曲）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistDetail {
+    pub id: String,
+    pub catalog_id: Option<String>,
+    pub name: String,
+    pub genre: String,
+    pub artwork_url: Option<String>,
+    pub library_albums: Vec<CatalogCollectionSummary>,
+    pub top_songs: Vec<CatalogSong>,
+    pub catalog_albums: Vec<CatalogCollectionSummary>,
+    pub singles: Vec<CatalogCollectionSummary>,
 }
 
 /// 专辑或歌单完整详情（含曲目列表）。
@@ -100,12 +125,207 @@ pub struct CatalogCollection {
     pub tracks: Vec<CatalogSong>,
 }
 
-/// Apple Music 目录多类型搜索结果（曲目 / 专辑 / 歌单）。
+/// Apple Music 目录多类型搜索结果（曲目 / 专辑 / 歌单 / 艺人）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CatalogSearchResults {
     pub songs: Vec<CatalogSong>,
     pub albums: Vec<CatalogCollectionSummary>,
     pub playlists: Vec<CatalogCollectionSummary>,
+    pub artists: Vec<LibraryArtistSummary>,
+}
+
+/// 搜索空态分类卡片的跳转目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowseCategoryTarget {
+    Curator(String),
+    Grouping(String),
+    Charts { genre_id: Option<String> },
+}
+
+/// 搜索空态「类别浏览」卡片条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseCategory {
+    pub id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+    pub target: BrowseCategoryTarget,
+}
+
+/// Apple Music 流派摘要条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenreSummary {
+    pub id: String,
+    pub name: String,
+}
+
+/// 发现页/推荐货架统一条目类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryItemKind {
+    Song,
+    Album,
+    Playlist,
+    Artist,
+    Station,
+}
+
+/// 发现页/推荐货架单张卡片或单曲条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryItem {
+    pub id: String,
+    pub kind: DiscoveryItemKind,
+    pub title: String,
+    pub subtitle: String,
+    pub artwork_url: Option<String>,
+    pub song: Option<CatalogSong>,
+    pub is_library: bool,
+}
+
+/// 发现页/主页/广播单个横向或网格货架。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryShelf {
+    pub id: String,
+    pub title: String,
+    pub is_hero: bool,
+    pub items: Vec<DiscoveryItem>,
+}
+
+/// 目录排行榜聚合结果（仅纯音频资源）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChartsData {
+    pub songs: Vec<CatalogSong>,
+    pub albums: Vec<CatalogCollectionSummary>,
+    pub playlists: Vec<CatalogCollectionSummary>,
+}
+
+/// 搜索空态页视图数据（分类卡片 + 热门趋势单曲）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchLandingData {
+    pub categories: Vec<BrowseCategory>,
+    pub trending_songs: Vec<CatalogSong>,
+}
+
+/// 主页（Home）个性化货架数据。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HomePageData {
+    pub shelves: Vec<DiscoveryShelf>,
+}
+
+/// 新发现（New）页面聚合数据。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NewPageData {
+    pub shelves: Vec<DiscoveryShelf>,
+    pub genres: Vec<GenreSummary>,
+    pub top_songs: Vec<CatalogSong>,
+    pub top_albums: Vec<CatalogCollectionSummary>,
+    pub top_playlists: Vec<CatalogCollectionSummary>,
+}
+
+/// 广播（Radio — 仅点播）页面聚合数据。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RadioPageData {
+    pub shelves: Vec<DiscoveryShelf>,
+    pub recent_stations: Vec<DiscoveryItem>,
+}
+
+/// 依据环境变量解析 AMP `l` 语言参数。
+pub fn amp_locale_tag() -> &'static str {
+    let lang = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LC_MESSAGES"))
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if lang.starts_with("zh_tw")
+        || lang.starts_with("zh_hk")
+        || lang.starts_with("zh_mo")
+        || lang.contains("hant")
+    {
+        "zh-Hant-TW"
+    } else if lang.starts_with("zh") || lang.contains("hans") {
+        "zh-Hans-CN"
+    } else if lang.starts_with("ja") {
+        "ja-JP"
+    } else if lang.starts_with("ko") {
+        "ko-KR"
+    } else {
+        "en-US"
+    }
+}
+
+/// 严格 5 条件白名单判定电台是否为兼容当前解密链路的纯音频点播曲目流电台。
+///
+/// 必须同时满足：
+/// 1. `attributes.isLive == false`
+/// 2. `attributes.playParams.format == "tracks"`
+/// 3. `attributes.kind != "streaming"`
+/// 4. `attributes.streamingRadioSubType` 缺失或为空（严禁 `Shoutcast` / `Episode`）
+/// 5. `attributes.mediaKind` 缺失或为 `"audio"`
+pub fn is_playable_on_demand_station(item: &Value) -> bool {
+    let Some(attrs) = item.get("attributes") else {
+        return false;
+    };
+    if attrs.get("isLive").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    if attrs.pointer("/playParams/format").and_then(Value::as_str) != Some("tracks") {
+        return false;
+    }
+    if attrs
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("streaming"))
+    {
+        return false;
+    }
+    if attrs
+        .get("streamingRadioSubType")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    attrs
+        .get("mediaKind")
+        .and_then(Value::as_str)
+        .is_none_or(|mk| mk.eq_ignore_ascii_case("audio"))
+}
+
+/// 判断资源类型是否属于纯音频客户端允许的资源（过滤音乐视频与视频流）。
+pub fn is_audio_only_resource_type(resource_type: &str) -> bool {
+    !matches!(
+        resource_type.trim(),
+        "music-videos" | "library-music-videos" | "uploaded-videos" | "movies" | "tv-episodes"
+    )
+}
+
+/// 判断分组 ID 或链接是否指向「音乐视频」分组（ID `170872`）。
+pub fn is_music_videos_grouping(id_or_url: &str) -> bool {
+    let trimmed = id_or_url.trim();
+    trimmed == "170872" || trimmed.contains("/grouping/170872") || trimmed.contains("id=170872")
+}
+
+/// 识别系统内置「喜爱歌曲」歌单（仅依赖非敏感布尔标记与固定本地化系统名）。
+pub fn detect_favorite_songs_playlist(item: &Value) -> bool {
+    let Some(attrs) = item.get("attributes") else {
+        return false;
+    };
+    if attrs.get("isFavoriteSongs").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let can_delete = attrs.get("canDelete").and_then(Value::as_bool);
+    let can_edit = attrs.get("canEdit").and_then(Value::as_bool);
+    let has_catalog = attrs.get("hasCatalog").and_then(Value::as_bool);
+    if can_delete != Some(false) || can_edit != Some(false) || has_catalog != Some(true) {
+        return false;
+    }
+    let name = attrs
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        name.as_str(),
+        "favorite songs" | "favourite songs" | "喜爱歌曲" | "喜愛的歌曲"
+    )
 }
 
 /// Apple Music 曲目个人偏好评分（喜爱 / 减少推荐）。
@@ -300,7 +520,7 @@ impl<S: SecretStorage> AmpClient<S> {
         parse_search_songs_json(&json)
     }
 
-    /// 搜索 Apple Music 目录（同时返回歌曲、专辑与歌单）。
+    /// 搜索 Apple Music 目录（同时返回歌曲、专辑、歌单与艺人）。
     pub async fn search_catalog(
         &self,
         storefront: &str,
@@ -311,13 +531,331 @@ impl<S: SecretStorage> AmpClient<S> {
         let mut url = url::Url::parse(&format!("{}/v1/catalog/{sf}/search", self.base_url))
             .map_err(|e| AmpError::Parse(e.to_string()))?;
         url.query_pairs_mut()
-            .append_pair("types", "songs,albums,playlists")
+            .append_pair("types", "songs,albums,playlists,artists")
             .append_pair("term", term)
             .append_pair("limit", &limit.clamp(1, 25).to_string())
             .append_pair("extend", "extendedAssetUrls");
 
         let json = self.get_json_with_auth(url.as_str(), false).await?;
         parse_search_results_json(&json)
+    }
+
+    /// 拉取搜索空态分类卡片与热门趋势曲目（跳过音乐视频分组）。
+    pub async fn fetch_search_landing(
+        &self,
+        storefront: &str,
+    ) -> Result<SearchLandingData, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let lang = amp_locale_tag();
+        let mut landing_url =
+            url::Url::parse(&format!("{}/v1/recommendations/{sf}", self.base_url))
+                .map_err(|e| AmpError::Parse(e.to_string()))?;
+        landing_url
+            .query_pairs_mut()
+            .append_pair("name", "search-landing")
+            .append_pair("types", "activities,apple-curators,editorial-items")
+            .append_pair("art[url]", "c,f")
+            .append_pair("extend", "editorialArtwork")
+            .append_pair("format[resources]", "map")
+            .append_pair("omit[resource]", "autos")
+            .append_pair("l", lang)
+            .append_pair("platform", "web");
+
+        let (landing_res, charts_res) = tokio::join!(
+            self.get_json_with_auth(landing_url.as_str(), false),
+            self.fetch_charts(sf, None, 12)
+        );
+        let landing_json = landing_res?;
+        let categories = parse_search_landing_json(&landing_json);
+        let trending_songs = charts_res.map(|c| c.songs).unwrap_or_default();
+        Ok(SearchLandingData {
+            categories,
+            trending_songs,
+        })
+    }
+
+    /// 查询 Apple Music 目录排行榜（仅曲目、专辑、歌单，自动排除音乐视频）。
+    pub async fn fetch_charts(
+        &self,
+        storefront: &str,
+        genre_id: Option<&str>,
+        limit: u32,
+    ) -> Result<ChartsData, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let lang = amp_locale_tag();
+        let mut url = url::Url::parse(&format!("{}/v1/catalog/{sf}/charts", self.base_url))
+            .map_err(|e| AmpError::Parse(e.to_string()))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("types", "songs,albums,playlists")
+                .append_pair("limit", &limit.clamp(1, 50).to_string())
+                .append_pair("extend", "extendedAssetUrls")
+                .append_pair("l", lang)
+                .append_pair("platform", "web");
+            if let Some(gid) = genre_id.map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("genre", gid);
+            }
+        }
+        let json = self.get_json_with_auth(url.as_str(), false).await?;
+        Ok(parse_charts_json(&json))
+    }
+
+    /// 查询 Apple Music 音乐流派列表。
+    pub async fn fetch_genres(
+        &self,
+        storefront: &str,
+        limit: u32,
+    ) -> Result<Vec<GenreSummary>, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let lang = amp_locale_tag();
+        let mut url = url::Url::parse(&format!("{}/v1/catalog/{sf}/genres", self.base_url))
+            .map_err(|e| AmpError::Parse(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.clamp(1, 50).to_string())
+            .append_pair("l", lang);
+        let json = self.get_json_with_auth(url.as_str(), false).await?;
+        Ok(parse_genres_json(&json))
+    }
+
+    /// 拉取个性化主页推荐货架（含竖版精选海报、最近播放与推荐电台）。
+    pub async fn fetch_home_recommendations(
+        &self,
+        _storefront: &str,
+    ) -> Result<HomePageData, AmpError> {
+        let lang = amp_locale_tag();
+        let mut rec_url = url::Url::parse(&format!("{}/v1/me/recommendations", self.base_url))
+            .map_err(|e| AmpError::Parse(e.to_string()))?;
+        rec_url
+            .query_pairs_mut()
+            .append_pair("limit", "20")
+            .append_pair("platform", "web")
+            .append_pair("format[resources]", "map")
+            .append_pair("l", lang);
+
+        let rec_json = self.get_json_with_auth(rec_url.as_str(), true).await?;
+        let mut data = parse_home_recommendations_json(&rec_json);
+
+        // 若推荐流未返回独立最近播放货架，则回退补充 /v1/me/recent/played
+        let has_recent = data
+            .shelves
+            .iter()
+            .any(|s| s.id.starts_with("7-") || s.title.to_ascii_lowercase().contains("recent"));
+        if !has_recent
+            && let Ok(recent_items) = self.fetch_recent_played(12).await
+            && !recent_items.is_empty()
+        {
+            data.shelves.insert(
+                data.shelves.len().min(1),
+                DiscoveryShelf {
+                    id: "recent-played".to_string(),
+                    title: "Recently Played".to_string(),
+                    is_hero: false,
+                    items: recent_items,
+                },
+            );
+        }
+        Ok(data)
+    }
+
+    /// 拉取最近播放合集与可播电台条目。
+    pub async fn fetch_recent_played(&self, limit: u32) -> Result<Vec<DiscoveryItem>, AmpError> {
+        let lang = amp_locale_tag();
+        let mut url = url::Url::parse(&format!("{}/v1/me/recent/played", self.base_url))
+            .map_err(|e| AmpError::Parse(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.clamp(1, 30).to_string())
+            .append_pair("types", "albums,playlists,stations")
+            .append_pair("l", lang);
+        let json = self.get_json_with_auth(url.as_str(), true).await?;
+        Ok(parse_recent_played_items_json(&json))
+    }
+
+    /// 拉取「新发现（New）」页面数据（编辑精选货架 + 排行榜 + 流派，严格过滤视频与流式单流节目）。
+    pub async fn fetch_new_discovery(
+        &self,
+        storefront: &str,
+        signed_in: bool,
+    ) -> Result<NewPageData, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let lang = amp_locale_tag();
+        let tabs = if signed_in {
+            "subscriber"
+        } else {
+            "nonsubscriber"
+        };
+        let mut ed_url = url::Url::parse(&format!("{}/v1/editorial/{sf}/groupings", self.base_url))
+            .map_err(|e| AmpError::Parse(e.to_string()))?;
+        ed_url
+            .query_pairs_mut()
+            .append_pair("name", "music")
+            .append_pair("tabs", tabs)
+            .append_pair("art[url]", "c,f")
+            .append_pair("format[resources]", "map")
+            .append_pair("include[albums]", "artists")
+            .append_pair("include[songs]", "artists")
+            .append_pair("include[stations]", "events,radio-show")
+            .append_pair("omit[resource:artists]", "autos")
+            .append_pair("l", lang)
+            .append_pair("platform", "web");
+
+        let (ed_res, charts_res, genres_res) = tokio::join!(
+            self.get_json_with_auth(ed_url.as_str(), false),
+            self.fetch_charts(sf, None, 15),
+            self.fetch_genres(sf, 24)
+        );
+        let shelves = match ed_res {
+            Ok(ref j) => parse_editorial_groupings_map_json(j, false),
+            Err(e) if charts_res.is_err() => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        let charts = charts_res.unwrap_or_default();
+        let genres = genres_res.unwrap_or_default();
+        Ok(NewPageData {
+            shelves,
+            genres,
+            top_songs: charts.songs,
+            top_albums: charts.albums,
+            top_playlists: charts.playlists,
+        })
+    }
+
+    /// 拉取「广播（Radio — 仅点播）」页面数据：
+    /// 严格禁用 404 的 `/v1/me/stations`，登录态结合 `/v1/me/recommendations?types=stations` 与
+    /// `/v1/me/recent/radio-stations`，并与 `editorial/groupings?name=radio` 一起经过 5 条件白名单过滤。
+    pub async fn fetch_radio_discovery(
+        &self,
+        storefront: &str,
+        signed_in: bool,
+    ) -> Result<RadioPageData, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let lang = amp_locale_tag();
+        let tabs = if signed_in {
+            "subscriber"
+        } else {
+            "nonsubscriber"
+        };
+        let mut ed_url = url::Url::parse(&format!("{}/v1/editorial/{sf}/groupings", self.base_url))
+            .map_err(|e| AmpError::Parse(e.to_string()))?;
+        ed_url
+            .query_pairs_mut()
+            .append_pair("name", "radio")
+            .append_pair("tabs", tabs)
+            .append_pair("art[url]", "c,f")
+            .append_pair("format[resources]", "map")
+            .append_pair("include[stations]", "events,radio-show")
+            .append_pair("omit[resource:artists]", "autos")
+            .append_pair("l", lang)
+            .append_pair("platform", "web");
+
+        if signed_in {
+            let mut rec_st_url =
+                url::Url::parse(&format!("{}/v1/me/recommendations", self.base_url))
+                    .map_err(|e| AmpError::Parse(e.to_string()))?;
+            rec_st_url
+                .query_pairs_mut()
+                .append_pair("types", "stations")
+                .append_pair("platform", "web")
+                .append_pair("format[resources]", "map")
+                .append_pair("l", lang);
+            let recent_url = format!(
+                "{}/v1/me/recent/radio-stations?limit=12&l={lang}",
+                self.base_url
+            );
+            let (ed_res, rec_res, recent_res) = tokio::join!(
+                self.get_json_with_auth(ed_url.as_str(), false),
+                self.get_json_with_auth(rec_st_url.as_str(), true),
+                self.get_json_with_auth(&recent_url, true),
+            );
+            let mut shelves = Vec::new();
+            if let Ok(rec_json) = rec_res {
+                shelves.extend(parse_home_recommendations_json(&rec_json).shelves);
+            }
+            let ed_shelves = match ed_res {
+                Ok(j) => parse_editorial_groupings_map_json(&j, true),
+                Err(e) if shelves.is_empty() => return Err(e),
+                Err(_) => Vec::new(),
+            };
+            shelves.extend(ed_shelves);
+            let recent_stations = recent_res
+                .map(|j| parse_recent_radio_stations_json(&j))
+                .unwrap_or_default();
+            Ok(RadioPageData {
+                shelves,
+                recent_stations,
+            })
+        } else {
+            let ed_json = self.get_json_with_auth(ed_url.as_str(), false).await?;
+            let shelves = parse_editorial_groupings_map_json(&ed_json, true);
+            Ok(RadioPageData {
+                shelves,
+                recent_stations: Vec::new(),
+            })
+        }
+    }
+
+    /// 从任意兼容的点播电台拉取下一批可播放曲目队列（`POST /v1/me/stations/next-tracks/{station_id}`）。
+    pub async fn fetch_station_next_tracks(
+        &self,
+        station_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CatalogSong>, AmpError> {
+        let sid = station_id.trim();
+        if sid.is_empty() {
+            return Err(AmpError::NotFound("电台 ID 不能为空".to_string()));
+        }
+        let max_items = limit.clamp(1, 25);
+        let url = format!(
+            "{}/v1/me/stations/next-tracks/{sid}?limit={max_items}&extend=extendedAssetUrls",
+            self.base_url
+        );
+        let json = self.post_json_with_auth(&url, true).await?;
+        Ok(parse_song_list_data_json(&json))
+    }
+
+    /// 拉取 Apple Curator 下的推荐歌单列表（用于 Search 分类卡片点击下钻）。
+    pub async fn fetch_curator_playlists(
+        &self,
+        storefront: &str,
+        curator_id: &str,
+        limit: u32,
+    ) -> Result<Vec<CatalogCollectionSummary>, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let lang = amp_locale_tag();
+        let url = format!(
+            "{}/v1/catalog/{sf}/apple-curators/{curator_id}/playlists?limit={}&l={lang}",
+            self.base_url,
+            limit.clamp(1, 50)
+        );
+        let json = self.get_json_with_auth(&url, false).await?;
+        Ok(parse_collection_array_json(
+            json.get("data").and_then(Value::as_array),
+            CatalogCollectionKind::Playlist,
+        ))
+    }
+
+    /// 拉取编辑分类分组详情（`/v1/editorial/{sf}/groupings/{id}`，自动跳过音乐视频分组）。
+    pub async fn fetch_editorial_grouping(
+        &self,
+        storefront: &str,
+        grouping_id: &str,
+        signed_in: bool,
+    ) -> Result<Vec<DiscoveryShelf>, AmpError> {
+        if is_music_videos_grouping(grouping_id) {
+            return Ok(Vec::new());
+        }
+        let sf = normalize_storefront(storefront);
+        let lang = amp_locale_tag();
+        let tabs = if signed_in {
+            "subscriber"
+        } else {
+            "nonsubscriber"
+        };
+        let url = format!(
+            "{}/v1/editorial/{sf}/groupings/{grouping_id}?tabs={tabs}&art[url]=c,f&format[resources]=map&include[albums]=artists&include[songs]=artists&include[stations]=events,radio-show&l={lang}&platform=web",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, false).await?;
+        Ok(parse_editorial_groupings_map_json(&json, false))
     }
 
     /// 获取专辑或歌单详情及其曲目列表。
@@ -375,15 +913,16 @@ impl<S: SecretStorage> AmpClient<S> {
         )
     }
 
-    /// 分页获取用户个人资料库歌单。
+    /// 分页获取用户个人资料库歌单（支持 `detect_favorite_songs_playlist` 识别系统「喜爱歌曲」）。
     pub async fn fetch_library_playlists(
         &self,
         limit: u32,
         offset: u32,
     ) -> Result<LibraryPage<CatalogCollectionSummary>, AmpError> {
         let clamped_limit = limit.clamp(1, 100);
+        let lang = amp_locale_tag();
         let url = format!(
-            "{}/v1/me/library/playlists?limit={clamped_limit}&offset={offset}",
+            "{}/v1/me/library/playlists?limit={clamped_limit}&offset={offset}&include=catalog&l={lang}",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, true).await?;
@@ -393,6 +932,208 @@ impl<S: SecretStorage> AmpClient<S> {
             offset,
             clamped_limit,
         )
+    }
+
+    /// 拉取侧边栏与「所有播放列表」根目录下的用户歌单（优先 `p.playlistsroot/children`，失败时回退 `/v1/me/library/playlists`）。
+    pub async fn fetch_sidebar_playlists(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<LibraryPage<CatalogCollectionSummary>, AmpError> {
+        let clamped_limit = limit.clamp(1, 100);
+        let lang = amp_locale_tag();
+        let url = format!(
+            "{}/v1/me/library/playlist-folders/p.playlistsroot/children?limit={clamped_limit}&offset={offset}&include=catalog&extend[library-playlists]=tags&l={lang}&platform=web",
+            self.base_url
+        );
+        match self.get_json_with_auth(&url, true).await {
+            Ok(json) => parse_library_collections_page_json(
+                &json,
+                CatalogCollectionKind::Playlist,
+                offset,
+                clamped_limit,
+            ),
+            Err(AmpError::Auth(e)) => Err(AmpError::Auth(e)),
+            Err(_) => self.fetch_library_playlists(clamped_limit, offset).await,
+        }
+    }
+
+    /// 分页获取个人资料库「最近添加」（专辑与歌单，自动跳过视频）。
+    pub async fn fetch_library_recently_added(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<LibraryPage<CatalogCollectionSummary>, AmpError> {
+        let clamped_limit = limit.clamp(1, 100);
+        let lang = amp_locale_tag();
+        let url = format!(
+            "{}/v1/me/library/recently-added?limit={clamped_limit}&offset={offset}&include=catalog&l={lang}",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, true).await?;
+        parse_library_recently_added_page_json(&json, offset, clamped_limit)
+    }
+
+    /// 分页获取个人资料库艺人列表（按名称排序并附带 catalog 关联）。
+    pub async fn fetch_library_artists(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<LibraryPage<LibraryArtistSummary>, AmpError> {
+        let clamped_limit = limit.clamp(1, 100);
+        let lang = amp_locale_tag();
+        let url = format!(
+            "{}/v1/me/library/artists?limit={clamped_limit}&offset={offset}&sort=name&include=catalog&l={lang}",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, true).await?;
+        parse_library_artists_page_json(&json, offset, clamped_limit)
+    }
+
+    /// 获取资料库某位艺人在本地资料库中的专辑列表。
+    pub async fn fetch_library_artist_albums(
+        &self,
+        library_artist_id: &str,
+        limit: u32,
+    ) -> Result<Vec<CatalogCollectionSummary>, AmpError> {
+        let clamped_limit = limit.clamp(1, 100);
+        let url = format!(
+            "{}/v1/me/library/artists/{library_artist_id}/albums?limit={clamped_limit}",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, true).await?;
+        Ok(parse_library_collections_page_json(
+            &json,
+            CatalogCollectionKind::Album,
+            0,
+            clamped_limit,
+        )?
+        .items)
+    }
+
+    /// 获取艺人详情页聚合数据（资料库专辑 + 目录页 `top-songs` / `full-albums` / `singles`）。
+    pub async fn fetch_artist_detail(
+        &self,
+        storefront: &str,
+        library_artist_id: Option<&str>,
+        catalog_artist_id: Option<&str>,
+    ) -> Result<ArtistDetail, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let lang = amp_locale_tag();
+        let lib_id = library_artist_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut cat_id = catalog_artist_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut library_albums = Vec::new();
+        let mut fallback_name = None;
+        if let Some(lid) = lib_id {
+            let lib_artist_url = format!(
+                "{}/v1/me/library/artists/{lid}?include=catalog&l={lang}",
+                self.base_url
+            );
+            let (artist_res, albums_res) = tokio::join!(
+                self.get_json_with_auth(&lib_artist_url, true),
+                self.fetch_library_artist_albums(lid, 50)
+            );
+            if let Ok(aj) = artist_res {
+                fallback_name = aj
+                    .pointer("/data/0/attributes/name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if cat_id.is_none() {
+                    cat_id = aj
+                        .pointer("/data/0/relationships/catalog/data/0/id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+            }
+            if let Ok(albs) = albums_res {
+                library_albums = albs;
+            }
+        }
+
+        if let Some(cid) = cat_id {
+            let cat_url = format!(
+                "{}/v1/catalog/{sf}/artists/{cid}?views=top-songs,full-albums,singles&limit[views]=12&extend=extendedAssetUrls&l={lang}",
+                self.base_url
+            );
+            let cat_json = self.get_json_with_auth(&cat_url, false).await?;
+            let mut detail = parse_catalog_artist_detail_json(&cat_json, &cid, library_albums)?;
+            if let Some(lid) = lib_id {
+                detail.id = lid.to_string();
+                detail.catalog_id = Some(cid);
+            }
+            if detail.name == "Unknown Artist"
+                && let Some(nm) = fallback_name
+            {
+                detail.name = nm;
+            }
+            return Ok(detail);
+        }
+
+        let Some(lid) = lib_id else {
+            return Err(AmpError::NotFound("艺人 ID 不能为空".to_string()));
+        };
+        Ok(ArtistDetail {
+            id: lid.to_string(),
+            catalog_id: None,
+            name: fallback_name.unwrap_or_else(|| "Library Artist".to_string()),
+            genre: String::new(),
+            artwork_url: library_albums.first().and_then(|a| a.artwork_url.clone()),
+            library_albums,
+            top_songs: Vec::new(),
+            catalog_albums: Vec::new(),
+            singles: Vec::new(),
+        })
+    }
+
+    /// 拉取「专属推荐（Made For You）」歌单组（合并入库 `made-for-you` 与 `/v1/me/recommendations` 个人混音并去重）。
+    pub async fn fetch_made_for_you_playlists(
+        &self,
+    ) -> Result<Vec<CatalogCollectionSummary>, AmpError> {
+        let lang = amp_locale_tag();
+        let lib_url = format!(
+            "{}/v1/me/library/playlists?limit=50&filter[featured]=made-for-you&include=catalog&l={lang}",
+            self.base_url
+        );
+        let rec_url = format!(
+            "{}/v1/me/recommendations?limit=15&types=playlists&platform=web&format[resources]=map&l={lang}",
+            self.base_url
+        );
+        let (lib_res, rec_res) = tokio::join!(
+            self.get_json_with_auth(&lib_url, true),
+            self.get_json_with_auth(&rec_url, true)
+        );
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if let Ok(lib_json) = lib_res
+            && let Ok(page) = parse_library_collections_page_json(
+                &lib_json,
+                CatalogCollectionKind::Playlist,
+                0,
+                50,
+            )
+        {
+            for item in page.items {
+                if seen.insert(item.id.clone()) {
+                    out.push(item);
+                }
+            }
+        }
+        match rec_res {
+            Ok(rec_json) => {
+                for item in extract_made_for_you_from_recommendations(&rec_json) {
+                    if seen.insert(item.id.clone()) {
+                        out.push(item);
+                    }
+                }
+            }
+            Err(e) if out.is_empty() => return Err(e),
+            Err(_) => {}
+        }
+        Ok(out)
     }
 
     /// 获取个人资料库专辑或歌单详情及曲目列表。
@@ -1150,21 +1891,21 @@ fn parse_song_primary_artist_id(v: &Value) -> Option<String> {
 
 fn parse_search_results_json(v: &Value) -> Result<CatalogSearchResults, AmpError> {
     let songs = parse_search_songs_json(v)?;
-    let albums = v
-        .pointer("/results/albums/data")
+    let albums = parse_collection_array_json(
+        v.pointer("/results/albums/data").and_then(Value::as_array),
+        CatalogCollectionKind::Album,
+    );
+    let playlists = parse_collection_array_json(
+        v.pointer("/results/playlists/data")
+            .and_then(Value::as_array),
+        CatalogCollectionKind::Playlist,
+    );
+    let artists = v
+        .pointer("/results/artists/data")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|item| parse_collection_summary(item, CatalogCollectionKind::Album))
-                .collect()
-        })
-        .unwrap_or_default();
-    let playlists = v
-        .pointer("/results/playlists/data")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| parse_collection_summary(item, CatalogCollectionKind::Playlist))
+                .filter_map(parse_catalog_artist_summary)
                 .collect()
         })
         .unwrap_or_default();
@@ -1172,6 +1913,50 @@ fn parse_search_results_json(v: &Value) -> Result<CatalogSearchResults, AmpError
         songs,
         albums,
         playlists,
+        artists,
+    })
+}
+
+fn parse_collection_array_json(
+    arr: Option<&Vec<Value>>,
+    kind: CatalogCollectionKind,
+) -> Vec<CatalogCollectionSummary> {
+    arr.map(|list| {
+        list.iter()
+            .filter_map(|item| parse_collection_summary(item, kind))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn parse_catalog_artist_summary(item: &Value) -> Option<LibraryArtistSummary> {
+    let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let attrs = item.get("attributes")?;
+    let name = attrs
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown Artist")
+        .to_string();
+    let genre = attrs
+        .get("genreNames")
+        .and_then(Value::as_array)
+        .and_then(|g| g.first())
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let artwork_url = attrs
+        .pointer("/artwork/url")
+        .and_then(Value::as_str)
+        .and_then(|u| format_artwork_url(u, 512));
+    Some(LibraryArtistSummary {
+        id: id.clone(),
+        catalog_id: Some(id),
+        name,
+        genre,
+        artwork_url,
     })
 }
 
@@ -1209,6 +1994,7 @@ fn parse_collection_summary(
         name,
         subtitle,
         artwork_url,
+        is_favorite_songs: false,
     })
 }
 
@@ -1504,6 +2290,67 @@ pub fn parse_library_songs_page_json(
     })
 }
 
+fn resolve_map_node<'a>(root: &'a Value, item: &'a Value) -> &'a Value {
+    if item.get("attributes").is_some() {
+        return item;
+    }
+    let Some(res_type) = item.get("type").and_then(Value::as_str) else {
+        return item;
+    };
+    let Some(id) = item.get("id").and_then(Value::as_str) else {
+        return item;
+    };
+    root.get("resources")
+        .and_then(|r| r.get(res_type))
+        .and_then(|m| m.get(id))
+        .unwrap_or(item)
+}
+
+fn parse_library_collection_summary_node(
+    item: &Value,
+    kind: CatalogCollectionKind,
+    default_sub: &str,
+) -> Option<CatalogCollectionSummary> {
+    let id = item.get("id").and_then(Value::as_str)?.to_string();
+    let attrs = item.get("attributes")?;
+    let name = attrs
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("Untitled")
+        .to_string();
+    let subtitle = match kind {
+        CatalogCollectionKind::Album => attrs
+            .get("artistName")
+            .and_then(Value::as_str)
+            .unwrap_or(default_sub)
+            .to_string(),
+        CatalogCollectionKind::Playlist => attrs
+            .get("curatorName")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                attrs
+                    .pointer("/description/standard")
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or(default_sub)
+            .to_string(),
+    };
+    let artwork_url = attrs
+        .pointer("/artwork/url")
+        .and_then(Value::as_str)
+        .and_then(|u| format_artwork_url(u, 512));
+    let is_favorite_songs =
+        kind == CatalogCollectionKind::Playlist && detect_favorite_songs_playlist(item);
+    Some(CatalogCollectionSummary {
+        id,
+        kind,
+        name,
+        subtitle,
+        artwork_url,
+        is_favorite_songs,
+    })
+}
+
 pub fn parse_library_collections_page_json(
     v: &Value,
     kind: CatalogCollectionKind,
@@ -1520,39 +2367,118 @@ pub fn parse_library_collections_page_json(
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| {
-                    let id = item.get("id").and_then(Value::as_str)?.to_string();
+                    let resolved = resolve_map_node(v, item);
+                    parse_library_collection_summary_node(resolved, kind, default_sub)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (total, has_more) = compute_pagination_flags(v, offset, items.len());
+    Ok(LibraryPage {
+        items,
+        offset,
+        limit,
+        total,
+        has_more,
+    })
+}
+
+/// 解析「最近添加」分页结果（仅保留专辑与歌单，自动过滤音乐视频）。
+pub fn parse_library_recently_added_page_json(
+    v: &Value,
+    offset: u32,
+    limit: u32,
+) -> Result<LibraryPage<CatalogCollectionSummary>, AmpError> {
+    let items: Vec<CatalogCollectionSummary> = v
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let resolved = resolve_map_node(v, item);
+                    let item_type = resolved
+                        .get("type")
+                        .or_else(|| item.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !is_audio_only_resource_type(item_type) {
+                        return None;
+                    }
+                    let (kind, default_sub) = match item_type {
+                        "library-albums" | "albums" => {
+                            (CatalogCollectionKind::Album, "Library Album")
+                        }
+                        "library-playlists" | "playlists" => {
+                            (CatalogCollectionKind::Playlist, "Library Playlist")
+                        }
+                        _ => return None,
+                    };
+                    parse_library_collection_summary_node(resolved, kind, default_sub)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (total, has_more) = compute_pagination_flags(v, offset, items.len());
+    Ok(LibraryPage {
+        items,
+        offset,
+        limit,
+        total,
+        has_more,
+    })
+}
+
+/// 解析资料库艺人分页列表（支持关联 Catalog ID、头像与流派提取）。
+pub fn parse_library_artists_page_json(
+    v: &Value,
+    offset: u32,
+    limit: u32,
+) -> Result<LibraryPage<LibraryArtistSummary>, AmpError> {
+    let items: Vec<LibraryArtistSummary> = v
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|raw| {
+                    let item = resolve_map_node(v, raw);
+                    let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+                    if id.is_empty() {
+                        return None;
+                    }
                     let attrs = item.get("attributes")?;
                     let name = attrs
                         .get("name")
                         .and_then(Value::as_str)
-                        .unwrap_or("Untitled")
+                        .unwrap_or("Unknown Artist")
                         .to_string();
-                    let subtitle = match kind {
-                        CatalogCollectionKind::Album => attrs
-                            .get("artistName")
-                            .and_then(Value::as_str)
-                            .unwrap_or(default_sub)
-                            .to_string(),
-                        CatalogCollectionKind::Playlist => attrs
-                            .get("curatorName")
-                            .and_then(Value::as_str)
-                            .or_else(|| {
-                                attrs
-                                    .pointer("/description/standard")
-                                    .and_then(Value::as_str)
-                            })
-                            .unwrap_or(default_sub)
-                            .to_string(),
-                    };
-                    let artwork_url = attrs
-                        .pointer("/artwork/url")
+                    let cat_ref = item.pointer("/relationships/catalog/data/0");
+                    let catalog_id = cat_ref
+                        .and_then(|c| c.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let cat_node = cat_ref.map(|c| resolve_map_node(v, c));
+                    let cat_attrs = cat_node.and_then(|c| c.get("attributes"));
+                    let genre = cat_attrs
+                        .and_then(|a| a.get("genreNames"))
+                        .and_then(Value::as_array)
+                        .and_then(|g| g.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let artwork_url = cat_attrs
+                        .and_then(|a| a.pointer("/artwork/url"))
+                        .or_else(|| attrs.pointer("/artwork/url"))
                         .and_then(Value::as_str)
                         .and_then(|u| format_artwork_url(u, 512));
-                    Some(CatalogCollectionSummary {
+                    Some(LibraryArtistSummary {
                         id,
-                        kind,
+                        catalog_id,
                         name,
-                        subtitle,
+                        genre,
                         artwork_url,
                     })
                 })
@@ -1568,6 +2494,720 @@ pub fn parse_library_collections_page_json(
         total,
         has_more,
     })
+}
+
+/// 解析 Catalog 艺人详情（`top-songs` / `full-albums` / `singles` 视图）。
+pub fn parse_catalog_artist_detail_json(
+    v: &Value,
+    fallback_id: &str,
+    library_albums: Vec<CatalogCollectionSummary>,
+) -> Result<ArtistDetail, AmpError> {
+    let raw = v
+        .pointer("/data/0")
+        .ok_or_else(|| AmpError::NotFound(fallback_id.to_string()))?;
+    let node = resolve_map_node(v, raw);
+    let id = node
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_id)
+        .to_string();
+    let attrs = node.get("attributes");
+    let name = attrs
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown Artist")
+        .to_string();
+    let genre = attrs
+        .and_then(|a| a.get("genreNames"))
+        .and_then(Value::as_array)
+        .and_then(|g| g.first())
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let artwork_url = attrs
+        .and_then(|a| a.pointer("/artwork/url"))
+        .and_then(Value::as_str)
+        .and_then(|u| format_artwork_url(u, 512));
+
+    let top_songs = node
+        .pointer("/views/top-songs/data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| parse_song_node(resolve_map_node(v, entry)).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let catalog_albums = node
+        .pointer("/views/full-albums/data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    parse_collection_summary(
+                        resolve_map_node(v, entry),
+                        CatalogCollectionKind::Album,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let singles = node
+        .pointer("/views/singles/data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    parse_collection_summary(
+                        resolve_map_node(v, entry),
+                        CatalogCollectionKind::Album,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ArtistDetail {
+        id: id.clone(),
+        catalog_id: Some(id),
+        name,
+        genre,
+        artwork_url,
+        library_albums,
+        top_songs,
+        catalog_albums,
+        singles,
+    })
+}
+
+fn extract_best_artwork_url(attrs: &Value) -> Option<String> {
+    let candidate = attrs
+        .pointer("/artwork/url")
+        .or_else(|| attrs.pointer("/editorialArtwork/subscriptionCover/url"))
+        .or_else(|| attrs.pointer("/editorialArtwork/subscriptionHero/url"))
+        .or_else(|| attrs.pointer("/editorialArtwork/staticDetailTall/url"))
+        .or_else(|| attrs.pointer("/editorialArtwork/superHeroTall/url"))
+        .or_else(|| attrs.pointer("/editorialArtwork/brandLogo/url"))
+        .and_then(Value::as_str)?;
+    format_artwork_url(candidate, 512)
+}
+
+fn extract_query_param(raw_url: &str, key: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_grouping_id(raw_url: &str) -> Option<String> {
+    if let Some(id) = extract_query_param(raw_url, "id") {
+        return Some(id);
+    }
+    raw_url
+        .split("/grouping/")
+        .nth(1)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// 解析 Search 空态「类别浏览」卡片（支持内联与 `format[resources]=map`，过滤音乐视频分组）。
+pub fn parse_search_landing_json(v: &Value) -> Vec<BrowseCategory> {
+    let Some(first) = v.pointer("/data/0") else {
+        return Vec::new();
+    };
+    let shelf = resolve_map_node(v, first);
+    let Some(contents) = shelf
+        .pointer("/relationships/contents/data")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(contents.len());
+    for raw in contents {
+        let node = resolve_map_node(v, raw);
+        let item_type = node
+            .get("type")
+            .or_else(|| raw.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let id = node
+            .get("id")
+            .or_else(|| raw.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id.is_empty() || !is_audio_only_resource_type(item_type) {
+            continue;
+        }
+        let Some(attrs) = node.get("attributes") else {
+            continue;
+        };
+        let link_url = attrs
+            .pointer("/link/url")
+            .or_else(|| attrs.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let feature = attrs
+            .pointer("/link/feature")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if is_music_videos_grouping(&id) || is_music_videos_grouping(link_url) {
+            continue;
+        }
+
+        let target = if item_type == "apple-curators" || link_url.contains("/curator/") {
+            BrowseCategoryTarget::Curator(id.clone())
+        } else if feature == "top-charts" || link_url.contains("viewTop") {
+            BrowseCategoryTarget::Charts {
+                genre_id: extract_query_param(link_url, "genreId"),
+            }
+        } else {
+            let gid = extract_grouping_id(link_url).unwrap_or_else(|| id.clone());
+            if is_music_videos_grouping(&gid) {
+                continue;
+            }
+            BrowseCategoryTarget::Grouping(gid)
+        };
+
+        let name = attrs
+            .get("name")
+            .or_else(|| attrs.get("shortName"))
+            .or_else(|| attrs.pointer("/editorialNotes/name"))
+            .or_else(|| attrs.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Category")
+            .to_string();
+
+        out.push(BrowseCategory {
+            id,
+            name,
+            artwork_url: extract_best_artwork_url(attrs),
+            target,
+        });
+    }
+    out
+}
+
+/// 解析目录排行榜 JSON（提取不重复的歌曲、专辑、歌单）。
+pub fn parse_charts_json(v: &Value) -> ChartsData {
+    let mut seen_songs = HashSet::new();
+    let mut songs = Vec::new();
+    if let Some(groups) = v.pointer("/results/songs").and_then(Value::as_array) {
+        for group in groups {
+            if let Some(arr) = group.get("data").and_then(Value::as_array) {
+                for node in arr {
+                    if let Ok(song) = parse_song_node(resolve_map_node(v, node))
+                        && !song.id.is_empty()
+                        && seen_songs.insert(song.id.clone())
+                    {
+                        songs.push(song);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen_albums = HashSet::new();
+    let mut albums = Vec::new();
+    if let Some(groups) = v.pointer("/results/albums").and_then(Value::as_array) {
+        for group in groups {
+            if let Some(arr) = group.get("data").and_then(Value::as_array) {
+                for node in arr {
+                    if let Some(alb) = parse_collection_summary(
+                        resolve_map_node(v, node),
+                        CatalogCollectionKind::Album,
+                    ) && seen_albums.insert(alb.id.clone())
+                    {
+                        albums.push(alb);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen_playlists = HashSet::new();
+    let mut playlists = Vec::new();
+    if let Some(groups) = v.pointer("/results/playlists").and_then(Value::as_array) {
+        for group in groups {
+            if let Some(arr) = group.get("data").and_then(Value::as_array) {
+                for node in arr {
+                    if let Some(pl) = parse_collection_summary(
+                        resolve_map_node(v, node),
+                        CatalogCollectionKind::Playlist,
+                    ) && seen_playlists.insert(pl.id.clone())
+                    {
+                        playlists.push(pl);
+                    }
+                }
+            }
+        }
+    }
+
+    ChartsData {
+        songs,
+        albums,
+        playlists,
+    }
+}
+
+/// 解析流派列表 JSON。
+pub fn parse_genres_json(v: &Value) -> Vec<GenreSummary> {
+    v.get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+                    let name = item
+                        .pointer("/attributes/name")
+                        .and_then(Value::as_str)?
+                        .trim()
+                        .to_string();
+                    if id.is_empty() || name.is_empty() {
+                        None
+                    } else {
+                        Some(GenreSummary { id, name })
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_discovery_item(root: &Value, raw: &Value, stations_only: bool) -> Option<DiscoveryItem> {
+    let node = resolve_map_node(root, raw);
+    let res_type = node
+        .get("type")
+        .or_else(|| raw.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !is_audio_only_resource_type(res_type) {
+        return None;
+    }
+    if stations_only && res_type != "stations" {
+        return None;
+    }
+    let id = node
+        .get("id")
+        .or_else(|| raw.get("id"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+
+    match res_type {
+        "stations" => {
+            if !is_playable_on_demand_station(node) {
+                return None;
+            }
+            let attrs = node.get("attributes")?;
+            let title = attrs
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Radio Station")
+                .to_string();
+            let subtitle = attrs
+                .pointer("/editorialNotes/short")
+                .or_else(|| attrs.pointer("/editorialNotes/tagline"))
+                .or_else(|| attrs.get("stationProviderName"))
+                .and_then(Value::as_str)
+                .unwrap_or("On-Demand Radio")
+                .to_string();
+            Some(DiscoveryItem {
+                id,
+                kind: DiscoveryItemKind::Station,
+                title,
+                subtitle,
+                artwork_url: extract_best_artwork_url(attrs),
+                song: None,
+                is_library: false,
+            })
+        }
+        "songs" | "library-songs" => {
+            let song = if res_type == "library-songs" {
+                parse_library_song_node(node).ok()?
+            } else {
+                parse_song_node(node).ok()?
+            };
+            let title = song.name.clone();
+            let subtitle = if song.album_name.is_empty() {
+                song.artist_name.clone()
+            } else {
+                format!("{} — {}", song.artist_name, song.album_name)
+            };
+            let artwork_url = song.artwork_url.clone();
+            Some(DiscoveryItem {
+                id: song.id.clone(),
+                kind: DiscoveryItemKind::Song,
+                title,
+                subtitle,
+                artwork_url,
+                song: Some(song),
+                is_library: res_type == "library-songs",
+            })
+        }
+        "albums" | "library-albums" => {
+            let attrs = node.get("attributes")?;
+            let title = attrs
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Album")
+                .to_string();
+            let subtitle = attrs
+                .get("artistName")
+                .and_then(Value::as_str)
+                .unwrap_or("Album")
+                .to_string();
+            Some(DiscoveryItem {
+                id,
+                kind: DiscoveryItemKind::Album,
+                title,
+                subtitle,
+                artwork_url: extract_best_artwork_url(attrs),
+                song: None,
+                is_library: res_type == "library-albums",
+            })
+        }
+        "playlists" | "library-playlists" => {
+            let attrs = node.get("attributes")?;
+            let title = attrs
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Playlist")
+                .to_string();
+            let subtitle = attrs
+                .get("curatorName")
+                .or_else(|| attrs.pointer("/description/short"))
+                .or_else(|| attrs.pointer("/description/standard"))
+                .and_then(Value::as_str)
+                .unwrap_or("Playlist")
+                .to_string();
+            Some(DiscoveryItem {
+                id,
+                kind: DiscoveryItemKind::Playlist,
+                title,
+                subtitle,
+                artwork_url: extract_best_artwork_url(attrs),
+                song: None,
+                is_library: res_type == "library-playlists",
+            })
+        }
+        "artists" | "library-artists" => {
+            let attrs = node.get("attributes")?;
+            let title = attrs
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Artist")
+                .to_string();
+            let subtitle = attrs
+                .get("genreNames")
+                .and_then(Value::as_array)
+                .and_then(|g| g.first())
+                .and_then(Value::as_str)
+                .unwrap_or("Artist")
+                .to_string();
+            Some(DiscoveryItem {
+                id,
+                kind: DiscoveryItemKind::Artist,
+                title,
+                subtitle,
+                artwork_url: extract_best_artwork_url(attrs),
+                song: None,
+                is_library: res_type == "library-artists",
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 解析 `/v1/me/recommendations` 个性化推荐货架（支持竖版 Hero 海报与方卡，严格过滤视频与不兼容电台）。
+pub fn parse_home_recommendations_json(v: &Value) -> HomePageData {
+    let Some(data_arr) = v.get("data").and_then(Value::as_array) else {
+        return HomePageData::default();
+    };
+    let mut shelves = Vec::new();
+    for raw in data_arr {
+        let shelf = resolve_map_node(v, raw);
+        let id = shelf
+            .get("id")
+            .or_else(|| raw.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(attrs) = shelf.get("attributes") else {
+            continue;
+        };
+        let title = attrs
+            .pointer("/title/stringForDisplay")
+            .or_else(|| attrs.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("Recommended")
+            .to_string();
+        let is_hero = attrs
+            .pointer("/display/kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k == "MusicNotesHeroShelf");
+
+        let mut items = Vec::new();
+        if let Some(contents) = shelf
+            .pointer("/relationships/contents/data")
+            .and_then(Value::as_array)
+        {
+            for entry in contents {
+                if let Some(item) = parse_discovery_item(v, entry, false) {
+                    items.push(item);
+                }
+            }
+        }
+        if items.is_empty()
+            && let Some(sub_recs) = shelf
+                .pointer("/relationships/recommendations/data")
+                .and_then(Value::as_array)
+        {
+            for sub in sub_recs {
+                let sub_node = resolve_map_node(v, sub);
+                if let Some(contents) = sub_node
+                    .pointer("/relationships/contents/data")
+                    .and_then(Value::as_array)
+                {
+                    for entry in contents {
+                        if let Some(item) = parse_discovery_item(v, entry, false) {
+                            items.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        if !items.is_empty() {
+            shelves.push(DiscoveryShelf {
+                id,
+                title,
+                is_hero,
+                items,
+            });
+        }
+    }
+    HomePageData { shelves }
+}
+
+/// 从 `/v1/me/recommendations` 中提取个人专属混音歌单（`playlistType == "personal-mix"` 或 `pl.pm-*`）。
+pub fn extract_made_for_you_from_recommendations(v: &Value) -> Vec<CatalogCollectionSummary> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut maybe_push_playlist = |node: &Value| {
+        let Some(id) = node.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let ptype = node
+            .pointer("/attributes/playlistType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if (ptype == "personal-mix" || id.starts_with("pl.pm-"))
+            && let Some(summary) = parse_collection_summary(node, CatalogCollectionKind::Playlist)
+            && seen.insert(summary.id.clone())
+        {
+            out.push(summary);
+        }
+    };
+
+    if let Some(data_arr) = v.get("data").and_then(Value::as_array) {
+        for raw in data_arr {
+            let shelf = resolve_map_node(v, raw);
+            if let Some(contents) = shelf
+                .pointer("/relationships/contents/data")
+                .and_then(Value::as_array)
+            {
+                for entry in contents {
+                    let resolved = resolve_map_node(v, entry);
+                    if resolved.get("type").and_then(Value::as_str) == Some("playlists") {
+                        maybe_push_playlist(resolved);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pl_map) = v.pointer("/resources/playlists").and_then(Value::as_object) {
+        for node in pl_map.values() {
+            maybe_push_playlist(node);
+        }
+    }
+    out
+}
+
+fn collect_editorial_element(
+    root: &Value,
+    elem_id: &str,
+    elem_node: &Value,
+    stations_only: bool,
+    seen_shelf_ids: &mut HashSet<String>,
+    shelves: &mut Vec<DiscoveryShelf>,
+) {
+    if !seen_shelf_ids.insert(elem_id.to_string()) {
+        return;
+    }
+    let Some(attrs) = elem_node.get("attributes") else {
+        return;
+    };
+    if let Some(contents) = elem_node
+        .pointer("/relationships/contents/data")
+        .and_then(Value::as_array)
+    {
+        let mut items = Vec::new();
+        for entry in contents {
+            if let Some(item) = parse_discovery_item(root, entry, stations_only) {
+                items.push(item);
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let title = attrs
+            .get("title")
+            .or_else(|| attrs.get("name"))
+            .or_else(|| attrs.pointer("/editorialNotes/name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Featured")
+            .to_string();
+        let elem_kind = attrs
+            .get("editorialElementKind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_hero = matches!(elem_kind, "316" | "317" | "322");
+        shelves.push(DiscoveryShelf {
+            id: elem_id.to_string(),
+            title,
+            is_hero,
+            items,
+        });
+    }
+}
+
+/// 解析 `/v1/editorial/{sf}/groupings?...&format[resources]=map` 货架列表。
+pub fn parse_editorial_groupings_map_json(v: &Value, stations_only: bool) -> Vec<DiscoveryShelf> {
+    let mut shelves = Vec::new();
+    let mut seen_shelf_ids = HashSet::new();
+
+    // 1. 优先按 groupings -> tabs -> children 的官方拓扑序遍历
+    if let Some(data_arr) = v.get("data").and_then(Value::as_array) {
+        for raw_grp in data_arr {
+            let grp = resolve_map_node(v, raw_grp);
+            if let Some(tabs) = grp
+                .pointer("/relationships/tabs/data")
+                .and_then(Value::as_array)
+            {
+                for tab_ref in tabs {
+                    let tab = resolve_map_node(v, tab_ref);
+                    if let Some(children) = tab
+                        .pointer("/relationships/children/data")
+                        .and_then(Value::as_array)
+                    {
+                        for child_ref in children {
+                            let child = resolve_map_node(v, child_ref);
+                            let cid = child
+                                .get("id")
+                                .or_else(|| child_ref.get("id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !cid.is_empty() {
+                                collect_editorial_element(
+                                    v,
+                                    cid,
+                                    child,
+                                    stations_only,
+                                    &mut seen_shelf_ids,
+                                    &mut shelves,
+                                );
+                            }
+                            if let Some(sub_children) = child
+                                .pointer("/relationships/children/data")
+                                .and_then(Value::as_array)
+                            {
+                                for sub_ref in sub_children {
+                                    let sub = resolve_map_node(v, sub_ref);
+                                    let sid = sub
+                                        .get("id")
+                                        .or_else(|| sub_ref.get("id"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if !sid.is_empty() {
+                                        collect_editorial_element(
+                                            v,
+                                            sid,
+                                            sub,
+                                            stations_only,
+                                            &mut seen_shelf_ids,
+                                            &mut shelves,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 兜底扫描其余 editorial-elements（支持无 tabs 精简响应用例）
+    if shelves.is_empty()
+        && let Some(elems) = v
+            .pointer("/resources/editorial-elements")
+            .and_then(Value::as_object)
+    {
+        let mut keys: Vec<&String> = elems.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(node) = elems.get(key) {
+                collect_editorial_element(
+                    v,
+                    key,
+                    node,
+                    stations_only,
+                    &mut seen_shelf_ids,
+                    &mut shelves,
+                );
+            }
+        }
+    }
+
+    shelves
+}
+
+/// 解析 `/v1/me/recent/played` 最近播放条目（自动过滤视频与非点播电台）。
+pub fn parse_recent_played_items_json(v: &Value) -> Vec<DiscoveryItem> {
+    v.get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|raw| parse_discovery_item(v, raw, false))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 解析 `/v1/me/recent/radio-stations` 最近电台（严格经 `is_playable_on_demand_station` 过滤）。
+pub fn parse_recent_radio_stations_json(v: &Value) -> Vec<DiscoveryItem> {
+    v.get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|raw| parse_discovery_item(v, raw, true))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn parse_library_collection_json(
@@ -3056,5 +4696,503 @@ track_gr128.m3u8
             logs.iter()
                 .any(|(m, p, _)| { m == "DELETE" && p == "/v1/me/ratings/songs/88001" })
         );
+    }
+
+    #[test]
+    fn filters_radio_stations_strictly_to_on_demand_tracks_only() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "editorial_tracks",
+                r#"{"id":"ra.1","type":"stations","attributes":{"isLive":false,"kind":"editorial","mediaKind":"audio","playParams":{"format":"tracks"}}}"#,
+                true,
+            ),
+            (
+                "user_tracks",
+                r#"{"id":"ra.2","type":"stations","attributes":{"isLive":false,"kind":"user","mediaKind":"audio","playParams":{"format":"tracks"}}}"#,
+                true,
+            ),
+            (
+                "discovery_tracks",
+                r#"{"id":"ra.3","type":"stations","attributes":{"isLive":false,"kind":"discovery","mediaKind":"audio","playParams":{"format":"tracks"}}}"#,
+                true,
+            ),
+            (
+                "artist_seeded_tracks",
+                r#"{"id":"ra.4","type":"stations","attributes":{"isLive":false,"kind":"artistSeeded","mediaKind":"audio","playParams":{"format":"tracks"}}}"#,
+                true,
+            ),
+            (
+                "artist_only_tracks",
+                r#"{"id":"ra.5","type":"stations","attributes":{"isLive":false,"kind":"artistOnly","mediaKind":"audio","playParams":{"format":"tracks"}}}"#,
+                true,
+            ),
+            (
+                "live_am1",
+                r#"{"id":"ra.6","type":"stations","attributes":{"isLive":true,"kind":"streaming","mediaKind":"audio","playParams":{"format":"stream"}}}"#,
+                false,
+            ),
+            (
+                "shoutcast_stream",
+                r#"{"id":"ra.7","type":"stations","attributes":{"isLive":true,"kind":"streaming","streamingRadioSubType":"Shoutcast","mediaKind":"audio","playParams":{"format":"stream"}}}"#,
+                false,
+            ),
+            (
+                "episode_stream",
+                r#"{"id":"ra.8","type":"stations","attributes":{"isLive":false,"kind":"streaming","streamingRadioSubType":"Episode","mediaKind":"audio","playParams":{"format":"stream"}}}"#,
+                false,
+            ),
+            (
+                "missing_format",
+                r#"{"id":"ra.9","type":"stations","attributes":{"isLive":false,"kind":"editorial","mediaKind":"audio","playParams":{"id":"ra.9"}}}"#,
+                false,
+            ),
+            (
+                "video_station",
+                r#"{"id":"ra.10","type":"stations","attributes":{"isLive":false,"kind":"editorial","mediaKind":"video","playParams":{"format":"tracks"}}}"#,
+                false,
+            ),
+        ];
+        for (name, raw, expected) in cases {
+            let val: Value = serde_json::from_str(raw).expect("valid json");
+            assert_eq!(
+                is_playable_on_demand_station(&val),
+                *expected,
+                "station case `{name}` mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_search_landing_and_excludes_music_videos_grouping() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "sl-1",
+                    "type": "personal-recommendation",
+                    "relationships": {
+                        "contents": {
+                            "data": [
+                                {"id": "1019400042", "type": "apple-curators"},
+                                {"id": "1514706977", "type": "editorial-items"},
+                                {"id": "170872", "type": "editorial-items"},
+                                {"id": "188741", "type": "editorial-items"}
+                            ]
+                        }
+                    }
+                }],
+                "resources": {
+                    "apple-curators": {
+                        "1019400042": {
+                            "id": "1019400042",
+                            "type": "apple-curators",
+                            "attributes": {
+                                "name": "Mandopop",
+                                "artwork": {"url": "https://example.com/{w}x{h}bb.jpg"}
+                            }
+                        }
+                    },
+                    "editorial-items": {
+                        "1514706977": {
+                            "id": "1514706977",
+                            "type": "editorial-items",
+                            "attributes": {
+                                "editorialNotes": {"name": "Top Charts"},
+                                "link": {"feature": "top-charts", "url": "https://itunes.apple.com/WebObjects/MZStore.woa/wa/viewTop?genreId=34"}
+                            }
+                        },
+                        "170872": {
+                            "id": "170872",
+                            "type": "editorial-items",
+                            "attributes": {
+                                "editorialNotes": {"name": "Music Videos"},
+                                "link": {"feature": "groupings", "url": "https://itunes.apple.com/WebObjects/MZStore.woa/wa/viewGrouping?cc=cn&id=170872"}
+                            }
+                        },
+                        "188741": {
+                            "id": "188741",
+                            "type": "editorial-items",
+                            "attributes": {
+                                "editorialNotes": {"name": "Spatial Audio"},
+                                "link": {"feature": "groupings", "url": "https://itunes.apple.com/WebObjects/MZStore.woa/wa/viewGrouping?cc=cn&id=188741"}
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let categories = parse_search_landing_json(&json);
+        assert_eq!(categories.len(), 3);
+        assert_eq!(categories[0].name, "Mandopop");
+        assert_eq!(
+            categories[0].target,
+            BrowseCategoryTarget::Curator("1019400042".to_string())
+        );
+        assert_eq!(
+            categories[1].target,
+            BrowseCategoryTarget::Charts {
+                genre_id: Some("34".to_string())
+            }
+        );
+        assert_eq!(
+            categories[2].target,
+            BrowseCategoryTarget::Grouping("188741".to_string())
+        );
+        assert!(!categories.iter().any(|c| c.id == "170872"));
+    }
+
+    #[test]
+    fn parses_home_recommendations_and_extracts_made_for_you_mixes() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "data": [
+                    {"id": "6-hero", "type": "personal-recommendation"},
+                    {"id": "20-stations", "type": "personal-recommendation"}
+                ],
+                "resources": {
+                    "personal-recommendation": {
+                        "6-hero": {
+                            "id": "6-hero",
+                            "type": "personal-recommendation",
+                            "attributes": {
+                                "display": {"kind": "MusicNotesHeroShelf"},
+                                "title": {"stringForDisplay": "Top Picks"}
+                            },
+                            "relationships": {
+                                "contents": {
+                                    "data": [
+                                        {"id": "pl.pm-mix1", "type": "playlists"},
+                                        {"id": "mv.99", "type": "music-videos"}
+                                    ]
+                                }
+                            }
+                        },
+                        "20-stations": {
+                            "id": "20-stations",
+                            "type": "personal-recommendation",
+                            "attributes": {
+                                "display": {"kind": "MusicCoverShelf"},
+                                "title": {"stringForDisplay": "Stations for You"}
+                            },
+                            "relationships": {
+                                "contents": {
+                                    "data": [
+                                        {"id": "ra.u-1", "type": "stations"},
+                                        {"id": "ra.live", "type": "stations"}
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "playlists": {
+                        "pl.pm-mix1": {
+                            "id": "pl.pm-mix1",
+                            "type": "playlists",
+                            "attributes": {
+                                "name": "Favorites Mix",
+                                "curatorName": "Apple Music",
+                                "playlistType": "personal-mix"
+                            }
+                        }
+                    },
+                    "stations": {
+                        "ra.u-1": {
+                            "id": "ra.u-1",
+                            "type": "stations",
+                            "attributes": {
+                                "name": "Personal Station",
+                                "isLive": false,
+                                "kind": "user",
+                                "playParams": {"format": "tracks"}
+                            }
+                        },
+                        "ra.live": {
+                            "id": "ra.live",
+                            "type": "stations",
+                            "attributes": {
+                                "name": "Live Broadcast",
+                                "isLive": true,
+                                "kind": "streaming",
+                                "playParams": {"format": "stream"}
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let home = parse_home_recommendations_json(&json);
+        assert_eq!(home.shelves.len(), 2);
+        assert!(home.shelves[0].is_hero);
+        assert_eq!(home.shelves[0].items.len(), 1);
+        assert_eq!(home.shelves[0].items[0].kind, DiscoveryItemKind::Playlist);
+        assert!(!home.shelves[1].is_hero);
+        assert_eq!(home.shelves[1].items.len(), 1);
+        assert_eq!(home.shelves[1].items[0].id, "ra.u-1");
+
+        let mixes = extract_made_for_you_from_recommendations(&json);
+        assert_eq!(mixes.len(), 1);
+        assert_eq!(mixes[0].id, "pl.pm-mix1");
+        assert_eq!(mixes[0].name, "Favorites Mix");
+    }
+
+    #[test]
+    fn parses_editorial_map_for_new_and_radio_skipping_videos_and_episodes() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "data": [{"id": "grp-1", "type": "groupings"}],
+                "resources": {
+                    "groupings": {
+                        "grp-1": {
+                            "id": "grp-1",
+                            "type": "groupings",
+                            "relationships": {
+                                "tabs": {"data": [{"id": "tab-1", "type": "editorial-elements"}]}
+                            }
+                        }
+                    },
+                    "editorial-elements": {
+                        "tab-1": {
+                            "id": "tab-1",
+                            "type": "editorial-elements",
+                            "relationships": {
+                                "children": {
+                                    "data": [
+                                        {"id": "shelf-a", "type": "editorial-elements"},
+                                        {"id": "shelf-vid", "type": "editorial-elements"}
+                                    ]
+                                }
+                            }
+                        },
+                        "shelf-a": {
+                            "id": "shelf-a",
+                            "type": "editorial-elements",
+                            "attributes": {"name": "Genre Stations", "editorialElementKind": "317"},
+                            "relationships": {
+                                "contents": {
+                                    "data": [
+                                        {"id": "ra.ok", "type": "stations"},
+                                        {"id": "ra.ep", "type": "stations"},
+                                        {"id": "mv.1", "type": "music-videos"},
+                                        {"id": "alb.1", "type": "albums"}
+                                    ]
+                                }
+                            }
+                        },
+                        "shelf-vid": {
+                            "id": "shelf-vid",
+                            "type": "editorial-elements",
+                            "attributes": {"name": "Videos Only"},
+                            "relationships": {
+                                "contents": {
+                                    "data": [{"id": "uv.1", "type": "uploaded-videos"}]
+                                }
+                            }
+                        }
+                    },
+                    "stations": {
+                        "ra.ok": {
+                            "id": "ra.ok",
+                            "type": "stations",
+                            "attributes": {"name": "Pop Radio", "isLive": false, "kind": "editorial", "playParams": {"format": "tracks"}}
+                        },
+                        "ra.ep": {
+                            "id": "ra.ep",
+                            "type": "stations",
+                            "attributes": {"name": "Show Episode", "isLive": false, "kind": "streaming", "streamingRadioSubType": "Episode", "playParams": {"format": "stream"}}
+                        }
+                    },
+                    "albums": {
+                        "alb.1": {
+                            "id": "alb.1",
+                            "type": "albums",
+                            "attributes": {"name": "New Album", "artistName": "Artist X"}
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let new_shelves = parse_editorial_groupings_map_json(&json, false);
+        assert_eq!(new_shelves.len(), 1);
+        assert!(new_shelves[0].is_hero);
+        assert_eq!(new_shelves[0].items.len(), 2);
+        assert_eq!(new_shelves[0].items[0].id, "ra.ok");
+        assert_eq!(new_shelves[0].items[1].id, "alb.1");
+
+        let radio_shelves = parse_editorial_groupings_map_json(&json, true);
+        assert_eq!(radio_shelves.len(), 1);
+        assert_eq!(radio_shelves[0].items.len(), 1);
+        assert_eq!(radio_shelves[0].items[0].id, "ra.ok");
+    }
+
+    #[test]
+    fn parses_catalog_charts_and_genres() {
+        let charts_json: Value = serde_json::from_str(
+            r#"{
+                "results": {
+                    "songs": [{
+                        "chart": "most-played",
+                        "name": "Top Songs",
+                        "data": [{
+                            "id": "101",
+                            "type": "songs",
+                            "attributes": {"name": "Hit One", "artistName": "Artist", "albumName": "Album", "durationInMillis": 200000}
+                        }]
+                    }],
+                    "albums": [{
+                        "chart": "most-played",
+                        "name": "Top Albums",
+                        "data": [{
+                            "id": "201",
+                            "type": "albums",
+                            "attributes": {"name": "Album One", "artistName": "Artist"}
+                        }]
+                    }],
+                    "playlists": [{
+                        "chart": "daily-global",
+                        "name": "Top Playlists",
+                        "data": [{
+                            "id": "pl.301",
+                            "type": "playlists",
+                            "attributes": {"name": "Top 100", "curatorName": "Apple Music"}
+                        }]
+                    }]
+                }
+            }"#,
+        )
+        .unwrap();
+        let charts = parse_charts_json(&charts_json);
+        assert_eq!(charts.songs.len(), 1);
+        assert_eq!(charts.songs[0].id, "101");
+        assert_eq!(charts.albums.len(), 1);
+        assert_eq!(charts.albums[0].id, "201");
+        assert_eq!(charts.playlists.len(), 1);
+        assert_eq!(charts.playlists[0].id, "pl.301");
+
+        let genres_json: Value = serde_json::from_str(
+            r#"{"data":[{"id":"14","type":"genres","attributes":{"name":"Pop"}},{"id":"21","type":"genres","attributes":{"name":"Rock"}}]}"#,
+        )
+        .unwrap();
+        let genres = parse_genres_json(&genres_json);
+        assert_eq!(genres.len(), 2);
+        assert_eq!(genres[0].name, "Pop");
+    }
+
+    #[test]
+    fn parses_library_recently_added_artists_and_artist_detail() {
+        let recent_json: Value = serde_json::from_str(
+            r#"{
+                "data": [
+                    {"id": "l.1", "type": "library-albums", "attributes": {"name": "Saved Album", "artistName": "Artist A"}},
+                    {"id": "p.2", "type": "library-playlists", "attributes": {"name": "Saved Mix"}},
+                    {"id": "v.3", "type": "library-music-videos", "attributes": {"name": "Skip Video"}}
+                ],
+                "meta": {"total": 2}
+            }"#,
+        )
+        .unwrap();
+        let recent = parse_library_recently_added_page_json(&recent_json, 0, 25).expect("recent");
+        assert_eq!(recent.items.len(), 2);
+        assert_eq!(recent.items[0].kind, CatalogCollectionKind::Album);
+        assert_eq!(recent.items[1].kind, CatalogCollectionKind::Playlist);
+
+        let artists_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "r.10",
+                    "type": "library-artists",
+                    "attributes": {"name": "Artist Alpha"},
+                    "relationships": {
+                        "catalog": {
+                            "data": [{
+                                "id": "555",
+                                "type": "artists",
+                                "attributes": {"name": "Artist Alpha", "genreNames": ["Electronic"], "artwork": {"url": "https://example.com/{w}x{h}.jpg"}}
+                            }]
+                        }
+                    }
+                }],
+                "meta": {"total": 1}
+            }"#,
+        )
+        .unwrap();
+        let artists = parse_library_artists_page_json(&artists_json, 0, 25).expect("artists");
+        assert_eq!(artists.items.len(), 1);
+        assert_eq!(artists.items[0].catalog_id.as_deref(), Some("555"));
+        assert_eq!(artists.items[0].genre, "Electronic");
+
+        let detail_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "555",
+                    "type": "artists",
+                    "attributes": {"name": "Artist Alpha", "genreNames": ["Electronic"]},
+                    "views": {
+                        "top-songs": {"data": [{"id": "901", "type": "songs", "attributes": {"name": "Top Song", "artistName": "Artist Alpha", "albumName": "LP", "durationInMillis": 180000}}]},
+                        "full-albums": {"data": [{"id": "801", "type": "albums", "attributes": {"name": "Full LP", "artistName": "Artist Alpha"}}]},
+                        "singles": {"data": [{"id": "701", "type": "albums", "attributes": {"name": "Single EP", "artistName": "Artist Alpha"}}]}
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let detail =
+            parse_catalog_artist_detail_json(&detail_json, "555", vec![]).expect("artist detail");
+        assert_eq!(detail.top_songs.len(), 1);
+        assert_eq!(detail.catalog_albums.len(), 1);
+        assert_eq!(detail.singles.len(), 1);
+    }
+
+    #[test]
+    fn identifies_favorite_songs_playlist_and_handles_absent_case() {
+        let with_fav_json: Value = serde_json::from_str(
+            r#"{
+                "data": [
+                    {
+                        "id": "p.fav1",
+                        "type": "library-playlists",
+                        "attributes": {"name": "Favorite Songs", "canDelete": false, "canEdit": false, "hasCatalog": true}
+                    },
+                    {
+                        "id": "p.fav2",
+                        "type": "library-playlists",
+                        "attributes": {"name": "喜爱歌曲", "canDelete": false, "canEdit": false, "hasCatalog": true}
+                    },
+                    {
+                        "id": "p.custom1",
+                        "type": "library-playlists",
+                        "attributes": {"name": "Favorite Songs", "canDelete": true, "canEdit": true, "hasCatalog": false}
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let page = parse_library_collections_page_json(
+            &with_fav_json,
+            CatalogCollectionKind::Playlist,
+            0,
+            25,
+        )
+        .expect("playlists");
+        assert!(page.items[0].is_favorite_songs);
+        assert!(page.items[1].is_favorite_songs);
+        assert!(!page.items[2].is_favorite_songs);
+
+        let no_fav_json: Value = serde_json::from_str(
+            r#"{"data":[{"id":"p.user1","type":"library-playlists","attributes":{"name":"Roadtrip","canDelete":true,"canEdit":true,"hasCatalog":false}}]}"#,
+        )
+        .unwrap();
+        let no_fav_page = parse_library_collections_page_json(
+            &no_fav_json,
+            CatalogCollectionKind::Playlist,
+            0,
+            25,
+        )
+        .expect("no fav");
+        assert!(no_fav_page.items.iter().all(|p| !p.is_favorite_songs));
     }
 }

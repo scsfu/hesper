@@ -351,6 +351,9 @@ button.hesper-track-trigger-btn:focus:not(:focus-visible),
 .hesper-player-bar button:focus:not(:focus-visible),
 .hesper-player-bar togglebutton:focus:not(:focus-visible),
 .hesper-player-bar menubutton > button:focus:not(:focus-visible),
+.hesper-lyrics-page button:focus:not(:focus-visible),
+.hesper-lyrics-page togglebutton:focus:not(:focus-visible),
+.hesper-lyrics-page menubutton > button:focus:not(:focus-visible),
 button.hesper-lyrics-quality-badge:focus:not(:focus-visible),
 button.hesper-lyrics-volume-btn:focus:not(:focus-visible),
 button.favorite-btn:focus:not(:focus-visible) {
@@ -368,6 +371,13 @@ button.hesper-mode-btn.hesper-mode-active,
 togglebutton.hesper-mode-btn.hesper-mode-active,
 togglebutton.hesper-mode-btn:checked {
   background-color: alpha(var(--accent-bg-color), 0.20);
+  color: var(--accent-bg-color);
+}
+
+button.hesper-lyrics-top-btn.hesper-mode-btn.hesper-mode-active,
+togglebutton.hesper-lyrics-top-btn.hesper-mode-btn.hesper-mode-active,
+togglebutton.hesper-lyrics-top-btn.hesper-mode-btn:checked {
+  background-color: alpha(var(--accent-bg-color), 0.24);
   color: var(--accent-bg-color);
 }
 

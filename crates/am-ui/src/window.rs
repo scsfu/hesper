@@ -53,10 +53,17 @@ impl SidebarPage {
         }
     }
 
-    /// 从持久化配置恢复启动页，非法或不存在键值安全回退默认 `Search`。
+    /// 从持久化配置恢复启动页，非法或不存在键值安全回退默认 `Search`（C1 阶段兼容 Phase C 新路由键）。
     pub fn from_persist_key(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "library" => Self::Library,
+            "library"
+            | "library_songs"
+            | "library_albums"
+            | "library_artists"
+            | "library_recently_added"
+            | "library_made_for_you"
+            | "playlists_all"
+            | "playlists_favorites" => Self::Library,
             "settings" => Self::Settings,
             _ => Self::Search,
         }
@@ -2302,6 +2309,10 @@ mod tests {
             SidebarPage::Library
         );
         assert_eq!(
+            SidebarPage::from_persist_key("library_songs"),
+            SidebarPage::Library
+        );
+        assert_eq!(
             SidebarPage::from_persist_key("settings"),
             SidebarPage::Settings
         );
@@ -2599,6 +2610,11 @@ mod tests {
             );
             assert!(
                 !win.player_bar()
+                    .shuffle_button()
+                    .property::<bool>("focus-on-click")
+            );
+            assert!(
+                !win.player_bar()
                     .imp()
                     .prev_button
                     .property::<bool>("focus-on-click")
@@ -2616,7 +2632,32 @@ mod tests {
             );
             assert!(
                 !win.player_bar()
-                    .mode_cycle_button()
+                    .repeat_button()
+                    .property::<bool>("focus-on-click")
+            );
+            assert!(
+                !win.lyrics_page()
+                    .shuffle_button()
+                    .property::<bool>("focus-on-click")
+            );
+            assert!(
+                !win.lyrics_page()
+                    .prev_button()
+                    .property::<bool>("focus-on-click")
+            );
+            assert!(
+                !win.lyrics_page()
+                    .play_pause_button()
+                    .property::<bool>("focus-on-click")
+            );
+            assert!(
+                !win.lyrics_page()
+                    .next_button()
+                    .property::<bool>("focus-on-click")
+            );
+            assert!(
+                !win.lyrics_page()
+                    .repeat_button()
                     .property::<bool>("focus-on-click")
             );
 
@@ -2863,17 +2904,42 @@ mod tests {
             win.set_queue_drawer_open(false);
             assert!(!win.is_queue_drawer_open());
 
-            // 三项独立播控与底栏单颗模式循环键双向同步校验（不出现 Standard 文案）
+            // 官方 5 键独立随机/循环双向同步校验（底栏 / 全屏歌词页 / 抽屉三端同时亮起，互不覆盖且不出现 Standard 文案）
             let active_ctrl = PlaybackControlState {
                 shuffle: true,
                 repeat: RepeatMode::One,
                 autoplay: true,
             };
             win.set_playback_controls(active_ctrl);
+            assert!(win.player_bar().shuffle_button().is_active());
             assert!(
                 win.player_bar()
-                    .mode_cycle_button()
+                    .shuffle_button()
                     .has_css_class("hesper-mode-active")
+            );
+            assert!(
+                win.player_bar()
+                    .repeat_button()
+                    .has_css_class("hesper-mode-active")
+            );
+            assert_eq!(
+                win.player_bar().repeat_button().icon_name().as_deref(),
+                Some("media-playlist-repeat-song-symbolic")
+            );
+            assert!(win.lyrics_page().shuffle_button().is_active());
+            assert!(
+                win.lyrics_page()
+                    .shuffle_button()
+                    .has_css_class("hesper-mode-active")
+            );
+            assert!(
+                win.lyrics_page()
+                    .repeat_button()
+                    .has_css_class("hesper-mode-active")
+            );
+            assert_eq!(
+                win.lyrics_page().repeat_button().icon_name().as_deref(),
+                Some("media-playlist-repeat-song-symbolic")
             );
             assert!(
                 win.imp()
@@ -2891,10 +2957,68 @@ mod tests {
                     .has_css_class("hesper-mode-active")
             );
             assert!(!win.imp().drawer_subtitle_label.label().contains("Standard"));
+
+            // Shuffle + RepeatAll 共存验证
+            win.set_playback_controls(PlaybackControlState {
+                shuffle: true,
+                repeat: RepeatMode::All,
+                autoplay: false,
+            });
+            assert!(win.player_bar().shuffle_button().is_active());
+            assert!(
+                win.player_bar()
+                    .repeat_button()
+                    .has_css_class("hesper-mode-active")
+            );
+            assert_eq!(
+                win.player_bar().repeat_button().icon_name().as_deref(),
+                Some("media-playlist-repeat-symbolic")
+            );
+            assert!(win.lyrics_page().shuffle_button().is_active());
+            assert_eq!(
+                win.lyrics_page().repeat_button().icon_name().as_deref(),
+                Some("media-playlist-repeat-symbolic")
+            );
+
+            // 点击底栏与全屏页 5 键独立动作派发验证
+            while win.action_receiver().try_recv().is_ok() {}
+            win.player_bar().shuffle_button().emit_clicked();
+            win.player_bar().repeat_button().emit_clicked();
+            win.lyrics_page().shuffle_button().emit_clicked();
+            win.lyrics_page().repeat_button().emit_clicked();
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::SetShuffle(false))
+            );
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::CycleRepeatMode)
+            );
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::SetShuffle(false))
+            );
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::CycleRepeatMode)
+            );
+
             win.set_playback_controls(PlaybackControlState::default());
+            assert!(!win.player_bar().shuffle_button().is_active());
             assert!(
                 !win.player_bar()
-                    .mode_cycle_button()
+                    .shuffle_button()
+                    .has_css_class("hesper-mode-active")
+            );
+            assert!(
+                !win.player_bar()
+                    .repeat_button()
+                    .has_css_class("hesper-mode-active")
+            );
+            assert!(!win.lyrics_page().shuffle_button().is_active());
+            assert!(
+                !win.lyrics_page()
+                    .repeat_button()
                     .has_css_class("hesper-mode-active")
             );
             assert!(

@@ -588,7 +588,7 @@ template $HesperLyricsPage: Gtk.Box {
           styles ["flat", "circular", "hesper-lyrics-top-btn"]
         }
 
-        // 正中：上行纯正居中 3 键（⏮ / ⏸ 正中 / ⏭）+ 下行紧密贴合 0:33 — 细进度条 — 4:35
+        // 正中：上行官方对称 5 键（🔀 / ⏮ / ⏸ 正中 / ⏭ / 🔁）+ 下行紧密贴合 0:33 — 细进度条 — 4:35
         [center]
         Gtk.Box center_controls_col {
           orientation: vertical;
@@ -598,9 +598,19 @@ template $HesperLyricsPage: Gtk.Box {
 
           Gtk.Box {
             orientation: horizontal;
-            spacing: 18;
+            spacing: 14;
             halign: center;
             valign: center;
+
+            Gtk.ToggleButton shuffle_button {
+              icon-name: "media-playlist-shuffle-symbolic";
+              tooltip-text: "Shuffle: Off";
+              focus-on-click: false;
+              valign: center;
+              width-request: 32;
+              height-request: 32;
+              styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
+            }
 
             Gtk.Button prev_button {
               icon-name: "media-skip-backward-symbolic";
@@ -630,6 +640,16 @@ template $HesperLyricsPage: Gtk.Box {
               width-request: 36;
               height-request: 36;
               styles ["flat", "circular", "hesper-lyrics-top-btn"]
+            }
+
+            Gtk.Button repeat_button {
+              icon-name: "media-playlist-repeat-symbolic";
+              tooltip-text: "Repeat: Off (click for Repeat All)";
+              focus-on-click: false;
+              valign: center;
+              width-request: 32;
+              height-request: 32;
+              styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
             }
           }
 
@@ -673,7 +693,7 @@ template $HesperLyricsPage: Gtk.Box {
           }
         }
 
-        // 右下角：音量控件 + 播放模式切换 + 队列抽屉开关（⋮ 更多曲目菜单保留在右上角）
+        // 右下角：音量控件 + 队列抽屉开关（⋮ 更多曲目菜单保留在右上角）
         [end]
         Gtk.Box {
           orientation: horizontal;
@@ -711,16 +731,6 @@ template $HesperLyricsPage: Gtk.Box {
                 value: 1.0;
               };
             }
-          }
-
-          Gtk.Button mode_cycle_button {
-            icon-name: "media-playlist-consecutive-symbolic";
-            tooltip-text: "Sequential (click for Repeat All)";
-            focus-on-click: false;
-            valign: center;
-            width-request: 36;
-            height-request: 36;
-            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
           }
 
           Gtk.ToggleButton drawer_toggle_button {

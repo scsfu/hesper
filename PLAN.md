@@ -338,8 +338,8 @@ pub struct LyricsOffsetStore {
 ```
 
 - 持久化路径：`$XDG_CONFIG_HOME/hesper/config.toml`；查询顺序：`精确 (sink, mode)` → `同 sink 下 PcmStandard` → `0 ms`。
-- **持久化随机 `device_id` 与桌面配置（`crates/am-core/src/config.rs`）**：首次启动时以 `0600` 权限原子生成并持久化独立随机 64-bit `device_id`（及设备上下文标识），仅在用户主动触发“忘记设备”时轮换，避免固定 ID 引发 Apple 风控或会话互踢；同时持久化 `idle_inhibit_enabled`（默认 `false`）、三独立播控状态（`shuffle`、`repeat: RepeatMode`、`autoplay`）、上次打开顶层页面 `last_page`（默认 `"search"`）以及全屏歌词视觉设置 `lyrics_blend_plus_lighter`（默认 `true`）与 `lyrics_show_translations`（默认 `true`）。
-- **三独立播控与来源队列状态机（`crates/am-core/src/queue.rs`）**：`RepeatMode`（`Off` / `All` / `One`）、`PlaybackControlState`（正交 `shuffle` / `repeat` / `autoplay`）、`QueueSource`（`Playlist` / `Album` / `LibrarySongs` / `SearchSingle`）、`QueueEntryOrigin`（`Manual` / `Autoplay`）与 `PlaybackQueueEngine`（负责独立 Fisher-Yates 洗牌序、`needs_autoplay_prefill`、`trim_unplayed_autoplay`、`ordered_display_indices` 与 MPRIS2 `Shuffle` / `LoopStatus` 映射）。
+- **持久化随机 `device_id` 与桌面配置（`crates/am-core/src/config.rs`）**：首次启动时以 `0600` 权限原子生成并持久化独立随机 64-bit `device_id`（及设备上下文标识），仅在用户主动触发“忘记设备”时轮换，避免固定 ID 引发 Apple 风控或会话互踢；同时持久化 `idle_inhibit_enabled`（默认 `false`）、三独立播控状态（`shuffle`、`repeat: RepeatMode`、`autoplay`）、上次打开顶层页面 `last_page: Option<String>`（无配置偏好 `None` 时已登录默认 `"home"`、未登录默认 `"new"`；兼容历史 `"library"` 映射至 `"library_songs"`；覆盖 `"search"` / `"home"` / `"new"` / `"radio"` / `"library_recently_added"` / `"library_artists"` / `"library_albums"` / `"library_songs"` / `"library_made_for_you"` / `"playlists_all"` / `"playlists_favorites"` / `"settings"`）以及全屏歌词视觉设置 `lyrics_blend_plus_lighter`（默认 `true`）与 `lyrics_show_translations`（默认 `true`）。
+- **三独立播控与来源队列状态机（`crates/am-core/src/queue.rs`）**：`RepeatMode`（`Off` / `All` / `One`）、`PlaybackControlState`（正交 `shuffle` / `repeat` / `autoplay`）、`QueueSource`（`None` / `Playlist` / `Album` / `LibrarySongs` / `SearchSingle` / `Station { id, name }` / `Artist` / `Chart`）、`QueueEntryOrigin`（`Manual` / `Autoplay`）与 `PlaybackQueueEngine`（负责独立 Fisher-Yates 洗牌序、`needs_autoplay_prefill`、`trim_unplayed_autoplay`、`ordered_display_indices` 与 MPRIS2 `Shuffle` / `LoopStatus` 映射）。
 - **XDG 磁盘缓存（`crates/am-core/src/cache.rs`）**：`$XDG_CACHE_HOME/hesper/{artwork,lyrics}` 原子落盘封面图与 TTML 歌词，`clear_media_cache()` 仅清理媒体缓存并保留 `developer_token.json`。
 
 ### 3.4 M3 动态色板结构体（`crates/am-core/src/theme.rs`）
@@ -448,6 +448,12 @@ pub struct DynamicPalette {
 ### M2b：完整曲库与流体/景深视觉增强
 - 个人资料库页面（收藏/专辑/歌单/缓存管理）、MPRIS2 媒体控制与 Wayland `zwp_idle_inhibit_manager_v1`（防 `hypridle` 休眠）；
 - 64×64 / 128×128 离屏 `GdkMemoryTexture` 流体背景交由 `GskTextureScaleNode` 在 Vulkan GSK 中放大合成，叠加小半径裁剪 `GtkSnapshot::push_blur` 非聚焦歌词景深（连续 `> 3.5 ms` 自动降级）。
+
+### Phase C（Issue #3）：发现页、资料库/播放列表补全与官方 5 键播控
+- **官方三分组侧边栏**（纯音频客户端跳过“音乐视频”）：顶层发现（搜索 / 主页 / 新发现 / 广播）+ 资料库（最近添加 / 艺人及详情 / 专辑 / 歌曲 / 专属推荐）+ 播放列表（所有播放列表 / 喜爱歌曲 / 侧边栏动态用户歌单）+ 底部设置；无 `last_page` 偏好时已登录默认进入 `"home"`、未登录默认进入 `"new"`，未登录态下新发现/点播广播/搜索可逛可试听，个人页面引导登录；
+- **Radio 严格白名单**：仅接纳 `isLive == false && playParams.format == "tracks" && kind != "streaming" && streamingRadioSubType.is_none()` 的可无损点播电台，严禁将纯直播流、Shoutcast 或 `Episode` 单流回放放入广播列表，并由 `QueueSource::Station` 自动调用 `next-tracks` 续播；
+- **官方 5 键独立随机/循环播控**：主界面底栏与全屏沉浸歌词页统一升级为对称 5 键（`🔀` — `⏮` — `⏸` — `⏭` — `🔁`），移除右下角旧单键，与队列抽屉及 MPRIS2 四端双向同步；
+- **分阶段切片落地**：按 `C1`（契约 + AMP API + 5 键播控）→ `C2`（三分组侧边栏 + 资料库/艺人/播放列表）→ `C3`（发现页 + 货架 + 电台续播）依次通过 CI 对齐全量门禁后合入。
 
 ### M3：Dolby Atmos 独立子进程 + HDMI IEC 61937 直通
 - 接入 `orender 0.7.0` + `harletty-bridge 0.9.0`（`bridge_api 0.6.0`）受控子进程（Pipe/UDS 输 E-AC-3 JOC，回读 48 kHz F32LE `RawF32` 回灌 Hesper PipeWire 流），严格执行崩溃/缺失显式回退至 FFmpeg E-AC-3 5.1 Core；

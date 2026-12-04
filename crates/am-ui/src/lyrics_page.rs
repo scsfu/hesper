@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use am_core::{
     AudioClockReader, BitPerfectBadge, DynamicPalette, NonBitPerfectReason, PlaybackControlState,
-    PlaybackError, PlaybackSnapshot, PlaybackState,
+    PlaybackError, PlaybackSnapshot, PlaybackState, RepeatMode,
 };
 use am_lyrics::{FluidBackgroundView, LyricsView};
 use gtk4 as gtk;
@@ -17,8 +17,8 @@ use libadwaita as adw;
 use crate::artwork::HesperArtworkFrame;
 use crate::badges::{BadgeTone, describe_badge, describe_playback_error};
 use crate::player_bar::{
-    dot_css_class, quality_btn_css_class, quick_mode_icon_and_tooltip, quick_mode_next_state,
-    volume_icon_name,
+    dot_css_class, quality_btn_css_class, repeat_mode_icon_name, repeat_mode_tooltip,
+    shuffle_tooltip, volume_icon_name,
 };
 use crate::seek::{SeekScaleController, SmoothClockSampler};
 use crate::window::UiAction;
@@ -454,13 +454,15 @@ mod imp {
         #[template_child]
         pub duration_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub mode_cycle_button: TemplateChild<gtk::Button>,
+        pub shuffle_button: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub prev_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub play_pause_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub next_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub repeat_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub favorite_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -574,10 +576,11 @@ mod imp {
                 seek_adjustment: Default::default(),
                 position_label: Default::default(),
                 duration_label: Default::default(),
-                mode_cycle_button: Default::default(),
+                shuffle_button: Default::default(),
                 prev_button: Default::default(),
                 play_pause_button: Default::default(),
                 next_button: Default::default(),
+                repeat_button: Default::default(),
                 favorite_button: Default::default(),
                 favorite_icon: Default::default(),
                 volume_row: Default::default(),
@@ -849,18 +852,20 @@ impl HesperLyricsPage {
             }
         });
 
-        // 第 4 行左端：单颗播放模式循环键（顺序 -> 列表循环 -> 单曲循环 -> 随机，不触碰独立的 ∞ Autoplay）
+        // 底部居中 5 键官方对称播控：🔀 — ⏮ — ⏸ — ⏭ — 🔁
         let page_weak = self.downgrade();
-        imp.mode_cycle_button.connect_clicked(move |_| {
+        imp.shuffle_button.connect_toggled(move |btn| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetShuffle(btn.is_active()));
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.repeat_button.connect_clicked(move |_| {
             if let Some(page) = page_weak.upgrade() {
-                let cur = page.imp().controls.get();
-                let (next_shuffle, next_repeat) = quick_mode_next_state(cur);
-                if next_shuffle != cur.shuffle {
-                    page.emit_action(UiAction::SetShuffle(next_shuffle));
-                }
-                if next_repeat != cur.repeat {
-                    page.emit_action(UiAction::SetRepeatMode(next_repeat));
-                }
+                page.emit_action(UiAction::CycleRepeatMode);
             }
         });
 
@@ -1670,19 +1675,29 @@ impl HesperLyricsPage {
         }
     }
 
-    /// 同步播放模式状态到第 4 行左端单颗模式循环键（与底栏及抽屉保持一致）。
+    /// 同步独立随机与循环状态到全屏歌词页居中 5 键（与底栏、抽屉及 MPRIS2 双向同步）。
     pub fn set_playback_controls(&self, controls: PlaybackControlState) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
         imp.controls.set(controls);
 
-        let (icon, tooltip, active) = quick_mode_icon_and_tooltip(controls);
-        imp.mode_cycle_button.set_icon_name(icon);
-        imp.mode_cycle_button.set_tooltip_text(Some(tooltip));
-        if active {
-            imp.mode_cycle_button.add_css_class("hesper-mode-active");
+        imp.shuffle_button.set_active(controls.shuffle);
+        imp.shuffle_button
+            .set_tooltip_text(Some(shuffle_tooltip(controls.shuffle)));
+        if controls.shuffle {
+            imp.shuffle_button.add_css_class("hesper-mode-active");
         } else {
-            imp.mode_cycle_button.remove_css_class("hesper-mode-active");
+            imp.shuffle_button.remove_css_class("hesper-mode-active");
+        }
+
+        imp.repeat_button
+            .set_icon_name(repeat_mode_icon_name(controls.repeat));
+        imp.repeat_button
+            .set_tooltip_text(Some(repeat_mode_tooltip(controls.repeat)));
+        if controls.repeat == RepeatMode::Off {
+            imp.repeat_button.remove_css_class("hesper-mode-active");
+        } else {
+            imp.repeat_button.add_css_class("hesper-mode-active");
         }
 
         imp.suppress_signals.set(prev);
@@ -1751,8 +1766,24 @@ impl HesperLyricsPage {
         &self.imp().position_label
     }
 
-    pub fn mode_cycle_button(&self) -> &gtk::Button {
-        &self.imp().mode_cycle_button
+    pub fn shuffle_button(&self) -> &gtk::ToggleButton {
+        &self.imp().shuffle_button
+    }
+
+    pub fn repeat_button(&self) -> &gtk::Button {
+        &self.imp().repeat_button
+    }
+
+    pub fn prev_button(&self) -> &gtk::Button {
+        &self.imp().prev_button
+    }
+
+    pub fn play_pause_button(&self) -> &gtk::Button {
+        &self.imp().play_pause_button
+    }
+
+    pub fn next_button(&self) -> &gtk::Button {
+        &self.imp().next_button
     }
 
     pub fn favorite_button(&self) -> &gtk::Button {

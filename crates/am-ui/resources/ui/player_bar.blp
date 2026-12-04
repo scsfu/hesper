@@ -80,12 +80,23 @@ template $HesperPlayerBar: Gtk.Box {
         valign: center;
         spacing: 2;
 
-        // 中区仅保留「上一首 / 播放暂停 / 下一首」与进度条
+        // 中区官方 5 键对称播控（🔀 — ⏮ — ⏸ — ⏭ — 🔁）+ 进度条
         Gtk.Box transport_buttons_box {
           orientation: horizontal;
           halign: center;
           valign: center;
-          spacing: 10;
+          spacing: 8;
+
+          Gtk.ToggleButton shuffle_button {
+            icon-name: "media-playlist-shuffle-symbolic";
+            tooltip-text: "Shuffle: Off";
+            focus-on-click: false;
+            halign: center;
+            valign: center;
+            width-request: 28;
+            height-request: 28;
+            styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
+          }
 
           Gtk.Button prev_button {
             icon-name: "media-skip-backward-symbolic";
@@ -118,6 +129,17 @@ template $HesperPlayerBar: Gtk.Box {
             width-request: 32;
             height-request: 32;
             styles ["flat", "circular", "hesper-transport-btn"]
+          }
+
+          Gtk.Button repeat_button {
+            icon-name: "media-playlist-repeat-symbolic";
+            tooltip-text: "Repeat: Off (click for Repeat All)";
+            focus-on-click: false;
+            halign: center;
+            valign: center;
+            width-request: 28;
+            height-request: 28;
+            styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
           }
         }
 
@@ -258,17 +280,6 @@ template $HesperPlayerBar: Gtk.Box {
             }
           };
         };
-      }
-
-      // 单颗精简播放模式循环键（顺序 -> 列表循环 -> 单曲循环 -> 随机，不触碰独立的 ∞ Autoplay）与播放列表按钮
-      Gtk.Button mode_cycle_button {
-        icon-name: "media-playlist-consecutive-symbolic";
-        tooltip-text: "Sequential (click for Repeat All)";
-        focus-on-click: false;
-        valign: center;
-        width-request: 28;
-        height-request: 28;
-        styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
       }
 
       Gtk.ToggleButton queue_drawer_button {

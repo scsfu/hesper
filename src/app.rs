@@ -307,7 +307,7 @@ enum UiUpdate {
         strict: bool,
         volume: f32,
         idle_inhibit: bool,
-        last_page: String,
+        last_page: Option<String>,
         controls: PlaybackControlState,
         lyrics_blend_plus_lighter: bool,
         lyrics_show_translations: bool,
@@ -1095,7 +1095,8 @@ fn wire_glib_event_loops(
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);
                     win.set_lyrics_blend_plus_lighter(lyrics_blend_plus_lighter);
                     win.set_lyrics_show_translations(lyrics_show_translations);
-                    win.restore_startup_page(SidebarPage::from_persist_key(&last_page));
+                    let startup_key = last_page.as_deref().unwrap_or("search");
+                    win.restore_startup_page(SidebarPage::from_persist_key(startup_key));
                 }
                 UiUpdate::IdleInhibitEnabled(enabled) => {
                     win.set_idle_inhibit_enabled(enabled);
@@ -1518,7 +1519,7 @@ async fn run_backend_coordinator(
     let (autoplay_tx, mut autoplay_rx) = tokio::sync::mpsc::channel::<AutoplayFetchOutcome>(8);
     #[cfg_attr(not(feature = "online"), allow(unused_variables, unused_mut))]
     let (station_tx, mut station_rx) =
-        tokio::sync::mpsc::channel::<Result<(String, Vec<QueueTrack>), String>>(4);
+        tokio::sync::mpsc::channel::<Result<(String, String, Vec<QueueTrack>), String>>(4);
     let (sleep_fire_tx, mut sleep_fire_rx) = tokio::sync::mpsc::channel::<()>(2);
     let mut sleep_timer_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut sleep_after_current_track = false;
@@ -2089,7 +2090,7 @@ async fn run_backend_coordinator(
             Some(station_res) = station_rx.recv() => {
                 #[cfg(feature = "online")]
                 match station_res {
-                    Ok((station_name, tracks)) => {
+                    Ok((station_id, station_name, tracks)) => {
                         if tracks.is_empty() {
                             let _ = ui_tx
                                 .send(UiUpdate::Toast("未能获取到类似电台曲目".to_string()))
@@ -2103,7 +2104,10 @@ async fn run_backend_coordinator(
                             queue_engine.replace_queue_with_source(
                                 tracks,
                                 Some(0),
-                                QueueSource::Playlist(station_name.clone()),
+                                QueueSource::Station {
+                                    id: station_id,
+                                    name: station_name.clone(),
+                                },
                             );
                             let first = queue_engine.current_track().cloned().expect("non-empty station");
                             queue_engine.record_history(first.clone());
@@ -3808,8 +3812,8 @@ async fn run_backend_coordinator(
                             .persist_key()
                             .unwrap_or("search")
                             .to_string();
-                        if config.last_page != normalized {
-                            config.last_page = normalized;
+                        if config.last_page.as_deref() != Some(normalized.as_str()) {
+                            config.last_page = Some(normalized);
                             persist_config_async(&config, &config_path);
                         }
                     }
@@ -4280,7 +4284,7 @@ async fn run_backend_coordinator(
                                             .iter()
                                             .map(QueueTrack::from_catalog_song)
                                             .collect();
-                                        Ok((name, tracks))
+                                        Ok((station.station_id, name, tracks))
                                     }
                                     Err(e) => Err(e.user_toast_message()),
                                 };

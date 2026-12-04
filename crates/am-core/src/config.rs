@@ -29,6 +29,25 @@ impl HiresPipewireConfigGuide {
     }
 }
 
+/// 归一化持久化页面键（兼容历史 `"library"` 键，非法值返回 `None`）。
+pub fn normalize_persisted_page_key(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "search" => Some("search"),
+        "home" => Some("home"),
+        "new" => Some("new"),
+        "radio" => Some("radio"),
+        "library" | "library_songs" => Some("library_songs"),
+        "library_recently_added" => Some("library_recently_added"),
+        "library_artists" => Some("library_artists"),
+        "library_albums" => Some("library_albums"),
+        "library_made_for_you" => Some("library_made_for_you"),
+        "playlists_all" => Some("playlists_all"),
+        "playlists_favorites" => Some("playlists_favorites"),
+        "settings" => Some("settings"),
+        _ => None,
+    }
+}
+
 /// 持久化在 `$XDG_CONFIG_HOME/hesper/config.toml` 的应用配置。
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,8 +72,8 @@ pub struct HesperConfig {
     pub repeat: RepeatMode,
     /// 独立 `∞` 自动播放开关（持久化）。
     pub autoplay: bool,
-    /// 记忆上次关闭前所在的顶层页面（`"search"` / `"library"` / `"settings"`）。
-    pub last_page: String,
+    /// 记忆上次关闭前所在的顶层页面（`None` 时已登录默认 `"home"`，未登录默认 `"new"`；兼容历史 `"library"`）。
+    pub last_page: Option<String>,
     /// 歌词背景融合（SPlayer-Next `Plus-Lighter` 风格 `Screen` 混合）开关（默认开启）。
     pub lyrics_blend_plus_lighter: bool,
     /// 全屏歌词页是否显示翻译/音译行（默认开启）。
@@ -101,7 +120,7 @@ impl Default for HesperConfig {
             shuffle: false,
             repeat: RepeatMode::Off,
             autoplay: false,
-            last_page: "search".to_string(),
+            last_page: None,
             lyrics_blend_plus_lighter: default_true(),
             lyrics_show_translations: default_true(),
         }
@@ -109,6 +128,14 @@ impl Default for HesperConfig {
 }
 
 impl HesperConfig {
+    /// 按登录态解析启动页面键：若 `last_page` 为 `None` 或非法，已登录默认 `"home"`，未登录默认 `"new"`。
+    pub fn resolve_startup_page_key(&self, signed_in: bool) -> &'static str {
+        self.last_page
+            .as_deref()
+            .and_then(normalize_persisted_page_key)
+            .unwrap_or(if signed_in { "home" } else { "new" })
+    }
+
     /// 读取持久化三独立播控状态。
     pub fn playback_controls(&self) -> PlaybackControlState {
         PlaybackControlState {
@@ -323,16 +350,29 @@ mod tests {
         let legacy = HesperConfig::load_or_init_at(&path).expect("legacy");
         assert!(!legacy.idle_inhibit_enabled);
         assert_eq!(legacy.playback_controls(), PlaybackControlState::default());
-        assert_eq!(legacy.last_page, "search");
+        assert_eq!(legacy.last_page, None);
+        assert_eq!(legacy.resolve_startup_page_key(true), "home");
+        assert_eq!(legacy.resolve_startup_page_key(false), "new");
         assert!(legacy.lyrics_blend_plus_lighter);
         assert!(legacy.lyrics_show_translations);
+
+        // 兼容历史 `last_page = "library"` 配置（自动映射至 `library_songs`）
+        fs::write(
+            &path,
+            "device_id = \"0123456789abcdef\"\nlast_page = \"library\"\n",
+        )
+        .expect("write legacy library");
+        let legacy_lib = HesperConfig::load_or_init_at(&path).expect("legacy library");
+        assert_eq!(legacy_lib.last_page.as_deref(), Some("library"));
+        assert_eq!(legacy_lib.resolve_startup_page_key(true), "library_songs");
+        assert_eq!(legacy_lib.resolve_startup_page_key(false), "library_songs");
 
         cfg.set_playback_controls(PlaybackControlState {
             shuffle: true,
             repeat: RepeatMode::All,
             autoplay: true,
         });
-        cfg.last_page = "library".to_string();
+        cfg.last_page = Some("radio".to_string());
         cfg.lyrics_blend_plus_lighter = false;
         cfg.lyrics_show_translations = false;
         cfg.save_at(&path).expect("save b2 fields");
@@ -345,7 +385,9 @@ mod tests {
                 autoplay: true,
             }
         );
-        assert_eq!(reloaded_mode.last_page, "library");
+        assert_eq!(reloaded_mode.last_page.as_deref(), Some("radio"));
+        assert_eq!(reloaded_mode.resolve_startup_page_key(true), "radio");
+        assert_eq!(reloaded_mode.resolve_startup_page_key(false), "radio");
         assert!(!reloaded_mode.lyrics_blend_plus_lighter);
         assert!(!reloaded_mode.lyrics_show_translations);
 
@@ -384,11 +426,11 @@ mod tests {
                 for step in 0..10usize {
                     let cfg = HesperConfig {
                         volume: ((t * 10 + step) as f32) / 100.0,
-                        last_page: if (t + step) % 2 == 0 {
+                        last_page: Some(if (t + step) % 2 == 0 {
                             "search".to_string()
                         } else {
                             "library".to_string()
-                        },
+                        }),
                         ..HesperConfig::default()
                     };
                     cfg.save_at(&p).expect("concurrent save_at must not ENOENT");

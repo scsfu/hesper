@@ -15,7 +15,7 @@ pub use clock::{
     AtomicClockStore, AudioClockReader, AudioClockSnapshot, ClockReading,
     compute_extrapolated_position,
 };
-pub use config::{HesperConfig, HiresPipewireConfigGuide};
+pub use config::{HesperConfig, HiresPipewireConfigGuide, normalize_persisted_page_key};
 pub use fallback::{AudioFallbackEvent, AudioFallbackState, AudioRouteTarget, StreamMediaKind};
 pub use offset::{DeviceOffsetKey, LyricsOffsetStore, OutputRouteMode};
 pub use playback::{
