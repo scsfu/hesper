@@ -1317,11 +1317,7 @@ impl HesperLyricsPage {
             imp.track_more_popover.popdown();
         }
 
-        if imp.narrow.get() {
-            imp.volume_row.set_visible(any_enabled);
-        } else {
-            imp.volume_row.set_visible(true);
-        }
+        imp.volume_row.set_visible(!imp.narrow.get());
     }
 
     fn update_quality_badge_text_smooth(&self, next_text: &str) {
@@ -1434,8 +1430,7 @@ impl HesperLyricsPage {
             imp.mute_button.set_visible(false);
             imp.volume_scale.set_visible(false);
             imp.volume_row.set_halign(gtk::Align::End);
-            imp.volume_row
-                .set_visible(imp.menu_capabilities.get().any_enabled());
+            imp.volume_row.set_visible(false);
         } else {
             imp.foreground_box.set_margin_start(24);
             imp.foreground_box.set_margin_end(24);
@@ -1460,7 +1455,7 @@ impl HesperLyricsPage {
             imp.meta_header_box
                 .set_orientation(gtk::Orientation::Vertical);
             imp.meta_header_box.set_halign(gtk::Align::Fill);
-            imp.meta_header_box.set_spacing(22);
+            imp.meta_header_box.set_spacing(20);
             imp.cover_frame
                 .remove_css_class("hesper-lyrics-artwork-compact");
             imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");

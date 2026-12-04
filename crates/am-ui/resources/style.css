@@ -351,6 +351,8 @@ button.hesper-track-trigger-btn:focus:not(:focus-visible),
 .hesper-player-bar button:focus:not(:focus-visible),
 .hesper-player-bar togglebutton:focus:not(:focus-visible),
 .hesper-player-bar menubutton > button:focus:not(:focus-visible),
+button.hesper-lyrics-quality-badge:focus:not(:focus-visible),
+button.hesper-lyrics-volume-btn:focus:not(:focus-visible),
 button.favorite-btn:focus:not(:focus-visible) {
   outline-width: 0px;
   outline-color: transparent;
@@ -410,7 +412,15 @@ togglebutton.hesper-drawer-toggle:checked {
 }
 
 .hesper-lyrics-track-title {
+  font-size: 22px;
   font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.hesper-lyrics-track-subtitle {
+  font-size: 14px;
+  font-weight: 400;
+  opacity: 0.72;
 }
 
 .hesper-lyrics-artwork-frame.hesper-cover-paused {
@@ -424,7 +434,33 @@ togglebutton.hesper-drawer-toggle:checked {
   box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.24);
 }
 
-/* 全屏歌词页纤细素雅进度条与弱化音量条，避免长亮黄条抢戏 */
+/* 全屏歌词页纤细素雅进度条与弱化音量条：清空水平内缩，严格与封面/歌名/时间戳四线齐平 */
+scale.hesper-lyrics-seek-scale,
+scale.hesper-lyrics-volume-scale {
+  padding-top: 6px;
+  padding-bottom: 6px;
+  padding-left: 0px;
+  padding-right: 0px;
+  margin-left: 0px;
+  margin-right: 0px;
+}
+
+scale.hesper-lyrics-seek-scale > contents,
+scale.hesper-lyrics-volume-scale > contents {
+  padding-left: 0px;
+  padding-right: 0px;
+  margin-left: 0px;
+  margin-right: 0px;
+}
+
+scale.hesper-lyrics-seek-scale trough,
+scale.hesper-lyrics-volume-scale trough {
+  margin-left: 0px;
+  margin-right: 0px;
+  padding-left: 0px;
+  padding-right: 0px;
+}
+
 scale.hesper-lyrics-seek-scale trough {
   background-color: rgba(255, 255, 255, 0.18);
 }
@@ -440,6 +476,18 @@ scale.hesper-lyrics-seek-scale trough highlight {
 
 .hesper-lyrics-volume-box:hover {
   opacity: 1.0;
+}
+
+button.hesper-lyrics-volume-btn {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0px;
+  margin: 0px;
+  border-radius: 9999px;
+}
+
+button.hesper-lyrics-volume-btn:hover {
+  background-color: alpha(currentColor, 0.12);
 }
 
 scale.hesper-lyrics-volume-scale trough {
@@ -470,11 +518,11 @@ button.hesper-lyrics-play-button {
 }
 
 button.hesper-lyrics-quality-badge {
-  border-radius: 9999px;
-  padding: 2px 9px;
-  min-height: 22px;
+  border-radius: 6px;
+  padding: 2px 8px;
+  min-height: 20px;
   font-weight: 600;
-  font-size: 0.76em;
+  font-size: 11px;
   letter-spacing: 0.02em;
   border: 1px solid rgba(255, 255, 255, 0.20);
   background-color: rgba(255, 255, 255, 0.08);
