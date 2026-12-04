@@ -1,7 +1,7 @@
-//! 全屏沉浸歌词页底层共享的 240Hz 流体渐变背景控件（`GdkMemoryTexture` + `GskTextureScaleNode`）。
+//! 全屏沉浸歌词页底层共享的 240Hz OkLab 流体渐变背景控件（`GdkMemoryTexture` + `GskTextureScaleNode`）。
 //!
-//! 仅在 `mapped`（歌词页展开可见）且处于播放或色板缓动阶段时挂载 `GdkFrameClock` Tick 回调；
-//! 歌词页收起或窗口隐藏时自动卸载 Tick，实现零空闲 CPU/GPU 开销。
+//! - 仅在 `mapped` 且处于播放或色板缓动阶段时挂载 `GdkFrameClock` Tick 回调；
+//! - 切出工作区或隐藏时自动卸载 Tick 并重置时间戳，恢复时严密钳位 `dt <= 33ms`。
 
 use std::cell::{Cell, RefCell};
 
@@ -15,6 +15,7 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
 use crate::fluid::FluidBackground;
+use crate::metrics::MAX_FRAME_DT_SECS;
 
 mod imp {
     use super::*;
@@ -64,6 +65,7 @@ mod imp {
     impl WidgetImpl for FluidBackgroundView {
         fn map(&self) {
             self.parent_map();
+            self.last_frame_time_us.set(None);
             self.obj().sync_tick_state();
         }
 
@@ -91,7 +93,7 @@ mod imp {
 }
 
 glib::wrapper! {
-    /// 全屏歌词页底层 64×64 离屏线性放大流体渐变背景控件（严禁使用 `GskGLShader` 或热路径 CSS 查询）。
+    /// 全屏歌词页底层 64×64 OkLab 流体渐变背景控件（严禁使用 `GskGLShader` 或热路径 CSS 查询）。
     pub struct FluidBackgroundView(ObjectSubclass<imp::FluidBackgroundView>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
@@ -104,6 +106,7 @@ impl Default for FluidBackgroundView {
 }
 
 impl FluidBackgroundView {
+    #[must_use]
     pub fn new() -> Self {
         glib::Object::new()
     }
@@ -122,17 +125,20 @@ impl FluidBackgroundView {
         self.queue_draw();
     }
 
-    /// 零拷贝克隆当前 64×64 `GdkMemoryTexture` 引用（供内层 `LyricsView` 在 Vulkan `Screen` 混合通道对齐叠加）。
+    /// 零拷贝克隆当前 64×64 `GdkMemoryTexture` 引用（供内层 `LyricsView` 在 Vulkan `Screen`/`Multiply` 混合通道对齐叠加）。
+    #[must_use]
     pub fn ensure_texture_clone(&self) -> gdk::MemoryTexture {
         self.imp().fluid_bg.borrow_mut().ensure_texture().clone()
     }
 
     /// 返回当前纹理递增代号，用于同步 `LyricsView` 重绘。
+    #[must_use]
     pub fn texture_generation(&self) -> u64 {
         self.imp().fluid_bg.borrow().generation()
     }
 
-    /// 色板四停靠点是否已完成向目标曲目颜色的缓动收敛。
+    /// 色板四停靠点是否已完成向目标曲目颜色的 1000ms OkLab 收敛。
+    #[must_use]
     pub fn is_palette_settled(&self) -> bool {
         self.imp().fluid_bg.borrow().is_palette_settled()
     }
@@ -159,12 +165,14 @@ impl FluidBackgroundView {
             self.imp().last_frame_time_us.set(None);
             return glib::ControlFlow::Break;
         }
+
         let imp = self.imp();
         let frame_time_us = frame_clock.frame_time();
-        let dt_secs = match imp.last_frame_time_us.replace(Some(frame_time_us)) {
+        let raw_dt = match imp.last_frame_time_us.replace(Some(frame_time_us)) {
             Some(prev) => ((frame_time_us - prev).max(0) as f64) / 1_000_000.0,
             None => 1.0 / 240.0,
         };
+        let dt_secs = raw_dt.clamp(0.0, MAX_FRAME_DT_SECS);
 
         let updated = imp
             .fluid_bg

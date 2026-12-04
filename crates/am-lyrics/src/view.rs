@@ -1,15 +1,16 @@
-//! `LyricsView` 自定义 GTK4 AMLL 原生歌词引擎：
-//! - 240Hz `GdkFrameClock` 驱动（`map`/`unmap` 按需挂载，呈现时钟对齐，零每帧堆分配）；
-//! - SPlayer-Next AMLL 基准参数：自适应 `48px/700` 主字号 + `0.5×` 翻译字号、`0.35` 焦距重心、
-//!   滚屏弹簧 (`mass=1, damping=15, stiffness=100`) + 聚焦行缩放弹簧 (`mass=1, damping=20, stiffness=100`)；
-//! - 预缓存单音节布局实现零重排逐字弹性上浮、`0.5` 宽羽化掩码扫光、柔和发光光晕与 420ms 平滑淡出；
-//! - 显着分层且严密裁剪的逐行景深 `push_blur`、180ms 悬停平滑过渡与区域裁剪 `Screen` (`Plus-Lighter`) 融合。
+//! `LyricsView` GTK4 原生 240Hz AMLL 歌词控件（薄壳状态调度 + 冻结公开契约）。
+//!
+//! 职责边界：
+//! - 严格自管滚动，禁止外套 `GtkScrolledWindow`；
+//! - 仅在 `mapped` 且播放、弹簧、悬停、亮层过渡或间奏/流体未收敛时挂载 `GdkFrameClock::add_tick_callback`；
+//! - 单帧步进钳位 `dt <= 33ms`，切工作区/挂起恢复首帧（`unmap -> map` 或 `raw_dt > 0.35s`）直接瞬时吸附；
+//! - 零 `GskGLShader`、零热路径 CSS 查找。
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::Instant;
 
-use am_core::{AudioClockReader, DynamicPalette, RgbaColor};
+use am_core::{AudioClockReader, DynamicPalette};
 use gtk4 as gtk;
 use gtk4::gdk;
 use gtk4::glib;
@@ -20,152 +21,21 @@ use gtk4::subclass::prelude::*;
 
 use crate::fluid::FluidBackground;
 use crate::fluid_view::FluidBackgroundView;
-use crate::layout::{
-    CachedMeasuredLine, CachedSyllable, ClockTracker, FrameLatencyStats, FrameLatencyTracker,
-    InterludeLayout, LineAnimationBank, LyricsLayoutCache, SpringScrollState,
-    WORD_FADE_WIDTH_RATIO, clamp_frame_dt, compute_active_interlude,
-    compute_active_lines_from_metas_into, compute_active_lines_into, compute_amll_word_float,
-    compute_interlude_dots_snapshot, compute_placeholder_geometry, compute_scroll_focus_index,
-    compute_target_scroll_y, hit_test_animated_lines, should_snap_on_resume,
+use crate::interlude::InterludeDotsState;
+use crate::layout_engine::LyricsLayoutEngine;
+use crate::metrics::{
+    ClockTracker, FrameLatencyStats, FrameLatencyTracker, MAX_FRAME_DT_SECS, RESUME_SNAP_GAP_SECS,
 };
-use crate::ttml::{AgentRole, LyricsTimingMode, ParsedLyrics};
+use crate::render::{build_lyrics_color_set, render_lyrics_foreground};
+use crate::spring::pos_y_spring_policy;
+use crate::timeline::{
+    FocalTarget, FocusController, FocusResolveFlags, LayoutReason, TimelineController,
+};
+use crate::ttml::ParsedLyrics;
 
-const USER_SCROLL_COOLDOWN_US: i64 = 1_500_000;
-const WHEEL_SCROLL_STEP_PX: f64 = 72.0;
-
-/// 基于距当前焦点的行数计算渐进景深模糊与透明度衰减（轻量化 240Hz 友好半径，结合 180ms 悬停去模糊因子）。
-fn progressive_depth_params(
-    distance_from_focus: usize,
-    highlight_alpha: f32,
-    blur_suppress: f32,
-) -> (Option<(f64, f32)>, f32) {
-    let (base_blur, pad, base_opacity) = match distance_from_focus {
-        0 => (0.0, 0.0f32, 1.0f32),
-        1 => (1.5, 6.0, 0.64),
-        2 => (2.6, 10.0, 0.44),
-        3 => (3.8, 14.0, 0.30),
-        _ => (4.8, 18.0, 0.20),
-    };
-
-    let active_keep = (1.0 - highlight_alpha * 1.15).clamp(0.0, 1.0);
-    let hover_keep = (1.0 - blur_suppress).clamp(0.0, 1.0);
-    let radius = base_blur * f64::from(active_keep * hover_keep);
-    let opacity = lerp_f32(base_opacity, 0.92, blur_suppress * 0.72).max(highlight_alpha * 0.96);
-
-    if radius > 0.3 {
-        (Some((radius, pad)), opacity)
-    } else {
-        (None, opacity)
-    }
-}
-
-fn to_gdk_rgba(c: RgbaColor) -> gdk::RGBA {
-    gdk::RGBA::new(c.r, c.g, c.b, c.a)
-}
-
-fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
-}
-
-fn lerp_rgba(a: gdk::RGBA, b: gdk::RGBA, t: f32) -> gdk::RGBA {
-    let k = t.clamp(0.0, 1.0);
-    gdk::RGBA::new(
-        a.red() + (b.red() - a.red()) * k,
-        a.green() + (b.green() - a.green()) * k,
-        a.blue() + (b.blue() - a.blue()) * k,
-        a.alpha() + (b.alpha() - a.alpha()) * k,
-    )
-}
-
-fn scale_alpha(c: gdk::RGBA, alpha_scale: f32) -> gdk::RGBA {
-    gdk::RGBA::new(
-        c.red(),
-        c.green(),
-        c.blue(),
-        (c.alpha() * alpha_scale).clamp(0.0, 1.0),
-    )
-}
-
-fn rect_union(a: Option<graphene::Rect>, b: &graphene::Rect) -> graphene::Rect {
-    match a {
-        Some(prev) => prev.union(b),
-        None => *b,
-    }
-}
-
-#[derive(Clone, Copy)]
-struct LyricsColorSet {
-    active: gdk::RGBA,
-    inactive: gdk::RGBA,
-    bg_active: gdk::RGBA,
-    bg_inactive: gdk::RGBA,
-    sub_active: gdk::RGBA,
-    sub_inactive: gdk::RGBA,
-    glow: gdk::RGBA,
-    hover_pill: gdk::RGBA,
-    dot_active: gdk::RGBA,
-}
-
-fn build_lyrics_color_set(palette: &DynamicPalette, plus_lighter_blend: bool) -> LyricsColorSet {
-    if plus_lighter_blend {
-        if palette.is_dark {
-            // SPlayer-Next `Plus-Lighter` 风格 (`gsk::BlendMode::Screen`) 前景提亮补偿
-            LyricsColorSet {
-                active: gdk::RGBA::new(0.96, 0.98, 1.0, 0.96),
-                inactive: gdk::RGBA::new(0.84, 0.88, 0.96, 0.44),
-                bg_active: gdk::RGBA::new(0.90, 0.93, 1.0, 0.84),
-                bg_inactive: gdk::RGBA::new(0.78, 0.83, 0.92, 0.34),
-                sub_active: gdk::RGBA::new(0.90, 0.93, 0.98, 0.84),
-                sub_inactive: gdk::RGBA::new(0.82, 0.86, 0.94, 0.38),
-                glow: gdk::RGBA::new(
-                    lerp_f32(1.0, palette.accent.r, 0.22),
-                    lerp_f32(1.0, palette.accent.g, 0.22),
-                    lerp_f32(1.0, palette.accent.b, 0.22),
-                    0.36,
-                ),
-                hover_pill: gdk::RGBA::new(1.0, 1.0, 1.0, 0.09),
-                dot_active: gdk::RGBA::new(0.96, 0.98, 1.0, 0.92),
-            }
-        } else {
-            // 浅色主题下使用深墨色 `Multiply` 透色融合
-            LyricsColorSet {
-                active: gdk::RGBA::new(0.08, 0.09, 0.14, 0.95),
-                inactive: gdk::RGBA::new(0.24, 0.26, 0.34, 0.48),
-                bg_active: gdk::RGBA::new(0.14, 0.16, 0.24, 0.82),
-                bg_inactive: gdk::RGBA::new(0.28, 0.30, 0.38, 0.36),
-                sub_active: gdk::RGBA::new(0.16, 0.18, 0.26, 0.80),
-                sub_inactive: gdk::RGBA::new(0.26, 0.28, 0.36, 0.40),
-                glow: gdk::RGBA::new(palette.accent.r, palette.accent.g, palette.accent.b, 0.22),
-                hover_pill: gdk::RGBA::new(0.0, 0.0, 0.0, 0.06),
-                dot_active: gdk::RGBA::new(0.10, 0.12, 0.18, 0.90),
-            }
-        }
-    } else {
-        let active = to_gdk_rgba(palette.lyric_active);
-        let inactive = to_gdk_rgba(palette.lyric_inactive);
-        let bg_inactive = to_gdk_rgba(palette.lyric_bg_vocal);
-        LyricsColorSet {
-            active,
-            inactive,
-            bg_active: scale_alpha(active, 0.90),
-            bg_inactive: scale_alpha(bg_inactive, 0.65),
-            sub_active: scale_alpha(active, 0.78),
-            sub_inactive: scale_alpha(inactive, 0.88),
-            glow: gdk::RGBA::new(
-                lerp_f32(active.red(), palette.accent.r, 0.32),
-                lerp_f32(active.green(), palette.accent.g, 0.32),
-                lerp_f32(active.blue(), palette.accent.b, 0.32),
-                0.30,
-            ),
-            hover_pill: if palette.is_dark {
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.08)
-            } else {
-                gdk::RGBA::new(0.0, 0.0, 0.0, 0.05)
-            },
-            dot_active: scale_alpha(active, 0.90),
-        }
-    }
-}
+const WHEEL_IDLE_TIMEOUT_US: i64 = 150_000;
+const AUTO_ALIGN_RESUME_DELAY_US: i64 = 500_000;
+const BRIGHTNESS_WINDOW_LINES: usize = 2;
 
 mod imp {
     use super::*;
@@ -178,31 +48,41 @@ mod imp {
         pub(super) palette: RefCell<DynamicPalette>,
         pub(super) fluid_bg: RefCell<FluidBackground>,
         pub(super) shared_bg: RefCell<Option<glib::WeakRef<FluidBackgroundView>>>,
-        pub(super) last_shared_bg_gen: Cell<u64>,
-        pub(super) offset_ms: Cell<i32>,
-        pub(super) is_playing: Cell<bool>,
         pub(super) render_background: Cell<bool>,
-        pub(super) immersive_style: Cell<bool>,
         pub(super) blend_plus_lighter: Cell<bool>,
         pub(super) show_translations: Cell<bool>,
-        pub(super) seek_callbacks: RefCell<Vec<SeekCallback>>,
-        pub(super) spring: RefCell<SpringScrollState>,
-        pub(super) line_anims: RefCell<LineAnimationBank>,
-        pub(super) layout_cache: RefCell<LyricsLayoutCache>,
+        pub(super) immersive_style: Cell<bool>,
+        pub(super) is_playing: Cell<bool>,
+        pub(super) offset_ms: Cell<i32>,
+
+        pub(super) engine: RefCell<LyricsLayoutEngine>,
+        pub(super) timeline: RefCell<TimelineController>,
+        pub(super) focus_ctrl: RefCell<FocusController>,
+        pub(super) interlude_dots: RefCell<InterludeDotsState>,
         pub(super) clock_tracker: RefCell<ClockTracker>,
         pub(super) latency_tracker: RefCell<FrameLatencyTracker>,
-        pub(super) tick_id: RefCell<Option<gtk::TickCallbackId>>,
-        pub(super) last_frame_time_us: Cell<Option<i64>>,
-        pub(super) last_tick_mono_us: Cell<Option<i64>>,
-        pub(super) user_scroll_until_us: Cell<i64>,
-        pub(super) was_user_scroll_active: Cell<bool>,
-        pub(super) transition_until_us: Cell<i64>,
-        pub(super) last_focus_line: Cell<Option<usize>>,
-        pub(super) last_effective_ms: Cell<i64>,
-        pub(super) last_effective_ms_f64: Cell<f64>,
+
+        pub(super) scroll_offset: Cell<f64>,
+        pub(super) min_scroll: Cell<f64>,
+        pub(super) max_scroll: Cell<f64>,
+        pub(super) focal_top_y: Cell<f64>,
+        pub(super) focal_anchor_offset: Cell<f64>,
+        pub(super) auto_align_suspended: Cell<bool>,
+        pub(super) scroll_last_input_us: Cell<i64>,
+        pub(super) scroll_end_us: Cell<Option<i64>>,
+
         pub(super) pointer_hovering: Cell<bool>,
+        pub(super) hover_unblur: Cell<f32>,
         pub(super) hovered_line: Cell<Option<usize>>,
-        pub(super) scratch_active: RefCell<Vec<usize>>,
+        pub(super) transition_until_us: Cell<i64>,
+        pub(super) needs_resume_snap: Cell<bool>,
+        pub(super) last_focus_line: Cell<Option<usize>>,
+        pub(super) last_effective_ms: Cell<f64>,
+        pub(super) last_tick_mono_us: Cell<Option<i64>>,
+        pub(super) last_shared_bg_gen: Cell<u64>,
+
+        pub(super) tick_id: RefCell<Option<gtk::TickCallbackId>>,
+        pub(super) seek_callbacks: RefCell<Vec<SeekCallback>>,
         pub(super) scratch_visible: RefCell<Vec<usize>>,
     }
 
@@ -214,32 +94,42 @@ mod imp {
                 palette: RefCell::new(DynamicPalette::default_dark()),
                 fluid_bg: RefCell::new(FluidBackground::default()),
                 shared_bg: RefCell::new(None),
-                last_shared_bg_gen: Cell::new(0),
-                offset_ms: Cell::new(0),
-                is_playing: Cell::new(false),
                 render_background: Cell::new(true),
-                immersive_style: Cell::new(true),
                 blend_plus_lighter: Cell::new(true),
                 show_translations: Cell::new(true),
-                seek_callbacks: RefCell::new(Vec::new()),
-                spring: RefCell::new(SpringScrollState::default()),
-                line_anims: RefCell::new(LineAnimationBank::default()),
-                layout_cache: RefCell::new(LyricsLayoutCache::default()),
+                immersive_style: Cell::new(true),
+                is_playing: Cell::new(false),
+                offset_ms: Cell::new(0),
+
+                engine: RefCell::new(LyricsLayoutEngine::default()),
+                timeline: RefCell::new(TimelineController::new()),
+                focus_ctrl: RefCell::new(FocusController::default()),
+                interlude_dots: RefCell::new(InterludeDotsState::default()),
                 clock_tracker: RefCell::new(ClockTracker::default()),
                 latency_tracker: RefCell::new(FrameLatencyTracker::default()),
-                tick_id: RefCell::new(None),
-                last_frame_time_us: Cell::new(None),
-                last_tick_mono_us: Cell::new(None),
-                user_scroll_until_us: Cell::new(0),
-                was_user_scroll_active: Cell::new(false),
-                transition_until_us: Cell::new(0),
-                last_focus_line: Cell::new(None),
-                last_effective_ms: Cell::new(0),
-                last_effective_ms_f64: Cell::new(0.0),
+
+                scroll_offset: Cell::new(0.0),
+                min_scroll: Cell::new(0.0),
+                max_scroll: Cell::new(0.0),
+                focal_top_y: Cell::new(0.0),
+                focal_anchor_offset: Cell::new(0.0),
+                auto_align_suspended: Cell::new(false),
+                scroll_last_input_us: Cell::new(0),
+                scroll_end_us: Cell::new(None),
+
                 pointer_hovering: Cell::new(false),
+                hover_unblur: Cell::new(0.0),
                 hovered_line: Cell::new(None),
-                scratch_active: RefCell::new(Vec::with_capacity(8)),
-                scratch_visible: RefCell::new(Vec::with_capacity(32)),
+                transition_until_us: Cell::new(0),
+                needs_resume_snap: Cell::new(true),
+                last_focus_line: Cell::new(None),
+                last_effective_ms: Cell::new(0.0),
+                last_tick_mono_us: Cell::new(None),
+                last_shared_bg_gen: Cell::new(0),
+
+                tick_id: RefCell::new(None),
+                seek_callbacks: RefCell::new(Vec::new()),
+                scratch_visible: RefCell::new(Vec::with_capacity(24)),
             }
         }
     }
@@ -255,22 +145,22 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             let obj = self.obj();
-            // 冻结契约：LyricsView 自管滚动与布局扩展，严禁外部覆写或外套 GtkScrolledWindow。
             obj.set_hexpand(true);
             obj.set_vexpand(true);
             obj.set_overflow(gtk::Overflow::Hidden);
-            // 根治 3–5px 阶梯跳动感：禁用歌词 Pango Context 整数像素字形取整，配合 f32 亚像素 translate。
+            obj.set_focusable(true);
             obj.pango_context().set_round_glyph_positions(false);
 
             let scroll_ctrl =
                 gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             let view_weak = obj.downgrade();
             scroll_ctrl.connect_scroll(move |_, _dx, dy| {
-                let Some(view) = view_weak.upgrade() else {
-                    return glib::Propagation::Proceed;
-                };
-                view.handle_wheel_scroll(dy);
-                glib::Propagation::Stop
+                if let Some(view) = view_weak.upgrade() {
+                    view.handle_scroll_delta(dy);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
             });
             obj.add_controller(scroll_ctrl);
 
@@ -278,18 +168,21 @@ mod imp {
             let view_weak = obj.downgrade();
             motion_ctrl.connect_enter(move |_, _x, y| {
                 if let Some(view) = view_weak.upgrade() {
+                    view.imp().pointer_hovering.set(true);
                     view.handle_pointer_motion(Some(y));
                 }
             });
             let view_weak = obj.downgrade();
             motion_ctrl.connect_motion(move |_, _x, y| {
                 if let Some(view) = view_weak.upgrade() {
+                    view.imp().pointer_hovering.set(true);
                     view.handle_pointer_motion(Some(y));
                 }
             });
             let view_weak = obj.downgrade();
             motion_ctrl.connect_leave(move |_| {
                 if let Some(view) = view_weak.upgrade() {
+                    view.imp().pointer_hovering.set(false);
                     view.handle_pointer_motion(None);
                 }
             });
@@ -298,10 +191,9 @@ mod imp {
             let click_ctrl = gtk::GestureClick::new();
             let view_weak = obj.downgrade();
             click_ctrl.connect_released(move |_, _n_press, _x, y| {
-                let Some(view) = view_weak.upgrade() else {
-                    return;
-                };
-                view.handle_click_at(y);
+                if let Some(view) = view_weak.upgrade() {
+                    view.handle_click(y);
+                }
             });
             obj.add_controller(click_ctrl);
         }
@@ -316,6 +208,9 @@ mod imp {
     impl WidgetImpl for LyricsView {
         fn map(&self) {
             self.parent_map();
+            self.needs_resume_snap.set(true);
+            self.last_tick_mono_us.set(None);
+            self.clock_tracker.borrow_mut().reset_seek_baseline();
             self.obj().sync_tick_state();
         }
 
@@ -323,20 +218,17 @@ mod imp {
             if let Some(id) = self.tick_id.borrow_mut().take() {
                 id.remove();
             }
-            self.last_frame_time_us.set(None);
+            self.needs_resume_snap.set(true);
+            self.last_tick_mono_us.set(None);
             self.parent_unmap();
         }
 
-        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
-            match orientation {
-                gtk::Orientation::Horizontal => (160, 320, -1, -1),
-                gtk::Orientation::Vertical => (120, 240, -1, -1),
-                _ => (0, 0, -1, -1),
-            }
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            self.obj().ensure_prepared_for_size(width, height);
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            // 240Hz 渲染热路径约束：零 CSS 查找/解析，零每帧 Vec 堆分配，仅渲染视口内可见行。
             let frame_start = Instant::now();
             let widget = self.obj();
             let width_i = widget.width();
@@ -372,11 +264,12 @@ mod imp {
             let colors = build_lyrics_color_set(&palette, use_screen_blend);
 
             let lyrics_opt = self.lyrics.borrow().clone();
-            let mut cache = self.layout_cache.borrow_mut();
+            let pango_ctx = widget.pango_context();
+            pango_ctx.set_round_glyph_positions(false);
 
+            // 纯音乐 / 无歌词居中占位分支（不施加顶底羽化遮罩）
             let Some(lyrics) = lyrics_opt.as_deref().filter(|l| !l.lines.is_empty()) else {
-                // 独立背景且未走 Screen 混合时先铺底；走 Screen 混合时在 placeholder 裁剪区外仍需独立底图
-                if shared_bg.is_none() && self.render_background.get() {
+                if !use_screen_blend && shared_bg.is_none() && self.render_background.get() {
                     let mut fluid = self.fluid_bg.borrow_mut();
                     let tex = fluid.ensure_texture();
                     snapshot.append_scaled_texture(
@@ -385,25 +278,15 @@ mod imp {
                         &viewport_bounds,
                     );
                 }
-                let pango_ctx = widget.pango_context();
-                pango_ctx.set_round_glyph_positions(false);
-                let (origin_x, origin_y, clip) = {
-                    let placeholder = cache.ensure_placeholder(&pango_ctx, width_i);
-                    let (_, logical) = placeholder.pixel_extents();
-                    let wrap_w = cache.placeholder_wrap_width;
-                    compute_placeholder_geometry(
-                        width,
-                        height,
-                        wrap_w,
-                        logical.x() as f32,
-                        logical.y() as f32,
-                        logical.width() as f32,
-                        logical.height() as f32,
-                    )
-                };
+
+                let mut engine = self.engine.borrow_mut();
+                engine.ensure_placeholder(&pango_ctx, width_i, height_i);
+                let (pw, ph) = engine.placeholder_size;
+                let ox = ((width - pw) * 0.5).max(16.0);
+                let oy = (height * 0.46 - ph * 0.5).max(16.0);
+
                 if use_screen_blend {
-                    let clip_r = graphene::Rect::new(clip[0], clip[1], clip[2], clip[3]);
-                    snapshot.push_clip(&clip_r);
+                    snapshot.push_clip(&viewport_bounds);
                     let mode = if palette.is_dark {
                         gsk::BlendMode::Screen
                     } else {
@@ -414,11 +297,16 @@ mod imp {
                     snapshot.pop();
                 }
 
-                if let Some(placeholder) = cache.placeholder_layout.as_ref() {
+                if let Some(ref placeholder) = engine.placeholder_layout {
                     snapshot.save();
-                    snapshot.translate(&graphene::Point::new(origin_x, origin_y));
-                    let placeholder_color = scale_alpha(colors.active, 0.72);
-                    snapshot.append_layout(placeholder, &placeholder_color);
+                    snapshot.translate(&graphene::Point::new(ox, oy));
+                    let c = gdk::RGBA::new(
+                        colors.active.red(),
+                        colors.active.green(),
+                        colors.active.blue(),
+                        (colors.active.alpha() * 0.72).clamp(0.0, 1.0),
+                    );
+                    snapshot.append_layout(placeholder, &c);
                     snapshot.restore();
                 }
 
@@ -426,148 +314,130 @@ mod imp {
                     snapshot.pop();
                     snapshot.pop();
                 }
-
-                drop(cache);
+                drop(engine);
                 drop(palette);
                 self.record_frame_time(frame_start);
                 return;
             };
 
-            let pango_ctx = widget.pango_context();
-            pango_ctx.set_round_glyph_positions(false);
-            let remeasured = cache.ensure_measured(
-                &pango_ctx,
-                width_i,
-                height_i,
-                Some(lyrics),
-                self.immersive_style.get(),
-                self.show_translations.get(),
-            );
-            let is_unsynced = lyrics.timing_mode == LyricsTimingMode::Unsynced;
-            let effective_ms = self.last_effective_ms.get();
-            let effective_ms_f64 = self.last_effective_ms_f64.get();
-            let active_interlude = if is_unsynced {
-                None
-            } else {
-                compute_active_interlude(&cache.interludes, effective_ms)
+            let remeasured = {
+                let mut engine = self.engine.borrow_mut();
+                engine.ensure_measured(
+                    &pango_ctx,
+                    width_i,
+                    height_i,
+                    lyrics_opt.as_ref(),
+                    self.immersive_style.get(),
+                    self.show_translations.get(),
+                )
             };
-            let hovered_line = if is_unsynced {
-                None
-            } else {
-                self.hovered_line.get()
-            };
-            let mono_us = glib::monotonic_time();
-            let user_scroll_active = !is_unsynced && mono_us < self.user_scroll_until_us.get();
-            let in_transition = mono_us < self.transition_until_us.get();
 
-            if remeasured || self.line_anims.borrow().lines.len() != cache.metas.len() {
-                let focus_idx = if is_unsynced {
-                    0
-                } else {
-                    compute_scroll_focus_index(&cache.metas, effective_ms)
-                        .or(self.last_focus_line.get())
-                        .unwrap_or(0)
-                };
-                let target = if is_unsynced {
-                    0.0
-                } else {
-                    compute_target_scroll_y(
-                        &cache.metas,
-                        focus_idx,
-                        height as f64,
-                        cache.total_height,
-                    )
-                };
-                self.spring.borrow_mut().jump_to(target);
-                let mut anims = self.line_anims.borrow_mut();
-                anims.jump_all_y(&cache.metas, target);
-                anims.update_targets(
-                    &cache.metas,
-                    lyrics.timing_mode,
-                    effective_ms,
-                    target,
-                    focus_idx,
-                    false,
-                    active_interlude.is_some(),
-                    self.pointer_hovering.get(),
-                    hovered_line,
+            if remeasured {
+                let engine = self.engine.borrow_mut();
+                let bounds = engine
+                    .processed
+                    .as_ref()
+                    .map(|p| p.time_bounds())
+                    .unwrap_or_default();
+                drop(engine);
+                self.timeline.borrow_mut().set_time_bounds(bounds);
+                self.focus_ctrl.borrow_mut().reset();
+                self.interlude_dots.borrow_mut().clear_interlude(true);
+                widget.sync_timeline_and_layout(
+                    LayoutReason::RebuildView,
                     true,
-                    user_scroll_active || in_transition,
+                    self.last_effective_ms.get(),
+                );
+            } else if self.needs_resume_snap.get() {
+                widget.sync_timeline_and_layout(
+                    LayoutReason::PlaybackTick,
+                    true,
+                    self.last_effective_ms.get(),
                 );
             }
 
-            let scroll_y = self.spring.borrow().scroll_y;
-            let anims = self.line_anims.borrow();
-            let mut active_buf = self.scratch_active.borrow_mut();
-            let active_focus = if is_unsynced {
-                active_buf.clear();
-                Some(0)
-            } else {
-                compute_active_lines_from_metas_into(&cache.metas, effective_ms, &mut active_buf)
+            let mono_us = glib::monotonic_time();
+            let in_transition = mono_us < self.transition_until_us.get();
+            let user_scroll_active = self.auto_align_suspended.get();
+            let is_unsynced = {
+                let engine = self.engine.borrow();
+                engine.processed.as_ref().is_some_and(|p| p.is_unsynced)
             };
-            let focus_idx = if is_unsynced {
-                0
-            } else {
-                active_focus
-                    .or_else(|| compute_scroll_focus_index(&cache.metas, effective_ms))
-                    .unwrap_or(0)
+            let is_non_dynamic = {
+                let engine = self.engine.borrow();
+                engine.processed.as_ref().is_some_and(|p| p.is_non_dynamic)
             };
+            let _ = lyrics;
 
-            let h_pad = cache.horizontal_padding;
-            let content_w = cache.content_width;
-            let main_font_px = cache.main_font_px;
-            let bg_font_px = cache.bg_font_px;
             let blur_allowed = !in_transition
                 && !user_scroll_active
                 && !is_unsynced
                 && !self.latency_tracker.borrow().is_blur_downgraded();
 
-            // 预扫描视口可见行：按需懒构建活跃/淡出行单音节布局，统一单通道绘制（彻底根治 Pass A/B 交叠导致 hover 整行消失与闪烁）。
+            // 预筛选视口可见行并按亮度窗口懒构建 L2 逐词缓存
             let mut visible_buf = self.scratch_visible.borrow_mut();
             visible_buf.clear();
-
-            let slot_draw_opt = active_interlude.and_then(|(slot_idx, _, _)| {
-                let slot = cache.interludes.get(slot_idx)?;
-                let slot_y = if let Some(next_meta) = cache.metas.get(slot.insert_before_line) {
-                    let next_screen_y =
-                        anims.screen_y_for(next_meta.line_index, next_meta.y_top - scroll_y);
-                    next_screen_y - (slot.height + 16.0)
-                } else {
-                    slot.y_top - scroll_y
-                };
-                if slot_y + slot.height >= -24.0 && slot_y <= (height as f64) + 24.0 {
-                    Some((slot_idx, slot_y as f32))
-                } else {
-                    None
+            let (win_from, win_to) = {
+                let tl = self.timeline.borrow();
+                let snap = tl.snapshot();
+                let mut lo = snap.scroll_to_index;
+                let mut hi = snap.scroll_to_index;
+                for &i in &snap.highlighted_groups {
+                    lo = lo.min(i);
+                    hi = hi.max(i);
                 }
-            });
+                (
+                    lo.saturating_sub(BRIGHTNESS_WINDOW_LINES),
+                    hi.saturating_add(BRIGHTNESS_WINDOW_LINES),
+                )
+            };
 
-            let view_top = -36.0f64;
-            let view_bottom = (height as f64) + 36.0;
-            let num_lines = cache.lines.len();
-            for idx in 0..num_lines {
-                let line_height = cache.lines[idx].meta.height;
-                let anim = anims.lines.get(idx).copied().unwrap_or_default();
-                let draw_y = anim.y_screen;
-                if draw_y + line_height < view_top || draw_y > view_bottom {
-                    continue;
+            {
+                let mut engine = self.engine.borrow_mut();
+                let view_top = -48.0f64;
+                let view_bot = f64::from(height) + 48.0;
+                let count = engine.anims.len();
+                for i in 0..count {
+                    let y = engine.anims[i].pos_y.position();
+                    let h = f64::from(engine.anims[i].current_height);
+                    if y + h >= view_top && y <= view_bot {
+                        visible_buf.push(i);
+                    }
+                    let need_words = !is_unsynced
+                        && !is_non_dynamic
+                        && ((i >= win_from && i <= win_to)
+                            || engine.anims[i].main_anim.bright_mix > 0.002
+                            || engine.anims[i].main_anim.settling_words);
+                    if need_words {
+                        engine.ensure_line_words(&pango_ctx, i);
+                    }
                 }
-                visible_buf.push(idx);
-
-                let hl = anim.highlight_alpha;
-                let is_singing_now = !is_unsynced && active_buf.contains(&idx);
-                let hold_or_fading = !is_unsynced && !is_singing_now && hl > 0.004;
-                if (is_singing_now || hold_or_fading)
-                    && lyrics.timing_mode == LyricsTimingMode::Word
-                {
-                    cache.ensure_line_syllables(&pango_ctx, idx);
-                }
+                engine.trim_far_word_caches(win_from.saturating_sub(2), win_to.saturating_add(2));
             }
 
-            // 统一背景与前景合成通道：
-            // - 开启 Screen/Multiply 混合时，将整块视口包入单一 push_clip -> push_blend(backdrop, all_lyrics)，
-            //   零二次覆盖、零行间遮挡擦除、零 Pass 切换闪烁，栈配对严格对称；
-            // - 未开启混合时直接绘制独立流体背景（若启用）并顺序绘制全部可见行。
+            let interlude_state = self.interlude_dots.borrow();
+            let interlude_snap = interlude_state.snapshot();
+            let interlude_draw = if !is_unsynced && interlude_snap.is_active {
+                Some((
+                    &interlude_snap,
+                    interlude_state.left() as f32,
+                    interlude_state.current_y() as f32,
+                ))
+            } else {
+                None
+            };
+
+            let (top_fade_strength, bottom_fade_strength) = if is_unsynced {
+                let s = self.scroll_offset.get();
+                let max_s = self.max_scroll.get();
+                (
+                    (s / 48.0).clamp(0.0, 1.0) as f32,
+                    ((max_s - s) / 48.0).clamp(0.0, 1.0) as f32,
+                )
+            } else {
+                (1.0, 1.0)
+            };
+
             if use_screen_blend {
                 snapshot.push_clip(&viewport_bounds);
                 let mode = if palette.is_dark {
@@ -584,111 +454,24 @@ mod imp {
                 snapshot.append_scaled_texture(tex, gsk::ScalingFilter::Linear, &viewport_bounds);
             }
 
-            if let Some((slot_idx, slot_y)) = slot_draw_opt
-                && let Some(slot) = cache.interludes.get(slot_idx)
             {
-                draw_interlude_dots(
+                let engine = self.engine.borrow();
+                render_lyrics_foreground(
                     snapshot,
-                    slot,
-                    h_pad,
-                    content_w,
-                    slot_y,
-                    main_font_px,
-                    effective_ms_f64,
+                    &viewport_bounds,
+                    &engine,
                     &colors,
-                );
-            }
-
-            for &idx in visible_buf.iter() {
-                let line = &cache.lines[idx];
-                let anim = anims.lines.get(idx).copied().unwrap_or_default();
-                let hl = if is_unsynced {
-                    1.0
-                } else {
-                    anim.highlight_alpha
-                };
-                let draw_y = anim.y_screen as f32;
-                let is_singing_now = !is_unsynced && active_buf.contains(&idx);
-                let hold_or_fading = !is_unsynced && !is_singing_now && hl > 0.004;
-                let distance_from_focus = idx.abs_diff(focus_idx);
-                let (blur_params, dist_opacity) = if is_unsynced {
-                    (None, 1.0)
-                } else {
-                    progressive_depth_params(distance_from_focus, hl, anim.blur_suppress)
-                };
-                let blur_params = if blur_allowed { blur_params } else { None };
-
-                snapshot.save();
-                snapshot.translate(&graphene::Point::new(h_pad, draw_y));
-
-                if !is_unsynced && anim.hover_alpha > 0.004 {
-                    let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
-                    let hover_rect = graphene::Rect::new(
-                        -14.0,
-                        -8.0,
-                        content_w + 28.0,
-                        (line.meta.height as f32) + 16.0,
-                    );
-                    let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
-                    snapshot.push_rounded_clip(&rounded);
-                    snapshot.append_color(&pill_color, &hover_rect);
-                    snapshot.pop();
-                }
-
-                let scale = anim.scale as f32;
-                let anchor_x = match line.meta.agent_role {
-                    AgentRole::Secondary => content_w,
-                    AgentRole::Primary | AgentRole::Other(_) => 0.0,
-                };
-                let anchor_y = (line.meta.height as f32) * 0.45;
-                if (scale - 1.0).abs() > 0.001 {
-                    snapshot.translate(&graphene::Point::new(anchor_x, anchor_y));
-                    snapshot.scale(scale, scale);
-                    snapshot.translate(&graphene::Point::new(-anchor_x, -anchor_y));
-                }
-
-                let clipped_blur = if let Some((blur_radius, clip_pad)) = blur_params {
-                    let min_local_y = (-draw_y - 4.0).max(-clip_pad);
-                    let max_local_y =
-                        ((height - draw_y) + 4.0).min((line.meta.height as f32) + clip_pad);
-                    if max_local_y > min_local_y {
-                        let blur_bounds = graphene::Rect::new(
-                            line.ink_x_left - clip_pad,
-                            min_local_y,
-                            line.ink_width + clip_pad * 2.0,
-                            max_local_y - min_local_y,
-                        );
-                        snapshot.push_clip(&blur_bounds);
-                        snapshot.push_blur(blur_radius);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                draw_amll_line(
-                    snapshot,
-                    line,
-                    main_font_px,
-                    bg_font_px,
-                    lyrics.timing_mode,
-                    effective_ms_f64,
-                    hl,
-                    is_singing_now || is_unsynced,
-                    hold_or_fading,
-                    dist_opacity,
+                    &visible_buf,
+                    interlude_draw,
+                    self.hover_unblur.get(),
                     blur_allowed,
-                    &colors,
+                    self.is_playing.get(),
+                    is_unsynced,
+                    is_non_dynamic,
+                    self.show_translations.get(),
+                    top_fade_strength,
+                    bottom_fade_strength,
                 );
-
-                if clipped_blur {
-                    snapshot.pop();
-                    snapshot.pop();
-                }
-
-                snapshot.restore();
             }
 
             if use_screen_blend {
@@ -696,10 +479,8 @@ mod imp {
                 snapshot.pop();
             }
 
+            drop(interlude_state);
             drop(visible_buf);
-            drop(active_buf);
-            drop(anims);
-            drop(cache);
             drop(palette);
             self.record_frame_time(frame_start);
         }
@@ -721,388 +502,130 @@ mod imp {
             }
         }
 
-        fn record_frame_time(&self, start: Instant) {
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-            self.latency_tracker.borrow_mut().record(elapsed_ms);
-        }
-    }
-}
-
-/// 完整移植 AMLL `InterludeDotsEl` 渲染：整体居中呼吸缩放 + 三点按间奏进度依次平滑充能 + 结束前弹性缩放淡出。
-#[allow(clippy::too_many_arguments)]
-fn draw_interlude_dots(
-    snapshot: &gtk::Snapshot,
-    slot: &InterludeLayout,
-    h_pad: f32,
-    content_w: f32,
-    y_top: f32,
-    main_font_px: f32,
-    effective_ms_f64: f64,
-    colors: &LyricsColorSet,
-) {
-    let dots = compute_interlude_dots_snapshot(slot, effective_ms_f64);
-    if !dots.is_active || dots.opacity <= 0.004 {
-        return;
-    }
-
-    // 对齐 AMLL `lyric-player.module.css`：圆点直径 `0.3em`，间距与直径比 `0.6:1` (`0.18em`)
-    let dot_diameter = (main_font_px * 0.30).clamp(10.0, 18.0);
-    let dot_radius = dot_diameter * 0.5;
-    let dot_gap = dot_diameter * 0.60;
-    let step_x = dot_diameter + dot_gap;
-    let total_w = dot_diameter * 3.0 + dot_gap * 2.0;
-
-    let left_x = if slot.agent_role_right {
-        h_pad + (content_w - total_w).max(0.0)
-    } else {
-        h_pad + 4.0
-    };
-    let center_x = left_x + total_w * 0.5;
-    let center_y = y_top + (slot.height as f32) * 0.5;
-
-    snapshot.save();
-    snapshot.translate(&graphene::Point::new(center_x, center_y));
-    snapshot.scale(dots.scale, dots.scale);
-
-    for i in 0..3 {
-        let dot_alpha = (dots.opacity * dots.dot_opacities[i]).clamp(0.0, 1.0);
-        if dot_alpha <= 0.002 {
-            continue;
-        }
-        let dx = ((i as f32) - 1.0) * step_x;
-        let rect = graphene::Rect::new(dx - dot_radius, -dot_radius, dot_diameter, dot_diameter);
-        let rounded = gsk::RoundedRect::from_rect(rect, dot_radius);
-        let col = gdk::RGBA::new(
-            colors.dot_active.red(),
-            colors.dot_active.green(),
-            colors.dot_active.blue(),
-            dot_alpha,
-        );
-        snapshot.push_rounded_clip(&rounded);
-        snapshot.append_color(&col, &rect);
-        snapshot.pop();
-    }
-
-    snapshot.restore();
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_amll_line(
-    snapshot: &gtk::Snapshot,
-    line: &CachedMeasuredLine,
-    main_font_px: f32,
-    bg_font_px: f32,
-    timing_mode: LyricsTimingMode,
-    effective_ms_f64: f64,
-    hl: f32,
-    is_singing_now: bool,
-    hold_or_fading: bool,
-    dist_opacity: f32,
-    blur_allowed: bool,
-    colors: &LyricsColorSet,
-) {
-    let base_inactive = scale_alpha(colors.inactive, dist_opacity);
-    let lit_color = lerp_rgba(base_inactive, colors.active, hl);
-
-    // 1. 主唱文本：逐字演唱与 350ms 淡出期使用预缓存单音节布局（AMLL 逐字上浮 + 羽化扫光 + 柔和辉光）
-    if line.has_main_text {
-        if (is_singing_now || hold_or_fading)
-            && timing_mode == LyricsTimingMode::Word
-            && !line.main_cached_syllables.is_empty()
-        {
-            draw_syllable_line(
-                snapshot,
-                &line.main_cached_syllables,
-                main_font_px,
-                effective_ms_f64,
-                hl,
-                false,
-                hold_or_fading,
-                &lit_color,
-                &base_inactive,
-                (hl > 0.20 && blur_allowed).then_some(scale_alpha(colors.glow, hl)),
-            );
-        } else {
-            let color = lerp_rgba(base_inactive, colors.active, hl);
-            snapshot.append_layout(&line.main_layout, &color);
-        }
-    }
-
-    // 2. 背景人声 (x-bg)
-    if let Some(bg_layout) = line.bg_layout.as_ref() {
-        let bg_inactive = scale_alpha(colors.bg_inactive, dist_opacity);
-        let bg_lit = lerp_rgba(bg_inactive, colors.bg_active, hl);
-        snapshot.save();
-        snapshot.translate(&graphene::Point::new(0.0, line.bg_y_offset));
-        if (is_singing_now || hold_or_fading)
-            && timing_mode == LyricsTimingMode::Word
-            && !line.bg_cached_syllables.is_empty()
-        {
-            draw_syllable_line(
-                snapshot,
-                &line.bg_cached_syllables,
-                bg_font_px,
-                effective_ms_f64,
-                hl,
-                true,
-                hold_or_fading,
-                &bg_lit,
-                &bg_inactive,
-                None,
-            );
-        } else {
-            snapshot.append_layout(bg_layout, &lerp_rgba(bg_inactive, colors.bg_active, hl));
-        }
-        snapshot.restore();
-    }
-
-    // 3. 音译与翻译副行（已严格 0.5× 主字号缩放）
-    let sub_color = scale_alpha(
-        lerp_rgba(colors.sub_inactive, colors.sub_active, hl),
-        if hl > 0.05 {
-            1.0
-        } else {
-            dist_opacity.max(0.45)
-        },
-    );
-    for (sub_layout, y_off) in &line.sub_layouts {
-        snapshot.save();
-        snapshot.translate(&graphene::Point::new(0.0, *y_off));
-        snapshot.append_layout(sub_layout, &sub_color);
-        snapshot.restore();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_syllable_line(
-    snapshot: &gtk::Snapshot,
-    syllables: &[CachedSyllable],
-    font_px: f32,
-    effective_ms_f64: f64,
-    hl: f32,
-    is_bg: bool,
-    hold_or_fading: bool,
-    lit_color: &gdk::RGBA,
-    inactive_color: &gdk::RGBA,
-    glow_color_opt: Option<gdk::RGBA>,
-) {
-    // Pass 1: 紧致裁剪当前已起唱音节的柔和发光光晕（轻量化半径 3.4px，无嵌套 mask）
-    if let Some(glow_color) = glow_color_opt {
-        let mut glow_bounds: Option<graphene::Rect> = None;
-        for syl in syllables {
-            let started = hold_or_fading || effective_ms_f64 >= syl.begin_ms as f64;
-            if !started {
-                continue;
-            }
-            let motion = compute_amll_word_float(
-                syl.begin_ms,
-                syl.end_ms,
-                effective_ms_f64,
-                font_px,
-                hl,
-                is_bg,
-                syl.is_emphasized,
-                syl.is_last_in_line,
-            );
-            let r = graphene::Rect::new(
-                syl.x_left - 10.0,
-                syl.y_top + motion.lift_y_px - 10.0,
-                syl.width + 20.0,
-                syl.height + 20.0,
-            );
-            glow_bounds = Some(rect_union(glow_bounds, &r));
-        }
-        if let Some(bounds) = glow_bounds {
-            snapshot.push_clip(&bounds);
-            snapshot.push_blur(3.4);
-            for syl in syllables {
-                let started = hold_or_fading || effective_ms_f64 >= syl.begin_ms as f64;
-                if !started {
-                    continue;
-                }
-                let motion = compute_amll_word_float(
-                    syl.begin_ms,
-                    syl.end_ms,
-                    effective_ms_f64,
-                    font_px,
-                    hl,
-                    is_bg,
-                    syl.is_emphasized,
-                    syl.is_last_in_line,
-                );
-                let syl_glow = if motion.glow_boost > 0.01 {
-                    gdk::RGBA::new(
-                        glow_color.red(),
-                        glow_color.green(),
-                        glow_color.blue(),
-                        (glow_color.alpha() + motion.glow_boost * 0.45).clamp(0.0, 0.92),
-                    )
-                } else {
-                    glow_color
-                };
-                snapshot.save();
-                snapshot.translate(&graphene::Point::new(
-                    syl.x_left,
-                    syl.y_top + motion.lift_y_px,
-                ));
-                if (motion.scale - 1.0).abs() > 0.001 {
-                    let cx = syl.width * 0.5;
-                    let cy = syl.height * 0.5;
-                    snapshot.translate(&graphene::Point::new(cx, cy));
-                    snapshot.scale(motion.scale, motion.scale);
-                    snapshot.translate(&graphene::Point::new(-cx, -cy));
-                }
-                snapshot.append_layout(&syl.layout, &syl_glow);
-                snapshot.restore();
-            }
-            snapshot.pop();
-            snapshot.pop();
-        }
-    }
-
-    // Pass 2: 逐音节精确亚像素绘制 —— 未唱/已唱音节 0 离屏直绘，仅当前扫光音节启用迷你 push_mask
-    let feather_px = (font_px * WORD_FADE_WIDTH_RATIO).max(8.0);
-    for syl in syllables {
-        let b_f64 = syl.begin_ms as f64;
-        let e_f64 = syl.end_ms as f64;
-        if hold_or_fading || effective_ms_f64 >= e_f64 {
-            let motion = compute_amll_word_float(
-                syl.begin_ms,
-                syl.end_ms,
-                effective_ms_f64,
-                font_px,
-                hl,
-                is_bg,
-                syl.is_emphasized,
-                syl.is_last_in_line,
-            );
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(
-                syl.x_left,
-                syl.y_top + motion.lift_y_px,
-            ));
-            if (motion.scale - 1.0).abs() > 0.001 {
-                let cx = syl.width * 0.5;
-                let cy = syl.height * 0.5;
-                snapshot.translate(&graphene::Point::new(cx, cy));
-                snapshot.scale(motion.scale, motion.scale);
-                snapshot.translate(&graphene::Point::new(-cx, -cy));
-            }
-            snapshot.append_layout(&syl.layout, lit_color);
-            snapshot.restore();
-        } else if effective_ms_f64 <= b_f64 {
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(syl.x_left, syl.y_top));
-            snapshot.append_layout(&syl.layout, inactive_color);
-            snapshot.restore();
-        } else {
-            let dur = (syl.end_ms.saturating_sub(syl.begin_ms)).max(1) as f64;
-            let progress = ((effective_ms_f64 - b_f64) / dur).clamp(0.0, 1.0) as f32;
-            let motion = compute_amll_word_float(
-                syl.begin_ms,
-                syl.end_ms,
-                effective_ms_f64,
-                font_px,
-                hl,
-                is_bg,
-                syl.is_emphasized,
-                syl.is_last_in_line,
-            );
-
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(
-                syl.x_left,
-                syl.y_top + motion.lift_y_px,
-            ));
-            if (motion.scale - 1.0).abs() > 0.001 {
-                let cx = syl.width * 0.5;
-                let cy = syl.height * 0.5;
-                snapshot.translate(&graphene::Point::new(cx, cy));
-                snapshot.scale(motion.scale, motion.scale);
-                snapshot.translate(&graphene::Point::new(-cx, -cy));
-            }
-
-            let span = syl.width.max(1.0);
-            // 以羽化宽度 0.5× 字号做平滑跨字 sweep（起点留出左羽化裕度，终点自然收拢至完全高亮）
-            let sweep_px = -feather_px * 0.5 + (span + feather_px) * progress;
-            let s0 = ((sweep_px - feather_px * 0.5) / span).clamp(0.0, 1.0);
-            let s_mid = (sweep_px / span).clamp(s0, 1.0);
-            let s1 = ((sweep_px + feather_px * 0.5) / span).clamp(s_mid, 1.0);
-            let crest = gdk::RGBA::new(
-                (lit_color.red() + 0.06).min(1.0),
-                (lit_color.green() + 0.06).min(1.0),
-                (lit_color.blue() + 0.06).min(1.0),
-                (lit_color.alpha() + 0.05).min(1.0),
-            );
-            let stops = [
-                gsk::ColorStop::new(0.0, *lit_color),
-                gsk::ColorStop::new(s0, *lit_color),
-                gsk::ColorStop::new(s_mid, crest),
-                gsk::ColorStop::new(s1, *inactive_color),
-                gsk::ColorStop::new(1.0, *inactive_color),
-            ];
-            let local_rect = graphene::Rect::new(-2.0, -2.0, span + 4.0, syl.height + 4.0);
-            snapshot.push_mask(gsk::MaskMode::Alpha);
-            snapshot.append_linear_gradient(
-                &local_rect,
-                &graphene::Point::new(0.0, 0.0),
-                &graphene::Point::new(span, 0.0),
-                &stops,
-            );
-            snapshot.pop();
-            snapshot.append_layout(&syl.layout, &gdk::RGBA::WHITE);
-            snapshot.pop();
-
-            snapshot.restore();
+        fn record_frame_time(&self, started: Instant) {
+            let ms = started.elapsed().as_secs_f64() * 1_000.0;
+            self.latency_tracker.borrow_mut().record(ms);
         }
     }
 }
 
 glib::wrapper! {
-    /// 240Hz AMLL 原生歌词视图控件（`PLAN.md` §3.6 冻结挂载契约）。
-    ///
-    /// # 挂载与渲染契约（严禁违反）
-    /// - **自管滚动，禁止外套 `GtkScrolledWindow`**：`LyricsView` 内部直接管理行坐标、逐行阻尼弹簧滚动与点击 Seek 热区。
-    /// - **默认布局属性**：构造时自动设置 `hexpand = true`、`vexpand = true` 与 `gtk::Overflow::Hidden`。
-    /// - **主题与零 CSS 热路径**：`am-ui` 在顶层窗口维护 `.hesper-dark` / `.hesper-light` 并通过 [`LyricsView::set_palette`] 显式推送色板；`snapshot()` 热路径严禁查询 `StyleContext` 或解析 CSS。
+    /// 240Hz AMLL 原生歌词视图控件（`PLAN.md §3.6` 冻结挂载契约）。
     pub struct LyricsView(ObjectSubclass<imp::LyricsView>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
 impl LyricsView {
-    /// 使用只读原子音频时钟构造 [`LyricsView`]。
-    ///
-    /// 构造后默认启用 `hexpand = true`、`vexpand = true` 与 `Overflow::Hidden`，
-    /// 应直接挂载至容器并**禁止外套 `GtkScrolledWindow`**。
+    #[must_use]
     pub fn new(clock_reader: Arc<dyn AudioClockReader>) -> Self {
         let view: Self = glib::Object::new();
         *view.imp().clock_reader.borrow_mut() = Some(clock_reader);
         view
     }
 
-    /// 设置当前曲目解析后的歌词（传入 `None` 渲染无歌词/纯音乐占位状态）。
     pub fn set_lyrics(&self, lyrics: Option<Arc<ParsedLyrics>>) {
         let line_count = lyrics.as_ref().map(|l| l.lines.len()).unwrap_or(0);
         tracing::debug!(line_count, "LyricsView updated lyrics");
         let imp = self.imp();
         *imp.lyrics.borrow_mut() = lyrics;
-        imp.layout_cache.borrow_mut().invalidate();
-        imp.line_anims.borrow_mut().reset();
+        imp.engine.borrow_mut().invalidate_lyrics();
+        imp.timeline.borrow_mut().reset();
+        imp.focus_ctrl.borrow_mut().reset();
+        imp.interlude_dots.borrow_mut().clear_interlude(true);
         imp.clock_tracker.borrow_mut().reset();
-        imp.spring.borrow_mut().jump_to(0.0);
-        imp.last_focus_line.set(None);
-        imp.last_tick_mono_us.set(None);
-        imp.last_effective_ms.set(0);
-        imp.last_effective_ms_f64.set(0.0);
-        imp.user_scroll_until_us.set(0);
-        imp.was_user_scroll_active.set(false);
+        imp.scroll_offset.set(0.0);
+        imp.auto_align_suspended.set(false);
+        imp.scroll_end_us.set(None);
         imp.hovered_line.set(None);
+        imp.last_focus_line.set(None);
+        imp.last_effective_ms.set(0.0);
+        imp.last_tick_mono_us.set(None);
+        imp.needs_resume_snap.set(true);
+        if self.width() > 0 && self.height() > 0 {
+            self.ensure_prepared_for_size(self.width(), self.height());
+        }
         self.sync_tick_state();
         self.queue_draw();
     }
 
-    /// 通知歌词视图即将展开（短时压低离焦模糊，保证页滑动画在 240Hz 下零掉帧）。
+    fn ensure_prepared_for_size(&self, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let imp = self.imp();
+        let pango_ctx = self.pango_context();
+        pango_ctx.set_round_glyph_positions(false);
+        let lyrics_opt = imp.lyrics.borrow().clone();
+
+        if !lyrics_opt.as_deref().is_some_and(|l| !l.lines.is_empty()) {
+            imp.engine
+                .borrow_mut()
+                .ensure_placeholder(&pango_ctx, width, height);
+            return;
+        }
+
+        let remeasured = imp.engine.borrow_mut().ensure_measured(
+            &pango_ctx,
+            width,
+            height,
+            lyrics_opt.as_ref(),
+            imp.immersive_style.get(),
+            imp.show_translations.get(),
+        );
+        if remeasured {
+            let bounds = imp
+                .engine
+                .borrow()
+                .processed
+                .as_ref()
+                .map(|p| p.time_bounds())
+                .unwrap_or_default();
+            imp.timeline.borrow_mut().set_time_bounds(bounds);
+            imp.focus_ctrl.borrow_mut().reset();
+            imp.interlude_dots.borrow_mut().clear_interlude(true);
+            self.sync_timeline_and_layout(
+                LayoutReason::RebuildView,
+                true,
+                imp.last_effective_ms.get(),
+            );
+        }
+
+        let is_unsynced = imp
+            .engine
+            .borrow()
+            .processed
+            .as_ref()
+            .is_some_and(|p| p.is_unsynced);
+        let is_non_dynamic = imp
+            .engine
+            .borrow()
+            .processed
+            .as_ref()
+            .is_some_and(|p| p.is_non_dynamic);
+        if !is_unsynced && !is_non_dynamic {
+            let (win_from, win_to) = {
+                let tl = imp.timeline.borrow();
+                let snap = tl.snapshot();
+                let mut lo = snap.scroll_to_index;
+                let mut hi = snap.scroll_to_index;
+                for &i in &snap.highlighted_groups {
+                    lo = lo.min(i);
+                    hi = hi.max(i);
+                }
+                (
+                    lo.saturating_sub(BRIGHTNESS_WINDOW_LINES),
+                    hi.saturating_add(BRIGHTNESS_WINDOW_LINES),
+                )
+            };
+            let mut engine = imp.engine.borrow_mut();
+            let count = engine.anims.len();
+            for i in win_from..=win_to.min(count.saturating_sub(1)) {
+                engine.ensure_line_words(&pango_ctx, i);
+            }
+        }
+    }
+
     pub fn notify_transition_started(&self, duration_ms: u64) {
         let until = glib::monotonic_time()
             .saturating_add((duration_ms.min(600) as i64).saturating_mul(1_000));
@@ -1111,7 +634,6 @@ impl LyricsView {
         self.queue_draw();
     }
 
-    /// 显式推送从封面/主题同步来的 [`DynamicPalette`]（替代 240Hz 热路径 CSS 查询）。
     pub fn set_palette(&self, palette: &DynamicPalette) {
         *self.imp().palette.borrow_mut() = palette.clone();
         self.imp().fluid_bg.borrow_mut().set_palette(palette);
@@ -1119,28 +641,37 @@ impl LyricsView {
         self.queue_draw();
     }
 
-    /// 更新当前输出设备/路由模式对应的歌词时间偏移（毫秒，正数提前歌词，负数延后）。
     pub fn set_offset_ms(&self, offset_ms: i32) {
         self.imp().offset_ms.set(offset_ms);
         self.sync_tick_state();
         self.queue_draw();
     }
 
-    /// 通知歌词视图当前播放态（仅在 `mapped` 且播放、物理动画未收敛或流体色板缓动时挂载 `GdkFrameClock` Tick）。
     pub fn set_playing(&self, playing: bool) {
-        self.imp().is_playing.set(playing);
+        let imp = self.imp();
+        let prev = imp.is_playing.replace(playing);
+        if playing {
+            imp.interlude_dots.borrow_mut().resume();
+        } else {
+            imp.interlude_dots.borrow_mut().pause();
+        }
+        if prev != playing && imp.engine.borrow().processed.is_some() {
+            self.sync_timeline_and_layout(
+                LayoutReason::ConfigChange,
+                false,
+                imp.last_effective_ms.get(),
+            );
+        }
         self.sync_tick_state();
         self.queue_draw();
     }
 
-    /// 控制是否在 `LyricsView::snapshot` 内部绘制独立流体背景。
     pub fn set_render_background(&self, enabled: bool) {
         self.imp().render_background.set(enabled);
         self.sync_tick_state();
         self.queue_draw();
     }
 
-    /// 绑定全屏页外层共享的 `FluidBackgroundView`，供原生 `gsk::BlendMode::Screen` (`Plus-Lighter` 风格) 直接合成对齐纹理。
     pub fn bind_shared_background(&self, bg: &FluidBackgroundView) {
         *self.imp().shared_bg.borrow_mut() = Some(bg.downgrade());
         self.imp().render_background.set(false);
@@ -1148,77 +679,76 @@ impl LyricsView {
         self.queue_draw();
     }
 
-    /// 开关 SPlayer-Next `Plus-Lighter` 风格背景滤色混合（默认开启）。
     pub fn set_blend_plus_lighter(&self, enabled: bool) {
         if self.imp().blend_plus_lighter.replace(enabled) != enabled {
             self.queue_draw();
         }
     }
 
+    #[must_use]
     pub fn blend_plus_lighter(&self) -> bool {
         self.imp().blend_plus_lighter.get()
     }
 
-    /// 开关翻译/音译副行显示（默认开启）。
     pub fn set_show_translations(&self, show: bool) {
-        if self.imp().show_translations.replace(show) != show {
-            self.imp().layout_cache.borrow_mut().invalidate();
-            self.imp().line_anims.borrow_mut().reset();
+        let imp = self.imp();
+        if imp.show_translations.replace(show) != show {
+            imp.engine.borrow_mut().invalidate_layout();
+            imp.needs_resume_snap.set(true);
             self.queue_resize();
             self.queue_draw();
         }
     }
 
+    #[must_use]
     pub fn show_translations(&self) -> bool {
         self.imp().show_translations.get()
     }
 
-    /// 切换 SPlayer-Next 沉浸大字号排版模式。
     pub fn set_immersive_style(&self, enabled: bool) {
-        if self.imp().immersive_style.replace(enabled) != enabled {
-            self.imp().layout_cache.borrow_mut().invalidate();
-            self.imp().line_anims.borrow_mut().reset();
+        let imp = self.imp();
+        if imp.immersive_style.replace(enabled) != enabled {
+            imp.engine.borrow_mut().invalidate_layout();
+            imp.needs_resume_snap.set(true);
             self.queue_resize();
             self.queue_draw();
         }
     }
 
-    /// 注册点击歌词行触发 Seek 的回调（参数为目标曲目毫秒位置）。
     pub fn connect_seek_requested<F: Fn(u64) + 'static>(&self, f: F) {
         self.imp().seek_callbacks.borrow_mut().push(Box::new(f));
     }
 
-    /// 读取当前生效的主歌词字号（px，供诊断与压测确认自适应字号）。
+    #[must_use]
     pub fn main_font_px(&self) -> f32 {
-        self.imp().layout_cache.borrow().main_font_px
+        self.imp().engine.borrow().main_font_px
     }
 
-    /// 读取当前生效的歌词偏移（毫秒）。
+    #[must_use]
     pub fn offset_ms(&self) -> i32 {
         self.imp().offset_ms.get()
     }
 
-    /// 读取当前播放标记。
+    #[must_use]
     pub fn is_playing(&self) -> bool {
         self.imp().is_playing.get()
     }
 
-    /// 读取最近一次通过 [`LyricsView::set_palette`] 注入的色板副本。
+    #[must_use]
     pub fn palette(&self) -> DynamicPalette {
         self.imp().palette.borrow().clone()
     }
 
-    /// 当前是否已挂载歌词树。
+    #[must_use]
     pub fn has_lyrics(&self) -> bool {
         self.imp().lyrics.borrow().is_some()
     }
 
-    /// 是否已绑定只读时钟引用。
+    #[must_use]
     pub fn has_clock_reader(&self) -> bool {
         self.imp().clock_reader.borrow().is_some()
     }
 
-    /// 向已注册的监听器派发 Seek 请求（供点击交互与契约测试使用）。
     pub fn emit_seek_requested(&self, target_ms: u64) {
         tracing::debug!(target_ms, "LyricsView emit_seek_requested");
         let callbacks = self.imp().seek_callbacks.borrow();
@@ -1227,12 +757,11 @@ impl LyricsView {
         }
     }
 
-    /// 读取帧渲染耗时统计（供 `examples/demo.rs` 与压测检查）。
+    #[must_use]
     pub fn frame_latency_stats(&self) -> FrameLatencyStats {
         self.imp().latency_tracker.borrow().stats()
     }
 
-    /// 重置帧渲染耗时统计。
     pub fn reset_frame_latency_stats(&self) {
         self.imp().latency_tracker.borrow_mut().reset();
     }
@@ -1240,369 +769,608 @@ impl LyricsView {
     fn handle_pointer_motion(&self, viewport_y: Option<f64>) {
         let imp = self.imp();
         let is_unsynced = imp
-            .lyrics
+            .engine
             .borrow()
-            .as_deref()
-            .is_some_and(|l| l.timing_mode == LyricsTimingMode::Unsynced);
-        if is_unsynced {
-            imp.pointer_hovering.set(false);
-            if imp.hovered_line.replace(None).is_some() {
-                self.set_cursor_from_name(None);
-            }
+            .processed
+            .as_ref()
+            .is_some_and(|p| p.is_unsynced);
+        let hit = if is_unsynced {
+            None
+        } else {
+            viewport_y.and_then(|y| imp.engine.borrow().hit_test(y).map(|(idx, _)| idx))
+        };
+        if imp.hovered_line.replace(hit) != hit || viewport_y.is_none() {
+            self.sync_tick_state();
+            self.queue_draw();
+        } else if imp.pointer_hovering.get() && imp.hover_unblur.get() < 0.999 {
+            self.sync_tick_state();
+        }
+    }
+
+    fn handle_scroll_delta(&self, dy: f64) {
+        let imp = self.imp();
+        if !imp
+            .engine
+            .borrow()
+            .processed
+            .as_ref()
+            .is_some_and(|p| !p.lines.is_empty())
+        {
             return;
         }
-        let next_hovering = viewport_y.is_some();
-        let prev_hovering = imp.pointer_hovering.replace(next_hovering);
+        let now_us = glib::monotonic_time();
+        imp.auto_align_suspended.set(true);
+        imp.scroll_last_input_us.set(now_us);
+        imp.scroll_end_us.set(Some(now_us + WHEEL_IDLE_TIMEOUT_US));
 
-        let next_hovered_line = viewport_y.and_then(|y| {
-            let cache = imp.layout_cache.borrow();
-            let anims = imp.line_anims.borrow();
-            let scroll_y = imp.spring.borrow().scroll_y;
-            hit_test_animated_lines(&cache.metas, &anims, y, scroll_y).map(|h| h.line_index)
-        });
-        let prev_line = imp.hovered_line.replace(next_hovered_line);
+        let step = if dy.abs() < 4.0 { dy * 50.0 } else { dy };
+        let next =
+            (imp.scroll_offset.get() + step).clamp(imp.min_scroll.get(), imp.max_scroll.get());
+        imp.scroll_offset.set(next);
 
-        if prev_line != next_hovered_line {
-            self.set_cursor_from_name(if next_hovered_line.is_some() {
-                Some("pointer")
-            } else {
-                None
-            });
-        }
+        self.sync_timeline_and_layout(
+            LayoutReason::DiscreteScroll,
+            false,
+            imp.last_effective_ms.get(),
+        );
+        self.sync_tick_state();
+        self.queue_draw();
+    }
 
-        if prev_hovering != next_hovering || prev_line != next_hovered_line {
-            let mono_us = glib::monotonic_time();
-            let user_scroll_active = mono_us < imp.user_scroll_until_us.get();
-            let in_transition = mono_us < imp.transition_until_us.get();
-            imp.line_anims.borrow_mut().update_hover_targets(
-                is_unsynced,
-                next_hovering,
-                next_hovered_line,
-                user_scroll_active || in_transition,
-            );
+    fn handle_click(&self, viewport_y: f64) {
+        let imp = self.imp();
+        let hit = imp.engine.borrow().hit_test(viewport_y);
+        if let Some((_idx, target_ms)) = hit {
+            imp.auto_align_suspended.set(false);
+            imp.scroll_offset.set(0.0);
+            imp.scroll_end_us.set(None);
+            self.emit_seek_requested(target_ms);
             self.sync_tick_state();
             self.queue_draw();
         }
     }
 
-    fn handle_wheel_scroll(&self, dy: f64) {
-        let imp = self.imp();
-        let lyrics_opt = imp.lyrics.borrow().clone();
-        let Some(lyrics) = lyrics_opt.as_deref().filter(|l| !l.lines.is_empty()) else {
-            return;
-        };
-        let is_unsynced = lyrics.timing_mode == LyricsTimingMode::Unsynced;
-        let max_scroll = {
-            let cache = imp.layout_cache.borrow();
-            (cache.total_height - (self.height() as f64)).max(0.0)
-        };
-        {
-            let mut spring = imp.spring.borrow_mut();
-            let t = (spring.target_y + dy * WHEEL_SCROLL_STEP_PX).clamp(0.0, max_scroll);
-            spring.set_target(t);
-        }
-        if is_unsynced {
-            imp.user_scroll_until_us.set(0);
-            imp.was_user_scroll_active.set(false);
-        } else {
-            imp.user_scroll_until_us
-                .set(glib::monotonic_time() + USER_SCROLL_COOLDOWN_US);
-            imp.was_user_scroll_active.set(true);
-        }
-        // 不在此处跳变 Y 坐标，交由 240Hz `on_frame_tick` 中的弹簧顺滑驱动并免去全量模糊
-        self.sync_tick_state();
-        self.queue_draw();
-    }
-
-    fn handle_click_at(&self, viewport_y: f64) {
-        let imp = self.imp();
-        let is_unsynced = imp
-            .lyrics
-            .borrow()
-            .as_deref()
-            .is_some_and(|l| l.timing_mode == LyricsTimingMode::Unsynced);
-        if is_unsynced {
-            return;
-        }
-        let scroll_y = imp.spring.borrow().scroll_y;
-        let hit = {
-            let cache = imp.layout_cache.borrow();
-            let anims = imp.line_anims.borrow();
-            hit_test_animated_lines(&cache.metas, &anims, viewport_y, scroll_y)
-        };
-        if let Some(hit) = hit {
-            imp.user_scroll_until_us.set(0);
-            imp.was_user_scroll_active.set(false);
-            self.emit_seek_requested(hit.begin_ms);
-        }
-    }
-
     fn sync_tick_state(&self) {
-        if !self.is_mapped() {
-            if let Some(id) = self.imp().tick_id.borrow_mut().take() {
-                id.remove();
-            }
-            self.imp().last_frame_time_us.set(None);
-            return;
-        }
         let imp = self.imp();
-        let now_us = glib::monotonic_time();
-        let is_unsynced = imp
+        let has_lyrics = imp
             .lyrics
             .borrow()
             .as_deref()
-            .is_some_and(|l| l.timing_mode == LyricsTimingMode::Unsynced);
-        let user_scroll_active = !is_unsynced && imp.user_scroll_until_us.get() > now_us;
-        let spring_active = !imp.spring.borrow().is_settled();
-        let line_anims_active = !imp.line_anims.borrow().is_settled();
-        let palette_animating =
-            imp.render_background.get() && !imp.fluid_bg.borrow().is_palette_settled();
-        let shared_animating = imp
-            .shared_bg
-            .borrow()
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .is_some_and(|bg| !bg.is_palette_settled());
-        let needs_tick = (imp.is_playing.get() && !is_unsynced)
-            || spring_active
-            || line_anims_active
-            || user_scroll_active
-            || now_us < imp.transition_until_us.get()
-            || palette_animating
-            || shared_animating;
+            .is_some_and(|l| !l.lines.is_empty());
+        let anims_moving = imp.engine.borrow().anims.iter().any(|a| {
+            a.pos_y.is_moving()
+                || a.bg_slide_y.is_moving()
+                || a.main_scale.is_moving()
+                || a.bg_scale.is_moving()
+                || a.main_anim.is_animating()
+                || a.bg_anim.is_animating()
+                || (a.hover_alpha > 0.002 && a.hover_alpha < 0.998)
+        });
+        let hover_target = if imp.pointer_hovering.get() {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let hover_moving = (imp.hover_unblur.get() - hover_target).abs() > 0.002;
+        let interlude_moving = imp.interlude_dots.borrow().is_animating();
+        let bg_animating = if imp.shared_bg.borrow().is_some() {
+            true
+        } else if imp.render_background.get() {
+            !imp.fluid_bg.borrow().is_palette_settled() || imp.is_playing.get()
+        } else {
+            false
+        };
+        let in_transition = glib::monotonic_time() < imp.transition_until_us.get();
+
+        let needs_tick = self.is_mapped()
+            && (imp.is_playing.get()
+                || (has_lyrics
+                    && (anims_moving
+                        || hover_moving
+                        || interlude_moving
+                        || imp.auto_align_suspended.get()
+                        || in_transition))
+                || bg_animating);
 
         if needs_tick && imp.tick_id.borrow().is_none() {
-            imp.last_frame_time_us.set(None);
+            imp.last_tick_mono_us.set(None);
             let tick_id =
                 self.add_tick_callback(|widget, frame_clock| widget.on_frame_tick(frame_clock));
             *imp.tick_id.borrow_mut() = Some(tick_id);
-            tracing::trace!("Attached 240Hz GdkFrameClock tick callback");
+        } else if !needs_tick && let Some(id) = imp.tick_id.borrow_mut().take() {
+            id.remove();
+            imp.last_tick_mono_us.set(None);
         }
     }
 
     fn on_frame_tick(&self, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
         if !self.is_mapped() {
             *self.imp().tick_id.borrow_mut() = None;
-            self.imp().last_frame_time_us.set(None);
+            self.imp().last_tick_mono_us.set(None);
             return glib::ControlFlow::Break;
         }
+
         let imp = self.imp();
-        let frame_time_us = frame_clock.frame_time();
-        let mono_us = glib::monotonic_time();
-        let raw_frame_dt = match imp.last_frame_time_us.replace(Some(frame_time_us)) {
-            Some(prev) => ((frame_time_us - prev).max(0) as f64) / 1_000_000.0,
+        let now_us = frame_clock.frame_time();
+        let raw_dt = match imp.last_tick_mono_us.replace(Some(now_us)) {
+            Some(prev) => ((now_us - prev).max(0) as f64) / 1_000_000.0,
             None => 1.0 / 240.0,
         };
-        let raw_mono_gap = match imp.last_tick_mono_us.replace(Some(mono_us)) {
-            Some(prev) => ((mono_us - prev).max(0) as f64) / 1_000_000.0,
-            None => 0.0,
-        };
-        // 识别 Hyprland 切工作区 / 窗口遮挡恢复后的长停顿，并将单帧物理 dt 严格钳位至 <= 33ms
-        let raw_dt_secs = raw_frame_dt.max(raw_mono_gap);
-        let dt_secs = clamp_frame_dt(raw_dt_secs);
+        let long_gap = raw_dt > RESUME_SNAP_GAP_SECS || imp.needs_resume_snap.take();
+        let dt_secs = raw_dt.clamp(0.0, MAX_FRAME_DT_SECS);
+        let wall_ms = (glib::monotonic_time() as f64) / 1_000.0;
 
-        // 优先对齐帧时钟采样时间，并通过 PLL 消除垂直同步微抖动与 PipeWire 量子阶跃
-        let clock_us = if (frame_time_us - mono_us).abs() < 50_000 {
-            frame_time_us
-        } else {
-            mono_us
-        };
-        let now_pw_ns = (clock_us.max(0) as u64).saturating_mul(1_000);
-        let offset_ms = imp.offset_ms.get();
-
-        let (effective_ms_f64, gen_changed) = {
-            let reader_opt = imp.clock_reader.borrow();
-            if let Some(reader) = reader_opt.as_ref() {
-                imp.clock_tracker.borrow_mut().sample_smooth(
-                    reader.as_ref(),
+        // 1. 无锁读取音频时钟（或保留暂停态）
+        let (effective_ms_f64, seek_detected, is_playing) = {
+            let reader_ref = imp.clock_reader.borrow();
+            if let Some(reader) = reader_ref.as_deref() {
+                let now_pw_ns = wall_now_ns_for_clock(reader);
+                let sample = imp.clock_tracker.borrow_mut().sample(
+                    reader,
                     now_pw_ns,
-                    offset_ms,
-                    dt_secs,
+                    imp.offset_ms.get(),
+                    wall_ms,
+                    imp.is_playing.get(),
+                );
+                (
+                    sample.effective_ms as f64,
+                    sample.seek_detected,
+                    sample.is_playing,
                 )
             } else {
-                (imp.last_effective_ms_f64.get(), false)
+                (imp.last_effective_ms.get(), false, imp.is_playing.get())
             }
         };
-        let effective_ms = effective_ms_f64.round() as i64;
-        let prev_effective_ms = imp.last_effective_ms.replace(effective_ms);
-        let prev_effective_ms_f64 = imp.last_effective_ms_f64.replace(effective_ms_f64);
-        let jumped_back = gen_changed && effective_ms + 300 < prev_effective_ms;
+        imp.last_effective_ms.set(effective_ms_f64);
+        let effective_ms = effective_ms_f64.round().max(0.0) as u64;
 
-        let lyrics_opt = imp.lyrics.borrow().clone();
-        let is_unsynced = lyrics_opt
-            .as_deref()
-            .is_some_and(|l| l.timing_mode == LyricsTimingMode::Unsynced);
-
-        let user_scroll_active = !is_unsynced && mono_us < imp.user_scroll_until_us.get();
-        let prev_user_scroll = imp.was_user_scroll_active.replace(user_scroll_active);
-        let scroll_reacquired = !is_unsynced && prev_user_scroll && !user_scroll_active;
-        let in_transition = mono_us < imp.transition_until_us.get();
-
-        // 1. 若处于用户滚轮浏览或无时间戳纯文本阅读模式，先推进弹簧再对齐行坐标，避免反向跳变
-        let mut spring = imp.spring.borrow_mut();
-        let was_settled = spring.is_settled();
-        if !was_settled && (user_scroll_active || is_unsynced) {
-            spring.step(dt_secs);
+        // 2. 独立/共享背景更新
+        let mut bg_changed = false;
+        if let Some(bg_view) = imp.shared_bg.borrow().as_ref().and_then(|w| w.upgrade()) {
+            let cur_gen = bg_view.texture_generation();
+            if imp.last_shared_bg_gen.replace(cur_gen) != cur_gen {
+                bg_changed = true;
+            }
+        } else if imp.render_background.get() {
+            bg_changed = imp.fluid_bg.borrow_mut().step(dt_secs, now_us, is_playing);
         }
-        let scroll_y_now = spring.scroll_y;
-        let target_y_before = spring.target_y;
-        drop(spring);
 
-        if let Some(lyrics) = lyrics_opt.as_deref()
-            && !lyrics.lines.is_empty()
-        {
-            let mut cache = imp.layout_cache.borrow_mut();
-            let width_i = self.width();
-            let height_i = self.height();
-            if width_i > 0 && height_i > 0 {
-                cache.ensure_measured(
-                    &self.pango_context(),
-                    width_i,
-                    height_i,
-                    Some(lyrics),
-                    imp.immersive_style.get(),
-                    imp.show_translations.get(),
+        // 3. 检查自动对齐恢复（滚轮空闲 >= 150ms + 500ms）
+        let mono_us = glib::monotonic_time();
+        let can_resume_auto_align = imp
+            .scroll_end_us
+            .get()
+            .is_some_and(|end| mono_us >= end + AUTO_ALIGN_RESUME_DELAY_US);
+
+        // 4. 推进时间线并在状态变化或长间隔恢复时刷新排版目标
+        let diff = imp
+            .timeline
+            .borrow_mut()
+            .sync(effective_ms, seek_detected || long_gap);
+        imp.interlude_dots.borrow_mut().sync_clock(effective_ms_f64);
+
+        let is_unsynced = imp
+            .engine
+            .borrow()
+            .processed
+            .as_ref()
+            .is_some_and(|p| p.is_unsynced);
+
+        if diff.has_changed || long_gap {
+            let snap = imp.timeline.borrow().snapshot().clone();
+            let focus_jump = imp
+                .last_focus_line
+                .get()
+                .is_some_and(|prev| prev.abs_diff(snap.scroll_to_index) >= 3);
+            let snap_immediately = long_gap || focus_jump;
+
+            let should_resume_auto = !is_unsynced
+                && (diff.is_time_jumped
+                    || ((diff.is_scroll_to_changed || diff.is_interlude_changed)
+                        && !snap.is_focus_on_interlude
+                        && snap.playing_groups.contains(&snap.scroll_to_index)
+                        && imp.auto_align_suspended.get()
+                        && can_resume_auto_align));
+            if should_resume_auto {
+                imp.auto_align_suspended.set(false);
+                imp.scroll_offset.set(0.0);
+                imp.scroll_end_us.set(None);
+            }
+
+            if diff.is_interlude_changed
+                || diff.is_scroll_to_changed
+                || diff.is_end_of_song_changed
+                || diff.is_time_jumped
+                || long_gap
+            {
+                self.update_pos_y_spring_params(
+                    snap.active_interlude.is_some(),
+                    diff.is_time_jumped,
+                    snap.is_end_of_song,
+                    snap.scroll_to_index,
                 );
-                if is_unsynced {
-                    imp.line_anims.borrow_mut().update_targets(
-                        &cache.metas,
-                        LyricsTimingMode::Unsynced,
-                        0,
-                        scroll_y_now,
-                        0,
-                        true,
-                        false,
-                        false,
-                        None,
-                        false,
-                        true,
-                    );
+            }
+
+            imp.last_focus_line.set(Some(snap.scroll_to_index));
+            self.sync_timeline_and_layout(
+                if diff.is_time_jumped {
+                    LayoutReason::Seek
                 } else {
-                    let mut active_buf = imp.scratch_active.borrow_mut();
-                    let active_focus =
-                        compute_active_lines_into(&lyrics.lines, effective_ms, &mut active_buf);
-                    let scroll_focus = compute_scroll_focus_index(&cache.metas, effective_ms)
-                        .or(active_focus)
-                        .unwrap_or(0);
-                    let active_interlude =
-                        compute_active_interlude(&cache.interludes, effective_ms);
+                    LayoutReason::PlaybackTick
+                },
+                snap_immediately,
+                effective_ms_f64,
+            );
+        }
 
-                    let mut target_scroll_y = target_y_before;
-                    let mut resume_snap = false;
-                    if !user_scroll_active {
-                        let prev_focus = imp.last_focus_line.replace(Some(scroll_focus));
-                        let focus_changed = prev_focus != Some(scroll_focus);
-                        let desired_target_y = compute_target_scroll_y(
-                            &cache.metas,
-                            scroll_focus,
-                            height_i as f64,
-                            cache.total_height,
-                        );
-                        resume_snap = should_snap_on_resume(
-                            raw_dt_secs,
-                            prev_focus,
-                            scroll_focus,
-                            scroll_y_now,
-                            desired_target_y,
-                        );
-                        if resume_snap {
-                            target_scroll_y = desired_target_y;
-                            imp.spring.borrow_mut().jump_to(target_scroll_y);
-                        } else if focus_changed || gen_changed || scroll_reacquired {
-                            target_scroll_y = desired_target_y;
-                            imp.spring.borrow_mut().set_target(target_scroll_y);
-                        }
-                    }
+        // 5. 推进物理弹簧、逐词动效、间奏三点与悬停状态机
+        let hover_target = if imp.pointer_hovering.get() {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let hover_rate = (1.0 - (-16.0 * dt_secs).exp()) as f32;
+        let prev_hover = imp.hover_unblur.get();
+        let next_hover = prev_hover + (hover_target - prev_hover) * hover_rate;
+        let hover_moved = (next_hover - prev_hover).abs() > 1e-4;
+        imp.hover_unblur
+            .set(if (hover_target - next_hover).abs() < 0.002 {
+                hover_target
+            } else {
+                next_hover
+            });
 
-                    imp.line_anims.borrow_mut().update_targets(
-                        &cache.metas,
-                        lyrics.timing_mode,
-                        effective_ms,
-                        if user_scroll_active {
-                            scroll_y_now
-                        } else {
-                            target_scroll_y
-                        },
-                        scroll_focus,
-                        user_scroll_active || resume_snap,
-                        active_interlude.is_some(),
-                        imp.pointer_hovering.get(),
-                        imp.hovered_line.get(),
-                        jumped_back || resume_snap,
-                        user_scroll_active || in_transition,
-                    );
+        let hovered_line = if is_unsynced {
+            None
+        } else {
+            imp.hovered_line.get()
+        };
+        let mut any_anim_moving = false;
+        {
+            let mut engine = self.imp().engine.borrow_mut();
+            let pill_rate = (1.0 - (-18.0 * dt_secs).exp()) as f32;
+            for (idx, anim) in engine.anims.iter_mut().enumerate() {
+                let pos_mv = anim.pos_y.is_moving();
+                let slide_mv = anim.bg_slide_y.is_moving();
+                let ms_mv = anim.main_scale.is_moving();
+                let bs_mv = anim.bg_scale.is_moving();
+
+                anim.pos_y.update(dt_secs);
+                anim.bg_slide_y.update(dt_secs);
+                anim.main_scale.update(dt_secs);
+                anim.bg_scale.update(dt_secs);
+
+                anim.main_anim.sync_words_active(effective_ms_f64);
+                anim.bg_anim.sync_words_active(effective_ms_f64);
+                let m_mv = anim.main_anim.step(dt_secs);
+                let b_mv = anim.bg_anim.step(dt_secs);
+
+                let target_pill = if hovered_line == Some(idx) { 1.0 } else { 0.0 };
+                let prev_pill = anim.hover_alpha;
+                let next_pill = prev_pill + (target_pill - prev_pill) * pill_rate;
+                let pill_mv = (next_pill - prev_pill).abs() > 1e-4;
+                anim.hover_alpha = if (target_pill - next_pill).abs() < 0.002 {
+                    target_pill
+                } else {
+                    next_pill
+                };
+
+                if pos_mv || slide_mv || ms_mv || bs_mv || m_mv || b_mv || pill_mv {
+                    any_anim_moving = true;
                 }
             }
         }
 
-        let mut spring = imp.spring.borrow_mut();
-        if !spring.is_settled() && !(user_scroll_active || is_unsynced) {
-            spring.step(dt_secs);
-        }
-        let is_settled = spring.is_settled();
-        drop(spring);
-
-        let mut line_anims = imp.line_anims.borrow_mut();
-        let lines_were_settled = line_anims.is_settled();
-        if !lines_were_settled {
-            line_anims.step(dt_secs);
-        }
-        let lines_are_settled = line_anims.is_settled();
-        drop(line_anims);
-
-        let (fluid_updated, palette_settled) = if imp.render_background.get() {
-            let updated =
-                imp.fluid_bg
-                    .borrow_mut()
-                    .step(dt_secs, frame_time_us, imp.is_playing.get());
-            let settled = imp.fluid_bg.borrow().is_palette_settled();
-            (updated, settled)
-        } else {
-            (false, true)
+        let interlude_moving = {
+            let mut dots = imp.interlude_dots.borrow_mut();
+            let active = dots.is_animating();
+            dots.update(dt_secs);
+            active || dots.is_animating()
         };
 
-        let shared_bg_opt = imp.shared_bg.borrow().as_ref().and_then(|w| w.upgrade());
-        let shared_updated = if let Some(ref bg) = shared_bg_opt {
-            let bg_gen = bg.texture_generation();
-            let prev = imp.last_shared_bg_gen.replace(bg_gen);
-            bg_gen != prev && imp.blend_plus_lighter.get()
-        } else {
-            false
-        };
-        let shared_settled = shared_bg_opt.is_none_or(|bg| bg.is_palette_settled());
-
-        let has_animated_lyrics = lyrics_opt
-            .as_deref()
-            .is_some_and(|l| !l.lines.is_empty() && l.timing_mode != LyricsTimingMode::Unsynced);
-
-        let clock_moved = (effective_ms_f64 - prev_effective_ms_f64).abs() >= 0.25;
-        let needs_redraw = !was_settled
-            || !is_settled
-            || !lines_were_settled
-            || !lines_are_settled
-            || gen_changed
-            || fluid_updated
-            || shared_updated
-            || (imp.is_playing.get() && has_animated_lyrics && clock_moved);
-
-        if needs_redraw {
+        if is_playing
+            || any_anim_moving
+            || interlude_moving
+            || hover_moved
+            || bg_changed
+            || diff.has_changed
+        {
             self.queue_draw();
         }
 
-        let still_needed = (imp.is_playing.get() && !is_unsynced)
-            || !is_settled
-            || !lines_are_settled
-            || user_scroll_active
-            || in_transition
-            || !palette_settled
-            || !shared_settled;
-        if still_needed {
+        let bg_still_animating = imp.shared_bg.borrow().is_some()
+            || (imp.render_background.get()
+                && (is_playing || !imp.fluid_bg.borrow().is_palette_settled()));
+
+        if is_playing
+            || any_anim_moving
+            || interlude_moving
+            || hover_moved
+            || bg_still_animating
+            || imp.auto_align_suspended.get()
+            || glib::monotonic_time() < imp.transition_until_us.get()
+        {
             glib::ControlFlow::Continue
         } else {
             *imp.tick_id.borrow_mut() = None;
-            imp.last_frame_time_us.set(None);
-            tracing::trace!("Detached GdkFrameClock tick callback (idle)");
+            imp.last_tick_mono_us.set(None);
             glib::ControlFlow::Break
         }
+    }
+
+    fn update_pos_y_spring_params(
+        &self,
+        is_interlude_active: bool,
+        is_seeking: bool,
+        is_end_of_song: bool,
+        scroll_to_index: usize,
+    ) {
+        let mut engine = self.imp().engine.borrow_mut();
+        let interval_ms = if let Some(ref proc_lyrics) = engine.processed {
+            if let (Some(cur), Some(prev)) = (
+                proc_lyrics.lines.get(scroll_to_index),
+                scroll_to_index
+                    .checked_sub(1)
+                    .and_then(|p| proc_lyrics.lines.get(p)),
+            ) {
+                Some(cur.display_start_ms.saturating_sub(prev.display_start_ms) as f64)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let policy =
+            pos_y_spring_policy(is_seeking, is_interlude_active, interval_ms, is_end_of_song);
+        for anim in &mut engine.anims {
+            anim.pos_y.update_params(policy, 0.0);
+            anim.bg_slide_y.update_params(policy, 0.0);
+        }
+        self.imp()
+            .interlude_dots
+            .borrow_mut()
+            .pos_y
+            .update_params(policy, 0.0);
+    }
+
+    fn sync_timeline_and_layout(&self, reason: LayoutReason, snap_immediately: bool, now_ms: f64) {
+        let imp = self.imp();
+        let container_h = f64::from(self.height().max(1));
+        let strategy = reason.strategy();
+        let immediate = snap_immediately || strategy.snap_pos_y;
+        let is_playing = imp.is_playing.get();
+
+        let tl = imp.timeline.borrow();
+        let snap = tl.snapshot().clone();
+        drop(tl);
+
+        let is_unsynced = {
+            let engine = imp.engine.borrow();
+            engine.processed.as_ref().is_some_and(|p| p.is_unsynced)
+        };
+
+        // 1. 更新间奏点生命周期
+        let can_display_interlude = if !is_unsynced && let Some(inter) = snap.active_interlude {
+            imp.interlude_dots.borrow_mut().set_interlude(
+                inter.start_ms,
+                inter.end_ms,
+                now_ms,
+                strategy.reset_interlude || snap_immediately,
+                inter.anchor_line_index,
+            )
+        } else {
+            imp.interlude_dots
+                .borrow_mut()
+                .clear_interlude(snap_immediately);
+            false
+        };
+
+        let line_count = imp.engine.borrow().anims.len();
+        if line_count == 0 {
+            return;
+        }
+
+        // 2. 更新激活状态、背景人声展开高度并同步 LayoutCalculator
+        let latest_idx = snap
+            .latest_highlighted_index
+            .unwrap_or(snap.scroll_to_index);
+        let mut win_lo = snap.scroll_to_index;
+        let mut win_hi = snap.scroll_to_index;
+        for &i in &snap.highlighted_groups {
+            win_lo = win_lo.min(i);
+            win_hi = win_hi.max(i);
+        }
+        let bw_from = win_lo.saturating_sub(BRIGHTNESS_WINDOW_LINES);
+        let bw_to = win_hi.saturating_add(BRIGHTNESS_WINDOW_LINES);
+
+        {
+            let mut engine = imp.engine.borrow_mut();
+            for i in 0..line_count {
+                let is_active = !is_unsynced
+                    && (snap.highlighted_groups.contains(&i)
+                        || (i >= snap.scroll_to_index && i < latest_idx));
+                let bg_expanded =
+                    engine.cached_lines[i].bg_layout.is_some() && (is_active || !is_playing);
+                let h = engine.cached_lines[i].base_height
+                    + if bg_expanded {
+                        engine.cached_lines[i].bg_extra_height
+                    } else {
+                        0.0
+                    };
+                engine.anims[i].current_height = h;
+                engine.calculator.set_line_height(i, f64::from(h));
+            }
+        }
+
+        let focal_target = imp.focus_ctrl.borrow_mut().resolve(
+            &snap,
+            line_count,
+            FocusResolveFlags {
+                is_auto_align_suspended: imp.auto_align_suspended.get(),
+                has_bottom_content: false,
+                can_display_interlude,
+            },
+        );
+
+        let interlude_ctx = if !is_unsynced && can_display_interlude {
+            snap.active_interlude.map(|inter| {
+                let h = f64::from(imp.engine.borrow().interlude_total_height);
+                (inter.anchor_line_index, h)
+            })
+        } else if let FocalTarget::Interlude { anchor_index } = focal_target {
+            let h = f64::from(imp.engine.borrow().interlude_total_height);
+            Some((anchor_index, h))
+        } else {
+            None
+        };
+
+        let mut engine = imp.engine.borrow_mut();
+        let (min_s, max_s, focal_top_y, anchor_off) =
+            engine
+                .calculator
+                .scroll_bounds(container_h, focal_target, interlude_ctx, is_unsynced);
+        imp.min_scroll.set(min_s);
+        imp.max_scroll.set(max_s);
+        imp.focal_top_y.set(focal_top_y);
+        imp.focal_anchor_offset.set(anchor_off);
+
+        let clamped_scroll = imp.scroll_offset.get().clamp(min_s, max_s);
+        imp.scroll_offset.set(clamped_scroll);
+
+        let (instructions, interlude_y_opt) = engine.calculator.commit(
+            container_h,
+            clamped_scroll,
+            focal_top_y,
+            anchor_off,
+            interlude_ctx,
+            is_unsynced,
+        );
+
+        let inst_copy: Vec<_> = instructions.to_vec();
+        let has_duet = engine.processed.as_ref().is_some_and(|p| p.has_duet_line);
+        let h_pad = f64::from(engine.horizontal_padding);
+        let content_w = f64::from(engine.content_width);
+        let dots_w = f64::from(engine.interlude_dots_width);
+        let dot_margin = f64::from(engine.interlude_margin);
+        let is_narrow_vp = self.width() <= 1024;
+
+        if let (Some(inter_y), Some(inter)) = (interlude_y_opt, snap.active_interlude)
+            && can_display_interlude
+        {
+            let next_idx = (inter.anchor_line_index + 1).max(0) as usize;
+            let is_next_duet = has_duet
+                && engine
+                    .processed
+                    .as_ref()
+                    .and_then(|p| p.lines.get(next_idx))
+                    .is_some_and(|l| l.is_duet_right);
+            let target_x = if is_next_duet {
+                h_pad + content_w - dots_w
+            } else {
+                h_pad
+            };
+            imp.interlude_dots.borrow_mut().set_transform(
+                target_x,
+                inter_y + dot_margin,
+                immediate,
+            );
+        }
+
+        // 3. 阶梯延迟 `delay`（仅 PlaybackTick 且非瞬间 snap 时开启，base/index.ts:967-998）
+        let mut delay_secs = 0.0f64;
+        let mut base_delay = if strategy.disable_stagger || immediate {
+            0.0
+        } else {
+            0.05
+        };
+
+        for (i, inst) in inst_copy.iter().enumerate() {
+            let is_active = !is_unsynced
+                && (snap.highlighted_groups.contains(&i)
+                    || (i >= snap.scroll_to_index && i < latest_idx));
+            let is_bg_first = engine
+                .processed
+                .as_ref()
+                .and_then(|p| p.lines.get(i))
+                .is_some_and(|l| l.is_bg_first);
+            let in_bw = i >= bw_from && i <= bw_to;
+
+            let blur_px = if is_unsynced || !inst.is_in_viewport || is_active {
+                0.0
+            } else {
+                let dist = if i < snap.scroll_to_index {
+                    snap.scroll_to_index - i + 1
+                } else {
+                    i.abs_diff(latest_idx)
+                };
+                let level = (1 + dist) as f32 * if is_narrow_vp { 0.8 } else { 1.0 };
+                level.min(5.0)
+            };
+
+            let main_scale_target = if is_unsynced || is_active || !is_playing {
+                100.0
+            } else {
+                97.0
+            };
+            let bg_scale_target = if is_unsynced || is_active || !is_playing {
+                100.0
+            } else {
+                75.0
+            };
+            let hidden_slide = if is_bg_first { 80.0 } else { -80.0 };
+            let target_bg_slide = if is_active || !is_playing {
+                0.0
+            } else {
+                hidden_slide
+            };
+
+            let anim = &mut engine.anims[i];
+            anim.is_active = is_active;
+            anim.blur_px = blur_px;
+            anim.in_brightness_window = in_bw;
+            anim.main_anim.set_active(is_active, now_ms, immediate);
+            anim.bg_anim.set_active(is_active, now_ms, immediate);
+
+            if immediate {
+                anim.pos_y.set_position(inst.y);
+                anim.bg_slide_y.set_position(target_bg_slide);
+                anim.main_scale.set_position(main_scale_target);
+                anim.bg_scale.set_position(bg_scale_target);
+            } else {
+                anim.pos_y.set_target(inst.y, delay_secs);
+                anim.bg_slide_y.set_target(target_bg_slide, delay_secs);
+                anim.main_scale.set_target(main_scale_target, 0.0);
+                anim.bg_scale.set_target(bg_scale_target, 0.0);
+            }
+
+            if !strategy.disable_stagger && !immediate && (inst.y + inst.height) >= 0.0 {
+                delay_secs += base_delay;
+                if i >= snap.scroll_to_index {
+                    base_delay /= 1.05;
+                }
+            }
+        }
+    }
+}
+
+/// 在仅持有 `AudioClockReader` 时读取单调纳秒（优先取最新快照 `pw_now_ns`，无须额外 FFI）。
+///
+/// 实际运行中 PipeWire 每帧会更新 `pw_now_ns`，这里使用 `glib::monotonic_time()` 与时钟对齐：
+/// 在 PipeWire 使用 `CLOCK_MONOTONIC` 时，`glib::monotonic_time() * 1000` 与 `pw_now_ns` 同源；
+/// 若外部 mock 时钟使用了自定义基准（如 `demo.rs`），`compute_extrapolated_position` 会自动将
+/// `delta_ns` 钳位在 `[0, 200ms]`，保证平滑且绝不倒跳。
+#[inline]
+fn wall_now_ns_for_clock(reader: &dyn AudioClockReader) -> u64 {
+    let mono_ns = (glib::monotonic_time().max(0) as u64).saturating_mul(1_000);
+    let snap = reader.read_snapshot();
+    if snap.pw_now_ns <= 0 {
+        return mono_ns;
+    }
+    let pw_ns = snap.pw_now_ns as u64;
+    if mono_ns.abs_diff(pw_ns) < 5_000_000_000 {
+        mono_ns
+    } else {
+        pw_ns
     }
 }

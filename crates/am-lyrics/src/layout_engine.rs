@@ -1,0 +1,1020 @@
+//! AMLL 前缀和排版引擎、两级 Pango 缓存（L1 整行 + L2 懒构建逐词/逐字单元）与点击命中检测。
+//!
+//! 1:1 对齐 `/tmp/amll-ref/packages/core/src/lyric-player/base/layout.ts`：
+//! - 全程禁用整数像素舍入（`pango_context.set_round_glyph_positions(false)`）；
+//! - `WordUnit` 与 `CharUnit` 严格保留词间空白步进，并按 Pango `baseline` 对齐，确保英文单词不粘连、
+//!   CJK/拉丁混排及强调缩放时基线稳定。
+
+use std::sync::Arc;
+
+use gtk4::graphene;
+use gtk4::pango;
+
+use crate::spring::{POS_Y_DEFAULT, SCALE_BG_DEFAULT, SCALE_MAIN_DEFAULT, Spring};
+use crate::timeline::{FocalTarget, ProcessedLyrics};
+use crate::ttml::ParsedLyrics;
+use crate::word_anim::{
+    EmphasizeCharRuntime, EmphasizeParams, FloatRuntime, LinePlaybackAnim, WaveWordSpan,
+    split_syllables_for_line,
+};
+
+pub const ALIGN_POSITION: f64 = 0.35;
+pub const OVERSCAN_PX: f64 = 300.0;
+pub const UNSYNCED_TOP_PAD_PX: f64 = 32.0;
+pub const UNSYNCED_BOTTOM_PAD_PX: f64 = 48.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct VisualLineMetrics {
+    pub x_left: f32,
+    pub y_top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub baseline_y: f32,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CharUnit {
+    pub layout: pango::Layout,
+    pub x_left: f32,
+    pub y_top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub baseline_local: f32,
+    pub width_before: f32,
+    pub begin_ms: u64,
+    pub end_ms: u64,
+    pub emp_runtime_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct WordUnit {
+    pub layout: pango::Layout,
+    pub x_left: f32,
+    pub y_top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub baseline_local: f32,
+    pub width_before: f32,
+    pub begin_ms: u64,
+    pub end_ms: u64,
+    pub float_runtime_idx: Option<usize>,
+    pub emp_chars: Vec<CharUnit>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedLineVisuals {
+    pub main_layout: pango::Layout,
+    pub main_height: f32,
+    pub main_words: Vec<WordUnit>,
+    pub main_wave_spans: Vec<WaveWordSpan>,
+    pub main_words_built: bool,
+
+    pub bg_layout: Option<pango::Layout>,
+    pub bg_height: f32,
+    pub bg_words: Vec<WordUnit>,
+    pub bg_wave_spans: Vec<WaveWordSpan>,
+    pub bg_words_built: bool,
+
+    pub trans_layout: Option<pango::Layout>,
+    pub trans_height: f32,
+    pub roman_layout: Option<pango::Layout>,
+    pub roman_height: f32,
+
+    pub base_height: f32,
+    pub bg_extra_height: f32,
+    pub ink_bounds: graphene::Rect,
+}
+
+#[derive(Debug, Clone)]
+pub struct LineAnimEntry {
+    pub pos_y: Spring,
+    pub bg_slide_y: Spring,
+    pub main_scale: Spring,
+    pub bg_scale: Spring,
+    pub main_anim: LinePlaybackAnim,
+    pub bg_anim: LinePlaybackAnim,
+    pub hover_alpha: f32,
+    pub is_active: bool,
+    pub opacity: f32,
+    pub blur_px: f32,
+    pub in_brightness_window: bool,
+    pub current_height: f32,
+}
+
+impl LineAnimEntry {
+    fn new(initial_y: f64, is_bg_first: bool) -> Self {
+        let init_slide = if is_bg_first { 80.0 } else { -80.0 };
+        Self {
+            pos_y: Spring::new(initial_y, POS_Y_DEFAULT),
+            bg_slide_y: Spring::new(init_slide, POS_Y_DEFAULT),
+            main_scale: Spring::new(100.0, SCALE_MAIN_DEFAULT),
+            bg_scale: Spring::new(100.0, SCALE_BG_DEFAULT),
+            main_anim: LinePlaybackAnim::default(),
+            bg_anim: LinePlaybackAnim::default(),
+            hover_alpha: 0.0,
+            is_active: false,
+            opacity: 1.0,
+            blur_px: 0.0,
+            in_brightness_window: false,
+            current_height: 0.0,
+        }
+    }
+}
+
+/// 每行渲染布局指令（由 `LayoutCalculator` 复用输出）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderInstruction {
+    pub y: f64,
+    pub height: f64,
+    pub is_in_viewport: bool,
+}
+
+/// AMLL 前缀和排版计算器（`lyric-player/base/layout.ts`）。
+#[derive(Debug, Default)]
+pub struct LayoutCalculator {
+    heights: Vec<f64>,
+    prefix_sums: Vec<f64>,
+    total_height: f64,
+    dirty: bool,
+    instructions: Vec<RenderInstruction>,
+}
+
+impl LayoutCalculator {
+    pub fn set_heights(&mut self, heights: &[f64]) {
+        self.heights.clear();
+        self.heights.extend_from_slice(heights);
+        self.instructions
+            .resize(heights.len(), RenderInstruction::default());
+        self.dirty = true;
+    }
+
+    pub fn set_line_height(&mut self, index: usize, height: f64) {
+        if let Some(slot) = self.heights.get_mut(index)
+            && (*slot - height).abs() > 0.01
+        {
+            *slot = height;
+            self.dirty = true;
+        }
+    }
+
+    fn ensure_prefix_sums(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.prefix_sums.clear();
+        self.prefix_sums.reserve(self.heights.len() + 1);
+        let mut sum = 0.0;
+        self.prefix_sums.push(0.0);
+        for &h in &self.heights {
+            sum += h.max(0.0);
+            self.prefix_sums.push(sum);
+        }
+        self.total_height = sum;
+        self.dirty = false;
+    }
+
+    #[must_use]
+    pub fn total_height(&mut self) -> f64 {
+        self.ensure_prefix_sums();
+        self.total_height
+    }
+
+    pub fn scroll_bounds(
+        &mut self,
+        container_height: f64,
+        target: FocalTarget,
+        interlude: Option<(isize, f64)>,
+        is_unsynced: bool,
+    ) -> (f64, f64, f64, f64) {
+        self.ensure_prefix_sums();
+        let n = self.heights.len();
+        if n == 0 || container_height <= 0.0 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+
+        if is_unsynced {
+            let content_h = self.total_height + UNSYNCED_TOP_PAD_PX + UNSYNCED_BOTTOM_PAD_PX;
+            let max_scroll = (content_h - container_height).max(0.0);
+            return (0.0, max_scroll, 0.0, 0.0);
+        }
+
+        let (inter_anchor, inter_h) = match interlude {
+            Some((a, h)) => (Some(a), h),
+            None => (None, 0.0),
+        };
+
+        let (focal_top_y, target_h) = match target {
+            FocalTarget::Line(idx) => {
+                let idx = idx.min(n - 1);
+                let mut top = self.prefix_sums[idx];
+                if let Some(anchor) = inter_anchor
+                    && (idx as isize) > anchor
+                {
+                    top += inter_h;
+                }
+                let h = self.prefix_sums[idx + 1] - self.prefix_sums[idx];
+                (top, h)
+            }
+            FocalTarget::Interlude { anchor_index } => {
+                let next_idx = ((anchor_index + 1).max(0) as usize).min(n);
+                let top = self.prefix_sums[next_idx];
+                (top, inter_h)
+            }
+            FocalTarget::Bottom => {
+                let mut top = self.total_height;
+                if inter_anchor.is_some() {
+                    top += inter_h;
+                }
+                (top, 0.0)
+            }
+        };
+
+        let anchor_offset = target_h * 0.5;
+        let min_offset = (-focal_top_y).min(0.0);
+        let base_pos = -focal_top_y + container_height * ALIGN_POSITION - anchor_offset;
+        let mut total_content = self.total_height;
+        if inter_anchor.is_some() {
+            total_content += inter_h;
+        }
+        let max_offset = (base_pos + total_content - container_height * 0.5).max(0.0);
+        (min_offset, max_offset, focal_top_y, anchor_offset)
+    }
+
+    pub fn commit(
+        &mut self,
+        container_height: f64,
+        scroll_offset: f64,
+        focal_top_y: f64,
+        anchor_offset: f64,
+        interlude: Option<(isize, f64)>,
+        is_unsynced: bool,
+    ) -> (&[RenderInstruction], Option<f64>) {
+        self.ensure_prefix_sums();
+        let n = self.heights.len();
+        if n == 0 {
+            return (&[], None);
+        }
+
+        if is_unsynced {
+            let top_bound = -OVERSCAN_PX;
+            let bot_bound = container_height + OVERSCAN_PX;
+            for i in 0..n {
+                let y = UNSYNCED_TOP_PAD_PX + self.prefix_sums[i] - scroll_offset;
+                let h = self.prefix_sums[i + 1] - self.prefix_sums[i];
+                self.instructions[i] = RenderInstruction {
+                    y,
+                    height: h,
+                    is_in_viewport: y <= bot_bound && y + h >= top_bound,
+                };
+            }
+            return (&self.instructions[..n], None);
+        }
+
+        let viewport_start_y =
+            container_height * ALIGN_POSITION - anchor_offset - scroll_offset - focal_top_y;
+        let motion_buffer = container_height * 0.4;
+        let top_bound = -OVERSCAN_PX - motion_buffer;
+        let bot_bound = container_height + OVERSCAN_PX + motion_buffer;
+
+        let (inter_anchor, inter_h) = match interlude {
+            Some((a, h)) => (Some(a), h),
+            None => (None, 0.0),
+        };
+
+        for i in 0..n {
+            let mut y = viewport_start_y + self.prefix_sums[i];
+            let h = self.prefix_sums[i + 1] - self.prefix_sums[i];
+            if let Some(anchor) = inter_anchor
+                && (i as isize) > anchor
+            {
+                y += inter_h;
+            }
+            self.instructions[i] = RenderInstruction {
+                y,
+                height: h,
+                is_in_viewport: y <= bot_bound && y + h >= top_bound,
+            };
+        }
+
+        let interlude_y = inter_anchor.map(|anchor| {
+            let idx = ((anchor + 1).max(0) as usize).min(n);
+            viewport_start_y + self.prefix_sums[idx]
+        });
+
+        (&self.instructions[..n], interlude_y)
+    }
+}
+
+/// 全生命周期歌词排版与两级缓存仓库。
+pub struct LyricsLayoutEngine {
+    pub processed: Option<ProcessedLyrics>,
+    pub cached_lines: Vec<CachedLineVisuals>,
+    pub anims: Vec<LineAnimEntry>,
+    pub calculator: LayoutCalculator,
+    pub placeholder_layout: Option<pango::Layout>,
+    pub placeholder_size: (f32, f32),
+    pub main_font_px: f32,
+    pub bg_font_px: f32,
+    pub sub_font_px: f32,
+    pub horizontal_padding: f32,
+    pub content_width: f32,
+    pub interlude_box_height: f32,
+    pub interlude_margin: f32,
+    pub interlude_total_height: f32,
+    pub interlude_dots_width: f32,
+    last_width: i32,
+    last_height: i32,
+    last_immersive: bool,
+    last_show_translations: bool,
+    last_lyrics_ptr: usize,
+    dirty: bool,
+}
+
+impl Default for LyricsLayoutEngine {
+    fn default() -> Self {
+        Self {
+            processed: None,
+            cached_lines: Vec::new(),
+            anims: Vec::new(),
+            calculator: LayoutCalculator::default(),
+            placeholder_layout: None,
+            placeholder_size: (0.0, 0.0),
+            main_font_px: 36.0,
+            bg_font_px: 25.0,
+            sub_font_px: 18.0,
+            horizontal_padding: 36.0,
+            content_width: 400.0,
+            interlude_box_height: 24.0,
+            interlude_margin: 14.0,
+            interlude_total_height: 52.0,
+            interlude_dots_width: 48.0,
+            last_width: 0,
+            last_height: 0,
+            last_immersive: true,
+            last_show_translations: true,
+            last_lyrics_ptr: 0,
+            dirty: true,
+        }
+    }
+}
+
+impl LyricsLayoutEngine {
+    pub fn invalidate_lyrics(&mut self) {
+        self.processed = None;
+        self.cached_lines.clear();
+        self.anims.clear();
+        self.last_lyrics_ptr = 0;
+        self.dirty = true;
+    }
+
+    pub fn invalidate_layout(&mut self) {
+        self.cached_lines.clear();
+        self.dirty = true;
+    }
+
+    #[must_use]
+    pub fn font_desc(px: f32, weight: pango::Weight) -> pango::FontDescription {
+        let mut desc = pango::FontDescription::new();
+        desc.set_family("Sans");
+        desc.set_weight(weight);
+        desc.set_absolute_size(f64::from(px) * f64::from(pango::SCALE));
+        desc
+    }
+
+    pub fn ensure_placeholder(&mut self, pango_ctx: &pango::Context, width: i32, height: i32) {
+        pango_ctx.set_round_glyph_positions(false);
+        let max_w = ((width as f32) - 48.0).max(160.0);
+        if self.placeholder_layout.is_some()
+            && self.last_width == width
+            && self.last_height == height
+        {
+            return;
+        }
+        let font_px = if width <= 500 {
+            ((width as f32) * 0.055).clamp(18.0, 26.0)
+        } else {
+            ((height as f32) * 0.036).clamp(20.0, 30.0)
+        };
+        let layout = pango::Layout::new(pango_ctx);
+        layout.set_font_description(Some(&Self::font_desc(font_px, pango::Weight::Semibold)));
+        layout.set_alignment(pango::Alignment::Center);
+        layout.set_width((max_w * (pango::SCALE as f32)).round() as i32);
+        layout.set_text("No Lyrics / Instrumental");
+        let (_, logical) = layout.pixel_extents();
+        self.placeholder_size = (logical.width() as f32, logical.height() as f32);
+        self.placeholder_layout = Some(layout);
+    }
+
+    pub fn ensure_measured(
+        &mut self,
+        pango_ctx: &pango::Context,
+        width: i32,
+        height: i32,
+        lyrics: Option<&Arc<ParsedLyrics>>,
+        immersive_style: bool,
+        show_translations: bool,
+    ) -> bool {
+        pango_ctx.set_round_glyph_positions(false);
+        let ptr = lyrics.map(|arc| Arc::as_ptr(arc) as usize).unwrap_or(0);
+        let size_changed = self.last_width != width || self.last_height != height;
+        let style_changed = self.last_immersive != immersive_style
+            || self.last_show_translations != show_translations;
+        let lyrics_changed = self.last_lyrics_ptr != ptr;
+
+        if !self.dirty && !size_changed && !style_changed && !lyrics_changed {
+            return false;
+        }
+
+        self.last_width = width;
+        self.last_height = height;
+        self.last_immersive = immersive_style;
+        self.last_show_translations = show_translations;
+        self.last_lyrics_ptr = ptr;
+        self.dirty = false;
+
+        let w_f = (width.max(1)) as f32;
+        let h_f = (height.max(1)) as f32;
+
+        self.main_font_px = if immersive_style {
+            if w_f <= 768.0 {
+                (w_f * 0.072).clamp(22.0, 42.0)
+            } else {
+                (h_f * 0.05).max(w_f * 0.025).clamp(26.0, 50.0)
+            }
+        } else {
+            (h_f * 0.036).clamp(18.0, 28.0)
+        };
+        self.bg_font_px = (self.main_font_px * 0.7).max(10.0);
+        self.sub_font_px = (self.main_font_px * 0.5).max(10.0);
+        self.horizontal_padding = if width <= 500 {
+            20.0
+        } else {
+            self.main_font_px.clamp(24.0, 48.0)
+        };
+        self.content_width = (w_f - self.horizontal_padding * 2.0).max(80.0);
+
+        let dot_d = self.main_font_px * 0.3;
+        let dot_gap = self.main_font_px * 0.18;
+        self.interlude_dots_width = dot_d * 3.0 + dot_gap * 2.0;
+        self.interlude_box_height = (self.main_font_px * 0.65).max(16.0);
+        self.interlude_margin = self.main_font_px * 0.4;
+        self.interlude_total_height = self.interlude_box_height + self.interlude_margin * 2.0;
+
+        if lyrics_changed || self.processed.is_none() {
+            self.processed = lyrics.map(|p| ProcessedLyrics::from_parsed(p));
+        }
+
+        let Some(ref proc_lyrics) = self.processed else {
+            self.cached_lines.clear();
+            self.anims.clear();
+            self.calculator.set_heights(&[]);
+            return true;
+        };
+
+        let main_desc = Self::font_desc(self.main_font_px, pango::Weight::Bold);
+        let bg_desc = Self::font_desc(self.bg_font_px, pango::Weight::Semibold);
+        let sub_desc = Self::font_desc(self.sub_font_px, pango::Weight::Medium);
+        let line_spacing_pad = self.main_font_px * 0.42;
+        let has_duet = proc_lyrics.has_duet_line;
+
+        self.cached_lines.clear();
+        self.cached_lines.reserve(proc_lyrics.lines.len());
+        let mut heights = Vec::with_capacity(proc_lyrics.lines.len());
+
+        let init_y = (h_f as f64) * 1.5;
+        let rebuild_anims = self.anims.len() != proc_lyrics.lines.len() || lyrics_changed;
+        if rebuild_anims {
+            self.anims.clear();
+            self.anims.reserve(proc_lyrics.lines.len());
+        }
+
+        for (idx, line) in proc_lyrics.lines.iter().enumerate() {
+            let max_w = if has_duet {
+                self.content_width * 0.85
+            } else {
+                self.content_width
+            };
+            let align = if line.is_duet_right {
+                pango::Alignment::Right
+            } else {
+                pango::Alignment::Left
+            };
+
+            let main_layout = pango::Layout::new(pango_ctx);
+            main_layout.set_font_description(Some(&main_desc));
+            main_layout.set_alignment(align);
+            main_layout.set_wrap(pango::WrapMode::WordChar);
+            main_layout.set_width((max_w * (pango::SCALE as f32)).round() as i32);
+            main_layout.set_text(&line.main_text);
+            let (_, main_log) = main_layout.pixel_extents();
+            let main_h = (main_log.height() as f32).max(self.main_font_px * 1.15);
+
+            let (trans_layout, trans_h) =
+                if show_translations && let Some(ref tr) = line.translation {
+                    let l = pango::Layout::new(pango_ctx);
+                    l.set_font_description(Some(&sub_desc));
+                    l.set_alignment(align);
+                    l.set_wrap(pango::WrapMode::WordChar);
+                    l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
+                    l.set_text(tr);
+                    let (_, lg) = l.pixel_extents();
+                    (Some(l), (lg.height() as f32).max(self.sub_font_px * 1.15))
+                } else {
+                    (None, 0.0)
+                };
+
+            let (roman_layout, roman_h) =
+                if show_translations && let Some(ref rm) = line.transliteration {
+                    let l = pango::Layout::new(pango_ctx);
+                    l.set_font_description(Some(&sub_desc));
+                    l.set_alignment(align);
+                    l.set_wrap(pango::WrapMode::WordChar);
+                    l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
+                    l.set_text(rm);
+                    let (_, lg) = l.pixel_extents();
+                    (Some(l), (lg.height() as f32).max(self.sub_font_px * 1.15))
+                } else {
+                    (None, 0.0)
+                };
+
+            let (bg_layout, bg_h) = if let Some(ref bt) = line.bg_text {
+                let l = pango::Layout::new(pango_ctx);
+                l.set_font_description(Some(&bg_desc));
+                l.set_alignment(align);
+                l.set_wrap(pango::WrapMode::WordChar);
+                l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
+                l.set_text(bt);
+                let (_, lg) = l.pixel_extents();
+                (Some(l), (lg.height() as f32).max(self.bg_font_px * 1.15))
+            } else {
+                (None, 0.0)
+            };
+
+            let sub_gap = self.main_font_px * 0.16;
+            let mut base_h = main_h;
+            if trans_layout.is_some() {
+                base_h += sub_gap + trans_h;
+            }
+            if roman_layout.is_some() {
+                base_h += sub_gap * 0.8 + roman_h;
+            }
+            base_h += line_spacing_pad * 2.0;
+
+            let bg_gap = self.main_font_px * 0.22;
+            let bg_extra_height = if bg_layout.is_some() {
+                bg_h + bg_gap
+            } else {
+                0.0
+            };
+
+            let x_off = if has_duet && line.is_duet_right {
+                self.content_width * 0.15
+            } else {
+                0.0
+            };
+            let ink_bounds = graphene::Rect::new(
+                x_off - 8.0,
+                -8.0,
+                max_w + 16.0,
+                base_h + bg_extra_height + 16.0,
+            );
+
+            self.cached_lines.push(CachedLineVisuals {
+                main_layout,
+                main_height: main_h,
+                main_words: Vec::new(),
+                main_wave_spans: Vec::new(),
+                main_words_built: false,
+                bg_layout,
+                bg_height: bg_h,
+                bg_words: Vec::new(),
+                bg_wave_spans: Vec::new(),
+                bg_words_built: false,
+                trans_layout,
+                trans_height: trans_h,
+                roman_layout,
+                roman_height: roman_h,
+                base_height: base_h,
+                bg_extra_height,
+                ink_bounds,
+            });
+
+            if rebuild_anims {
+                let mut entry = LineAnimEntry::new(init_y, line.is_bg_first);
+                entry.current_height = base_h;
+                self.anims.push(entry);
+            } else if let Some(entry) = self.anims.get_mut(idx) {
+                entry.current_height = base_h;
+            }
+            heights.push(f64::from(base_h));
+        }
+
+        self.calculator.set_heights(&heights);
+        true
+    }
+
+    /// 懒构建第 `line_idx` 行的逐词/逐字素簇 `WordUnit` 与 `CharUnit` 缓存（L2）。
+    pub fn ensure_line_words(&mut self, pango_ctx: &pango::Context, line_idx: usize) {
+        pango_ctx.set_round_glyph_positions(false);
+        let Some(ref proc_lyrics) = self.processed else {
+            return;
+        };
+        if proc_lyrics.is_non_dynamic || proc_lyrics.is_unsynced {
+            return;
+        }
+        let Some(line) = proc_lyrics.lines.get(line_idx) else {
+            return;
+        };
+        let Some(cached) = self.cached_lines.get_mut(line_idx) else {
+            return;
+        };
+        let Some(anim) = self.anims.get_mut(line_idx) else {
+            return;
+        };
+
+        if !cached.main_words_built {
+            let main_desc = Self::font_desc(self.main_font_px, pango::Weight::Bold);
+            let (words, spans, floats, emp_chars) = build_word_units(
+                pango_ctx,
+                &cached.main_layout,
+                &line.main_text,
+                &line.main_syllables,
+                &main_desc,
+                false,
+            );
+            cached.main_words = words;
+            cached.main_wave_spans = spans;
+            cached.main_words_built = true;
+            anim.main_anim.floats = floats;
+            anim.main_anim.emp_chars = emp_chars;
+        }
+
+        if !cached.bg_words_built
+            && let (Some(bg_layout), Some(bg_text)) = (&cached.bg_layout, &line.bg_text)
+        {
+            let bg_desc = Self::font_desc(self.bg_font_px, pango::Weight::Semibold);
+            let (words, spans, floats, emp_chars) = build_word_units(
+                pango_ctx,
+                bg_layout,
+                bg_text,
+                &line.bg_syllables,
+                &bg_desc,
+                true,
+            );
+            cached.bg_words = words;
+            cached.bg_wave_spans = spans;
+            cached.bg_words_built = true;
+            anim.bg_anim.floats = floats;
+            anim.bg_anim.emp_chars = emp_chars;
+        }
+    }
+
+    /// 回收超出亮度活跃窗口且淡出完成的 L2 逐词缓存，保持大长歌词低内存占用。
+    pub fn trim_far_word_caches(&mut self, keep_from: usize, keep_to: usize) {
+        for (idx, (cached, anim)) in self
+            .cached_lines
+            .iter_mut()
+            .zip(self.anims.iter_mut())
+            .enumerate()
+        {
+            if (idx < keep_from || idx > keep_to)
+                && !anim.main_anim.is_active
+                && anim.main_anim.bright_mix <= 0.001
+                && !anim.main_anim.is_animating()
+                && cached.main_words_built
+            {
+                cached.main_words.clear();
+                cached.main_wave_spans.clear();
+                cached.main_words_built = false;
+                anim.main_anim.floats.clear();
+                anim.main_anim.emp_chars.clear();
+            }
+            if (idx < keep_from || idx > keep_to)
+                && !anim.bg_anim.is_active
+                && anim.bg_anim.bright_mix <= 0.001
+                && !anim.bg_anim.is_animating()
+                && cached.bg_words_built
+            {
+                cached.bg_words.clear();
+                cached.bg_wave_spans.clear();
+                cached.bg_words_built = false;
+                anim.bg_anim.floats.clear();
+                anim.bg_anim.emp_chars.clear();
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn hit_test(&self, viewport_y: f64) -> Option<(usize, u64)> {
+        let proc_lyrics = self.processed.as_ref()?;
+        if proc_lyrics.is_unsynced {
+            return None;
+        }
+        for (idx, (anim, line)) in self.anims.iter().zip(proc_lyrics.lines.iter()).enumerate() {
+            let y0 = anim.pos_y.position();
+            let y1 = y0 + f64::from(anim.current_height);
+            if viewport_y >= y0 && viewport_y <= y1 {
+                return Some((idx, line.raw_start_ms));
+            }
+        }
+        None
+    }
+}
+
+fn extract_visual_lines(layout: &pango::Layout) -> Vec<VisualLineMetrics> {
+    let mut out = Vec::new();
+    let mut iter = layout.iter();
+    let scale = pango::SCALE as f32;
+    loop {
+        let Some(line) = iter.line_readonly() else {
+            break;
+        };
+        let (_, logical) = iter.line_extents();
+        let baseline_y = (iter.baseline() as f32) / scale;
+        let start = line.start_index().max(0) as usize;
+        let len = line.length().max(0) as usize;
+        out.push(VisualLineMetrics {
+            x_left: (logical.x() as f32) / scale,
+            y_top: (logical.y() as f32) / scale,
+            width: ((logical.width() as f32) / scale).max(1.0),
+            height: ((logical.height() as f32) / scale).max(1.0),
+            baseline_y,
+            byte_start: start,
+            byte_end: start + len,
+        });
+        if !iter.next_line() {
+            break;
+        }
+    }
+    out
+}
+
+/// 按字素簇边界拆分文本（保留 Unicode 组合音标、变体选择符与 ZWJ 序列），返回 UTF-8 字节区间。
+fn segment_grapheme_byte_ranges(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut chars = s.char_indices().peekable();
+    while let Some((start, _)) = chars.next() {
+        let mut end = s.len();
+        while let Some(&(next_idx, next_ch)) = chars.peek() {
+            if is_grapheme_extend(next_ch) {
+                chars.next();
+                continue;
+            }
+            if next_ch == '\u{200D}' {
+                // ZWJ joins following char
+                chars.next();
+                if chars.next().is_some() {
+                    continue;
+                }
+            }
+            end = next_idx;
+            break;
+        }
+        if end == s.len() && chars.peek().is_none() {
+            end = s.len();
+        }
+        if end > start {
+            out.push((start, end));
+        }
+    }
+    out
+}
+
+#[inline]
+fn is_grapheme_extend(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x0300..=0x036F).contains(&cp)
+        || (0x1AB0..=0x1AFF).contains(&cp)
+        || (0x1DC0..=0x1DFF).contains(&cp)
+        || (0x20D0..=0x20FF).contains(&cp)
+        || (0xFE00..=0xFE0F).contains(&cp)
+        || (0xFE20..=0xFE2F).contains(&cp)
+        || (0xE0100..=0xE01EF).contains(&cp)
+        || (0x1F3FB..=0x1F3FF).contains(&cp)
+}
+
+fn build_word_units(
+    pango_ctx: &pango::Context,
+    full_layout: &pango::Layout,
+    expected_text: &str,
+    syllables: &[crate::ttml::LyricSyllable],
+    font_desc: &pango::FontDescription,
+    is_bg: bool,
+) -> (
+    Vec<WordUnit>,
+    Vec<WaveWordSpan>,
+    Vec<FloatRuntime>,
+    Vec<EmphasizeCharRuntime>,
+) {
+    let layout_text = full_layout.text();
+    let full_text = layout_text.as_str();
+    let (split_text, tokens) = split_syllables_for_line(syllables);
+    if split_text != full_text || tokens.is_empty() {
+        // Fallback single-token safety if text diverges unexpectedly
+        let _ = expected_text;
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let visual_lines = extract_visual_lines(full_layout);
+    let pango_lines = full_layout.lines_readonly();
+    let scale = pango::SCALE as f32;
+
+    let mut words = Vec::new();
+    let mut wave_spans = Vec::new();
+    let mut floats = Vec::new();
+    let mut emp_chars = Vec::new();
+    let mut width_before = 0.0f32;
+
+    // 预计算每个 chunk_id 的总字素数（用于强调字符错峰 stagger）
+    let mut chunk_char_counts = std::collections::HashMap::<usize, usize>::new();
+    for tok in &tokens {
+        if tok.is_whitespace || !tok.should_emphasize {
+            continue;
+        }
+        let slice = &full_text[tok.byte_start..tok.byte_end];
+        let count = segment_grapheme_byte_ranges(slice).len();
+        *chunk_char_counts.entry(tok.chunk_id).or_insert(0) += count;
+    }
+    let mut chunk_char_cursor = std::collections::HashMap::<usize, usize>::new();
+
+    for tok in &tokens {
+        if tok.is_whitespace || tok.byte_end <= tok.byte_start {
+            continue;
+        }
+        for vline in &visual_lines {
+            if tok.byte_end <= vline.byte_start || tok.byte_start >= vline.byte_end {
+                continue;
+            }
+            let c_start = tok.byte_start.max(vline.byte_start);
+            let c_end = tok.byte_end.min(vline.byte_end);
+            if c_end <= c_start
+                || !full_text.is_char_boundary(c_start)
+                || !full_text.is_char_boundary(c_end)
+            {
+                continue;
+            }
+            let Some(p_line) = pango_lines.iter().find(|pl| {
+                let s = pl.start_index().max(0) as usize;
+                let e = s + pl.length().max(0) as usize;
+                s == vline.byte_start && e == vline.byte_end
+            }) else {
+                continue;
+            };
+
+            let x0 = vline.x_left + (p_line.index_to_x(c_start as i32, false) as f32) / scale;
+            let x1 = vline.x_left + (p_line.index_to_x(c_end as i32, false) as f32) / scale;
+            let x_left = x0.min(x1);
+            let word_width = (x1 - x0).abs().max(1.0);
+
+            let word_layout = pango::Layout::new(pango_ctx);
+            word_layout.set_font_description(Some(font_desc));
+            word_layout.set_width(-1);
+            word_layout.set_text(&full_text[c_start..c_end]);
+            let (_, w_log) = word_layout.extents();
+            let word_baseline = (word_layout.iter().baseline() as f32) / scale;
+            let word_height = ((w_log.height() as f32) / scale).max(1.0);
+            let word_y_top = vline.baseline_y - word_baseline;
+
+            let mut unit_emp_chars = Vec::new();
+            let float_runtime_idx = if tok.should_emphasize {
+                let total_chars = chunk_char_counts
+                    .get(&tok.chunk_id)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1);
+                let emp_params = EmphasizeParams::compute(
+                    tok.chunk_begin_ms,
+                    tok.chunk_end_ms,
+                    total_chars,
+                    is_bg,
+                    tok.is_last_word,
+                );
+
+                let sub_slice = &full_text[c_start..c_end];
+                let ranges = segment_grapheme_byte_ranges(sub_slice);
+                let mut local_width_before = width_before;
+                let char_dur = tok.end_ms.saturating_sub(tok.begin_ms) as f64;
+                let n_ranges = ranges.len().max(1);
+
+                for (r_idx, (rs, re)) in ranges.into_iter().enumerate() {
+                    let abs_s = c_start + rs;
+                    let abs_e = c_start + re;
+                    let cx0 =
+                        vline.x_left + (p_line.index_to_x(abs_s as i32, false) as f32) / scale;
+                    let cx1 =
+                        vline.x_left + (p_line.index_to_x(abs_e as i32, false) as f32) / scale;
+                    let cx_left = cx0.min(cx1);
+                    let c_width = (cx1 - cx0).abs().max(1.0);
+
+                    let char_layout = pango::Layout::new(pango_ctx);
+                    char_layout.set_font_description(Some(font_desc));
+                    char_layout.set_width(-1);
+                    char_layout.set_text(&full_text[abs_s..abs_e]);
+                    let (_, c_log) = char_layout.extents();
+                    let char_baseline = (char_layout.iter().baseline() as f32) / scale;
+                    let char_height = ((c_log.height() as f32) / scale).max(1.0);
+                    let char_y_top = vline.baseline_y - char_baseline;
+
+                    let global_char_idx = {
+                        let entry = chunk_char_cursor.entry(tok.chunk_id).or_insert(0);
+                        let v = *entry;
+                        *entry += 1;
+                        v
+                    };
+                    let runtime_idx = emp_chars.len();
+                    emp_chars.push(EmphasizeCharRuntime::new(
+                        global_char_idx,
+                        total_chars,
+                        emp_params,
+                    ));
+
+                    let cb = tok.begin_ms
+                        + ((char_dur * (r_idx as f64)) / (n_ranges as f64)).round() as u64;
+                    let ce = tok.begin_ms
+                        + ((char_dur * ((r_idx + 1) as f64)) / (n_ranges as f64)).round() as u64;
+
+                    unit_emp_chars.push(CharUnit {
+                        layout: char_layout,
+                        x_left: cx_left,
+                        y_top: char_y_top,
+                        width: c_width,
+                        height: char_height,
+                        baseline_local: char_baseline,
+                        width_before: local_width_before,
+                        begin_ms: cb,
+                        end_ms: ce.max(cb),
+                        emp_runtime_idx: runtime_idx,
+                    });
+                    local_width_before += c_width;
+                }
+                None
+            } else {
+                let idx = floats.len();
+                floats.push(FloatRuntime::new(
+                    tok.chunk_begin_ms,
+                    tok.chunk_end_ms,
+                    is_bg,
+                ));
+                Some(idx)
+            };
+
+            words.push(WordUnit {
+                layout: word_layout,
+                x_left,
+                y_top: word_y_top,
+                width: word_width,
+                height: word_height,
+                baseline_local: word_baseline,
+                width_before,
+                begin_ms: tok.begin_ms,
+                end_ms: tok.end_ms,
+                float_runtime_idx,
+                emp_chars: unit_emp_chars,
+            });
+            wave_spans.push(WaveWordSpan {
+                width: word_width,
+                begin_ms: tok.begin_ms,
+                end_ms: tok.end_ms,
+            });
+            width_before += word_width;
+        }
+    }
+
+    (words, wave_spans, floats, emp_chars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grapheme_segmentation_keeps_combining_marks_and_splits_cjk_latin() {
+        let ranges = segment_grapheme_byte_ranges("e\u{0301}好A");
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(&"e\u{0301}好A"[ranges[0].0..ranges[0].1], "e\u{0301}");
+        assert_eq!(&"e\u{0301}好A"[ranges[1].0..ranges[1].1], "好");
+        assert_eq!(&"e\u{0301}好A"[ranges[2].0..ranges[2].1], "A");
+    }
+
+    #[test]
+    fn layout_calculator_pushes_lines_after_active_interlude() {
+        let mut calc = LayoutCalculator::default();
+        calc.set_heights(&[60.0, 60.0, 60.0]);
+        let (min_off, max_off, focal_top, anchor_off) = calc.scroll_bounds(
+            800.0,
+            FocalTarget::Interlude { anchor_index: 0 },
+            Some((0, 50.0)),
+            false,
+        );
+        assert!(min_off <= 0.0);
+        assert!(max_off >= 0.0);
+        let (inst, inter_y) =
+            calc.commit(800.0, 0.0, focal_top, anchor_off, Some((0, 50.0)), false);
+        assert_eq!(inst.len(), 3);
+        let iy = inter_y.expect("interlude y");
+        assert!((inst[0].y + 60.0 - iy).abs() < 1e-6);
+        assert!((inst[1].y - (iy + 50.0)).abs() < 1e-6);
+    }
+}

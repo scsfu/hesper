@@ -1,11 +1,19 @@
-//! AMLL 64×64 离屏流体渐变背景生成器（`GdkMemoryTexture` + Vulkan `GskTextureScaleNode`）。
+//! AMLL `IsolationRenderer` OkLab 64×64 流体渐变背景引擎（`GdkMemoryTexture` + `GskTextureScaleNode`）。
 //!
-//! - 严禁使用 `GskGLShader`（GTK 4.16 已弃用）或热点路径 CSS 查找；
-//! - 采用零像素三角函数的四核反比距离场，在 `64x64` RGBA8 缓冲区合成后按 `~30Hz` 节流上传 `GdkMemoryTexture`，
-//!   其余 240Hz 帧直接复用已上传纹理并通过 `GskTextureScaleNode` (`Linear`) 在 GPU 侧硬件线性放大合成。
+//! 1:1 移植自 `/tmp/amll-ref/packages/core/src/bg-render/isolation/{index.ts,isolation.frag.glsl}`
+//! 与 `bg-render/palette/color-utilities.ts`：
+//! - 严禁使用 `GskGLShader`（GTK 4.16 已弃用）或热路径 CSS 查找；
+//! - 四停靠色转换至 Björn Ottosson OkLab 感知均匀色彩空间进行 1000ms smoothstep 交叉缓动与双线性混色，
+//!   彻底消除互补色过渡发灰发浊；
+//! - 采用确定性 `seed_argb` 派生每曲目随机流场参数，默认 `light_wave = false`、`dithering = true`（3 通道 IGN 抖动）；
+//! - 64×64 RGBA8（16 KiB）按 `~30Hz` 节流生成并缓存 `GdkMemoryTexture`，240Hz 帧零 CPU 重算开销。
+
+use std::f32::consts::{PI, TAU};
 
 use am_core::{DynamicPalette, RgbaColor};
 use gtk4::{gdk, glib};
+
+use crate::metrics::MAX_FRAME_DT_SECS;
 
 /// 离屏流体纹理尺寸（64×64 RGBA8 = 16 KiB）。
 pub const FLUID_TEXTURE_SIZE: usize = 64;
@@ -13,11 +21,205 @@ pub const FLUID_TEXTURE_SIZE: usize = 64;
 /// 离屏流体纹理节流刷新间隔（微秒，~30 Hz），守护 240Hz 帧预算。
 pub const FLUID_REGEN_INTERVAL_US: i64 = 33_333;
 
-/// AMLL 64×64 流体渐变动效与色板交叉缓动状态机。
+/// 换封面时 OkLab 调色板过渡时长（`isolation/index.ts:39`）。
+const PALETTE_TRANSITION_SECS: f64 = 1.0;
+
+#[inline]
+fn channel_to_linear(v: f32) -> f64 {
+    let v = f64::from(v.clamp(0.0, 1.0));
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb(v: f64) -> f32 {
+    let v = v.max(0.0);
+    let s = if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    s as f32
+}
+
+/// sRGB `[0..1]` → Björn Ottosson OkLab（`color-utilities.ts:137-162`）。
+#[inline]
+#[must_use]
+pub fn srgb_to_oklab(c: RgbaColor) -> [f32; 3] {
+    let r = channel_to_linear(c.r);
+    let g = channel_to_linear(c.g);
+    let b = channel_to_linear(c.b);
+
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+
+    [
+        (0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s) as f32,
+        (1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s) as f32,
+        (0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s) as f32,
+    ]
+}
+
+/// OkLab → sRGB `[0..1]`（`isolation.frag.glsl:76-93`）。
+#[inline]
+#[must_use]
+pub fn oklab_to_srgb(ok: [f32; 3]) -> [f32; 3] {
+    let ok0 = f64::from(ok[0]);
+    let ok1 = f64::from(ok[1]);
+    let ok2 = f64::from(ok[2]);
+
+    let l_root = ok0 + 0.3963377774 * ok1 + 0.2158037573 * ok2;
+    let m_root = ok0 - 0.1055613458 * ok1 - 0.0638541728 * ok2;
+    let s_root = ok0 - 0.0894841775 * ok1 - 1.2914855480 * ok2;
+
+    let l = l_root * l_root * l_root;
+    let m = m_root * m_root * m_root;
+    let s = s_root * s_root * s_root;
+
+    let lr = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let lb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+
+    [linear_to_srgb(lr), linear_to_srgb(lg), linear_to_srgb(lb)]
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+}
+
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn fract_f32(x: f32) -> f32 {
+    x - x.floor()
+}
+
+#[inline]
+fn rotate_point(px: f32, py: f32, angle: f32) -> (f32, f32) {
+    let (s, c) = angle.sin_cos();
+    (px * c - py * s, px * s + py * c)
+}
+
+#[inline]
+fn gradient_hash(x: f32, y: f32) -> (f32, f32) {
+    let d0 = x * 127.1 + y * 311.7;
+    let d1 = x * 269.5 + y * 183.3;
+    (
+        fract_f32(d0.sin() * 43_758.547),
+        fract_f32(d1.sin() * 43_758.547),
+    )
+}
+
+#[inline]
+fn gradient_noise(x: f32, y: f32) -> f32 {
+    let cx = x.floor();
+    let cy = y.floor();
+    let ox = x - cx;
+    let oy = y - cy;
+    let ex = ox * ox * (3.0 - 2.0 * ox);
+    let ey = oy * oy * (3.0 - 2.0 * oy);
+
+    let (h00x, h00y) = gradient_hash(cx, cy);
+    let (h10x, h10y) = gradient_hash(cx + 1.0, cy);
+    let (h01x, h01y) = gradient_hash(cx, cy + 1.0);
+    let (h11x, h11y) = gradient_hash(cx + 1.0, cy + 1.0);
+
+    let d00 = (-1.0 + 2.0 * h00x) * ox + (-1.0 + 2.0 * h00y) * oy;
+    let d10 = (-1.0 + 2.0 * h10x) * (ox - 1.0) + (-1.0 + 2.0 * h10y) * oy;
+    let d01 = (-1.0 + 2.0 * h01x) * ox + (-1.0 + 2.0 * h01y) * (oy - 1.0);
+    let d11 = (-1.0 + 2.0 * h11x) * (ox - 1.0) + (-1.0 + 2.0 * h11y) * (oy - 1.0);
+
+    let lower = lerp(d00, d10, ex);
+    let upper = lerp(d01, d11, ex);
+    0.5 + 0.5 * lerp(lower, upper, ey)
+}
+
+#[inline]
+fn interleaved_gradient_noise(x: f32, y: f32) -> f32 {
+    fract_f32(52.982_918 * fract_f32(x * 0.06711056 + y * 0.00583715))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FlowParams {
+    random: [f32; 3],
+    freq: f32,
+    amp: f32,
+    speed: f32,
+    tilt: f32,
+    angle_jitter: f32,
+    order: [usize; 4],
+}
+
+impl FlowParams {
+    fn from_seed(seed_argb: u32) -> Self {
+        let mut rng = SplitMix64(u64::from(seed_argb) ^ 0xA5A5_5A5A_1357_2468);
+        let random = [
+            rng.next_f32() * TAU,
+            rng.next_f32() * TAU,
+            rng.next_f32() * TAU,
+        ];
+        let dir = if rng.next_f32() < 0.5 { -1.0 } else { 1.0 };
+        let freq = lerp(4.5, 5.5, rng.next_f32());
+        let amp = lerp(22.0, 29.0, rng.next_f32());
+        let speed = lerp(0.65, 0.85, rng.next_f32()) * dir;
+        let tilt = (-5.0 + (rng.next_f32() - 0.5) * 12.0).to_radians();
+        let angle_jitter = (rng.next_f32() - 0.5) * 0.3;
+
+        let mut order = [0usize, 1, 2, 3];
+        for i in (1..4).rev() {
+            let swap = (rng.next_u64() as usize) % (i + 1);
+            order.swap(i, swap);
+        }
+
+        Self {
+            random,
+            freq,
+            amp,
+            speed,
+            tilt,
+            angle_jitter,
+            order,
+        }
+    }
+}
+
+/// AMLL `IsolationRenderer` OkLab 64×64 流体渐变动效与色板交叉缓动状态机。
 pub struct FluidBackground {
-    current_stops: [RgbaColor; 4],
-    target_stops: [RgbaColor; 4],
+    from_oklab: [[f32; 3]; 4],
+    to_oklab: [[f32; 3]; 4],
+    cur_oklab: [[f32; 3]; 4],
     has_initialized_stops: bool,
+    transition_elapsed_secs: f64,
+    last_seed: u32,
+    flow: FlowParams,
+    light_wave: bool,
+    dithering: bool,
     phase_secs: f64,
     last_regen_us: Option<i64>,
     pixel_buf: Vec<u8>,
@@ -28,11 +230,18 @@ pub struct FluidBackground {
 
 impl Default for FluidBackground {
     fn default() -> Self {
-        let initial = DynamicPalette::default_dark().fluid_stops;
+        let initial_palette = DynamicPalette::default_dark();
+        let initial_oklab = initial_palette.fluid_stops.map(srgb_to_oklab);
         Self {
-            current_stops: initial,
-            target_stops: initial,
+            from_oklab: initial_oklab,
+            to_oklab: initial_oklab,
+            cur_oklab: initial_oklab,
             has_initialized_stops: false,
+            transition_elapsed_secs: PALETTE_TRANSITION_SECS,
+            last_seed: initial_palette.seed_argb,
+            flow: FlowParams::from_seed(initial_palette.seed_argb),
+            light_wave: false,
+            dithering: true,
             phase_secs: 0.0,
             last_regen_us: None,
             pixel_buf: vec![0u8; FLUID_TEXTURE_SIZE * FLUID_TEXTURE_SIZE * 4],
@@ -44,66 +253,77 @@ impl Default for FluidBackground {
 }
 
 impl FluidBackground {
-    /// 最近一次生成离屏纹理的递增版本号（供共享该纹理的 `LyricsView` 精确同步重绘）。
+    /// 最近一次生成离屏纹理的递增版本号（供共享该纹理的 `LyricsView` 同步重绘）。
+    #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
     }
-    /// 设定目标色板：首次立即贴合，后续切换时在帧回调中平滑缓动并使缓存按需刷新。
+
+    /// 设定目标色板：首次立即贴合，后续切换在 OkLab 空间执行 1000ms smoothstep 交叉缓动。
     pub fn set_palette(&mut self, palette: &DynamicPalette) {
-        self.target_stops = palette.fluid_stops;
+        if self.last_seed != palette.seed_argb {
+            self.last_seed = palette.seed_argb;
+            self.flow = FlowParams::from_seed(palette.seed_argb);
+        }
+
+        let mut ordered = [[0.0f32; 3]; 4];
+        for (i, &src_idx) in self.flow.order.iter().enumerate() {
+            ordered[i] = srgb_to_oklab(palette.fluid_stops[src_idx]);
+        }
+
         if !self.has_initialized_stops {
-            self.current_stops = palette.fluid_stops;
+            self.from_oklab = ordered;
+            self.to_oklab = ordered;
+            self.cur_oklab = ordered;
             self.has_initialized_stops = true;
+            self.transition_elapsed_secs = PALETTE_TRANSITION_SECS;
             self.last_regen_us = None;
             self.buffer_dirty = true;
             self.cached_texture = None;
+            return;
         }
+
+        if self.to_oklab == ordered {
+            return;
+        }
+
+        self.update_color_buffer();
+        self.from_oklab = self.cur_oklab;
+        self.to_oklab = ordered;
+        self.transition_elapsed_secs = 0.0;
     }
 
-    /// 色板四停靠点是否已完成向目标曲目颜色的缓动收敛。
+    /// 色板是否已完成向目标曲目颜色的 1000ms OkLab 收敛。
+    #[must_use]
     pub fn is_palette_settled(&self) -> bool {
-        self.current_stops
-            .iter()
-            .zip(self.target_stops.iter())
-            .all(|(a, b)| {
-                (a.r - b.r).abs() < 0.004
-                    && (a.g - b.g).abs() < 0.004
-                    && (a.b - b.b).abs() < 0.004
-                    && (a.a - b.a).abs() < 0.004
-            })
+        self.transition_elapsed_secs >= PALETTE_TRANSITION_SECS
     }
 
-    /// 推进流体相位与色板缓动；仅在达到节流间隔（~30Hz）或首次冷启动时重算 RGBA 缓冲并返回 `true`。
+    /// 推进流体相位与 OkLab 色板缓动；达到 `FLUID_REGEN_INTERVAL_US` (~30Hz) 时重算 64×64 RGBA8 缓冲。
     pub fn step(&mut self, dt_secs: f64, now_us: i64, playing: bool) -> bool {
         let dt = if dt_secs.is_finite() {
-            dt_secs.clamp(0.0, 0.1)
+            dt_secs.clamp(0.0, MAX_FRAME_DT_SECS)
         } else {
             0.0
         };
+
         if playing {
-            self.phase_secs =
-                (self.phase_secs + dt * 0.45).rem_euclid(std::f64::consts::TAU * 64.0);
+            self.phase_secs = (self.phase_secs + dt).rem_euclid(6000.0);
+        }
+
+        if self.transition_elapsed_secs < PALETTE_TRANSITION_SECS {
+            self.transition_elapsed_secs =
+                (self.transition_elapsed_secs + dt).min(PALETTE_TRANSITION_SECS);
+            self.update_color_buffer();
         }
 
         let settled = self.is_palette_settled();
-        if !settled {
-            let alpha = (1.0 - (-dt * 4.5).exp()) as f32;
-            for (cur, tgt) in self.current_stops.iter_mut().zip(self.target_stops.iter()) {
-                cur.r += (tgt.r - cur.r) * alpha;
-                cur.g += (tgt.g - cur.g) * alpha;
-                cur.b += (tgt.b - cur.b) * alpha;
-                cur.a += (tgt.a - cur.a) * alpha;
-            }
-            if self.is_palette_settled() {
-                self.current_stops = self.target_stops;
-            }
-        }
-
         let due = match self.last_regen_us {
             None => true,
             Some(prev) => now_us.saturating_sub(prev) >= FLUID_REGEN_INTERVAL_US,
         };
-        if due && (playing || !settled || self.cached_texture.is_none()) {
+
+        if due && (playing || !settled || self.cached_texture.is_none() || self.buffer_dirty) {
             self.last_regen_us = Some(now_us);
             self.render_rgba_buffer();
             self.buffer_dirty = false;
@@ -114,7 +334,7 @@ impl FluidBackground {
         }
     }
 
-    /// 获取已上传的 64×64 `GdkMemoryTexture`（若尚无缓存则直接封装已生成缓冲区或按需冷渲染）。
+    /// 获取已上传的 64×64 `GdkMemoryTexture`。
     pub fn ensure_texture(&mut self) -> &gdk::MemoryTexture {
         if self.cached_texture.is_none() {
             if !self.has_initialized_stops {
@@ -137,87 +357,108 @@ impl FluidBackground {
         self.cached_texture.as_ref().expect("just created")
     }
 
-    /// 直接推进给定相位并渲染 `64x64` RGBA8 像素切片（供纯单元测试无显示服务器校验）。
+    /// 直接推进给定相位并渲染 `64×64` RGBA8 像素切片（供纯单元测试无显示服务器校验）。
     pub fn advance_and_render_rgba(&mut self, phase_secs: f64) -> &[u8] {
         self.phase_secs = phase_secs;
         self.render_rgba_buffer();
         &self.pixel_buf
     }
 
+    fn update_color_buffer(&mut self) {
+        if self.transition_elapsed_secs >= PALETTE_TRANSITION_SECS {
+            self.cur_oklab = self.to_oklab;
+            return;
+        }
+        let p = (self.transition_elapsed_secs / PALETTE_TRANSITION_SECS).clamp(0.0, 1.0) as f32;
+        let eased = p * p * (3.0 - 2.0 * p);
+        for k in 0..4 {
+            for c in 0..3 {
+                self.cur_oklab[k][c] = lerp(self.from_oklab[k][c], self.to_oklab[k][c], eased);
+            }
+        }
+    }
+
     fn render_rgba_buffer(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         let t = self.phase_secs as f32;
-        // 每帧仅调用 8 次三角函数计算 4 个流体核中心轨道
-        let cx = [
-            0.26 + 0.19 * (t * 0.71).sin(),
-            0.74 + 0.18 * (t * 0.53 + 1.4).cos(),
-            0.31 + 0.21 * (t * 0.61 + 2.7).cos(),
-            0.69 + 0.19 * (t * 0.83 + 4.1).sin(),
-        ];
-        let cy = [
-            0.28 + 0.18 * (t * 0.67 + 0.8).cos(),
-            0.30 + 0.20 * (t * 0.79 + 2.1).sin(),
-            0.72 + 0.18 * (t * 0.47 + 3.5).sin(),
-            0.74 + 0.19 * (t * 0.63 + 5.0).cos(),
-        ];
+        let rnd = self.flow.random;
+        let freq = self.flow.freq;
+        let amp = self.flow.amp;
+        let speed = t * self.flow.speed;
+        let tilt = self.flow.tilt;
+        let angle_jitter = self.flow.angle_jitter;
+        let colors = self.cur_oklab;
+        let inv_n = 1.0f32 / (FLUID_TEXTURE_SIZE as f32);
 
-        // 预计算一维坐标平方差表，像素内循环零三角函数
-        let inv_n = 1.0f32 / ((FLUID_TEXTURE_SIZE - 1) as f32);
-        let mut dx2 = [[0.0f32; FLUID_TEXTURE_SIZE]; 4];
-        let mut dy2 = [[0.0f32; FLUID_TEXTURE_SIZE]; 4];
-        let mut vig_x = [0.0f32; FLUID_TEXTURE_SIZE];
-        let mut vig_y = [0.0f32; FLUID_TEXTURE_SIZE];
+        for y in 0..FLUID_TEXTURE_SIZE {
+            let uv_y = ((y as f32) + 0.5) * inv_n;
+            let row_offset = y * FLUID_TEXTURE_SIZE * 4;
+            for x in 0..FLUID_TEXTURE_SIZE {
+                let uv_x = ((x as f32) + 0.5) * inv_n;
+                let gx0 = uv_x - 0.5;
+                let gy0 = uv_y - 0.5;
 
-        for i in 0..FLUID_TEXTURE_SIZE {
-            let u = (i as f32) * inv_n;
-            let du_center = u - 0.5;
-            let v_axis = 1.0 - du_center * du_center * 0.36;
-            vig_x[i] = v_axis;
-            vig_y[i] = v_axis;
-            for k in 0..4 {
-                let d_x = u - cx[k];
-                let d_y = u - cy[k];
-                dx2[k][i] = d_x * d_x;
-                dy2[k][i] = d_y * d_y;
-            }
-        }
+                let degree = gradient_noise(t * 0.1 + rnd[0] * 0.07, gx0 * gy0 + rnd[1] * 0.07);
+                let noise_angle = ((degree - 0.5) * 720.0 + 180.0) * PI / 180.0;
+                let (mut px, mut py) = rotate_point(gx0, gy0, noise_angle + angle_jitter);
 
-        let s = self.current_stops;
-        const EPS: f32 = 0.045;
-        for (y, row) in self
-            .pixel_buf
-            .as_chunks_mut::<{ FLUID_TEXTURE_SIZE * 4 }>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            let vy = vig_y[y];
-            let d0y = dy2[0][y] + EPS;
-            let d1y = dy2[1][y] + EPS;
-            let d2y = dy2[2][y] + EPS;
-            let d3y = dy2[3][y] + EPS;
+                px += (py * freq + speed).sin() / amp;
+                py += (px * freq * 1.5 + speed).sin() / (amp * 0.5);
 
-            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let w0 = 1.0 / (dx2[0][x] + d0y);
-                let w1 = 1.0 / (dx2[1][x] + d1y);
-                let w2 = 1.0 / (dx2[2][x] + d2y);
-                let w3 = 1.0 / (dx2[3][x] + d3y);
-                // 平方增强色彩分离度，同时保留平滑连续流体渐变
-                let p0 = w0 * w0;
-                let p1 = w1 * w1;
-                let p2 = w2 * w2;
-                let p3 = w3 * w3;
-                let inv_sum = 1.0 / (p0 + p1 + p2 + p3);
-                let vig = (vig_x[x] * vy).clamp(0.72, 1.0);
+                let (rotated_x, _) = rotate_point(px, py, tilt);
+                let horizontal = smoothstep(-0.3, 0.2, rotated_x);
+                let vertical = 1.0 - smoothstep(-0.3, 0.5, py);
 
-                let r = (s[0].r * p0 + s[1].r * p1 + s[2].r * p2 + s[3].r * p3) * inv_sum * vig;
-                let g = (s[0].g * p0 + s[1].g * p1 + s[2].g * p2 + s[3].g * p3) * inv_sum * vig;
-                let b = (s[0].b * p0 + s[1].b * p1 + s[2].b * p2 + s[3].b * p3) * inv_sum * vig;
+                let mut oklab = [0.0f32; 3];
+                for c in 0..3 {
+                    let top = lerp(colors[0][c], colors[1][c], horizontal);
+                    let bot = lerp(colors[2][c], colors[3][c], horizontal);
+                    oklab[c] = lerp(top, bot, vertical);
+                }
 
-                px[0] = (r.clamp(0.0, 1.0) * 255.0) as u8;
-                px[1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
-                px[2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
-                px[3] = 255;
+                if self.light_wave {
+                    let lpx = -1.0 + 1.5 * uv_x;
+                    let lpy = -1.0 + 1.5 * uv_y;
+                    let lt = t * 0.2;
+                    let y_phase = lpy / 0.3;
+                    let x_phase = lpx / 0.2;
+                    let time_warp = (lt.sin() * 2.0).cos() * 0.1;
+                    let movement = (lpx + lpy) * 0.001 + time_warp + (lpx * 0.01).sin();
+                    let wave1 = (y_phase + 2.0 * lt + rnd[0]).sin() * 0.5 - y_phase - x_phase * 0.5;
+                    let wave2 = (wave1
+                        + (movement + lt).sin()
+                        + (lpy * 0.025 + lt).sin()
+                        + ((lpx + lpy) * 0.01).sin() * 3.0
+                        + rnd[1])
+                        .cos();
+                    let wave3 = (wave2
+                        + (y_phase + lt + x_phase + wave2).cos()
+                        + x_phase.cos()
+                        + (lpx * 0.001).sin()
+                        + rnd[2])
+                        .sin()
+                        .abs();
+                    oklab[0] = (oklab[0] * (1.1 - 0.1 * wave3)).clamp(0.0, 1.0);
+                }
+
+                let mut srgb = oklab_to_srgb(oklab);
+
+                if self.dithering {
+                    let sx = (x as f32) + 0.5 + rnd[0] * 97.0;
+                    let sy = (y as f32) + 0.5 + rnd[1] * 97.0;
+                    let d0 = (interleaved_gradient_noise(sx, sy) - 0.5) / 255.0;
+                    let d1 = (interleaved_gradient_noise(sx + 17.0, sy + 59.0) - 0.5) / 255.0;
+                    let d2 = (interleaved_gradient_noise(sx + 71.0, sy + 23.0) - 0.5) / 255.0;
+                    srgb[0] += d0;
+                    srgb[1] += d1;
+                    srgb[2] += d2;
+                }
+
+                let idx = row_offset + x * 4;
+                self.pixel_buf[idx] = (srgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                self.pixel_buf[idx + 1] = (srgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                self.pixel_buf[idx + 2] = (srgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                self.pixel_buf[idx + 3] = 255;
             }
         }
     }
@@ -228,9 +469,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_64x64_opaque_fluid_frames_and_converges_palette() {
+    fn oklab_roundtrip_preserves_srgb_colors() {
+        let samples = [
+            RgbaColor::rgb(0.9, 0.2, 0.35),
+            RgbaColor::rgb(0.1, 0.5, 0.85),
+            RgbaColor::rgb(0.25, 0.75, 0.4),
+            RgbaColor::rgb(0.12, 0.12, 0.14),
+        ];
+        for c in samples {
+            let ok = srgb_to_oklab(c);
+            let back = oklab_to_srgb(ok);
+            assert!((c.r - back[0]).abs() < 1e-3);
+            assert!((c.g - back[1]).abs() < 1e-3);
+            assert!((c.b - back[2]).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn renders_64x64_opaque_oklab_fluid_and_converges_in_1000ms() {
         let mut bg = FluidBackground::default();
+        assert!(!bg.light_wave);
+        assert!(bg.dithering);
+
         let mut p1 = DynamicPalette::default_dark();
+        p1.seed_argb = 0x1122_3344;
         p1.fluid_stops = [
             RgbaColor::rgb(0.8, 0.1, 0.2),
             RgbaColor::rgb(0.1, 0.4, 0.9),
@@ -244,17 +506,18 @@ mod tests {
         assert_eq!(frame_a.len(), FLUID_TEXTURE_SIZE * FLUID_TEXTURE_SIZE * 4);
         assert!(frame_a.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
-        let frame_b = bg.advance_and_render_rgba(1.75).to_vec();
+        let frame_b = bg.advance_and_render_rgba(4.5).to_vec();
         assert_ne!(frame_a, frame_b);
 
-        // 切换目标色板后应逐步收敛并最终 settled
         let mut p2 = DynamicPalette::default_dark();
-        p2.fluid_stops = [RgbaColor::rgb(0.05, 0.05, 0.08); 4];
+        p2.seed_argb = 0xAABB_CCDD;
+        p2.fluid_stops = [RgbaColor::rgb(0.05, 0.06, 0.09); 4];
         bg.set_palette(&p2);
         assert!(!bg.is_palette_settled());
 
-        for i in 1..=60 {
-            bg.step(1.0 / 30.0, i * FLUID_REGEN_INTERVAL_US, true);
+        // 32 steps @ 33ms (> 1000ms) -> settled
+        for i in 1..=34 {
+            bg.step(0.033, i * FLUID_REGEN_INTERVAL_US, true);
         }
         assert!(bg.is_palette_settled());
     }
