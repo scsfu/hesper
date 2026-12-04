@@ -385,9 +385,11 @@ mod tests {
             Some(PlaybackCommand::SetStrictBitPerfect(true))
         );
 
-        let mut snap = PlaybackSnapshot::default();
-        snap.strict_bit_perfect = true;
-        snap.driver_rate_hz = 192_000;
+        let snap = PlaybackSnapshot {
+            strict_bit_perfect: true,
+            driver_rate_hz: 192_000,
+            ..Default::default()
+        };
         snap_tx.send(snap).expect("send snapshot");
         assert_eq!(ctrl.snapshot().driver_rate_hz, 192_000);
 
