@@ -36,7 +36,7 @@ const MAX_WORD_TEX_BAKES_PER_FRAME: usize = 2;
 const MAX_FRAME_BAKE_BUDGET_MS: f64 = 1.6;
 /// 翻译/音译副行柔和透底透明度（保持次要层次，避免悬停纯白刺眼）。
 const SUB_ALPHA_INACTIVE: f32 = 0.24;
-const SUB_ALPHA_ACTIVE: f32 = 0.46;
+const SUB_ALPHA_ACTIVE: f32 = 0.36;
 
 #[inline]
 fn bake_budget_exhausted(frame_start: Instant) -> bool {
@@ -1381,8 +1381,8 @@ mod tests {
         let inactive_hover = compute_secondary_line_alpha(0.0, 1.0, false);
 
         assert!((inactive - 0.24).abs() < 1e-5);
-        assert!((active - 0.46).abs() < 1e-5);
-        assert!((active_hover - 0.46).abs() < 1e-5);
+        assert!((active - 0.36).abs() < 1e-5);
+        assert!((active_hover - 0.36).abs() < 1e-5);
         assert!(inactive_hover > inactive && inactive_hover < active);
     }
 }
