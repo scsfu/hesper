@@ -577,10 +577,13 @@ fn wire_glib_event_loops(
                         PlaybackState::Playing => {
                             let _ = ctrl_act.try_send(PlaybackCommand::Pause);
                         }
-                        PlaybackState::Paused => {
+                        PlaybackState::Paused
+                        | PlaybackState::Seeking { .. }
+                        | PlaybackState::PreBuffering { .. }
+                        | PlaybackState::DrainingForRateSwitch { .. } => {
                             let _ = ctrl_act.try_send(PlaybackCommand::Resume);
                         }
-                        _ => {
+                        PlaybackState::Idle | PlaybackState::Error(_) => {
                             let _ = backend_act.try_send(BackendAction::ResumeOrStartQueue);
                         }
                     }

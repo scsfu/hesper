@@ -2671,4 +2671,191 @@ seg.m4a
             requests_before_switch
         );
     }
+
+    #[tokio::test]
+    async fn online_fragment_reader_backward_seek_to_zero_and_rewind_after_eof_preserves_integrity()
+    {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let frags: Vec<Vec<u8>> = (0..4u32)
+            .map(|i| {
+                build_test_encrypted_cmaf_fragment(i + 1, (i as u64) * 220_500, 0x20 + i as u8)
+            })
+            .collect();
+        let frag_len = frags[0].len();
+
+        let ctx_b64 = STANDARD.encode(vec![0u8; 0x8000]);
+        let state_b64 = STANDARD.encode(vec![0u8; 0x2000]);
+        let temari_json = format!(
+            r#"{{"ctx":"{ctx_b64}","state":"{state_b64}","rcx":"0x0","rax":"0x0","rdx":"0x0","r9":"0x0","rbp":"0x0"}}"#
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let frags_srv = frags.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let frags_c = frags_srv.clone();
+                let tj = temari_json.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if path.starts_with("/context?") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tj}",
+                            tj.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if let Some(idx_str) = path
+                        .strip_prefix("/seg")
+                        .and_then(|s| s.strip_suffix(".m4a"))
+                        && let Ok(idx) = idx_str.parse::<usize>()
+                        && idx < frags_c.len()
+                    {
+                        let body = &frags_c[idx];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let init_ctx = build_test_encrypted_init_ctx();
+        let init_len = init_ctx.patched_init_bytes.len();
+        let segments: Vec<HlsMediaSegment> = (0..4)
+            .map(|i| HlsMediaSegment {
+                index: i,
+                uri: format!("{base}/seg{i}.m4a"),
+                byte_range: None,
+                duration_ms: 5_000,
+                start_ms: (i as u64) * 5_000,
+                key: KeyDirective::FairPlaySkd("skd://key-track-666".to_string()),
+            })
+            .collect();
+        let plan = ResolvedOnlineTrackPlan {
+            adam_id: "666".to_string(),
+            song: None,
+            variant: HlsAudioVariant {
+                group_id: "alac".to_string(),
+                name: "ALAC".to_string(),
+                codec_kind: AudioCodecKind::Alac,
+                sample_rate_hz: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                uri: format!("{base}/media.m3u8"),
+            },
+            quality_tier: OnlineQualityTier::LosslessAlac {
+                sample_rate_hz: 44_100,
+                bit_depth: 16,
+            },
+            playlist: ParsedMediaPlaylist {
+                init_uri: Some(format!("{base}/init.mp4")),
+                init_byte_range: None,
+                total_duration_ms: 20_000,
+                segments,
+            },
+            init_raw: b"INIT_HEADER_BYTES".to_vec(),
+            init_ctx,
+        };
+
+        let coord = Arc::new(PrefetchCoordinator::default());
+        let wrapper = WrapperClient::new(&base, Client::new()).expect("wrapper");
+        let rt = tokio::runtime::Handle::current();
+
+        // 1. 从 0ms 读完整首曲目到 EOF，验证 SeekFrom::Start(0) 回退后能重新读出完全一致的 init + 全部明文分片
+        let expected_full = {
+            let plan_c = plan.clone();
+            let coord_c = Arc::clone(&coord);
+            let wrapper_c = wrapper.clone();
+            let rt_c = rt.clone();
+            tokio::task::spawn_blocking(move || {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (mut reader, start_ms) = OnlineFragmentReader::open_at_ms(
+                    rt_c,
+                    Client::new(),
+                    wrapper_c,
+                    coord_c,
+                    plan_c,
+                    0,
+                    cancel,
+                );
+                assert_eq!(start_ms, 0);
+                let mut first_pass = Vec::new();
+                reader.read_to_end(&mut first_pass).expect("read to eof");
+                assert_eq!(first_pass.len(), init_len + 4 * frag_len);
+                // EOF 后 SeekFrom::Start(0) 必须清除 EOF 位置并读出逐字节一致的数据
+                assert_eq!(reader.seek(SeekFrom::Start(0)).expect("rewind to 0"), 0);
+                let mut second_pass = Vec::new();
+                reader
+                    .read_to_end(&mut second_pass)
+                    .expect("read again after rewind");
+                assert_eq!(second_pass, first_pass);
+                first_pass
+            })
+            .await
+            .expect("join full pass")
+        };
+
+        // 2. 模拟在线播放器连续前后大幅 Seek：12_000ms -> 0ms -> 200ms -> 16_000ms -> 0ms
+        for (target_ms, expected_seg_idx) in
+            [(12_000u64, 2usize), (0, 0), (200, 0), (16_000, 3), (0, 0)]
+        {
+            let plan_c = plan.clone();
+            let coord_c = Arc::clone(&coord);
+            let wrapper_c = wrapper.clone();
+            let rt_c = rt.clone();
+            let expected_slice = expected_full[init_len + expected_seg_idx * frag_len
+                ..init_len + (expected_seg_idx + 1) * frag_len]
+                .to_vec();
+            let expected_init = expected_full[..init_len].to_vec();
+
+            tokio::task::spawn_blocking(move || {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (mut reader, actual_start_ms) = OnlineFragmentReader::open_at_ms(
+                    rt_c,
+                    Client::new(),
+                    wrapper_c,
+                    coord_c,
+                    plan_c,
+                    target_ms,
+                    cancel,
+                );
+                assert_eq!(reader.start_segment_index(), expected_seg_idx);
+                assert_eq!(actual_start_ms, (expected_seg_idx as u64) * 5_000);
+
+                let mut buf = vec![0u8; init_len + frag_len];
+                reader
+                    .read_exact(&mut buf)
+                    .unwrap_or_else(|e| panic!("read_exact at {target_ms}ms failed: {e}"));
+                assert_eq!(&buf[..init_len], expected_init.as_slice());
+                assert_eq!(&buf[init_len..], expected_slice.as_slice());
+                assert_eq!(
+                    reader.decrypted_cache_hit_count(),
+                    1,
+                    "cached segment at {target_ms}ms must reuse decrypted cache"
+                );
+            })
+            .await
+            .expect("join seek pass");
+        }
+    }
 }

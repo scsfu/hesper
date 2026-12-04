@@ -514,14 +514,14 @@ button.favorite-btn {
   min-width: 32px;
   min-height: 32px;
   padding: 0px;
-  background-color: alpha(white, 0.18);
+  background-color: transparent;
   color: white;
   border-radius: 9999px;
   transition: color 180ms ease, background-color 180ms ease, transform 140ms ease;
 }
 
 button.favorite-btn:hover {
-  background-color: alpha(white, 0.26);
+  background-color: alpha(white, 0.12);
 }
 
 button.favorite-btn.is-favorited {

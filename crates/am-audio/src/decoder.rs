@@ -127,6 +127,7 @@ pub struct FfmpegDecoder {
     decoder: ffmpeg_next::codec::decoder::Audio,
     info: AudioStreamInfo,
     cancel: Arc<AtomicBool>,
+    is_random_access: bool,
     eof_sent: bool,
     last_pts_ms: u64,
     pending_packet: Option<Packet>,
@@ -273,6 +274,7 @@ impl FfmpegDecoder {
             decoder,
             info,
             cancel,
+            is_random_access,
             eof_sent: false,
             last_pts_ms: 0,
             pending_packet: None,
@@ -383,36 +385,11 @@ impl AudioDecoder for FfmpegDecoder {
             (position_ms as i64).saturating_mul(1_000)
         };
         let stream_idx = self.stream_index as i32;
-        // 1. 优先使用 avformat_seek_file 精准定位到目标流时间戳前最近关键帧。
-        let mut rc = unsafe {
-            ffmpeg_next::ffi::avformat_seek_file(
-                self.input.as_mut_ptr(),
-                stream_idx,
-                i64::MIN,
-                target_ts,
-                target_ts,
-                0,
-            )
-        };
-        // 2. 若目标时间戳略早于分片实际 tfdt（如 #EXTINF 舍入误差），放宽 max_ts 接受该分片首包。
-        if rc < 0 && !self.cancel.load(Ordering::Acquire) {
-            rc = unsafe {
-                ffmpeg_next::ffi::avformat_seek_file(
-                    self.input.as_mut_ptr(),
-                    stream_idx,
-                    i64::MIN,
-                    target_ts,
-                    i64::MAX,
-                    0,
-                )
-            };
-        }
-        // 3. 若底层为未知总长的流式 fMP4（AVSEEK_SIZE=ENOSYS）导致索引寻址不可用，
-        //    仅在当前已定位的目标单分片内做零解码包级跳过（不解码 PCM、不回溯前序分片）。
-        if rc < 0 {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(DecoderError::Cancelled);
-            }
+
+        // 流式 fMP4（StreamIo::from_read，pb->seekable == 0）绝不调用 avformat_seek_file：
+        // 避免冲刷 avformat_find_stream_info 探测包缓冲或将 mov 索引回退到 AVIO 32KiB 窗口之前。
+        // 直接在当前已定位的分片内做零解码包级前跳即可稳定命中目标包。
+        if !self.is_random_access {
             self.decoder.flush();
             self.eof_sent = false;
             self.last_pts_ms = position_ms;
@@ -446,6 +423,49 @@ impl AudioDecoder for FfmpegDecoder {
                 }
             }
             return Ok(());
+        }
+
+        // 随机寻址流（本地文件 / 试听内存流）：
+        // 1. 优先使用 avformat_seek_file + AVSEEK_FLAG_BACKWARD 精准定位到目标时间戳前最近关键帧。
+        let mut rc = unsafe {
+            ffmpeg_next::ffi::avformat_seek_file(
+                self.input.as_mut_ptr(),
+                stream_idx,
+                i64::MIN,
+                target_ts,
+                target_ts,
+                ffmpeg_next::ffi::AVSEEK_FLAG_BACKWARD,
+            )
+        };
+        // 2. 若目标时间戳略早于首包 start_time（如 0ms / #EXTINF 舍入误差），放宽 max_ts 接受首包。
+        if rc < 0 && !self.cancel.load(Ordering::Acquire) {
+            rc = unsafe {
+                ffmpeg_next::ffi::avformat_seek_file(
+                    self.input.as_mut_ptr(),
+                    stream_idx,
+                    i64::MIN,
+                    target_ts,
+                    i64::MAX,
+                    0,
+                )
+            };
+        }
+        // 3. 兼容仅实现旧 read_seek 的解复用器：回退 av_seek_frame + AVSEEK_FLAG_BACKWARD。
+        if rc < 0 && !self.cancel.load(Ordering::Acquire) {
+            rc = unsafe {
+                ffmpeg_next::ffi::av_seek_frame(
+                    self.input.as_mut_ptr(),
+                    stream_idx,
+                    target_ts,
+                    ffmpeg_next::ffi::AVSEEK_FLAG_BACKWARD,
+                )
+            };
+        }
+        if rc < 0 {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(DecoderError::Cancelled);
+            }
+            return Err(map_ffmpeg_err(ffmpeg_next::Error::from(rc), &self.cancel));
         }
         self.decoder.flush();
         self.eof_sent = false;
@@ -1130,5 +1150,169 @@ mod tests {
             2,
             "crossing into segment #3 should have fetched only segments #2 and #3"
         );
+    }
+
+    #[test]
+    fn streaming_fmp4_seek_near_zero_and_segment_start_within_probe_window_succeeds() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 3 个分片，每片 54 包 ALAC (~5.015s, ~885 KB/片；前 3 包约 49 KB > 32 KB AVIO 缓冲)
+        let (init, fragments) = synthesize_alac_cmaf_fragments(3, 54);
+
+        struct UnknownSizeReader {
+            chunks: Vec<Vec<u8>>,
+            offsets: Vec<u64>,
+            total_len: u64,
+            remaining: std::collections::VecDeque<Vec<u8>>,
+            pos: u64,
+            fetched: Arc<AtomicUsize>,
+        }
+        impl UnknownSizeReader {
+            fn new(init: Vec<u8>, frags: Vec<Vec<u8>>, fetched: Arc<AtomicUsize>) -> Self {
+                let len = init.len() as u64;
+                Self {
+                    chunks: vec![init],
+                    offsets: vec![0],
+                    total_len: len,
+                    remaining: frags.into(),
+                    pos: 0,
+                    fetched,
+                }
+            }
+            fn fetch_next(&mut self) -> bool {
+                let Some(next) = self.remaining.pop_front() else {
+                    return false;
+                };
+                self.fetched.fetch_add(1, Ordering::AcqRel);
+                self.offsets.push(self.total_len);
+                self.total_len += next.len() as u64;
+                self.chunks.push(next);
+                true
+            }
+        }
+        impl Read for UnknownSizeReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                loop {
+                    if self.pos < self.total_len {
+                        let idx = match self.offsets.binary_search(&self.pos) {
+                            Ok(i) => i,
+                            Err(i) => i.saturating_sub(1),
+                        };
+                        let off = (self.pos - self.offsets[idx]) as usize;
+                        let chunk = &self.chunks[idx];
+                        let n = (chunk.len() - off).min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[off..off + n]);
+                        self.pos += n as u64;
+                        return Ok(n);
+                    }
+                    if !self.fetch_next() {
+                        return Ok(0);
+                    }
+                }
+            }
+        }
+        impl Seek for UnknownSizeReader {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                match pos {
+                    SeekFrom::Start(p) => {
+                        while p > self.total_len && self.fetch_next() {}
+                        self.pos = p.min(self.total_len);
+                        Ok(self.pos)
+                    }
+                    SeekFrom::Current(d) => {
+                        let next = (self.pos as i64).saturating_add(d);
+                        if next < 0 {
+                            return Err(io::Error::new(ErrorKind::InvalidInput, "negative seek"));
+                        }
+                        let next_u = next as u64;
+                        while next_u > self.total_len && self.fetch_next() {}
+                        self.pos = next_u.min(self.total_len);
+                        Ok(self.pos)
+                    }
+                    SeekFrom::End(_) => Err(io::Error::new(ErrorKind::Unsupported, "unknown size")),
+                }
+            }
+        }
+
+        // 测试从 0:00 附近（含探测窗口内 0ms / 50ms / 100ms / 200ms / 500ms）精确 Seek 后能连续解码，绝不报 EPIPE 或提前 EOF
+        for target_ms in [0u64, 50, 100, 200, 500] {
+            let fetched = Arc::new(AtomicUsize::new(0));
+            let reader =
+                UnknownSizeReader::new(init.clone(), fragments.clone(), Arc::clone(&fetched));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut dec = FfmpegDecoder::open_reader(reader, Some("stream.m4a"), cancel)
+                .expect("open streaming ALAC fMP4 at seg0");
+            dec.seek_ms(target_ms)
+                .unwrap_or_else(|e| panic!("seek_ms({target_ms}) failed: {e}"));
+
+            let first = dec
+                .read_next_chunk()
+                .unwrap_or_else(|e| {
+                    panic!("read_next_chunk after seek_ms({target_ms}) failed: {e}")
+                })
+                .unwrap_or_else(|| panic!("premature EOF after seek_ms({target_ms})"));
+            assert_eq!(first.frames, 4_096);
+            assert!(
+                first.pts_ms <= target_ms + 100,
+                "target_ms={target_ms}, got first pts_ms={}",
+                first.pts_ms
+            );
+
+            // 继续解出至少 10 帧，确认不会中途断裂
+            let mut prev_pts = first.pts_ms;
+            for step in 0..10 {
+                let next = dec
+                    .read_next_chunk()
+                    .unwrap_or_else(|e| {
+                        panic!("step {step} after seek_ms({target_ms}) failed: {e}")
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("premature EOF at step {step} after seek_ms({target_ms})")
+                    });
+                assert!(next.pts_ms >= prev_pts);
+                prev_pts = next.pts_ms;
+            }
+            assert_eq!(
+                fetched.load(Ordering::Acquire),
+                1,
+                "seek_ms({target_ms}) inside seg0 must only fetch seg0"
+            );
+        }
+    }
+
+    #[test]
+    fn random_access_repeated_back_and_forth_seeks_including_zero_and_post_eof() {
+        let (init, fragments) = synthesize_alac_cmaf_fragments(3, 24);
+        let mut full_fmp4 = init;
+        for frag in fragments {
+            full_fmp4.extend_from_slice(&frag);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut dec = FfmpegDecoder::open_reader(Cursor::new(full_fmp4), Some("full.m4a"), cancel)
+            .expect("open random-access ALAC fMP4");
+
+        // 读到完整 EOF 后回退到 0ms，再连续前后多次 Seek（含 0ms / 首个分片内部 / 后段）
+        while dec.read_next_chunk().expect("drain to eof").is_some() {}
+
+        for target_ms in [0u64, 4_500, 120, 6_000, 0, 50, 2_200, 0] {
+            dec.seek_ms(target_ms)
+                .unwrap_or_else(|e| panic!("random-access seek_ms({target_ms}) failed: {e}"));
+            let chunk = dec
+                .read_next_chunk()
+                .unwrap_or_else(|e| panic!("read after seek_ms({target_ms}) failed: {e}"))
+                .unwrap_or_else(|| panic!("unexpected EOF after seek_ms({target_ms})"));
+            assert_eq!(chunk.frames, 4_096);
+            assert!(
+                chunk.pts_ms <= target_ms + 150,
+                "target={target_ms}ms got pts={}ms",
+                chunk.pts_ms
+            );
+            // 再多解一帧确保解码器状态未损坏
+            let second = dec
+                .read_next_chunk()
+                .expect("second chunk after seek")
+                .expect("second chunk present");
+            assert!(second.pts_ms >= chunk.pts_ms);
+        }
     }
 }

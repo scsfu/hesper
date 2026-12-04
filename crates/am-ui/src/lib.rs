@@ -145,7 +145,11 @@ mod tests {
         assert!(css.contains("min-width: 32px;"));
         assert!(css.contains("min-height: 32px;"));
         assert!(css.contains("padding: 0px;"));
-        assert!(css.contains("background-color: alpha(white, 0.18);"));
+        assert!(css.contains("background-color: transparent;"));
+        assert!(
+            !css.contains("background-color: alpha(white, 0.18);"),
+            "unfavorited .favorite-btn must not have a permanent gray backdrop"
+        );
         assert!(css.contains("button.favorite-btn.is-favorited"));
         assert!(css.contains(".hesper-track-more-menu"));
         assert!(css.contains("label.hesper-preview-badge"));
