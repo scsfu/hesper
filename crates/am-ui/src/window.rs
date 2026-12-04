@@ -2559,6 +2559,20 @@ mod tests {
                     .property::<bool>("visible")
             );
             assert!(win.lyrics_page().is_controls_revealed());
+            assert_eq!(
+                win.lyrics_page().controls_reveal_box().valign(),
+                gtk::Align::End
+            );
+            assert_eq!(
+                win.lyrics_page().controls_reveal_box().parent().as_ref(),
+                Some(
+                    win.lyrics_page()
+                        .imp()
+                        .root_overlay
+                        .upcast_ref::<gtk::Widget>()
+                )
+            );
+            assert_eq!(win.lyrics_page().controls_reveal_box().width_request(), 640);
             assert!(
                 (480..=540).contains(&win.lyrics_page().imp().left_width_guide.content_width())
             );
@@ -2593,7 +2607,7 @@ mod tests {
                     .property::<bool>("focus-on-click")
             );
 
-            // 第 4 行右端 ⭐ 喜爱/取消喜爱按钮切换与动作派发（固定 32x32 居中 GtkImage + 双态 Apple Music SVG）
+            // 歌名行右端轻量 24px ⭐ 喜爱/取消喜爱按钮切换与动作派发（24x24 居中 GtkImage + 双态 Apple Music SVG）
             while win.action_receiver().try_recv().is_ok() {}
             let fav_btn = win.lyrics_page().favorite_button();
             let fav_icon = win.lyrics_page().favorite_icon();
@@ -2601,10 +2615,10 @@ mod tests {
             assert!(!fav_btn.property::<bool>("focus-on-click"));
             assert_eq!(fav_btn.halign(), gtk::Align::Center);
             assert_eq!(fav_btn.valign(), gtk::Align::Center);
-            assert_eq!(fav_btn.width_request(), 32);
-            assert_eq!(fav_btn.height_request(), 32);
+            assert_eq!(fav_btn.width_request(), 24);
+            assert_eq!(fav_btn.height_request(), 24);
             assert!(fav_btn.has_css_class("favorite-btn"));
-            assert_eq!(fav_icon.pixel_size(), 32);
+            assert_eq!(fav_icon.pixel_size(), 24);
             assert!(!win.lyrics_page().is_track_favorite());
             assert_eq!(
                 fav_icon.icon_name().as_deref(),
@@ -2617,7 +2631,7 @@ mod tests {
                     let paintable = theme.lookup_icon(
                         name,
                         &[],
-                        32,
+                        24,
                         1,
                         gtk::TextDirection::Ltr,
                         gtk::IconLookupFlags::empty(),

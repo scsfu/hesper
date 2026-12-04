@@ -174,24 +174,27 @@ pub fn compute_lyrics_cover_side(width: i32, height: i32) -> i32 {
     by_h.min(by_w).clamp(280, 480)
 }
 
-/// 宽屏全屏歌词页分栏几何尺寸（左栏约 `38%–42%`，中缝 `40–56px`）。
+/// 宽屏全屏歌词页分栏几何尺寸（左栏约 `38%–42%`，中缝 `40–56px`）与底部悬浮播控栏宽度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FullscreenLayoutMetrics {
     pub left_column_width: i32,
     pub cover_side: i32,
     pub column_gap: i32,
+    pub floating_bar_width: i32,
 }
 
-/// 根据窗口宽高计算 SPlayer-Next 比例左栏宽、封面尺寸与中缝呼吸间距。
+/// 根据窗口宽高计算 SPlayer-Next 比例左栏宽、封面尺寸、中缝间距与底部悬浮条宽（`min(640px, 72%)`）。
 pub fn compute_fullscreen_layout_metrics(width: i32, height: i32) -> FullscreenLayoutMetrics {
     let w = f64::from(width.max(760));
     let cover_side = compute_lyrics_cover_side(width, height);
     let column_gap = (w * 0.036).round().clamp(40.0, 56.0) as i32;
     let left_column_width = (w * 0.39).round().clamp(f64::from(cover_side + 16), 760.0) as i32;
+    let floating_bar_width = (w * 0.72).round().clamp(440.0, 640.0) as i32;
     FullscreenLayoutMetrics {
         left_column_width,
         cover_side,
         column_gap,
+        floating_bar_width,
     }
 }
 
@@ -513,6 +516,7 @@ mod imp {
         pub last_cover_side: Cell<i32>,
         pub last_left_col_w: Cell<i32>,
         pub last_col_gap: Cell<i32>,
+        pub last_floating_bar_w: Cell<i32>,
         pub pending_cover_resize: Cell<bool>,
         pub reveal_state: RefCell<ControlsRevealState>,
         pub idle_hide_source: RefCell<Option<glib::SourceId>>,
@@ -603,6 +607,7 @@ mod imp {
                 last_cover_side: Cell::new(0),
                 last_left_col_w: Cell::new(0),
                 last_col_gap: Cell::new(0),
+                last_floating_bar_w: Cell::new(0),
                 pending_cover_resize: Cell::new(false),
                 reveal_state: RefCell::new(ControlsRevealState::default()),
                 idle_hide_source: RefCell::new(None),
@@ -689,7 +694,8 @@ mod imp {
                 let target = compute_fullscreen_layout_metrics(width, height);
                 if ((target.cover_side - self.last_cover_side.get()).abs() >= 12
                     || (target.left_column_width - self.last_left_col_w.get()).abs() >= 16
-                    || (target.column_gap - self.last_col_gap.get()).abs() >= 4)
+                    || (target.column_gap - self.last_col_gap.get()).abs() >= 4
+                    || (target.floating_bar_width - self.last_floating_bar_w.get()).abs() >= 12)
                     && !self.pending_cover_resize.replace(true)
                 {
                     let page_weak = self.obj().downgrade();
@@ -738,6 +744,7 @@ impl HesperLyricsPage {
             if imp.last_cover_side.get() != metrics.cover_side
                 || imp.last_left_col_w.get() != metrics.left_column_width
                 || imp.last_col_gap.get() != metrics.column_gap
+                || imp.last_floating_bar_w.get() != metrics.floating_bar_width
             {
                 imp.pending_cover_resize.set(false);
                 self.apply_wide_metrics(metrics);
@@ -750,12 +757,19 @@ impl HesperLyricsPage {
         imp.last_cover_side.set(metrics.cover_side);
         imp.last_left_col_w.set(metrics.left_column_width);
         imp.last_col_gap.set(metrics.column_gap);
+        imp.last_floating_bar_w.set(metrics.floating_bar_width);
         imp.body_box.set_spacing(metrics.column_gap);
         imp.left_width_guide
             .set_content_width(metrics.left_column_width);
         imp.left_clamp.set_maximum_size(metrics.cover_side);
         imp.cover_frame.set_responsive_size(120, metrics.cover_side);
         imp.left_inner_box.set_size_request(metrics.cover_side, -1);
+        imp.controls_reveal_box.set_halign(gtk::Align::Center);
+        imp.controls_reveal_box.set_margin_start(0);
+        imp.controls_reveal_box.set_margin_end(0);
+        imp.controls_reveal_box.set_margin_bottom(24);
+        imp.controls_reveal_box
+            .set_size_request(metrics.floating_bar_width, -1);
     }
 
     /// 注入无锁 PipeWire 音频时钟接口，驱动全屏进度条按 VSync 帧级平滑推进。
@@ -1034,6 +1048,7 @@ impl HesperLyricsPage {
         });
 
         let motion_ctrl = gtk::EventControllerMotion::new();
+        motion_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
         let page_weak_enter = self.downgrade();
         motion_ctrl.connect_enter(move |_, x, y| {
             if let Some(page) = page_weak_enter.upgrade() {
@@ -1075,20 +1090,20 @@ impl HesperLyricsPage {
                 page.apply_reveal_timer_action(action);
             }
         });
-        imp.foreground_box.add_controller(motion_ctrl);
+        imp.root_overlay.add_controller(motion_ctrl);
     }
 
-    fn point_in_controls_box(&self, fg_x: f64, fg_y: f64) -> bool {
+    fn point_in_controls_box(&self, overlay_x: f64, overlay_y: f64) -> bool {
         let imp = self.imp();
         let w = imp.controls_reveal_box.width() as f32;
         let h = imp.controls_reveal_box.height() as f32;
         if w <= 0.0 || h <= 0.0 {
             return false;
         }
-        imp.foreground_box
+        imp.root_overlay
             .compute_point(
                 &*imp.controls_reveal_box,
-                &graphene::Point::new(fg_x as f32, fg_y as f32),
+                &graphene::Point::new(overlay_x as f32, overlay_y as f32),
             )
             .is_some_and(|pt| pt.x() >= 0.0 && pt.x() <= w && pt.y() >= 0.0 && pt.y() <= h)
     }
@@ -1402,8 +1417,14 @@ impl HesperLyricsPage {
             imp.last_cover_side.set(0);
             imp.last_left_col_w.set(0);
             imp.last_col_gap.set(0);
+            imp.last_floating_bar_w.set(0);
             imp.left_width_guide.set_content_width(0);
             imp.left_inner_box.set_size_request(-1, -1);
+            imp.controls_reveal_box.set_size_request(-1, -1);
+            imp.controls_reveal_box.set_halign(gtk::Align::Fill);
+            imp.controls_reveal_box.set_margin_start(14);
+            imp.controls_reveal_box.set_margin_end(14);
+            imp.controls_reveal_box.set_margin_bottom(14);
             imp.foreground_box.set_margin_start(14);
             imp.foreground_box.set_margin_end(14);
             imp.foreground_box.set_margin_top(10);
@@ -1461,7 +1482,7 @@ impl HesperLyricsPage {
             imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
             imp.mute_button.set_visible(true);
             imp.volume_scale.set_visible(true);
-            imp.volume_row.set_halign(gtk::Align::Fill);
+            imp.volume_row.set_halign(gtk::Align::End);
             imp.volume_row.set_visible(true);
         }
     }
@@ -1845,6 +1866,11 @@ mod tests {
         assert!((480..=540).contains(&m.left_column_width));
         assert!((40..=56).contains(&m.column_gap));
         assert!((280..=480).contains(&m.cover_side));
+        assert_eq!(m.floating_bar_width, 640);
+        assert_eq!(
+            compute_fullscreen_layout_metrics(800, 600).floating_bar_width,
+            576
+        );
     }
 
     #[test]
