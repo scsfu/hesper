@@ -1321,6 +1321,11 @@ impl HesperWindow {
         self.imp().lyrics_page.track_menu_capabilities()
     }
 
+    /// 切歌时预同步当前曲目 ID 并立即重置 ⭐ 为未喜爱态，避免旧曲残留与快照回写竞态。
+    pub fn set_active_track_id(&self, track_id: Option<&str>) {
+        self.imp().lyrics_page.set_active_track_id(track_id);
+    }
+
     /// 同步当前播放曲目的喜爱状态至全屏歌词页 ⭐ 按钮与 `⋮` 菜单。
     pub fn set_track_favorite(&self, favorite: bool) {
         self.imp().lyrics_page.set_track_favorite(favorite);
@@ -2526,24 +2531,34 @@ mod tests {
                 "Berliner Philharmoniker & Herbert von Karajan — Beethoven: Complete Symphonies"
             );
 
-            // 第 4 行右端 ⭐ 喜爱/取消喜爱按钮切换与动作派发
+            // 第 4 行右端 ⭐ 喜爱/取消喜爱按钮切换与动作派发（双态 Apple Music SVG 与 CSS 类）
             while win.action_receiver().try_recv().is_ok() {}
             assert!(win.lyrics_page().favorite_button().is_sensitive());
+            assert!(
+                win.lyrics_page()
+                    .favorite_button()
+                    .has_css_class("favorite-btn")
+            );
             assert!(!win.lyrics_page().is_track_favorite());
             assert_eq!(
                 win.lyrics_page().favorite_button().icon_name().as_deref(),
-                Some("non-starred-symbolic")
+                Some(crate::STAR_OUTLINE_ICON)
             );
+            if let Some(display) = gtk::gdk::Display::default() {
+                let theme = gtk::IconTheme::for_display(&display);
+                assert!(theme.has_icon(crate::STAR_OUTLINE_ICON));
+                assert!(theme.has_icon(crate::STAR_FILLED_BADGE_ICON));
+            }
             win.lyrics_page().favorite_button().emit_clicked();
             assert!(win.lyrics_page().is_track_favorite());
             assert_eq!(
                 win.lyrics_page().favorite_button().icon_name().as_deref(),
-                Some("starred-symbolic")
+                Some(crate::STAR_FILLED_BADGE_ICON)
             );
             assert!(
                 win.lyrics_page()
                     .favorite_button()
-                    .has_css_class("hesper-favorite-active")
+                    .has_css_class("is-favorited")
             );
             assert_eq!(
                 win.action_receiver().try_recv().ok(),
@@ -2554,12 +2569,53 @@ mod tests {
             );
             win.lyrics_page().favorite_button().emit_clicked();
             assert!(!win.lyrics_page().is_track_favorite());
+            assert!(
+                !win.lyrics_page()
+                    .favorite_button()
+                    .has_css_class("is-favorited")
+            );
+            assert_eq!(
+                win.lyrics_page().favorite_button().icon_name().as_deref(),
+                Some(crate::STAR_OUTLINE_ICON)
+            );
             assert_eq!(
                 win.action_receiver().try_recv().ok(),
                 Some(UiAction::SetTrackFavorite {
                     track_id: "track-sym-9".to_string(),
                     favorite: false,
                 })
+            );
+
+            // 验证 TrackSelected 先到达后，异步设置喜爱不会被同曲目的后续 PlaybackSnapshot 擦除，切新曲才重置
+            win.set_active_track_id(Some("track-preloaded-fav"));
+            assert!(!win.lyrics_page().is_track_favorite());
+            win.set_track_favorite(true);
+            let preloaded_snap = PlaybackSnapshot {
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: "track-preloaded-fav".to_string(),
+                    title: "Preloaded".to_string(),
+                    artist: "Artist".to_string(),
+                    album: "Album".to_string(),
+                    codec: "ALAC".to_string(),
+                    sample_rate_hz: 44_100,
+                    bit_depth: 16,
+                    channels: 2,
+                    duration_ms: 180_000,
+                }),
+                ..playing_snap.clone()
+            };
+            win.bind_playback_snapshot(&preloaded_snap);
+            assert!(win.lyrics_page().is_track_favorite());
+            assert!(
+                win.lyrics_page()
+                    .favorite_button()
+                    .has_css_class("is-favorited")
+            );
+            win.bind_playback_snapshot(&playing_snap);
+            assert!(!win.lyrics_page().is_track_favorite());
+            assert_eq!(
+                win.lyrics_page().favorite_button().icon_name().as_deref(),
+                Some(crate::STAR_OUTLINE_ICON)
             );
 
             // 第 5 行 `⋮` 更多菜单：默认全未接通 -> 整颗 `⋮` 按钮与全部 8 项均隐藏（零空壳）

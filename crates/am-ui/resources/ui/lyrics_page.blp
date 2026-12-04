@@ -406,13 +406,13 @@ template $HesperLyricsPage: Gtk.Box {
 
                 [end]
                 Gtk.Button favorite_button {
-                  icon-name: "non-starred-symbolic";
+                  icon-name: "hesper-star-outline-symbolic";
                   tooltip-text: "Favorite Track";
                   valign: center;
                   width-request: 36;
                   height-request: 36;
                   sensitive: false;
-                  styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-favorite-btn"]
+                  styles ["flat", "circular", "hesper-lyrics-top-btn", "favorite-btn"]
                 }
               }
 
@@ -619,7 +619,7 @@ template $HesperLyricsPage: Gtk.Box {
                           spacing: 10;
 
                           Gtk.Image menu_favorite_icon {
-                            icon-name: "non-starred-symbolic";
+                            icon-name: "hesper-star-outline-symbolic";
                             pixel-size: 16;
                           }
 

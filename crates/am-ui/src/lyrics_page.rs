@@ -21,6 +21,11 @@ use crate::player_bar::{
 use crate::seek::SeekScaleController;
 use crate::window::UiAction;
 
+/// 未喜爱空心圆角五角星内置符号图标名称（registered via `/io/github/hesper/Hesper/icons`）。
+pub const STAR_OUTLINE_ICON: &str = "hesper-star-outline-symbolic";
+/// 已喜爱实心圆底镂空五角星内置符号图标名称。
+pub const STAR_FILLED_BADGE_ICON: &str = "hesper-star-filled-badge-symbolic";
+
 /// 全屏歌词页第 5 行 `⋮` 更多菜单支持的曲目操作项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrackMenuAction {
@@ -781,9 +786,9 @@ impl HesperLyricsPage {
 
         imp.favorite_button.set_sensitive(has_track);
         imp.favorite_button.set_icon_name(if fav {
-            "starred-symbolic"
+            STAR_FILLED_BADGE_ICON
         } else {
-            "non-starred-symbolic"
+            STAR_OUTLINE_ICON
         });
         imp.favorite_button.set_tooltip_text(Some(if fav {
             "Remove from Favorites"
@@ -791,16 +796,15 @@ impl HesperLyricsPage {
             "Favorite Track"
         }));
         if fav {
-            imp.favorite_button.add_css_class("hesper-favorite-active");
+            imp.favorite_button.add_css_class("is-favorited");
         } else {
-            imp.favorite_button
-                .remove_css_class("hesper-favorite-active");
+            imp.favorite_button.remove_css_class("is-favorited");
         }
 
         imp.menu_favorite_icon.set_icon_name(Some(if fav {
-            "starred-symbolic"
+            STAR_FILLED_BADGE_ICON
         } else {
-            "non-starred-symbolic"
+            STAR_OUTLINE_ICON
         }));
         imp.menu_favorite_label.set_label(if fav {
             "Remove from Favorites"
@@ -900,6 +904,19 @@ impl HesperLyricsPage {
 
     pub fn track_menu_capabilities(&self) -> TrackMenuCapabilities {
         self.imp().menu_capabilities.get()
+    }
+
+    /// 切歌时预设当前曲目 ID 并立即清空评分图标，避免后续到达的 `PlaybackSnapshot` 擦除异步查询结果。
+    pub fn set_active_track_id(&self, track_id: Option<&str>) {
+        let imp = self.imp();
+        let next = track_id.map(str::to_string);
+        if *imp.current_track_id.borrow() != next {
+            *imp.current_track_id.borrow_mut() = next;
+            imp.seek_controller.reset();
+            imp.track_favorite.set(false);
+            imp.track_disliked.set(false);
+            self.sync_track_rating_visuals();
+        }
     }
 
     /// 同步当前曲目的喜爱态（与第 4 行 ⭐ 按钮及 `⋮` 菜单项双向联动）。

@@ -656,12 +656,18 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(resp.bytes().await?.to_vec())
     }
 
-    /// 查询曲目当前的个人评分状态（喜爱 / 减少推荐 / 未评分）。
+    /// 查询曲目当前的个人评分状态（优先目录曲目 `GET /v1/me/ratings/songs?ids={id}`，仅资料库 ID 时回退 `library-songs`）。
+    ///
+    /// - `data[0].attributes.value == 1` -> `Ok(Some(SongRating::Love))`
+    /// - `data[0].attributes.value == -1` -> `Ok(Some(SongRating::Dislike))`
+    /// - HTTP `404` 或 `data` 为空数组视为正常未评分（`Ok(None)`）。
     pub async fn fetch_song_rating(&self, song_id: &str) -> Result<Option<SongRating>, AmpError> {
         let (resource, resolved_id) = self.resolve_rating_target(song_id).await?;
-        let url = format!("{}/v1/me/ratings/{resource}/{resolved_id}", self.base_url);
+        let mut url = url::Url::parse(&format!("{}/v1/me/ratings/{resource}", self.base_url))
+            .map_err(|e| AmpError::Parse(e.to_string()))?;
+        url.query_pairs_mut().append_pair("ids", &resolved_id);
         match self
-            .request_optional_json_with_auth(reqwest::Method::GET, &url, None, true, true)
+            .request_optional_json_with_auth(reqwest::Method::GET, url.as_str(), None, true, true)
             .await
         {
             Ok(Some(json)) => Ok(json
@@ -674,7 +680,15 @@ impl<S: SecretStorage> AmpClient<S> {
         }
     }
 
-    /// 设置曲目个人评分：`SongRating::Love` (`value = 1`) 或 `SongRating::Dislike` (`value = -1`)。
+    /// 便捷查询曲目是否已喜爱（`value == 1` 映射 `Ok(true)`；`404` 或空 `data` 映射 `Ok(false)`）。
+    pub async fn is_song_favorited(&self, song_id: &str) -> Result<bool, AmpError> {
+        Ok(matches!(
+            self.fetch_song_rating(song_id).await?,
+            Some(SongRating::Love)
+        ))
+    }
+
+    /// 设置曲目个人评分（按 ID 类型分流 `songs` / `library-songs`）：`SongRating::Love` (`value = 1`) 或 `SongRating::Dislike` (`value = -1`)。
     pub async fn set_song_rating(&self, song_id: &str, rating: SongRating) -> Result<(), AmpError> {
         let (resource, resolved_id) = self.resolve_rating_target(song_id).await?;
         let url = format!("{}/v1/me/ratings/{resource}/{resolved_id}", self.base_url);
@@ -690,7 +704,7 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(())
     }
 
-    /// 取消喜爱 / 清除曲目个人评分（`DELETE /v1/me/ratings/songs/{id}`）。
+    /// 取消喜爱 / 清除曲目个人评分（按 ID 类型分流 `DELETE /v1/me/ratings/songs/{id}` 或 `library-songs/{id}`）。
     pub async fn delete_song_rating(&self, song_id: &str) -> Result<(), AmpError> {
         let (resource, resolved_id) = self.resolve_rating_target(song_id).await?;
         let url = format!("{}/v1/me/ratings/{resource}/{resolved_id}", self.base_url);
@@ -705,17 +719,17 @@ impl<S: SecretStorage> AmpClient<S> {
         }
     }
 
-    /// 喜爱曲目（`PUT /v1/me/ratings/songs/{id}`，`value = 1`）。
+    /// 喜爱曲目（`PUT /v1/me/ratings/{songs|library-songs}/{id}`，`value = 1`）。
     pub async fn love_song(&self, song_id: &str) -> Result<(), AmpError> {
         self.set_song_rating(song_id, SongRating::Love).await
     }
 
-    /// 取消喜爱曲目（`DELETE /v1/me/ratings/songs/{id}`）。
+    /// 取消喜爱曲目（`DELETE /v1/me/ratings/{songs|library-songs}/{id}`）。
     pub async fn unlove_song(&self, song_id: &str) -> Result<(), AmpError> {
         self.delete_song_rating(song_id).await
     }
 
-    /// 减少推荐 / 不喜欢曲目（`PUT /v1/me/ratings/songs/{id}`，`value = -1`）。
+    /// 减少推荐 / 不喜欢曲目（`PUT /v1/me/ratings/{songs|library-songs}/{id}`，`value = -1`）。
     pub async fn dislike_song(&self, song_id: &str) -> Result<(), AmpError> {
         self.set_song_rating(song_id, SongRating::Dislike).await
     }
@@ -2675,9 +2689,13 @@ track_gr128.m3u8
                             "403 Forbidden",
                             format!(r#"{{"error":"forbidden","echo":"{echo_tok}"}}"#).into_bytes(),
                         )
-                    } else if (method == "PUT" || method == "GET")
-                        && path == "/v1/me/ratings/songs/1440857781"
-                    {
+                    } else if method == "GET" && path == "/v1/me/ratings/songs?ids=1440857781" {
+                        (
+                            "200 OK",
+                            br#"{"data":[{"id":"1440857781","type":"ratings","attributes":{"value":1}}]}"#
+                                .to_vec(),
+                        )
+                    } else if method == "PUT" && path == "/v1/me/ratings/songs/1440857781" {
                         (
                             "200 OK",
                             br#"{"data":[{"id":"1440857781","type":"ratings","attributes":{"value":1}}]}"#
@@ -2809,5 +2827,234 @@ track_gr128.m3u8
         assert!(err403.is_auth_expired());
         assert!(!format!("{err403}").contains(user_secret));
         assert!(!err403.user_toast_message().contains(user_secret));
+    }
+
+    #[tokio::test]
+    async fn ratings_route_catalog_vs_library_ids_and_handle_404_and_empty_data() {
+        use crate::auth::{AuthError, DeveloperTokenProvider, SecretStorage, SecretString};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex as TokioMutex;
+
+        #[derive(Default)]
+        struct RatingMockStore {
+            tok: TokioMutex<Option<SecretString>>,
+        }
+        impl SecretStorage for RatingMockStore {
+            async fn load_media_user_token(&self) -> Result<Option<SecretString>, AuthError> {
+                Ok(self.tok.lock().await.clone())
+            }
+            async fn save_media_user_token(&self, token: &SecretString) -> Result<(), AuthError> {
+                *self.tok.lock().await = Some(token.clone());
+                Ok(())
+            }
+            async fn delete_media_user_token(&self) -> Result<(), AuthError> {
+                *self.tok.lock().await = None;
+                Ok(())
+            }
+        }
+
+        let recorded: Arc<TokioMutex<Vec<(String, String, String)>>> =
+            Arc::new(TokioMutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&recorded_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    let header_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    let first_line = head.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let body_str =
+                        String::from_utf8_lossy(&raw[header_end..header_end + content_len])
+                            .to_string();
+                    rec.lock()
+                        .await
+                        .push((method.clone(), path.clone(), body_str));
+
+                    let (status, body): (&str, Vec<u8>) = if method == "GET"
+                        && path == "/v1/me/library/songs/i.withcat88/catalog"
+                    {
+                        (
+                            "200 OK",
+                            br#"{"data":[{"id":"88001","type":"songs"}]}"#.to_vec(),
+                        )
+                    } else if method == "GET" && path == "/v1/me/ratings/songs?ids=88001" {
+                        (
+                            "200 OK",
+                            br#"{"data":[{"id":"88001","type":"ratings","attributes":{"value":1}}]}"#
+                                .to_vec(),
+                        )
+                    } else if method == "GET" && path == "/v1/me/ratings/songs?ids=99002" {
+                        ("200 OK", br#"{"data":[]}"#.to_vec())
+                    } else if method == "GET" && path == "/v1/me/ratings/songs?ids=99003" {
+                        ("404 Not Found", Vec::new())
+                    } else if method == "GET" && path == "/v1/me/ratings/songs?ids=99004" {
+                        (
+                            "200 OK",
+                            br#"{"data":[{"id":"99004","type":"ratings","attributes":{"value":-1}}]}"#
+                                .to_vec(),
+                        )
+                    } else if method == "GET"
+                        && path == "/v1/me/ratings/library-songs?ids=i.libonly99"
+                    {
+                        (
+                            "200 OK",
+                            br#"{"data":[{"id":"i.libonly99","type":"ratings","attributes":{"value":1}}]}"#
+                                .to_vec(),
+                        )
+                    } else if method == "GET"
+                        && path == "/v1/me/ratings/library-songs?ids=i.libempty10"
+                    {
+                        ("200 OK", br#"{"data":[]}"#.to_vec())
+                    } else if method == "GET" && path == "/v1/me/ratings/library-songs?ids=i.lib404"
+                    {
+                        ("404 Not Found", Vec::new())
+                    } else if method == "PUT"
+                        && (path == "/v1/me/ratings/library-songs/i.libonly99"
+                            || path == "/v1/me/ratings/songs/88001")
+                    {
+                        ("200 OK", br#"{"data":[]}"#.to_vec())
+                    } else if method == "DELETE"
+                        && (path == "/v1/me/ratings/library-songs/i.libonly99"
+                            || path == "/v1/me/ratings/songs/88001")
+                    {
+                        ("204 No Content", Vec::new())
+                    } else {
+                        ("404 Not Found", Vec::new())
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let http = Client::new();
+        let dev = Arc::new(DeveloperTokenProvider::with_custom_endpoints(
+            http.clone(),
+            base_url.clone(),
+            Some("TEST_DEV_TOKEN".to_string()),
+            None,
+        ));
+        let store = Arc::new(RatingMockStore::default());
+        let auth = Arc::new(AuthSessionManager::new(dev, store));
+        auth.import_media_user_token(SecretString::new("TEST_MUT_TOKEN".to_string()))
+            .await
+            .expect("import mut");
+        let amp = AmpClient::with_base_url(http, Arc::clone(&auth), base_url);
+
+        // Catalog ID 分流与解析：value == 1 / data == [] / HTTP 404 / value == -1
+        assert!(amp.is_song_favorited("88001").await.expect("88001 fav"));
+        assert!(!amp.is_song_favorited("99002").await.expect("99002 empty"));
+        assert!(!amp.is_song_favorited("99003").await.expect("99003 404"));
+        assert!(!amp.is_song_favorited("99004").await.expect("99004 dislike"));
+        assert_eq!(
+            amp.fetch_song_rating("99004").await.expect("99004 rating"),
+            Some(SongRating::Dislike)
+        );
+
+        // 仅资料库 ID（catalog 查无此曲）分流到 library-songs
+        assert!(
+            amp.is_song_favorited("i.libonly99")
+                .await
+                .expect("i.libonly99 fav")
+        );
+        assert!(
+            !amp.is_song_favorited("i.libempty10")
+                .await
+                .expect("i.libempty10 empty")
+        );
+        assert!(
+            !amp.is_song_favorited("i.lib404")
+                .await
+                .expect("i.lib404 404")
+        );
+        amp.love_song("i.libonly99")
+            .await
+            .expect("put library love");
+        amp.unlove_song("i.libonly99")
+            .await
+            .expect("delete library unlove");
+
+        // 有关联 catalog ID 的资料库 ID 优先走 songs
+        assert!(
+            amp.is_song_favorited("i.withcat88")
+                .await
+                .expect("i.withcat88 fav")
+        );
+        amp.love_song("i.withcat88")
+            .await
+            .expect("put resolved catalog love");
+        amp.unlove_song("i.withcat88")
+            .await
+            .expect("delete resolved catalog unlove");
+
+        let logs = recorded.lock().await.clone();
+        assert!(logs.iter().any(|(m, p, b)| {
+            m == "PUT"
+                && p == "/v1/me/ratings/library-songs/i.libonly99"
+                && b == r#"{"attributes":{"value":1},"type":"rating"}"#
+        }));
+        assert!(
+            logs.iter().any(|(m, p, _)| {
+                m == "DELETE" && p == "/v1/me/ratings/library-songs/i.libonly99"
+            })
+        );
+        assert!(
+            logs.iter()
+                .any(|(m, p, _)| { m == "GET" && p == "/v1/me/ratings/songs?ids=88001" })
+        );
+        assert!(logs.iter().any(|(m, p, b)| {
+            m == "PUT"
+                && p == "/v1/me/ratings/songs/88001"
+                && b == r#"{"attributes":{"value":1},"type":"rating"}"#
+        }));
+        assert!(
+            logs.iter()
+                .any(|(m, p, _)| { m == "DELETE" && p == "/v1/me/ratings/songs/88001" })
+        );
     }
 }

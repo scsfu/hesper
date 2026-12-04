@@ -495,22 +495,25 @@ button.hesper-lyrics-quality-badge.hesper-quality-neutral {
   color: rgb(164, 14, 38);
 }
 
-button.hesper-favorite-btn {
+button.favorite-btn {
+  background: alpha(white, 0.16);
+  color: white;
+  border-radius: 9999px;
   transition: color 180ms ease, background-color 180ms ease, transform 140ms ease;
 }
 
-button.hesper-favorite-btn.hesper-favorite-active {
-  color: rgb(255, 200, 72);
-  background-color: rgba(255, 200, 72, 0.16);
+button.favorite-btn:hover {
+  background: alpha(white, 0.24);
 }
 
-button.hesper-favorite-btn.hesper-favorite-active:hover {
-  background-color: rgba(255, 200, 72, 0.24);
+button.favorite-btn.is-favorited {
+  background: transparent;
+  color: white;
+  border-radius: 9999px;
 }
 
-.hesper-light button.hesper-favorite-btn.hesper-favorite-active {
-  color: rgb(196, 132, 0);
-  background-color: rgba(196, 132, 0, 0.14);
+button.favorite-btn.is-favorited:hover {
+  background: alpha(white, 0.12);
 }
 
 .hesper-track-more-menu {

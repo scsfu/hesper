@@ -193,10 +193,16 @@ enum BackendAction {
     SetTrackFavorite {
         track_id: String,
         favorite: bool,
+        rating_op_seq: u64,
+        prev_favorite: bool,
+        prev_disliked: bool,
     },
     SetTrackDisliked {
         track_id: String,
         disliked: bool,
+        rating_op_seq: u64,
+        prev_favorite: bool,
+        prev_disliked: bool,
     },
     AddTrackToLibrary {
         track_id: String,
@@ -317,6 +323,7 @@ enum UiUpdate {
     TrackRatingLoaded {
         session_id: u64,
         track_id: String,
+        rating_op_seq: Option<u64>,
         favorite: bool,
         disliked: bool,
     },
@@ -354,6 +361,9 @@ struct UiBridgeState {
     active_session_id: u64,
     active_track_id: Option<String>,
     active_duration_ms: u64,
+    active_track_favorite: bool,
+    active_track_disliked: bool,
+    rating_op_seq: u64,
     last_error_key: Option<String>,
     last_search_req: Option<[u8; 16]>,
     current_lyrics_generation: u64,
@@ -782,12 +792,46 @@ fn wire_glib_event_loops(
                     let _ = backend_act.try_send(BackendAction::RequestArtworkThumbnail { url });
                 }
                 UiAction::SetTrackFavorite { track_id, favorite } => {
-                    let _ = backend_act
-                        .try_send(BackendAction::SetTrackFavorite { track_id, favorite });
+                    let (rating_op_seq, prev_favorite, prev_disliked) = {
+                        let mut st = state_act.borrow_mut();
+                        let prev_fav = st.active_track_favorite;
+                        let prev_dis = st.active_track_disliked;
+                        let seq = st.rating_op_seq.wrapping_add(1).max(1);
+                        st.rating_op_seq = seq;
+                        st.active_track_favorite = favorite;
+                        if favorite {
+                            st.active_track_disliked = false;
+                        }
+                        (seq, prev_fav, prev_dis)
+                    };
+                    let _ = backend_act.try_send(BackendAction::SetTrackFavorite {
+                        track_id,
+                        favorite,
+                        rating_op_seq,
+                        prev_favorite,
+                        prev_disliked,
+                    });
                 }
                 UiAction::SetTrackDisliked { track_id, disliked } => {
-                    let _ = backend_act
-                        .try_send(BackendAction::SetTrackDisliked { track_id, disliked });
+                    let (rating_op_seq, prev_favorite, prev_disliked) = {
+                        let mut st = state_act.borrow_mut();
+                        let prev_fav = st.active_track_favorite;
+                        let prev_dis = st.active_track_disliked;
+                        let seq = st.rating_op_seq.wrapping_add(1).max(1);
+                        st.rating_op_seq = seq;
+                        st.active_track_disliked = disliked;
+                        if disliked {
+                            st.active_track_favorite = false;
+                        }
+                        (seq, prev_fav, prev_dis)
+                    };
+                    let _ = backend_act.try_send(BackendAction::SetTrackDisliked {
+                        track_id,
+                        disliked,
+                        rating_op_seq,
+                        prev_favorite,
+                        prev_disliked,
+                    });
                 }
                 UiAction::AddTrackToLibrary { track_id } => {
                     let _ = backend_act.try_send(BackendAction::AddTrackToLibrary { track_id });
@@ -843,8 +887,12 @@ fn wire_glib_event_loops(
                     if st.active_session_id == 0 {
                         st.active_track_id = next_track_id;
                         st.active_duration_ms = next_duration_ms;
-                    } else if next_track_id == st.active_track_id && next_duration_ms > 0 {
-                        st.active_duration_ms = next_duration_ms;
+                    } else if next_track_id == st.active_track_id {
+                        if next_duration_ms > 0 {
+                            st.active_duration_ms = next_duration_ms;
+                        }
+                        win.set_track_favorite(st.active_track_favorite);
+                        win.set_track_disliked(st.active_track_disliked);
                     }
 
                     match &snap.state {
@@ -902,15 +950,17 @@ fn wire_glib_event_loops(
                 } => {
                     let mut st = state_upd.borrow_mut();
                     st.active_session_id = session_id;
-                    st.active_track_id = Some(track_id);
+                    st.active_track_id = Some(track_id.clone());
                     st.active_duration_ms = duration_ms;
                     if !is_same_track_seek {
+                        st.active_track_favorite = false;
+                        st.active_track_disliked = false;
+                        st.rating_op_seq = 0;
                         if let Some(lv) = win.lyrics_view() {
                             lv.set_lyrics(None);
                         }
                         win.set_artwork_texture(None);
-                        win.set_track_favorite(false);
-                        win.set_track_disliked(false);
+                        win.set_active_track_id(Some(&track_id));
                     }
                     win.set_playback_position_ms(seek_ms, duration_ms);
                 }
@@ -1063,13 +1113,21 @@ fn wire_glib_event_loops(
                 UiUpdate::TrackRatingLoaded {
                     session_id,
                     track_id,
+                    rating_op_seq,
                     favorite,
                     disliked,
                 } => {
-                    let st = state_upd.borrow();
+                    let mut st = state_upd.borrow_mut();
+                    let seq_matches = match rating_op_seq {
+                        None => st.rating_op_seq == 0,
+                        Some(seq) => st.rating_op_seq == seq,
+                    };
                     if st.active_session_id == session_id
                         && st.active_track_id.as_deref() == Some(&track_id)
+                        && seq_matches
                     {
+                        st.active_track_favorite = favorite;
+                        st.active_track_disliked = disliked;
                         win.set_track_favorite(favorite);
                         win.set_track_disliked(disliked);
                     }
@@ -3779,24 +3837,23 @@ async fn run_backend_coordinator(
                             let _ = ui_tx.send(UiUpdate::AuthStatus(st)).await;
                         }
                     }
-                    BackendAction::SetTrackFavorite { track_id, favorite } => {
+                    BackendAction::SetTrackFavorite {
+                        track_id,
+                        favorite,
+                        rating_op_seq,
+                        prev_favorite,
+                        prev_disliked,
+                    } => {
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
                             let amp = Arc::clone(amp);
                             let ui = ui_tx.clone();
                             let session = active_session_id;
                             tokio::spawn(async move {
-                                let catalog_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
-                                    amp.resolve_catalog_song_id(&track_id)
-                                        .await
-                                        .unwrap_or_else(|_| track_id.clone())
-                                } else {
-                                    track_id.clone()
-                                };
                                 let res = if favorite {
-                                    amp.love_song(&catalog_id).await
+                                    amp.love_song(&track_id).await
                                 } else {
-                                    amp.unlove_song(&catalog_id).await
+                                    amp.unlove_song(&track_id).await
                                 };
                                 match res {
                                     Ok(()) => {
@@ -3804,6 +3861,7 @@ async fn run_backend_coordinator(
                                             .send(UiUpdate::TrackRatingLoaded {
                                                 session_id: session,
                                                 track_id,
+                                                rating_op_seq: Some(rating_op_seq),
                                                 favorite,
                                                 disliked: false,
                                             })
@@ -3821,8 +3879,9 @@ async fn run_backend_coordinator(
                                             .send(UiUpdate::TrackRatingLoaded {
                                                 session_id: session,
                                                 track_id,
-                                                favorite: !favorite,
-                                                disliked: false,
+                                                rating_op_seq: Some(rating_op_seq),
+                                                favorite: prev_favorite,
+                                                disliked: prev_disliked,
                                             })
                                             .await;
                                         let _ = ui.send(UiUpdate::Toast(e.user_toast_message())).await;
@@ -3834,8 +3893,9 @@ async fn run_backend_coordinator(
                                 .send(UiUpdate::TrackRatingLoaded {
                                     session_id: active_session_id,
                                     track_id,
-                                    favorite: !favorite,
-                                    disliked: false,
+                                    rating_op_seq: Some(rating_op_seq),
+                                    favorite: prev_favorite,
+                                    disliked: prev_disliked,
                                 })
                                 .await;
                             let _ = ui_tx
@@ -3846,30 +3906,38 @@ async fn run_backend_coordinator(
                         }
                         #[cfg(not(feature = "online"))]
                         {
-                            let _ = (track_id, favorite);
+                            let _ = favorite;
+                            let _ = ui_tx
+                                .send(UiUpdate::TrackRatingLoaded {
+                                    session_id: active_session_id,
+                                    track_id,
+                                    rating_op_seq: Some(rating_op_seq),
+                                    favorite: prev_favorite,
+                                    disliked: prev_disliked,
+                                })
+                                .await;
                             let _ = ui_tx
                                 .send(UiUpdate::Toast("离线构建不支持在线喜爱操作".to_string()))
                                 .await;
                         }
                     }
-                    BackendAction::SetTrackDisliked { track_id, disliked } => {
+                    BackendAction::SetTrackDisliked {
+                        track_id,
+                        disliked,
+                        rating_op_seq,
+                        prev_favorite,
+                        prev_disliked,
+                    } => {
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
                             let amp = Arc::clone(amp);
                             let ui = ui_tx.clone();
                             let session = active_session_id;
                             tokio::spawn(async move {
-                                let catalog_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
-                                    amp.resolve_catalog_song_id(&track_id)
-                                        .await
-                                        .unwrap_or_else(|_| track_id.clone())
-                                } else {
-                                    track_id.clone()
-                                };
                                 let res = if disliked {
-                                    amp.dislike_song(&catalog_id).await
+                                    amp.dislike_song(&track_id).await
                                 } else {
-                                    amp.delete_song_rating(&catalog_id).await
+                                    amp.delete_song_rating(&track_id).await
                                 };
                                 match res {
                                     Ok(()) => {
@@ -3877,6 +3945,7 @@ async fn run_backend_coordinator(
                                             .send(UiUpdate::TrackRatingLoaded {
                                                 session_id: session,
                                                 track_id,
+                                                rating_op_seq: Some(rating_op_seq),
                                                 favorite: false,
                                                 disliked,
                                             })
@@ -3894,8 +3963,9 @@ async fn run_backend_coordinator(
                                             .send(UiUpdate::TrackRatingLoaded {
                                                 session_id: session,
                                                 track_id,
-                                                favorite: false,
-                                                disliked: !disliked,
+                                                rating_op_seq: Some(rating_op_seq),
+                                                favorite: prev_favorite,
+                                                disliked: prev_disliked,
                                             })
                                             .await;
                                         let _ = ui.send(UiUpdate::Toast(e.user_toast_message())).await;
@@ -3907,8 +3977,9 @@ async fn run_backend_coordinator(
                                 .send(UiUpdate::TrackRatingLoaded {
                                     session_id: active_session_id,
                                     track_id,
-                                    favorite: false,
-                                    disliked: !disliked,
+                                    rating_op_seq: Some(rating_op_seq),
+                                    favorite: prev_favorite,
+                                    disliked: prev_disliked,
                                 })
                                 .await;
                             let _ = ui_tx
@@ -3919,7 +3990,16 @@ async fn run_backend_coordinator(
                         }
                         #[cfg(not(feature = "online"))]
                         {
-                            let _ = (track_id, disliked);
+                            let _ = disliked;
+                            let _ = ui_tx
+                                .send(UiUpdate::TrackRatingLoaded {
+                                    session_id: active_session_id,
+                                    track_id,
+                                    rating_op_seq: Some(rating_op_seq),
+                                    favorite: prev_favorite,
+                                    disliked: prev_disliked,
+                                })
+                                .await;
                             let _ = ui_tx
                                 .send(UiUpdate::Toast("离线构建不支持减少推荐操作".to_string()))
                                 .await;
@@ -4863,27 +4943,30 @@ fn spawn_track_rating_task(
         if !matches!(amp.auth().media_user_token().await, Ok(Some(_))) {
             return;
         }
-        let effective_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
-            amp.resolve_catalog_song_id(&track_id)
-                .await
-                .unwrap_or_else(|_| track_id.clone())
-        } else {
-            track_id.clone()
-        };
-        if let Ok(rating) = amp.fetch_song_rating(&effective_id).await {
-            let (favorite, disliked) = match rating {
-                Some(SongRating::Love) => (true, false),
-                Some(SongRating::Dislike) => (false, true),
-                None => (false, false),
-            };
-            let _ = ui_tx
-                .send(UiUpdate::TrackRatingLoaded {
-                    session_id,
-                    track_id,
-                    favorite,
-                    disliked,
-                })
-                .await;
+        match amp.fetch_song_rating(&track_id).await {
+            Ok(rating) => {
+                let (favorite, disliked) = match rating {
+                    Some(SongRating::Love) => (true, false),
+                    Some(SongRating::Dislike) => (false, true),
+                    None => (false, false),
+                };
+                let _ = ui_tx
+                    .send(UiUpdate::TrackRatingLoaded {
+                        session_id,
+                        track_id,
+                        rating_op_seq: None,
+                        favorite,
+                        disliked,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                tracing::debug!(
+                    track_id = %track_id,
+                    error = %e.user_toast_message(),
+                    "异步查询曲目个人评分失败，保持默认未喜爱状态"
+                );
+            }
         }
     });
 }

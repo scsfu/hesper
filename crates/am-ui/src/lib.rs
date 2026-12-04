@@ -27,8 +27,8 @@ pub use dialogs::{
     present_clock_mismatch_dialog, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
 pub use lyrics_page::{
-    HesperLyricsPage, TrackMenuAction, TrackMenuCapabilities, compute_lyrics_cover_side,
-    format_lyrics_badge_label,
+    HesperLyricsPage, STAR_FILLED_BADGE_ICON, STAR_OUTLINE_ICON, TrackMenuAction,
+    TrackMenuCapabilities, compute_lyrics_cover_side, format_lyrics_badge_label,
 };
 pub use palette::{
     DecodedRgbaImage, DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK,
@@ -93,6 +93,8 @@ mod tests {
             "/io/github/hesper/Hesper/ui/settings_page.ui",
             "/io/github/hesper/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
             "/io/github/hesper/Hesper/icons/scalable/actions/hesper-autoplay-symbolic.svg",
+            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
+            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
             "/io/github/hesper/Hesper/style.css",
         ];
 
@@ -125,7 +127,8 @@ mod tests {
         assert!(css.contains(".hesper-drawer-mode-pill"));
         assert!(css.contains(".hesper-lyrics-page-fg"));
         assert!(css.contains("button.hesper-lyrics-quality-badge"));
-        assert!(css.contains("button.hesper-favorite-btn.hesper-favorite-active"));
+        assert!(css.contains("button.favorite-btn"));
+        assert!(css.contains("button.favorite-btn.is-favorited"));
         assert!(css.contains(".hesper-track-more-menu"));
         assert!(
             !css.contains("margin-start") && !css.contains("margin-end"),
