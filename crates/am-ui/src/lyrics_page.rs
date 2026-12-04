@@ -295,6 +295,8 @@ mod imp {
         #[template_child]
         pub favorite_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub favorite_icon: TemplateChild<gtk::Image>,
+        #[template_child]
         pub volume_row: TemplateChild<gtk::Box>,
         #[template_child]
         pub mute_button: TemplateChild<gtk::Button>,
@@ -391,6 +393,7 @@ mod imp {
                 play_pause_button: Default::default(),
                 next_button: Default::default(),
                 favorite_button: Default::default(),
+                favorite_icon: Default::default(),
                 volume_row: Default::default(),
                 mute_button: Default::default(),
                 volume_scale: Default::default(),
@@ -785,11 +788,11 @@ impl HesperLyricsPage {
         let disliked = imp.track_disliked.get();
 
         imp.favorite_button.set_sensitive(has_track);
-        imp.favorite_button.set_icon_name(if fav {
+        imp.favorite_icon.set_icon_name(Some(if fav {
             STAR_FILLED_BADGE_ICON
         } else {
             STAR_OUTLINE_ICON
-        });
+        }));
         imp.favorite_button.set_tooltip_text(Some(if fav {
             "Remove from Favorites"
         } else {
@@ -1228,6 +1231,10 @@ impl HesperLyricsPage {
 
     pub fn favorite_button(&self) -> &gtk::Button {
         &self.imp().favorite_button
+    }
+
+    pub fn favorite_icon(&self) -> &gtk::Image {
+        &self.imp().favorite_icon
     }
 
     pub fn track_more_button(&self) -> &gtk::MenuButton {

@@ -104,6 +104,19 @@ mod tests {
             assert!(!bytes.is_empty(), "resource `{path}` should be non-empty");
         }
 
+        for path in [
+            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
+            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
+        ] {
+            let svg_bytes = gio::resources_lookup_data(path, gio::ResourceLookupFlags::NONE)
+                .expect("lookup star svg");
+            let svg = std::str::from_utf8(&svg_bytes).expect("utf-8 star svg");
+            assert!(svg.contains("viewBox=\"0 0 32 32\""));
+            assert!(svg.contains("fill-rule=\"evenodd\""));
+            assert!(svg.contains("fill=\"currentColor\""));
+            assert!(!svg.contains("stroke="));
+        }
+
         // 校验 style.css 严守三类模糊边界：窗口级声明 backdrop-filter，内部悬浮栏禁止 backdrop-filter
         let css_bytes = gio::resources_lookup_data(
             "/io/github/hesper/Hesper/style.css",
@@ -127,7 +140,12 @@ mod tests {
         assert!(css.contains(".hesper-drawer-mode-pill"));
         assert!(css.contains(".hesper-lyrics-page-fg"));
         assert!(css.contains("button.hesper-lyrics-quality-badge"));
+        assert!(css.contains(":focus:not(:focus-visible)"));
         assert!(css.contains("button.favorite-btn"));
+        assert!(css.contains("min-width: 32px;"));
+        assert!(css.contains("min-height: 32px;"));
+        assert!(css.contains("padding: 0px;"));
+        assert!(css.contains("background-color: alpha(white, 0.18);"));
         assert!(css.contains("button.favorite-btn.is-favorited"));
         assert!(css.contains(".hesper-track-more-menu"));
         assert!(css.contains("label.hesper-preview-badge"));
@@ -174,6 +192,7 @@ mod tests {
         assert!(lyrics_ui.contains("id=\"quality_label_stack\""));
         assert!(lyrics_ui.contains("id=\"mode_cycle_button\""));
         assert!(lyrics_ui.contains("id=\"favorite_button\""));
+        assert!(lyrics_ui.contains("id=\"favorite_icon\""));
         assert!(lyrics_ui.contains("id=\"track_more_button\""));
         assert!(lyrics_ui.contains("id=\"track_more_popover\""));
         assert!(lyrics_ui.contains("id=\"menu_add_to_library_btn\""));

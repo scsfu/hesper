@@ -364,6 +364,7 @@ template $HesperLyricsPage: Gtk.Box {
                 Gtk.Button mode_cycle_button {
                   icon-name: "media-playlist-consecutive-symbolic";
                   tooltip-text: "Sequential (click for Repeat All)";
+                  focus-on-click: false;
                   valign: center;
                   width-request: 36;
                   height-request: 36;
@@ -379,6 +380,7 @@ template $HesperLyricsPage: Gtk.Box {
                   Gtk.Button prev_button {
                     icon-name: "media-skip-backward-symbolic";
                     tooltip-text: "Previous Track";
+                    focus-on-click: false;
                     valign: center;
                     width-request: 38;
                     height-request: 38;
@@ -388,6 +390,7 @@ template $HesperLyricsPage: Gtk.Box {
                   Gtk.Button play_pause_button {
                     icon-name: "media-playback-start-symbolic";
                     tooltip-text: "Play / Pause";
+                    focus-on-click: false;
                     valign: center;
                     width-request: 48;
                     height-request: 48;
@@ -397,6 +400,7 @@ template $HesperLyricsPage: Gtk.Box {
                   Gtk.Button next_button {
                     icon-name: "media-skip-forward-symbolic";
                     tooltip-text: "Next Track";
+                    focus-on-click: false;
                     valign: center;
                     width-request: 38;
                     height-request: 38;
@@ -406,13 +410,19 @@ template $HesperLyricsPage: Gtk.Box {
 
                 [end]
                 Gtk.Button favorite_button {
-                  icon-name: "hesper-star-outline-symbolic";
                   tooltip-text: "Favorite Track";
+                  focus-on-click: false;
+                  halign: center;
                   valign: center;
-                  width-request: 36;
-                  height-request: 36;
+                  width-request: 32;
+                  height-request: 32;
                   sensitive: false;
-                  styles ["flat", "circular", "hesper-lyrics-top-btn", "favorite-btn"]
+                  styles ["flat", "circular", "favorite-btn"]
+
+                  child: Gtk.Image favorite_icon {
+                    icon-name: "hesper-star-outline-symbolic";
+                    pixel-size: 32;
+                  };
                 }
               }
 
@@ -428,6 +438,7 @@ template $HesperLyricsPage: Gtk.Box {
 
                 Gtk.Button mute_button {
                   icon-name: "audio-volume-high-symbolic";
+                  focus-on-click: false;
                   tooltip-text: "Mute / Unmute";
                   valign: center;
                   width-request: 28;

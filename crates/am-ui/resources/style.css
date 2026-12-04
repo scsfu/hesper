@@ -347,6 +347,21 @@ button.hesper-track-trigger-btn:hover {
   background-color: alpha(currentColor, 0.07);
 }
 
+button.hesper-track-trigger-btn:focus:not(:focus-visible),
+.hesper-player-bar button:focus:not(:focus-visible),
+.hesper-player-bar togglebutton:focus:not(:focus-visible),
+.hesper-player-bar menubutton > button:focus:not(:focus-visible),
+button.favorite-btn:focus:not(:focus-visible) {
+  outline-width: 0px;
+  outline-color: transparent;
+  box-shadow: none;
+}
+
+button.hesper-track-trigger-btn:focus-visible {
+  outline: 2px solid alpha(var(--accent-bg-color), 0.72);
+  outline-offset: -2px;
+}
+
 button.hesper-mode-btn.hesper-mode-active,
 togglebutton.hesper-mode-btn.hesper-mode-active,
 togglebutton.hesper-mode-btn:checked {
@@ -496,24 +511,27 @@ button.hesper-lyrics-quality-badge.hesper-quality-neutral {
 }
 
 button.favorite-btn {
-  background: alpha(white, 0.16);
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0px;
+  background-color: alpha(white, 0.18);
   color: white;
   border-radius: 9999px;
   transition: color 180ms ease, background-color 180ms ease, transform 140ms ease;
 }
 
 button.favorite-btn:hover {
-  background: alpha(white, 0.24);
+  background-color: alpha(white, 0.26);
 }
 
 button.favorite-btn.is-favorited {
-  background: transparent;
+  background-color: transparent;
   color: white;
   border-radius: 9999px;
 }
 
 button.favorite-btn.is-favorited:hover {
-  background: alpha(white, 0.12);
+  background-color: alpha(white, 0.12);
 }
 
 .hesper-track-more-menu {

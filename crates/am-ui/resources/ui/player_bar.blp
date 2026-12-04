@@ -17,6 +17,7 @@ template $HesperPlayerBar: Gtk.Box {
     [start]
     Gtk.Button open_lyrics_button {
       tooltip-text: "Open / Close Fullscreen Lyrics";
+      focus-on-click: false;
       hexpand: true;
       halign: fill;
       valign: center;
@@ -89,6 +90,7 @@ template $HesperPlayerBar: Gtk.Box {
           Gtk.Button prev_button {
             icon-name: "media-skip-backward-symbolic";
             tooltip-text: "Previous Track";
+            focus-on-click: false;
             halign: center;
             valign: center;
             width-request: 32;
@@ -99,6 +101,7 @@ template $HesperPlayerBar: Gtk.Box {
           Gtk.Button play_pause_button {
             icon-name: "media-playback-start-symbolic";
             tooltip-text: "Play / Pause";
+            focus-on-click: false;
             halign: center;
             valign: center;
             width-request: 38;
@@ -109,6 +112,7 @@ template $HesperPlayerBar: Gtk.Box {
           Gtk.Button next_button {
             icon-name: "media-skip-forward-symbolic";
             tooltip-text: "Next Track";
+            focus-on-click: false;
             halign: center;
             valign: center;
             width-request: 32;
@@ -166,6 +170,7 @@ template $HesperPlayerBar: Gtk.Box {
 
       Gtk.MenuButton quality_menu_button {
         tooltip-text: "Audio Quality & Bit-Perfect Controls";
+        focus-on-click: false;
         valign: center;
         styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
@@ -259,6 +264,7 @@ template $HesperPlayerBar: Gtk.Box {
       Gtk.Button mode_cycle_button {
         icon-name: "media-playlist-consecutive-symbolic";
         tooltip-text: "Sequential (click for Repeat All)";
+        focus-on-click: false;
         valign: center;
         width-request: 28;
         height-request: 28;
@@ -268,6 +274,7 @@ template $HesperPlayerBar: Gtk.Box {
       Gtk.ToggleButton queue_drawer_button {
         icon-name: "view-list-symbolic";
         tooltip-text: "Up Next & Playback History";
+        focus-on-click: false;
         valign: center;
         width-request: 28;
         height-request: 28;
@@ -282,6 +289,7 @@ template $HesperPlayerBar: Gtk.Box {
         Gtk.Button mute_button {
           icon-name: "audio-volume-high-symbolic";
           tooltip-text: "Mute / Unmute (scroll to adjust)";
+          focus-on-click: false;
           valign: center;
           width-request: 28;
           height-request: 28;

@@ -2549,35 +2549,81 @@ mod tests {
                 "Berliner Philharmoniker & Herbert von Karajan — Beethoven: Complete Symphonies"
             );
 
-            // 第 4 行右端 ⭐ 喜爱/取消喜爱按钮切换与动作派发（双态 Apple Music SVG 与 CSS 类）
-            while win.action_receiver().try_recv().is_ok() {}
-            assert!(win.lyrics_page().favorite_button().is_sensitive());
+            // 底栏曲目卡片与纯点击触发按钮禁用 click 焦点残留
             assert!(
-                win.lyrics_page()
-                    .favorite_button()
-                    .has_css_class("favorite-btn")
+                !win.player_bar()
+                    .open_lyrics_button()
+                    .property::<bool>("focus-on-click")
             );
+            assert!(
+                !win.player_bar()
+                    .imp()
+                    .prev_button
+                    .property::<bool>("focus-on-click")
+            );
+            assert!(
+                !win.player_bar()
+                    .play_pause_button()
+                    .property::<bool>("focus-on-click")
+            );
+            assert!(
+                !win.player_bar()
+                    .imp()
+                    .next_button
+                    .property::<bool>("focus-on-click")
+            );
+            assert!(
+                !win.player_bar()
+                    .mode_cycle_button()
+                    .property::<bool>("focus-on-click")
+            );
+
+            // 第 4 行右端 ⭐ 喜爱/取消喜爱按钮切换与动作派发（固定 32x32 居中 GtkImage + 双态 Apple Music SVG）
+            while win.action_receiver().try_recv().is_ok() {}
+            let fav_btn = win.lyrics_page().favorite_button();
+            let fav_icon = win.lyrics_page().favorite_icon();
+            assert!(fav_btn.is_sensitive());
+            assert!(!fav_btn.property::<bool>("focus-on-click"));
+            assert_eq!(fav_btn.halign(), gtk::Align::Center);
+            assert_eq!(fav_btn.valign(), gtk::Align::Center);
+            assert_eq!(fav_btn.width_request(), 32);
+            assert_eq!(fav_btn.height_request(), 32);
+            assert!(fav_btn.has_css_class("favorite-btn"));
+            assert_eq!(fav_icon.pixel_size(), 32);
             assert!(!win.lyrics_page().is_track_favorite());
             assert_eq!(
-                win.lyrics_page().favorite_button().icon_name().as_deref(),
+                fav_icon.icon_name().as_deref(),
                 Some(crate::STAR_OUTLINE_ICON)
             );
             if let Some(display) = gtk::gdk::Display::default() {
                 let theme = gtk::IconTheme::for_display(&display);
-                assert!(theme.has_icon(crate::STAR_OUTLINE_ICON));
-                assert!(theme.has_icon(crate::STAR_FILLED_BADGE_ICON));
+                for name in [crate::STAR_OUTLINE_ICON, crate::STAR_FILLED_BADGE_ICON] {
+                    assert!(theme.has_icon(name));
+                    let paintable = theme.lookup_icon(
+                        name,
+                        &[],
+                        32,
+                        1,
+                        gtk::TextDirection::Ltr,
+                        gtk::IconLookupFlags::empty(),
+                    );
+                    let uri = paintable
+                        .file()
+                        .map(|f| f.uri().to_string())
+                        .unwrap_or_default();
+                    assert!(
+                        uri.starts_with("resource:///io/github/hesper/Hesper/icons/"),
+                        "star icon `{name}` must resolve from embedded GResource, got `{uri}`"
+                    );
+                }
             }
-            win.lyrics_page().favorite_button().emit_clicked();
+            fav_btn.emit_clicked();
             assert!(win.lyrics_page().is_track_favorite());
             assert_eq!(
-                win.lyrics_page().favorite_button().icon_name().as_deref(),
+                fav_icon.icon_name().as_deref(),
                 Some(crate::STAR_FILLED_BADGE_ICON)
             );
-            assert!(
-                win.lyrics_page()
-                    .favorite_button()
-                    .has_css_class("is-favorited")
-            );
+            assert!(fav_btn.has_css_class("is-favorited"));
             assert_eq!(
                 win.action_receiver().try_recv().ok(),
                 Some(UiAction::SetTrackFavorite {
@@ -2585,15 +2631,11 @@ mod tests {
                     favorite: true,
                 })
             );
-            win.lyrics_page().favorite_button().emit_clicked();
+            fav_btn.emit_clicked();
             assert!(!win.lyrics_page().is_track_favorite());
-            assert!(
-                !win.lyrics_page()
-                    .favorite_button()
-                    .has_css_class("is-favorited")
-            );
+            assert!(!fav_btn.has_css_class("is-favorited"));
             assert_eq!(
-                win.lyrics_page().favorite_button().icon_name().as_deref(),
+                fav_icon.icon_name().as_deref(),
                 Some(crate::STAR_OUTLINE_ICON)
             );
             assert_eq!(
@@ -2624,15 +2666,11 @@ mod tests {
             };
             win.bind_playback_snapshot(&preloaded_snap);
             assert!(win.lyrics_page().is_track_favorite());
-            assert!(
-                win.lyrics_page()
-                    .favorite_button()
-                    .has_css_class("is-favorited")
-            );
+            assert!(fav_btn.has_css_class("is-favorited"));
             win.bind_playback_snapshot(&playing_snap);
             assert!(!win.lyrics_page().is_track_favorite());
             assert_eq!(
-                win.lyrics_page().favorite_button().icon_name().as_deref(),
+                fav_icon.icon_name().as_deref(),
                 Some(crate::STAR_OUTLINE_ICON)
             );
 
