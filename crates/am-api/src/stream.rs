@@ -1436,7 +1436,7 @@ impl OnlineFragmentReader {
     fn fetch_next_segment_blocking(&mut self) -> io::Result<bool> {
         if self.cancel.load(Ordering::Acquire) {
             self.abort_lookahead_tasks();
-            return Err(io::Error::other("cancelled")));
+            return Err(io::Error::other("cancelled"));
         }
         if self.next_to_fetch_idx >= self.plan.playlist.segments.len() {
             return Ok(false);
