@@ -375,10 +375,9 @@ mod imp {
             };
             let _ = lyrics;
 
-            let blur_allowed = !in_transition
-                && !user_scroll_active
-                && !is_unsynced
-                && !self.latency_tracker.borrow().is_blur_downgraded();
+            let depth_blur_enabled = !in_transition && !user_scroll_active && !is_unsynced;
+            let blur_allowed =
+                depth_blur_enabled && !self.latency_tracker.borrow().is_blur_downgraded();
 
             // 预筛选视口可见行并按亮度窗口懒构建 L2 逐词缓存
             let mut visible_buf = self.scratch_visible.borrow_mut();
@@ -420,7 +419,7 @@ mod imp {
                 }
                 engine.trim_far_word_caches(win_from.saturating_sub(2), win_to.saturating_add(2));
                 if let Some(renderer) = widget.native().and_then(|n| n.renderer()) {
-                    prepare_word_glyph_caches(
+                    let word_bakes = prepare_word_glyph_caches(
                         &renderer,
                         &mut engine,
                         win_from,
@@ -430,7 +429,11 @@ mod imp {
                         is_non_dynamic,
                         frame_start,
                     );
-                    if blur_allowed && !is_unsynced && self.hover_unblur.get() <= 0.001 {
+                    if word_bakes == 0
+                        && blur_allowed
+                        && !is_unsynced
+                        && self.hover_unblur.get() <= 0.001
+                    {
                         prepare_blurred_line_caches(
                             &renderer,
                             &mut engine,
@@ -496,6 +499,7 @@ mod imp {
                     &visible_buf,
                     interlude_draw,
                     self.hover_unblur.get(),
+                    depth_blur_enabled,
                     blur_allowed,
                     self.is_playing.get(),
                     is_unsynced,
@@ -1334,7 +1338,7 @@ impl LyricsView {
                 .is_some_and(|l| l.is_bg_first);
             let in_bw = i >= bw_from && i <= bw_to;
 
-            let blur_px = if is_unsynced || !inst.is_in_viewport || is_active {
+            let blur_px = if is_unsynced || is_active {
                 0.0
             } else {
                 let dist = if i < snap.scroll_to_index {

@@ -32,7 +32,7 @@ const AMBIENT_GLOW_RADIUS_EM: f32 = 0.28;
 const MAX_BLUR_BAKES_PER_FRAME: usize = 1;
 /// 逐词/逐字 GPU 白字形纹理四周扩展透明内边距（逻辑 px），防止双线性采样边缘裁切。
 const GLYPH_TEX_PAD_PX: f32 = 2.0;
-const MAX_WORD_TEX_BAKES_PER_FRAME: usize = 2;
+const MAX_WORD_TEX_BAKES_PER_FRAME: usize = 1;
 const MAX_FRAME_BAKE_BUDGET_MS: f64 = 1.6;
 /// 翻译/音译副行柔和透底透明度（保持次要层次，避免悬停纯白刺眼）。
 const SUB_ALPHA_INACTIVE: f32 = 0.24;
@@ -220,108 +220,116 @@ pub fn prepare_blurred_line_caches(
     let has_duet = proc_lyrics.has_duet_line;
     let mut bakes = 0usize;
 
-    for &idx in visible_indices {
-        if bakes >= MAX_BLUR_BAKES_PER_FRAME || bake_budget_exhausted(frame_start) {
-            break;
-        }
-        let Some(line) = proc_lyrics.lines.get(idx) else {
-            continue;
-        };
-        let Some(anim) = engine.anims.get(idx) else {
-            continue;
-        };
-        let Some(cached) = engine.cached_lines.get_mut(idx) else {
-            continue;
-        };
-
-        let gtk_blur_radius = (anim.blur_px * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
-        if !is_line_blur_cache_eligible(cached, anim, is_playing, gtk_blur_radius, hover_unblur) {
-            continue;
-        }
-
-        let main_scale = ((anim.main_scale.position() as f32) / 100.0).clamp(0.7, 1.2);
-        let key = compute_blur_cache_key(gtk_blur_radius, main_scale, show_translations, colors);
-        if cached
-            .blurred_cache
-            .as_ref()
-            .is_some_and(|(k, _, _)| *k == key)
-        {
-            continue;
-        }
-
-        let line_x_off = if has_duet && line.is_duet_right {
-            content_w * 0.15
-        } else {
-            0.0
-        };
-        let anchor_x = if has_duet && line.is_duet_right {
-            content_w
-        } else {
-            0.0
-        };
-        let anchor_y = anim.current_height * 0.45;
-        let pad = (gtk_blur_radius * 1.8).ceil() + 20.0;
-        let clip_rect = graphene::Rect::new(
-            cached.ink_bounds.x() - pad,
-            cached.ink_bounds.y() - pad,
-            cached.ink_bounds.width() + pad * 2.0,
-            cached.ink_bounds.height() + pad * 2.0,
-        );
-        let sx0 = anchor_x + (clip_rect.x() - anchor_x) * main_scale;
-        let sy0 = anchor_y + (clip_rect.y() - anchor_y) * main_scale;
-        let render_rect = graphene::Rect::new(
-            sx0.floor(),
-            sy0.floor(),
-            (clip_rect.width() * main_scale).ceil() + 2.0,
-            (clip_rect.height() * main_scale).ceil() + 2.0,
-        );
-
-        let tmp = gtk::Snapshot::new();
-        if (main_scale - 1.0).abs() > 1e-5 {
-            tmp.translate(&graphene::Point::new(anchor_x, anchor_y));
-            tmp.scale(main_scale, main_scale);
-            tmp.translate(&graphene::Point::new(-anchor_x, -anchor_y));
-        }
-        tmp.push_clip(&clip_rect);
-        tmp.push_blur(f64::from(gtk_blur_radius));
-
-        let line_spacing_pad = main_font_px * 0.42;
-        let sub_gap = main_font_px * 0.16;
-        let mut cur_y = line_spacing_pad;
-
-        let main_color = with_alpha(colors.active, 0.20);
-        tmp.save();
-        tmp.translate(&graphene::Point::new(line_x_off, cur_y));
-        tmp.append_layout(&cached.main_layout, &main_color);
-        tmp.restore();
-        cur_y += cached.main_height;
-
-        if show_translations {
-            let sub_color = with_alpha(colors.sub_active, SUB_ALPHA_INACTIVE);
-            if let Some(ref tr) = cached.trans_layout {
-                cur_y += sub_gap;
-                tmp.save();
-                tmp.translate(&graphene::Point::new(line_x_off, cur_y));
-                tmp.append_layout(tr, &sub_color);
-                tmp.restore();
-                cur_y += cached.trans_height;
+    // Pass 0 优先烘焙尚无可用模糊缓存的可见行（防止切入实时 push_blur）；
+    // Pass 1 再逐帧温和刷新仅有 blur_q 变化的兼容旧模糊纹理。
+    for pass in 0..2 {
+        for &idx in visible_indices {
+            if bakes >= MAX_BLUR_BAKES_PER_FRAME || bake_budget_exhausted(frame_start) {
+                return;
             }
-            if let Some(ref rm) = cached.roman_layout {
-                cur_y += sub_gap * 0.8;
-                tmp.save();
-                tmp.translate(&graphene::Point::new(line_x_off, cur_y));
-                tmp.append_layout(rm, &sub_color);
-                tmp.restore();
+            let Some(line) = proc_lyrics.lines.get(idx) else {
+                continue;
+            };
+            let Some(anim) = engine.anims.get(idx) else {
+                continue;
+            };
+            let Some(cached) = engine.cached_lines.get_mut(idx) else {
+                continue;
+            };
+
+            let gtk_blur_radius =
+                (anim.blur_px * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
+            if !is_line_blur_cache_eligible(cached, anim, is_playing, gtk_blur_radius, hover_unblur)
+            {
+                continue;
             }
-        }
 
-        tmp.pop();
-        tmp.pop();
+            let main_scale = ((anim.main_scale.position() as f32) / 100.0).clamp(0.7, 1.2);
+            let key =
+                compute_blur_cache_key(gtk_blur_radius, main_scale, show_translations, colors);
+            let cache_state = match cached.blurred_cache.as_ref() {
+                Some((k, _, _)) if *k == key => continue,
+                Some((k, _, _)) if k.is_compatible_stale(&key) => 1usize,
+                _ => 0usize,
+            };
+            if cache_state != pass {
+                continue;
+            }
 
-        if let Some(node) = tmp.to_node() {
-            let tex = renderer.render_texture(&node, Some(&render_rect));
-            cached.blurred_cache = Some((key, tex, render_rect));
-            bakes += 1;
+            let line_x_off = if has_duet && line.is_duet_right {
+                content_w * 0.15
+            } else {
+                0.0
+            };
+            let anchor_x = if has_duet && line.is_duet_right {
+                content_w
+            } else {
+                0.0
+            };
+            let anchor_y = anim.current_height * 0.45;
+            let pad = (gtk_blur_radius * 1.8).ceil() + 20.0;
+            let clip_rect = graphene::Rect::new(
+                cached.ink_bounds.x() - pad,
+                cached.ink_bounds.y() - pad,
+                cached.ink_bounds.width() + pad * 2.0,
+                cached.ink_bounds.height() + pad * 2.0,
+            );
+            let sx0 = anchor_x + (clip_rect.x() - anchor_x) * main_scale;
+            let sy0 = anchor_y + (clip_rect.y() - anchor_y) * main_scale;
+            let render_rect = graphene::Rect::new(
+                sx0.floor(),
+                sy0.floor(),
+                (clip_rect.width() * main_scale).ceil() + 2.0,
+                (clip_rect.height() * main_scale).ceil() + 2.0,
+            );
+
+            let tmp = gtk::Snapshot::new();
+            if (main_scale - 1.0).abs() > 1e-5 {
+                tmp.translate(&graphene::Point::new(anchor_x, anchor_y));
+                tmp.scale(main_scale, main_scale);
+                tmp.translate(&graphene::Point::new(-anchor_x, -anchor_y));
+            }
+            tmp.push_clip(&clip_rect);
+            tmp.push_blur(f64::from(gtk_blur_radius));
+
+            let line_spacing_pad = main_font_px * 0.42;
+            let sub_gap = main_font_px * 0.16;
+            let mut cur_y = line_spacing_pad;
+
+            let main_color = with_alpha(colors.active, 0.20);
+            tmp.save();
+            tmp.translate(&graphene::Point::new(line_x_off, cur_y));
+            tmp.append_layout(&cached.main_layout, &main_color);
+            tmp.restore();
+            cur_y += cached.main_height;
+
+            if show_translations {
+                let sub_color = with_alpha(colors.sub_active, SUB_ALPHA_INACTIVE);
+                if let Some(ref tr) = cached.trans_layout {
+                    cur_y += sub_gap;
+                    tmp.save();
+                    tmp.translate(&graphene::Point::new(line_x_off, cur_y));
+                    tmp.append_layout(tr, &sub_color);
+                    tmp.restore();
+                    cur_y += cached.trans_height;
+                }
+                if let Some(ref rm) = cached.roman_layout {
+                    cur_y += sub_gap * 0.8;
+                    tmp.save();
+                    tmp.translate(&graphene::Point::new(line_x_off, cur_y));
+                    tmp.append_layout(rm, &sub_color);
+                    tmp.restore();
+                }
+            }
+
+            tmp.pop();
+            tmp.pop();
+
+            if let Some(node) = tmp.to_node() {
+                let tex = renderer.render_texture(&node, Some(&render_rect));
+                cached.blurred_cache = Some((key, tex, render_rect));
+                bakes += 1;
+            }
         }
     }
 }
@@ -449,9 +457,9 @@ pub fn prepare_word_glyph_caches(
     is_unsynced: bool,
     is_non_dynamic: bool,
     frame_start: Instant,
-) {
+) -> usize {
     if is_unsynced || is_non_dynamic || bake_budget_exhausted(frame_start) {
-        return;
+        return 0;
     }
     let sf_i = scale_factor.clamp(1, 4);
     let mut bakes = 0usize;
@@ -465,7 +473,7 @@ pub fn prepare_word_glyph_caches(
             .enumerate()
         {
             if bakes >= MAX_WORD_TEX_BAKES_PER_FRAME || bake_budget_exhausted(frame_start) {
-                return;
+                return bakes;
             }
             let is_hot = anim.is_active
                 || anim.main_anim.bright_mix > 0.002
@@ -501,6 +509,7 @@ pub fn prepare_word_glyph_caches(
             }
         }
     }
+    bakes
 }
 
 /// 在仅对进入顶部/底部羽化区的歌词组施加透明遮罩的前提下渲染纯歌词前景。
@@ -513,6 +522,7 @@ pub fn render_lyrics_foreground(
     visible_indices: &[usize],
     interlude_draw: Option<(&InterludeDotsSnapshot, f32, f32)>,
     hover_unblur: f32,
+    depth_blur_enabled: bool,
     blur_allowed: bool,
     is_playing: bool,
     is_unsynced: bool,
@@ -607,6 +617,7 @@ pub fn render_lyrics_foreground(
                 engine.main_font_px,
                 has_duet,
                 hover_unblur,
+                depth_blur_enabled,
                 blur_allowed,
                 is_playing,
                 is_unsynced,
@@ -687,6 +698,7 @@ fn draw_single_line_group(
     main_font_px: f32,
     has_duet: bool,
     hover_unblur: f32,
+    depth_blur_enabled: bool,
     blur_allowed: bool,
     is_playing: bool,
     is_unsynced: bool,
@@ -704,21 +716,23 @@ fn draw_single_line_group(
     snapshot.save();
     snapshot.translate(&graphene::Point::new(h_pad, draw_y));
 
-    let effective_css_blur = if blur_allowed && !is_unsynced {
+    let desired_css_blur = if depth_blur_enabled && !is_unsynced {
         anim.blur_px * (1.0 - hover_unblur).clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let desired_gtk_blur = (desired_css_blur * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
+    let effective_css_blur = if blur_allowed { desired_css_blur } else { 0.0 };
     let gtk_blur_radius = (effective_css_blur * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
     let main_scale = ((anim.main_scale.position() as f32) / 100.0).clamp(0.7, 1.2);
 
-    if blur_allowed
+    if depth_blur_enabled
         && !is_unsynced
-        && is_line_blur_cache_eligible(cached, anim, is_playing, gtk_blur_radius, hover_unblur)
+        && is_line_blur_cache_eligible(cached, anim, is_playing, desired_gtk_blur, hover_unblur)
     {
-        let key = compute_blur_cache_key(gtk_blur_radius, main_scale, show_translations, colors);
+        let key = compute_blur_cache_key(desired_gtk_blur, main_scale, show_translations, colors);
         if let Some((cached_key, ref tex, ref render_rect)) = cached.blurred_cache
-            && cached_key == key
+            && (cached_key == key || cached_key.is_compatible_stale(&key))
         {
             snapshot.append_texture(tex, render_rect);
             snapshot.restore();
@@ -1384,5 +1398,22 @@ mod tests {
         assert!((active - 0.36).abs() < 1e-5);
         assert!((active_hover - 0.36).abs() < 1e-5);
         assert!(inactive_hover > inactive && inactive_hover < active);
+    }
+
+    #[test]
+    fn compatible_stale_blur_key_preserves_blur_across_line_switch() {
+        let colors = build_lyrics_color_set(&DynamicPalette::default_dark(), true);
+        let prev = compute_blur_cache_key(6.0, 0.97, true, &colors);
+        let next = compute_blur_cache_key(8.0, 0.97, true, &colors);
+        assert!(prev.is_compatible_stale(&next));
+
+        let unblurred = compute_blur_cache_key(0.0, 0.97, true, &colors);
+        assert!(!unblurred.is_compatible_stale(&next));
+
+        let toggled_sub = compute_blur_cache_key(8.0, 0.97, false, &colors);
+        assert!(!prev.is_compatible_stale(&toggled_sub));
+
+        let rescaled = compute_blur_cache_key(8.0, 1.00, true, &colors);
+        assert!(!prev.is_compatible_stale(&rescaled));
     }
 }

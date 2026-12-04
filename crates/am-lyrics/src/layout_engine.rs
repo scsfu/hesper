@@ -82,6 +82,19 @@ pub struct BlurCacheKey {
     pub scale_q: u16,
 }
 
+impl BlurCacheKey {
+    /// 切句期间仅 `blur_q` 发生变化时，允许短暂沿用同配色/缩放/翻译配置的上一帧模糊纹理，
+    /// 由渲染预算在后续帧逐行平滑替换，杜绝切句瞬间全屏闪烁变清。
+    #[inline]
+    #[must_use]
+    pub fn is_compatible_stale(&self, target: &Self) -> bool {
+        self.blur_q > 0
+            && self.color_hash == target.color_hash
+            && self.show_translations == target.show_translations
+            && self.scale_q == target.scale_q
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedLineVisuals {
     pub main_layout: pango::Layout,
@@ -703,8 +716,8 @@ impl LyricsLayoutEngine {
 
     /// 回收超出亮度活跃窗口且淡出完成的 L2 逐词缓存与远离视口的模糊贴图缓存，保持大长歌词低内存占用。
     pub fn trim_far_word_caches(&mut self, keep_from: usize, keep_to: usize) {
-        let blur_keep_from = keep_from.saturating_sub(6);
-        let blur_keep_to = keep_to.saturating_add(6);
+        let blur_keep_from = keep_from.saturating_sub(10);
+        let blur_keep_to = keep_to.saturating_add(10);
         for (idx, (cached, anim)) in self
             .cached_lines
             .iter_mut()
