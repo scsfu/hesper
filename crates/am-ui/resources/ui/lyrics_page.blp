@@ -588,7 +588,7 @@ template $HesperLyricsPage: Gtk.Box {
           styles ["flat", "circular", "hesper-lyrics-top-btn"]
         }
 
-        // 正中：上行对称 5 键（⇄ / ⏮ / ⏸ 正中 / ⏭ / ⭐）+ 下行紧密贴合 0:33 — 细进度条 — 4:35
+        // 正中：上行纯正居中 3 键（⏮ / ⏸ 正中 / ⏭）+ 下行紧密贴合 0:33 — 细进度条 — 4:35
         [center]
         Gtk.Box center_controls_col {
           orientation: vertical;
@@ -598,19 +598,9 @@ template $HesperLyricsPage: Gtk.Box {
 
           Gtk.Box {
             orientation: horizontal;
-            spacing: 14;
+            spacing: 18;
             halign: center;
             valign: center;
-
-            Gtk.Button mode_cycle_button {
-              icon-name: "media-playlist-consecutive-symbolic";
-              tooltip-text: "Sequential (click for Repeat All)";
-              focus-on-click: false;
-              valign: center;
-              width-request: 36;
-              height-request: 36;
-              styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
-            }
 
             Gtk.Button prev_button {
               icon-name: "media-skip-backward-symbolic";
@@ -640,30 +630,6 @@ template $HesperLyricsPage: Gtk.Box {
               width-request: 36;
               height-request: 36;
               styles ["flat", "circular", "hesper-lyrics-top-btn"]
-            }
-
-            Gtk.Box {
-              width-request: 36;
-              height-request: 36;
-              halign: center;
-              valign: center;
-
-              Gtk.Button favorite_button {
-                tooltip-text: "Favorite Track";
-                focus-on-click: false;
-                hexpand: false;
-                halign: center;
-                valign: center;
-                width-request: 24;
-                height-request: 24;
-                sensitive: false;
-                styles ["flat", "circular", "favorite-btn"]
-
-                child: Gtk.Image favorite_icon {
-                  icon-name: "hesper-star-outline-symbolic";
-                  pixel-size: 24;
-                };
-              }
             }
           }
 
@@ -707,7 +673,7 @@ template $HesperLyricsPage: Gtk.Box {
           }
         }
 
-        // 右下角：仅保留音量控件 + 队列抽屉开关（⋮ 更多曲目菜单已移回右上角）
+        // 右下角：音量控件 + 播放模式切换 + 队列抽屉开关（⋮ 更多曲目菜单保留在右上角）
         [end]
         Gtk.Box {
           orientation: horizontal;
@@ -747,6 +713,16 @@ template $HesperLyricsPage: Gtk.Box {
             }
           }
 
+          Gtk.Button mode_cycle_button {
+            icon-name: "media-playlist-consecutive-symbolic";
+            tooltip-text: "Sequential (click for Repeat All)";
+            focus-on-click: false;
+            valign: center;
+            width-request: 36;
+            height-request: 36;
+            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
+          }
+
           Gtk.ToggleButton drawer_toggle_button {
             icon-name: "view-list-symbolic";
             tooltip-text: "Up Next &amp; Playback History";
@@ -757,6 +733,25 @@ template $HesperLyricsPage: Gtk.Box {
             styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-drawer-toggle"]
           }
         }
+      }
+
+      // 全屏页底栏不再独立显示 ⭐（评分操作保留在右上角 ⋮ 菜单与主界底栏中；此隐藏占位仅供模板绑定）
+      Gtk.Button favorite_button {
+        visible: false;
+        tooltip-text: "Favorite Track";
+        focus-on-click: false;
+        hexpand: false;
+        halign: center;
+        valign: center;
+        width-request: 24;
+        height-request: 24;
+        sensitive: false;
+        styles ["flat", "circular", "favorite-btn"]
+
+        child: Gtk.Image favorite_icon {
+          icon-name: "hesper-star-outline-symbolic";
+          pixel-size: 24;
+        };
       }
     }
   }
