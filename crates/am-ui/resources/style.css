@@ -617,6 +617,27 @@ togglebutton.hesper-drawer-mode-pill:hover {
   font-size: 0.85em;
 }
 
+/* 曲目列表内克制紧凑的 Preview 标签（禁用拉伸，固定居中扁平微章） */
+label.hesper-preview-badge {
+  min-height: 20px;
+  padding: 2px 8px;
+  margin-left: 6px;
+  margin-right: 4px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background-color: alpha(#f5c249, 0.14);
+  border: 1px solid alpha(#f5c249, 0.30);
+  color: #f5c249;
+}
+
+.hesper-light label.hesper-preview-badge {
+  background-color: alpha(#b57600, 0.12);
+  border: 1px solid alpha(#b57600, 0.28);
+  color: #8a5600;
+}
+
 .hesper-badge-neutral {
   background-color: alpha(currentColor, 0.10);
   color: var(--hesper-on-surface-muted);

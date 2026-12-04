@@ -82,16 +82,63 @@ impl Default for AuthStatus {
     }
 }
 
-/// Wrapper v2 回环服务健康状态。
+/// Wrapper v2 回环服务健康状态（严格区分「服务未启动/离线」与「在线但未登录/会话过期」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WrapperHealthState {
     #[default]
     Unknown,
     Unconfigured,
+    Offline,
     Checking,
+    Unauthenticated,
+    SessionExpired,
     Online,
     Incompatible,
     Error,
+}
+
+impl WrapperHealthState {
+    /// 仅当回环 Wrapper 可达且会话处于 `authenticated` 时才允许走 FairPlay 无损直出。
+    pub const fn is_authenticated_online(self) -> bool {
+        matches!(self, Self::Online)
+    }
+
+    /// Wrapper 服务本身可达（`GET /info` 成功），但尚未登录或会话已过期。
+    pub const fn is_reachable_unauthenticated(self) -> bool {
+        matches!(self, Self::Unauthenticated | Self::SessionExpired)
+    }
+
+    /// 播放 30s 试听兜底时的明确 Toast 引导文案。
+    pub const fn preview_playback_toast(self) -> &'static str {
+        if self.is_reachable_unauthenticated() {
+            "Wrapper v2 not signed in — playing 30s Preview (sign in under Account & Wrapper)"
+        } else {
+            "Wrapper v2 offline — playing 30s Preview (see Account & Wrapper)"
+        }
+    }
+
+    /// 既未解锁无损且曲目无试听链接时的明确 Toast 引导文案。
+    pub const fn no_preview_url_toast(self) -> &'static str {
+        if self.is_reachable_unauthenticated() {
+            "No preview URL available — sign in to Wrapper v2 for full playback"
+        } else {
+            "No preview URL available — start Wrapper v2 for full playback"
+        }
+    }
+
+    /// Account & Wrapper 顶部 Preview 横幅副标题文案。
+    pub const fn preview_status_banner(self) -> &'static str {
+        match self {
+            Self::Online => "Full FairPlay lossless streaming enabled via loopback Wrapper v2",
+            Self::Unauthenticated => {
+                "Wrapper v2 online — sign in under Account & Wrapper for full Lossless/Hi-Res"
+            }
+            Self::SessionExpired => {
+                "Wrapper v2 session expired — sign in again under Account & Wrapper for full Lossless/Hi-Res"
+            }
+            _ => "Preview-only mode (start Wrapper v2 on 127.0.0.1 for full Lossless/Hi-Res)",
+        }
+    }
 }
 
 /// Wrapper v2 健康与 2FA 挑战视图模型。
@@ -307,6 +354,7 @@ mod account_imp {
 
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub suppress_signals: Cell<bool>,
+        pub last_wrapper_state: Cell<WrapperHealthState>,
     }
 
     #[glib::object_subclass]
@@ -544,7 +592,7 @@ impl HesperAccountPage {
         imp.account_status_row.set_subtitle(&subtitle);
 
         let preview_text = if status.preview_only {
-            "Preview-only mode (configure Wrapper v2 on 127.0.0.1 for full Lossless/Hi-Res)"
+            imp.last_wrapper_state.get().preview_status_banner()
         } else {
             "Full FairPlay lossless streaming enabled via loopback Wrapper v2"
         };
@@ -554,6 +602,7 @@ impl HesperAccountPage {
     /// 绑定 Wrapper v2 健康检查与 2FA 状态。
     pub fn apply_wrapper_health(&self, health: &WrapperHealth) {
         let imp = self.imp();
+        imp.last_wrapper_state.set(health.state);
         let prev = imp.suppress_signals.replace(true);
         if !health.url.is_empty() {
             imp.wrapper_url_entry.set_text(&health.url);
@@ -565,10 +614,16 @@ impl HesperAccountPage {
             health.detail.clone()
         } else {
             match (health.state, health.session_authenticated) {
-                (WrapperHealthState::Online, true) => "Online — Authenticated".to_string(),
-                (WrapperHealthState::Online, false) => "Online — Not signed in".to_string(),
+                (WrapperHealthState::Online, _) | (_, true) => "Online — Authenticated".to_string(),
+                (WrapperHealthState::Unauthenticated, false) => {
+                    "Online — Not signed in".to_string()
+                }
+                (WrapperHealthState::SessionExpired, false) => {
+                    "Online — Session expired".to_string()
+                }
                 (WrapperHealthState::Checking, _) => "Checking…".to_string(),
                 (WrapperHealthState::Incompatible, _) => "Incompatible Protocol".to_string(),
+                (WrapperHealthState::Offline, _) => "Offline".to_string(),
                 (WrapperHealthState::Error, _) => "Offline / Error".to_string(),
                 (WrapperHealthState::Unconfigured, _) => "Unconfigured".to_string(),
                 (WrapperHealthState::Unknown, _) => "Unknown".to_string(),
@@ -582,6 +637,8 @@ impl HesperAccountPage {
             parts.push(format!("proto={proto}"));
         }
         imp.wrapper_health_row.set_subtitle(&parts.join(" · "));
+        imp.preview_banner_row
+            .set_subtitle(health.state.preview_status_banner());
         let was_visible = imp.two_factor_group.is_visible();
         imp.two_factor_group.set_visible(health.two_factor_active);
         if health.two_factor_active && !was_visible {
@@ -1202,5 +1259,60 @@ mod tests {
             let idx = route_mode_to_index(mode);
             assert_eq!(index_to_route_mode(idx), mode);
         }
+    }
+
+    #[test]
+    fn wrapper_health_state_distinguishes_offline_and_unauthenticated_copy() {
+        assert!(WrapperHealthState::Online.is_authenticated_online());
+        assert!(!WrapperHealthState::Online.is_reachable_unauthenticated());
+
+        for st in [
+            WrapperHealthState::Unauthenticated,
+            WrapperHealthState::SessionExpired,
+        ] {
+            assert!(!st.is_authenticated_online());
+            assert!(st.is_reachable_unauthenticated());
+            assert_eq!(
+                st.preview_playback_toast(),
+                "Wrapper v2 not signed in — playing 30s Preview (sign in under Account & Wrapper)"
+            );
+            assert_eq!(
+                st.no_preview_url_toast(),
+                "No preview URL available — sign in to Wrapper v2 for full playback"
+            );
+        }
+
+        for st in [
+            WrapperHealthState::Offline,
+            WrapperHealthState::Unconfigured,
+            WrapperHealthState::Error,
+        ] {
+            assert!(!st.is_authenticated_online());
+            assert!(!st.is_reachable_unauthenticated());
+            assert_eq!(
+                st.preview_playback_toast(),
+                "Wrapper v2 offline — playing 30s Preview (see Account & Wrapper)"
+            );
+            assert_eq!(
+                st.no_preview_url_toast(),
+                "No preview URL available — start Wrapper v2 for full playback"
+            );
+        }
+
+        assert!(
+            WrapperHealthState::Unauthenticated
+                .preview_status_banner()
+                .contains("sign in under Account & Wrapper")
+        );
+        assert!(
+            WrapperHealthState::SessionExpired
+                .preview_status_banner()
+                .contains("expired")
+        );
+        assert!(
+            WrapperHealthState::Offline
+                .preview_status_banner()
+                .contains("start Wrapper v2")
+        );
     }
 }

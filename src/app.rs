@@ -1453,14 +1453,18 @@ async fn run_backend_coordinator(
         .as_ref()
         .and_then(|http| WrapperClient::new(&config.wrapper_url, http.clone()).ok());
     #[cfg(feature = "online")]
-    let mut wrapper_online = false;
+    let mut wrapper_state = WrapperHealthState::Unconfigured;
 
     // 启动即后台异步探测账号会话与 Wrapper v2 回环服务
     #[cfg(feature = "online")]
     {
         if let Some(amp) = amp_client.as_ref() {
-            let (auth_st, detected_sf) =
-                probe_auth_status(amp, &config.device_id, wrapper_online).await;
+            let (auth_st, detected_sf) = probe_auth_status(
+                amp,
+                &config.device_id,
+                wrapper_state.is_authenticated_online(),
+            )
+            .await;
             if let Some(sf) = detected_sf {
                 storefront = sf;
             }
@@ -1473,13 +1477,22 @@ async fn run_backend_coordinator(
             &mut wrapper_client,
         )
         .await;
-        wrapper_online = health.state == WrapperHealthState::Online && health.session_authenticated;
+        wrapper_state = health.state;
         active_challenge_id = health.challenge_id.clone();
         let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
         if let Some(amp) = amp_client.as_ref() {
-            sync_wrapper_credentials_if_needed(amp, wrapper_client.as_ref(), wrapper_online).await;
-            let (auth_st, detected_sf) =
-                probe_auth_status(amp, &config.device_id, wrapper_online).await;
+            sync_wrapper_credentials_if_needed(
+                amp,
+                wrapper_client.as_ref(),
+                wrapper_state.is_authenticated_online(),
+            )
+            .await;
+            let (auth_st, detected_sf) = probe_auth_status(
+                amp,
+                &config.device_id,
+                wrapper_state.is_authenticated_online(),
+            )
+            .await;
             if let Some(sf) = detected_sf {
                 storefront = sf;
             }
@@ -1511,7 +1524,12 @@ async fn run_backend_coordinator(
 
     #[cfg(feature = "online")]
     if library_signed_in && let Some(amp) = amp_client.as_ref() {
-        spawn_library_prefetch_all(amp, !wrapper_online, &mut library_pages, &lib_fetch_tx);
+        spawn_library_prefetch_all(
+            amp,
+            !wrapper_state.is_authenticated_online(),
+            &mut library_pages,
+            &lib_fetch_tx,
+        );
     }
 
     let mut snap_watch = engine.controller().subscribe_snapshots();
@@ -1696,7 +1714,7 @@ async fn run_backend_coordinator(
                                     http_client.as_ref(),
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
-                                    wrapper_online,
+                                    wrapper_state,
                                     &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
@@ -1775,7 +1793,7 @@ async fn run_backend_coordinator(
                                     http_client.as_ref(),
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
-                                    wrapper_online,
+                                    wrapper_state,
                                     &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
@@ -1815,7 +1833,7 @@ async fn run_backend_coordinator(
                                 http_client.as_ref(),
                                 wrapper_client.as_ref(),
                                 prefetch_coord.as_ref(),
-                                wrapper_online,
+                                wrapper_state,
                                 &queue_engine,
                                 cache_store.as_ref(),
                                 &ui_tx,
@@ -1899,7 +1917,7 @@ async fn run_backend_coordinator(
                                             http_client.as_ref(),
                                             wrapper_client.as_ref(),
                                             prefetch_coord.as_ref(),
-                                            wrapper_online,
+                                            wrapper_state,
                                             &queue_engine,
                                             cache_store.as_ref(),
                                             &ui_tx,
@@ -1986,7 +2004,7 @@ async fn run_backend_coordinator(
                                             http_client.as_ref(),
                                             wrapper_client.as_ref(),
                                             prefetch_coord.as_ref(),
-                                            wrapper_online,
+                                            wrapper_state,
                                             &queue_engine,
                                             cache_store.as_ref(),
                                             &ui_tx,
@@ -2105,7 +2123,7 @@ async fn run_backend_coordinator(
                                 http_client.as_ref(),
                                 wrapper_client.as_ref(),
                                 prefetch_coord.as_ref(),
-                                wrapper_online,
+                                wrapper_state,
                                 &queue_engine,
                                 cache_store.as_ref(),
                                 &ui_tx,
@@ -2186,7 +2204,7 @@ async fn run_backend_coordinator(
                                                     http_client.as_ref(),
                                                     wrapper_client.as_ref(),
                                                     prefetch_coord.as_ref(),
-                                                    wrapper_online,
+                                                    wrapper_state,
                                                     &queue_engine,
                                                     cache_store.as_ref(),
                                                     &ui_tx,
@@ -2275,7 +2293,7 @@ async fn run_backend_coordinator(
                                             http_client.as_ref(),
                                             wrapper_client.as_ref(),
                                             prefetch_coord.as_ref(),
-                                            wrapper_online,
+                                            wrapper_state,
                                             &queue_engine,
                                             cache_store.as_ref(),
                                             &ui_tx,
@@ -2336,7 +2354,7 @@ async fn run_backend_coordinator(
                         if let Some(amp) = amp_client.as_ref() {
                             match amp.search_catalog(&storefront, &query, 20).await {
                                 Ok(res) => {
-                                    let preview_mode = !wrapper_online;
+                                    let preview_mode = !wrapper_state.is_authenticated_online();
                                     let items = search_results_to_ui(
                                         &res,
                                         preview_mode,
@@ -2401,7 +2419,7 @@ async fn run_backend_coordinator(
                                             http_client.as_ref(),
                                             wrapper_client.as_ref(),
                                             prefetch_coord.as_ref(),
-                                            wrapper_online,
+                                            wrapper_state,
                                             &queue_engine,
                                             cache_store.as_ref(),
                                             &ui_tx,
@@ -2454,7 +2472,11 @@ async fn run_backend_coordinator(
                         if let Some(amp) = amp_client.as_ref() {
                             if !library_signed_in {
                                 let (auth_st, detected_sf) =
-                                    probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                    probe_auth_status(
+                                amp,
+                                &config.device_id,
+                                wrapper_state.is_authenticated_online(),
+                            ).await;
                                 if let Some(sf) = detected_sf {
                                     storefront = sf;
                                 }
@@ -2464,7 +2486,7 @@ async fn run_backend_coordinator(
                             if library_signed_in {
                                 spawn_library_prefetch_all(
                                     amp,
-                                    !wrapper_online,
+                                    !wrapper_state.is_authenticated_online(),
                                     &mut library_pages,
                                     &lib_fetch_tx,
                                 );
@@ -2482,7 +2504,11 @@ async fn run_backend_coordinator(
                             let tab_idx = library_tab_index(tab);
                             if !library_signed_in {
                                 let (auth_st, detected_sf) =
-                                    probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                    probe_auth_status(
+                                amp,
+                                &config.device_id,
+                                wrapper_state.is_authenticated_online(),
+                            ).await;
                                 if let Some(sf) = detected_sf {
                                     storefront = sf;
                                 }
@@ -2499,7 +2525,7 @@ async fn run_backend_coordinator(
                                     tab,
                                     0,
                                     true,
-                                    !wrapper_online,
+                                    !wrapper_state.is_authenticated_online(),
                                     &mut library_pages[tab_idx],
                                     &lib_fetch_tx,
                                 );
@@ -2514,7 +2540,7 @@ async fn run_backend_coordinator(
                                             tab,
                                             0,
                                             true,
-                                            !wrapper_online,
+                                            !wrapper_state.is_authenticated_online(),
                                             &mut library_pages[tab_idx],
                                             &lib_fetch_tx,
                                         );
@@ -2525,7 +2551,7 @@ async fn run_backend_coordinator(
                                         tab,
                                         0,
                                         true,
-                                        !wrapper_online,
+                                        !wrapper_state.is_authenticated_online(),
                                         &mut library_pages[tab_idx],
                                         &lib_fetch_tx,
                                     );
@@ -2557,7 +2583,7 @@ async fn run_backend_coordinator(
                                         tab,
                                         offset,
                                         false,
-                                        !wrapper_online,
+                                        !wrapper_state.is_authenticated_online(),
                                         &mut library_pages[tab_idx],
                                         &lib_fetch_tx,
                                     );
@@ -2575,7 +2601,7 @@ async fn run_backend_coordinator(
                                     let cached = search_song_cache.get(&item.id).cloned();
                                     match cached {
                                         Some(mut q) => {
-                                            if !wrapper_online
+                                            if !wrapper_state.is_authenticated_online()
                                                 && q.preview_url.is_none()
                                                 && let Some(amp) = amp_client.as_ref()
                                                 && let Ok(full_song) = amp.fetch_catalog_song(&storefront, &q.id).await
@@ -2649,7 +2675,7 @@ async fn run_backend_coordinator(
                                             http_client.as_ref(),
                                             wrapper_client.as_ref(),
                                             prefetch_coord.as_ref(),
-                                            wrapper_online,
+                                            wrapper_state,
                                             &queue_engine,
                                             cache_store.as_ref(),
                                             &ui_tx,
@@ -2748,7 +2774,7 @@ async fn run_backend_coordinator(
                                     http_client.as_ref(),
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
-                                    wrapper_online,
+                                    wrapper_state,
                                     &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
@@ -2797,7 +2823,7 @@ async fn run_backend_coordinator(
                                     http_client.as_ref(),
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
-                                    wrapper_online,
+                                    wrapper_state,
                                     &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
@@ -2862,7 +2888,7 @@ async fn run_backend_coordinator(
                                 http_client.as_ref(),
                                 wrapper_client.as_ref(),
                                 prefetch_coord.as_ref(),
-                                wrapper_online,
+                                wrapper_state,
                                 &queue_engine,
                                 cache_store.as_ref(),
                                 &ui_tx,
@@ -2924,7 +2950,7 @@ async fn run_backend_coordinator(
                                 http_client.as_ref(),
                                 wrapper_client.as_ref(),
                                 prefetch_coord.as_ref(),
-                                wrapper_online,
+                                wrapper_state,
                                 &queue_engine,
                                 cache_store.as_ref(),
                                 &ui_tx,
@@ -3106,7 +3132,7 @@ async fn run_backend_coordinator(
                                     http_client.as_ref(),
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
-                                    wrapper_online,
+                                    wrapper_state,
                                     &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
@@ -3155,7 +3181,7 @@ async fn run_backend_coordinator(
                                             http_client.as_ref(),
                                             wrapper_client.as_ref(),
                                             prefetch_coord.as_ref(),
-                                            wrapper_online,
+                                            wrapper_state,
                                             &queue_engine,
                                             cache_store.as_ref(),
                                             &ui_tx,
@@ -3246,7 +3272,7 @@ async fn run_backend_coordinator(
                                     http_client.as_ref(),
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
-                                    wrapper_online,
+                                    wrapper_state,
                                     &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
@@ -3318,7 +3344,7 @@ async fn run_backend_coordinator(
                                     http_client.as_ref(),
                                     wrapper_client.as_ref(),
                                     prefetch_coord.as_ref(),
-                                    wrapper_online,
+                                    wrapper_state,
                                     &queue_engine,
                                     cache_store.as_ref(),
                                     &ui_tx,
@@ -3341,7 +3367,7 @@ async fn run_backend_coordinator(
                                             if let Err(e) = amp.auth().import_media_user_token(tok).await {
                                                 let _ = ui_tx.send(UiUpdate::Toast(format!("Keyring error: {e}"))).await;
                                             } else {
-                                                let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                                let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_state.is_authenticated_online()).await;
                                                 if let Some(s) = sf {
                                                     storefront = s;
                                                 }
@@ -3350,7 +3376,7 @@ async fn run_backend_coordinator(
                                                 if library_signed_in {
                                                     spawn_library_prefetch_all(
                                                         amp,
-                                                        !wrapper_online,
+                                                        !wrapper_state.is_authenticated_online(),
                                                         &mut library_pages,
                                                         &lib_fetch_tx,
                                                     );
@@ -3386,7 +3412,7 @@ async fn run_backend_coordinator(
                                     if let Err(e) = amp.auth().import_media_user_token(tok).await {
                                         let _ = ui_tx.send(UiUpdate::Toast(format!("Keyring error: {e}"))).await;
                                     } else {
-                                        let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                        let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_state.is_authenticated_online()).await;
                                         if let Some(s) = sf {
                                             storefront = s;
                                         }
@@ -3395,7 +3421,7 @@ async fn run_backend_coordinator(
                                         if library_signed_in {
                                             spawn_library_prefetch_all(
                                                 amp,
-                                                !wrapper_online,
+                                                !wrapper_state.is_authenticated_online(),
                                                 &mut library_pages,
                                                 &lib_fetch_tx,
                                             );
@@ -3425,7 +3451,7 @@ async fn run_backend_coordinator(
                                     if let Err(e) = amp.auth().import_media_user_token(tok).await {
                                         let _ = ui_tx.send(UiUpdate::Toast(format!("Keyring error: {e}"))).await;
                                     } else {
-                                        let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                        let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_state.is_authenticated_online()).await;
                                         if let Some(s) = sf {
                                             storefront = s;
                                         }
@@ -3434,7 +3460,7 @@ async fn run_backend_coordinator(
                                         if library_signed_in {
                                             spawn_library_prefetch_all(
                                                 amp,
-                                                !wrapper_online,
+                                                !wrapper_state.is_authenticated_online(),
                                                 &mut library_pages,
                                                 &lib_fetch_tx,
                                             );
@@ -3470,19 +3496,22 @@ async fn run_backend_coordinator(
                                 &url,
                                 &mut wrapper_client,
                             ).await;
-                            wrapper_online = health.state == WrapperHealthState::Online
-                                && health.session_authenticated;
+                            wrapper_state = health.state;
                             active_challenge_id = health.challenge_id.clone();
                             let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                             if let Some(amp) = amp_client.as_ref() {
                                 sync_wrapper_credentials_if_needed(
                                     amp,
                                     wrapper_client.as_ref(),
-                                    wrapper_online,
+                                    wrapper_state.is_authenticated_online(),
                                 )
                                 .await;
                                 let (auth_st, detected_sf) =
-                                    probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                    probe_auth_status(
+                                amp,
+                                &config.device_id,
+                                wrapper_state.is_authenticated_online(),
+                            ).await;
                                 if let Some(sf) = detected_sf {
                                     storefront = sf;
                                 }
@@ -3532,18 +3561,21 @@ async fn run_backend_coordinator(
                                             &mut wrapper_client,
                                         )
                                         .await;
-                                        wrapper_online = health.state == WrapperHealthState::Online
-                                            && health.session_authenticated;
+                                        wrapper_state = health.state;
                                         let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                                         if let Some(amp) = amp_client.as_ref() {
                                             sync_wrapper_credentials_if_needed(
                                                 amp,
                                                 wrapper_client.as_ref(),
-                                                wrapper_online,
+                                                wrapper_state.is_authenticated_online(),
                                             )
                                             .await;
                                             let (auth_st, detected_sf) =
-                                                probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                                probe_auth_status(
+                                amp,
+                                &config.device_id,
+                                wrapper_state.is_authenticated_online(),
+                            ).await;
                                             if let Some(sf) = detected_sf {
                                                 storefront = sf;
                                             }
@@ -3552,7 +3584,7 @@ async fn run_backend_coordinator(
                                             if library_signed_in {
                                                 spawn_library_prefetch_all(
                                                     amp,
-                                                    !wrapper_online,
+                                                    !wrapper_state.is_authenticated_online(),
                                                     &mut library_pages,
                                                     &lib_fetch_tx,
                                                 );
@@ -3575,10 +3607,10 @@ async fn run_backend_coordinator(
                                     Ok(LoginOutcome::TwoFactorRequired(handle)) => {
                                         active_challenge_id = Some(handle.challenge_id.clone());
                                         active_2fa_handle = Some(handle);
-                                        wrapper_online = false;
+                                        wrapper_state = WrapperHealthState::Unauthenticated;
                                         let health = WrapperHealth {
                                             url: config.wrapper_url.clone(),
-                                            state: WrapperHealthState::Online,
+                                            state: WrapperHealthState::Unauthenticated,
                                             session_authenticated: false,
                                             detail: "Online — 2FA verification required".to_string(),
                                             two_factor_active: true,
@@ -3599,8 +3631,7 @@ async fn run_backend_coordinator(
                                             &mut wrapper_client,
                                         )
                                         .await;
-                                        wrapper_online = health.state == WrapperHealthState::Online
-                                            && health.session_authenticated;
+                                        wrapper_state = health.state;
                                         let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                                         let _ = ui_tx
                                             .send(UiUpdate::Toast(format!("Wrapper login failed: {e}")))
@@ -3630,19 +3661,22 @@ async fn run_backend_coordinator(
                             match submit_res {
                                 Ok(()) => {
                                     let health = probe_wrapper_health(http_client.as_ref(), &config.wrapper_url, &mut wrapper_client).await;
-                                    wrapper_online = health.state == WrapperHealthState::Online
-                                        && health.session_authenticated;
+                                    wrapper_state = health.state;
                                     active_challenge_id = health.challenge_id.clone();
                                     let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                                     if let Some(amp) = amp_client.as_ref() {
                                         sync_wrapper_credentials_if_needed(
                                             amp,
                                             wrapper_client.as_ref(),
-                                            wrapper_online,
+                                            wrapper_state.is_authenticated_online(),
                                         )
                                         .await;
                                         let (auth_st, detected_sf) =
-                                            probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                            probe_auth_status(
+                                amp,
+                                &config.device_id,
+                                wrapper_state.is_authenticated_online(),
+                            ).await;
                                         if let Some(sf) = detected_sf {
                                             storefront = sf;
                                         }
@@ -3651,7 +3685,7 @@ async fn run_backend_coordinator(
                                         if library_signed_in {
                                             spawn_library_prefetch_all(
                                                 amp,
-                                                !wrapper_online,
+                                                !wrapper_state.is_authenticated_online(),
                                                 &mut library_pages,
                                                 &lib_fetch_tx,
                                             );
@@ -3687,8 +3721,7 @@ async fn run_backend_coordinator(
                                 let _ = client.submit_challenge(&ch_id, "").await;
                             }
                             let health = probe_wrapper_health(http_client.as_ref(), &config.wrapper_url, &mut wrapper_client).await;
-                            wrapper_online = health.state == WrapperHealthState::Online
-                                && health.session_authenticated;
+                            wrapper_state = health.state;
                             active_challenge_id = health.challenge_id.clone();
                             let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                             let _ = ui_tx.send(UiUpdate::Toast("Cancelled 2FA challenge".to_string())).await;
@@ -3698,18 +3731,17 @@ async fn run_backend_coordinator(
                         #[cfg(feature = "online")]
                         {
                             let health = probe_wrapper_health(http_client.as_ref(), &config.wrapper_url, &mut wrapper_client).await;
-                            wrapper_online = health.state == WrapperHealthState::Online
-                                && health.session_authenticated;
+                            wrapper_state = health.state;
                             active_challenge_id = health.challenge_id.clone();
                             let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                             if let Some(amp) = amp_client.as_ref() {
                                 sync_wrapper_credentials_if_needed(
                                     amp,
                                     wrapper_client.as_ref(),
-                                    wrapper_online,
+                                    wrapper_state.is_authenticated_online(),
                                 )
                                 .await;
-                                let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                                let (st, sf) = probe_auth_status(amp, &config.device_id, wrapper_state.is_authenticated_online()).await;
                                 if let Some(s) = sf {
                                     storefront = s;
                                 }
@@ -3718,7 +3750,7 @@ async fn run_backend_coordinator(
                                 if library_signed_in {
                                     spawn_library_prefetch_all(
                                         amp,
-                                        !wrapper_online,
+                                        !wrapper_state.is_authenticated_online(),
                                         &mut library_pages,
                                         &lib_fetch_tx,
                                     );
@@ -3833,7 +3865,7 @@ async fn run_backend_coordinator(
                         let _ = ui_tx.send(UiUpdate::DeviceId(next_id)).await;
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref() {
-                            let (st, _) = probe_auth_status(amp, &config.device_id, wrapper_online).await;
+                            let (st, _) = probe_auth_status(amp, &config.device_id, wrapper_state.is_authenticated_online()).await;
                             let _ = ui_tx.send(UiUpdate::AuthStatus(st)).await;
                         }
                     }
@@ -4990,7 +5022,7 @@ async fn start_track_session(
     http_client: Option<&HttpClient>,
     wrapper_client: Option<&WrapperClient>,
     prefetch_coord: Option<&Arc<PrefetchCoordinator>>,
-    wrapper_online: bool,
+    wrapper_state: WrapperHealthState,
     queue_engine: &PlaybackQueueEngine<QueueTrack>,
     cache_store: Option<&Arc<XdgCacheStore>>,
     ui_tx: &async_channel::Sender<UiUpdate>,
@@ -5059,8 +5091,8 @@ async fn start_track_session(
         track.id.clone()
     };
 
-    // 优先走 Wrapper v2 + Temari 完整无损；若 Wrapper 离线则显式回退 previews 试听
-    if wrapper_online
+    // 优先走 Wrapper v2 + Temari 完整无损；若 Wrapper 离线或未登录则显式回退 previews 试听
+    if wrapper_state.is_authenticated_online()
         && let (Some(http), Some(wrapper), Some(prefetch)) =
             (http_client, wrapper_client, prefetch_coord)
     {
@@ -5240,14 +5272,13 @@ async fn start_track_session(
         }
     }
 
-    // Preview-only 显式兜底：明确提醒用户配置回环 Wrapper v2（绝不静默伪装无损）
+    // Preview-only 显式兜底：明确区分「Wrapper 未登录/过期」与「Wrapper 离线」（绝不静默伪装无损）
     *current_online_plan = None;
     let Some(preview_url) = track.preview_url.clone() else {
         *active_ctrl = None;
         let _ = ui_tx
             .send(UiUpdate::Toast(
-                "No preview URL available; connect loopback Wrapper v2 for full playback"
-                    .to_string(),
+                wrapper_state.no_preview_url_toast().to_string(),
             ))
             .await;
         return;
@@ -5257,16 +5288,22 @@ async fn start_track_session(
         return;
     };
 
-    let _ = ui_tx
-        .send(UiUpdate::Status(format!(
-            "Preview mode: \"{}\" (configure Wrapper v2 on 127.0.0.1 for full lossless)",
+    let status_hint = if wrapper_state.is_reachable_unauthenticated() {
+        format!(
+            "Preview mode: \"{}\" (sign in to Wrapper v2 under Account & Wrapper for full lossless)",
             track.title
-        )))
-        .await;
-    if !wrapper_online {
+        )
+    } else {
+        format!(
+            "Preview mode: \"{}\" (start Wrapper v2 on 127.0.0.1 for full lossless)",
+            track.title
+        )
+    };
+    let _ = ui_tx.send(UiUpdate::Status(status_hint)).await;
+    if !wrapper_state.is_authenticated_online() {
         let _ = ui_tx
             .send(UiUpdate::Toast(
-                "Wrapper v2 offline — playing 30s Preview (see Account & Wrapper)".to_string(),
+                wrapper_state.preview_playback_toast().to_string(),
             ))
             .await;
     }
@@ -5798,6 +5835,42 @@ async fn probe_auth_status(
 }
 
 #[cfg(feature = "online")]
+fn classify_wrapper_session(
+    session: Option<&am_api::wrapper::WrapperSessionStatus>,
+) -> (WrapperHealthState, bool, bool, Option<String>, &'static str) {
+    match session {
+        Some(s) if s.is_two_factor_pending() => (
+            WrapperHealthState::Unauthenticated,
+            false,
+            true,
+            s.challenge_id.clone(),
+            "Online — 2FA verification required",
+        ),
+        Some(s) if s.is_authenticated() => (
+            WrapperHealthState::Online,
+            true,
+            false,
+            None,
+            "Online — Authenticated",
+        ),
+        Some(s) if s.is_session_expired() => (
+            WrapperHealthState::SessionExpired,
+            false,
+            false,
+            None,
+            "Online — Session expired",
+        ),
+        Some(_) | None => (
+            WrapperHealthState::Unauthenticated,
+            false,
+            false,
+            None,
+            "Online — Not signed in",
+        ),
+    }
+}
+
+#[cfg(feature = "online")]
 async fn probe_wrapper_health(
     http: Option<&HttpClient>,
     raw_url: &str,
@@ -5839,7 +5912,7 @@ async fn probe_wrapper_health(
         info!("Wrapper v2 未连接 ({raw_url}): {e}");
         return WrapperHealth {
             url: raw_url.to_string(),
-            state: WrapperHealthState::Unconfigured,
+            state: WrapperHealthState::Offline,
             detail: format!("Offline ({e})"),
             ..WrapperHealth::default()
         };
@@ -5851,26 +5924,16 @@ async fn probe_wrapper_health(
                 .session_status(WrapperPriority::P0Realtime)
                 .await
                 .ok();
-            let (session_authenticated, two_factor_active, challenge_id, detail) = match session {
-                Some(ref s) if s.is_two_factor_pending() => (
-                    false,
-                    true,
-                    s.challenge_id.clone(),
-                    "Online — 2FA verification required".to_string(),
-                ),
-                Some(ref s) if s.is_authenticated() => {
-                    (true, false, None, "Online — Authenticated".to_string())
-                }
-                Some(_) | None => (false, false, None, "Online — Not signed in".to_string()),
-            };
+            let (state, session_authenticated, two_factor_active, challenge_id, detail) =
+                classify_wrapper_session(session.as_ref());
             WrapperHealth {
                 url: raw_url.to_string(),
-                state: WrapperHealthState::Online,
+                state,
                 session_authenticated,
                 version: Some(info.version),
                 protocol_version: Some(info.protocol_version),
                 profile: info.profile,
-                detail,
+                detail: detail.to_string(),
                 two_factor_active,
                 challenge_id,
             }
@@ -5881,6 +5944,72 @@ async fn probe_wrapper_health(
             detail: e.to_string(),
             ..WrapperHealth::default()
         },
+    }
+}
+
+#[cfg(all(test, feature = "online"))]
+mod wrapper_state_tests {
+    use super::*;
+    use am_api::wrapper::WrapperSessionStatus;
+
+    #[test]
+    fn classifies_wrapper_sessions_into_distinct_health_states() {
+        let logged_out = WrapperSessionStatus {
+            authenticated: false,
+            state: Some("logged_out".to_string()),
+            challenge_id: None,
+        };
+        let (state, authed, two_fa, ch, detail) = classify_wrapper_session(Some(&logged_out));
+        assert_eq!(state, WrapperHealthState::Unauthenticated);
+        assert!(!authed);
+        assert!(!two_fa);
+        assert!(ch.is_none());
+        assert_eq!(detail, "Online — Not signed in");
+        assert!(state.preview_playback_toast().contains("not signed in"));
+        assert!(
+            state
+                .no_preview_url_toast()
+                .contains("sign in to Wrapper v2")
+        );
+
+        let expired = WrapperSessionStatus {
+            authenticated: false,
+            state: Some("expired".to_string()),
+            challenge_id: None,
+        };
+        let (state, authed, _, _, detail) = classify_wrapper_session(Some(&expired));
+        assert_eq!(state, WrapperHealthState::SessionExpired);
+        assert!(!authed);
+        assert_eq!(detail, "Online — Session expired");
+        assert!(state.preview_playback_toast().contains("not signed in"));
+
+        let two_factor = WrapperSessionStatus {
+            authenticated: false,
+            state: Some("two_factor".to_string()),
+            challenge_id: Some("ch-42".to_string()),
+        };
+        let (state, authed, two_fa, ch, detail) = classify_wrapper_session(Some(&two_factor));
+        assert_eq!(state, WrapperHealthState::Unauthenticated);
+        assert!(!authed);
+        assert!(two_fa);
+        assert_eq!(ch.as_deref(), Some("ch-42"));
+        assert_eq!(detail, "Online — 2FA verification required");
+
+        let authenticated = WrapperSessionStatus {
+            authenticated: true,
+            state: Some("authenticated".to_string()),
+            challenge_id: None,
+        };
+        let (state, authed, two_fa, _, detail) = classify_wrapper_session(Some(&authenticated));
+        assert_eq!(state, WrapperHealthState::Online);
+        assert!(authed);
+        assert!(!two_fa);
+        assert_eq!(detail, "Online — Authenticated");
+
+        let (state, authed, _, _, detail) = classify_wrapper_session(None);
+        assert_eq!(state, WrapperHealthState::Unauthenticated);
+        assert!(!authed);
+        assert_eq!(detail, "Online — Not signed in");
     }
 }
 

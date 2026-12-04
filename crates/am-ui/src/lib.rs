@@ -45,7 +45,7 @@ pub use seek::{
 };
 pub use window::{
     CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel, SearchResultItem,
-    SearchResultKind, SidebarPage, TrackListItem, UiAction,
+    SearchResultKind, SidebarPage, TrackListItem, UiAction, build_plain_toast,
 };
 
 pub const RESOURCE_PREFIX: &str = "/io/github/hesper/Hesper";
@@ -130,6 +130,8 @@ mod tests {
         assert!(css.contains("button.favorite-btn"));
         assert!(css.contains("button.favorite-btn.is-favorited"));
         assert!(css.contains(".hesper-track-more-menu"));
+        assert!(css.contains("label.hesper-preview-badge"));
+        assert!(css.contains(".hesper-light label.hesper-preview-badge"));
         assert!(
             !css.contains("margin-start") && !css.contains("margin-end"),
             "GTK4 CSS must use physical margin-left/margin-right"

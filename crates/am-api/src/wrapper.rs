@@ -91,6 +91,16 @@ impl WrapperSessionStatus {
                 || trimmed.eq_ignore_ascii_case("challenge")
         })
     }
+
+    /// 判断当前会话是否已显式过期或失效。
+    pub fn is_session_expired(&self) -> bool {
+        self.state.as_deref().is_some_and(|s| {
+            let trimmed = s.trim();
+            trimmed.eq_ignore_ascii_case("expired")
+                || trimmed.eq_ignore_ascii_case("session_expired")
+                || trimmed.eq_ignore_ascii_case("unauthorized")
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1067,18 +1077,34 @@ mod tests {
             serde_json::from_str(r#"{"state":"authenticated"}"#).expect("parse auth");
         assert!(auth.is_authenticated());
         assert!(!auth.is_two_factor_pending());
+        assert!(!auth.is_session_expired());
+
+        let logged_out: WrapperSessionStatus =
+            serde_json::from_str(r#"{"operations":0,"state":"logged_out","storefront":""}"#)
+                .expect("parse logged_out");
+        assert!(!logged_out.is_authenticated());
+        assert!(!logged_out.is_two_factor_pending());
+        assert!(!logged_out.is_session_expired());
+
+        let expired: WrapperSessionStatus =
+            serde_json::from_str(r#"{"state":"expired"}"#).expect("parse expired");
+        assert!(!expired.is_authenticated());
+        assert!(!expired.is_two_factor_pending());
+        assert!(expired.is_session_expired());
 
         let unauth: WrapperSessionStatus =
             serde_json::from_str(r#"{"state":"unauthenticated","authenticated":true}"#)
                 .expect("parse unauth");
         assert!(!unauth.is_authenticated());
         assert!(!unauth.is_two_factor_pending());
+        assert!(!unauth.is_session_expired());
 
         let two_fa: WrapperSessionStatus =
             serde_json::from_str(r#"{"state":"awaiting_challenge","challenge_id":"ch-1"}"#)
                 .expect("parse 2fa");
         assert!(!two_fa.is_authenticated());
         assert!(two_fa.is_two_factor_pending());
+        assert!(!two_fa.is_session_expired());
     }
 
     #[test]

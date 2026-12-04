@@ -1885,14 +1885,24 @@ impl HesperWindow {
         );
     }
 
-    /// 显示非阻塞底部 Toast 通知。
+    /// 显示非阻塞底部 Toast 通知（严格按纯文本渲染，防止 `&`/`<`/`>` 触发 Pango Markup 解析报错导致空白 Toast）。
     pub fn show_toast(&self, message: &str) {
-        self.imp().toast_overlay.add_toast(adw::Toast::new(message));
+        self.imp()
+            .toast_overlay
+            .add_toast(build_plain_toast(message));
     }
 
     pub fn player_bar(&self) -> &HesperPlayerBar {
         &self.imp().player_bar
     }
+}
+
+/// 构造禁用 Pango Markup 解析的纯文本 [`adw::Toast`]，确保含 `&`、`&` 与 `<`/`>` 的提示永不空白。
+pub fn build_plain_toast(message: &str) -> adw::Toast {
+    let toast = adw::Toast::new("");
+    toast.set_use_markup(false);
+    toast.set_title(message);
+    toast
 }
 
 fn clear_list_box(list: &gtk::ListBox) {
@@ -1924,15 +1934,23 @@ fn append_catalog_result_rows(
         row.add_prefix(&gtk::Image::from_icon_name(icon_name));
 
         if let Some(dur) = item.duration_ms {
-            let dur_label = gtk::Label::new(Some(&format_duration_ms(dur)));
+            let dur_label = gtk::Label::builder()
+                .label(format_duration_ms(dur))
+                .valign(gtk::Align::Center)
+                .build();
             dur_label.add_css_class("caption");
             dur_label.add_css_class("dim-label");
             row.add_suffix(&dur_label);
         }
         if item.preview_only {
-            let badge = gtk::Label::new(Some("Preview"));
-            badge.add_css_class("hesper-badge-pill");
-            badge.add_css_class("hesper-badge-yellow");
+            let badge = gtk::Label::builder()
+                .label("Preview")
+                .valign(gtk::Align::Center)
+                .halign(gtk::Align::Center)
+                .vexpand(false)
+                .hexpand(false)
+                .build();
+            badge.add_css_class("hesper-preview-badge");
             row.add_suffix(&badge);
         }
 
@@ -2828,7 +2846,7 @@ mod tests {
                     artwork_url: None,
                     audio_traits: vec!["lossless".to_string()],
                     duration_ms: Some(180_000),
-                    preview_only: false,
+                    preview_only: true,
                 },
                 SearchResultItem {
                     id: "124".to_string(),
@@ -2854,6 +2872,41 @@ mod tests {
                 search_row.subtitle().as_deref(),
                 Some("HOYO-MiX & 黄霄雲 — Original")
             );
+            let mut found_preview_badge = false;
+            fn find_preview_label(w: &gtk::Widget) -> Option<gtk::Label> {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                    && lbl.label() == "Preview"
+                {
+                    return Some(lbl.clone());
+                }
+                let mut child = w.first_child();
+                while let Some(c) = child {
+                    if let Some(found) = find_preview_label(&c) {
+                        return Some(found);
+                    }
+                    child = c.next_sibling();
+                }
+                None
+            }
+            if let Some(badge) = find_preview_label(search_row.upcast_ref()) {
+                found_preview_badge = true;
+                assert_eq!(badge.valign(), gtk::Align::Center);
+                assert!(!badge.vexpands());
+                assert!(!badge.hexpands());
+                assert!(badge.has_css_class("hesper-preview-badge"));
+                assert!(!badge.has_css_class("hesper-badge-pill"));
+            }
+            assert!(
+                found_preview_badge,
+                "preview_only row must render Preview badge"
+            );
+
+            // 校验含 & / < / > 的 Toast 禁用 markup 且完整保留原文，不触发空白药丸
+            let raw_toast = "Wrapper v2 not signed in — playing 30s Preview (<Account & Wrapper>)";
+            let plain_toast = crate::build_plain_toast(raw_toast);
+            assert!(!plain_toast.uses_markup());
+            assert_eq!(plain_toast.title().as_deref(), Some(raw_toast));
+            win.show_toast(raw_toast);
 
             win.set_library(&LibraryViewModel {
                 tab: LibraryTab::Songs,
