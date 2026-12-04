@@ -19,8 +19,8 @@ jobs:
       - name: Install Arch Linux build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel git rust pkgconf \
-            gtk4 libadwaita pipewire ffmpeg blueprint-compiler glib2
+            base-devel git rust pkgconf clang \
+            gtk4 libadwaita pipewire ffmpeg blueprint-compiler glib2 glib2-devel
 
       - name: Checkout repository
         uses: actions/checkout@v4
