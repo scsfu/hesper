@@ -2551,7 +2551,11 @@ mod tests {
             );
             assert_eq!(
                 win.lyrics_page().subtitle_label().label(),
-                "Berliner Philharmoniker & Herbert von Karajan — Beethoven: Complete Symphonies"
+                "Berliner Philharmoniker & Herbert von Karajan"
+            );
+            assert_eq!(
+                win.lyrics_page().album_label().label(),
+                "Beethoven: Complete Symphonies"
             );
             assert!(
                 win.lyrics_page()
@@ -2559,6 +2563,10 @@ mod tests {
                     .property::<bool>("visible")
             );
             assert!(win.lyrics_page().is_controls_revealed());
+            assert_eq!(
+                win.lyrics_page().controls_reveal_box().halign(),
+                gtk::Align::Fill
+            );
             assert_eq!(
                 win.lyrics_page().controls_reveal_box().valign(),
                 gtk::Align::End
@@ -2572,7 +2580,12 @@ mod tests {
                         .upcast_ref::<gtk::Widget>()
                 )
             );
-            assert_eq!(win.lyrics_page().controls_reveal_box().width_request(), 640);
+            assert_eq!(win.lyrics_page().imp().seek_scale.width_request(), 400);
+            assert!(
+                win.lyrics_page()
+                    .top_bar()
+                    .has_css_class("hesper-lyrics-controls-wrap")
+            );
             assert!(
                 (480..=540).contains(&win.lyrics_page().imp().left_width_guide.content_width())
             );

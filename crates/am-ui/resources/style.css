@@ -412,17 +412,15 @@ togglebutton.hesper-drawer-toggle:checked {
 }
 
 .hesper-lyrics-floating-bar {
-  background-color: alpha(#12141a, 0.56);
-  border: 1px solid alpha(white, 0.10);
-  border-radius: 18px;
-  padding: 12px 22px;
-  box-shadow: 0px 12px 32px rgba(0, 0, 0, 0.34);
+  background-color: transparent;
+  border: none;
+  border-radius: 0px;
+  box-shadow: none;
+  padding: 0px 28px 20px 28px;
 }
 
-.hesper-light .hesper-lyrics-floating-bar {
-  background-color: alpha(#ffffff, 0.76);
-  border: 1px solid alpha(black, 0.10);
-  box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.14);
+.hesper-lyrics-floating-bar.is-narrow {
+  padding: 0px 14px 12px 14px;
 }
 
 .hesper-floating-time-label {
@@ -434,6 +432,14 @@ togglebutton.hesper-drawer-toggle:checked {
   font-size: 22px;
   font-weight: 700;
   letter-spacing: -0.01em;
+}
+
+.hesper-lyrics-meta-icon {
+  color: alpha(white, 0.56);
+}
+
+.hesper-light .hesper-lyrics-meta-icon {
+  color: alpha(#141822, 0.56);
 }
 
 .hesper-lyrics-track-subtitle {
@@ -535,9 +541,26 @@ menubutton.hesper-lyrics-top-btn > button:hover {
   background-color: alpha(currentColor, 0.12);
 }
 
-button.hesper-lyrics-play-button {
-  min-width: 46px;
-  min-height: 46px;
+button.hesper-play-button.hesper-lyrics-play-button {
+  min-width: 44px;
+  min-height: 44px;
+  background-color: alpha(white, 0.16);
+  color: white;
+  border: none;
+  box-shadow: none;
+}
+
+button.hesper-play-button.hesper-lyrics-play-button:hover {
+  background-color: alpha(white, 0.24);
+}
+
+.hesper-light button.hesper-play-button.hesper-lyrics-play-button {
+  background-color: alpha(#141822, 0.12);
+  color: #141822;
+}
+
+.hesper-light button.hesper-play-button.hesper-lyrics-play-button:hover {
+  background-color: alpha(#141822, 0.18);
 }
 
 button.hesper-lyrics-quality-badge {
