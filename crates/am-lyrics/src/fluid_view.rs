@@ -10,7 +10,6 @@ use gtk4 as gtk;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::graphene;
-use gtk4::gsk;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
@@ -87,7 +86,7 @@ mod imp {
             let mut fluid = self.fluid_bg.borrow_mut();
             let tex = fluid.ensure_texture();
             let bounds = graphene::Rect::new(0.0, 0.0, w, h);
-            snapshot.append_scaled_texture(tex, gsk::ScalingFilter::Linear, &bounds);
+            snapshot.append_texture(tex, &bounds);
         }
     }
 }

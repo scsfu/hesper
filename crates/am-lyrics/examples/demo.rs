@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use am_core::{AtomicClockStore, AudioClockSnapshot, DynamicPalette, RgbaColor};
 use am_lyrics::{LyricsView, ParsedLyrics, TARGET_FRAME_BUDGET_MS, TARGET_RENDER_MS, parse_ttml};
@@ -416,6 +416,8 @@ fn main() -> anyhow::Result<()> {
 
     let speed = args.speed.clamp(0.1, 8.0);
     let init_start_ms = args.start_ms;
+    let total_elapsed = Rc::new(Cell::new(0.0f64));
+    let elapsed_out = Rc::clone(&total_elapsed);
     let final_stats = Rc::new(Cell::new(None));
     let final_stats_out = Rc::clone(&final_stats);
     let final_font_px = Rc::new(Cell::new(0.0f32));
@@ -646,14 +648,19 @@ fn main() -> anyhow::Result<()> {
             glib::ControlFlow::Continue
         });
 
+        let bench_started = Instant::now();
         let lv_stats = lyrics_view.clone();
+        let started_tick = bench_started;
         glib::timeout_add_local(Duration::from_secs(2), move || {
             let s = lv_stats.frame_latency_stats();
             if s.count > 0 {
+                let elapsed_s = started_tick.elapsed().as_secs_f64().max(0.001);
+                let fps = (s.count as f64) / elapsed_s;
                 println!(
-                    "[demo] fluid=64x64(oklab) blend=screen blur=progressive font={:.0}px frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms over_target={} over_budget={} blur_downgraded={}",
+                    "[demo] fluid=64x64(oklab) blend=screen blur=progressive font={:.0}px frames={} fps={:.1} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms over_target={} over_budget={} blur_downgraded={}",
                     lv_stats.main_font_px(),
                     s.count,
+                    fps,
                     s.avg_ms,
                     s.p95_ms,
                     s.p99_ms,
@@ -682,9 +689,11 @@ fn main() -> anyhow::Result<()> {
         let lv_close = lyrics_view.clone();
         let stats_cell = Rc::clone(&final_stats_out);
         let final_font_close = Rc::clone(&final_font_out);
+        let elapsed_close = Rc::clone(&elapsed_out);
         window.connect_close_request(move |_| {
             stats_cell.set(Some(lv_close.frame_latency_stats()));
             final_font_close.set(lv_close.main_font_px());
+            elapsed_close.set(bench_started.elapsed().as_secs_f64().max(0.001));
             glib::Propagation::Proceed
         });
 
@@ -705,10 +714,13 @@ fn main() -> anyhow::Result<()> {
     let _exit = app.run_with_args::<&str>(&[]);
 
     if let Some(s) = final_stats.get() {
+        let elapsed_s = total_elapsed.get().max(0.001);
+        let fps = (s.count as f64) / elapsed_s;
         println!(
-            "[demo-final] fluid=64x64(oklab) blend=screen blur=progressive font={:.0}px frames={} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms (target<{:.3}ms, budget<{:.3}ms) over_target={} over_budget={} blur_downgraded={}",
+            "[demo-final] fluid=64x64(oklab) blend=screen blur=progressive font={:.0}px frames={} fps={:.1} avg={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms (target<{:.3}ms, budget<{:.3}ms) over_target={} over_budget={} blur_downgraded={}",
             final_font_px.get(),
             s.count,
+            fps,
             s.avg_ms,
             s.p95_ms,
             s.p99_ms,

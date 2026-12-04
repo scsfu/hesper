@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use gtk4::gdk;
 use gtk4::graphene;
 use gtk4::pango;
 
@@ -63,6 +64,14 @@ pub struct WordUnit {
     pub emp_chars: Vec<CharUnit>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlurCacheKey {
+    pub blur_q: u16,
+    pub color_hash: u64,
+    pub show_translations: bool,
+    pub scale_q: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedLineVisuals {
     pub main_layout: pango::Layout,
@@ -85,6 +94,7 @@ pub struct CachedLineVisuals {
     pub base_height: f32,
     pub bg_extra_height: f32,
     pub ink_bounds: graphene::Rect,
+    pub blurred_cache: Option<(BlurCacheKey, gdk::Texture, graphene::Rect)>,
 }
 
 #[derive(Debug, Clone)]
@@ -508,8 +518,9 @@ impl LyricsLayoutEngine {
             main_layout.set_wrap(pango::WrapMode::WordChar);
             main_layout.set_width((max_w * (pango::SCALE as f32)).round() as i32);
             main_layout.set_text(&line.main_text);
-            let (_, main_log) = main_layout.pixel_extents();
-            let main_h = (main_log.height() as f32).max(self.main_font_px * 1.15);
+            let (mx0, mx1, main_h) = measure_layout_bounds(&main_layout, self.main_font_px * 1.15);
+            let mut raw_min_x = mx0;
+            let mut raw_max_x = mx1;
 
             let (trans_layout, trans_h) =
                 if show_translations && let Some(ref tr) = line.translation {
@@ -519,8 +530,10 @@ impl LyricsLayoutEngine {
                     l.set_wrap(pango::WrapMode::WordChar);
                     l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
                     l.set_text(tr);
-                    let (_, lg) = l.pixel_extents();
-                    (Some(l), (lg.height() as f32).max(self.sub_font_px * 1.15))
+                    let (tx0, tx1, th) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
+                    raw_min_x = raw_min_x.min(tx0);
+                    raw_max_x = raw_max_x.max(tx1);
+                    (Some(l), th)
                 } else {
                     (None, 0.0)
                 };
@@ -533,8 +546,10 @@ impl LyricsLayoutEngine {
                     l.set_wrap(pango::WrapMode::WordChar);
                     l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
                     l.set_text(rm);
-                    let (_, lg) = l.pixel_extents();
-                    (Some(l), (lg.height() as f32).max(self.sub_font_px * 1.15))
+                    let (rx0, rx1, rh) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
+                    raw_min_x = raw_min_x.min(rx0);
+                    raw_max_x = raw_max_x.max(rx1);
+                    (Some(l), rh)
                 } else {
                     (None, 0.0)
                 };
@@ -546,8 +561,10 @@ impl LyricsLayoutEngine {
                 l.set_wrap(pango::WrapMode::WordChar);
                 l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
                 l.set_text(bt);
-                let (_, lg) = l.pixel_extents();
-                (Some(l), (lg.height() as f32).max(self.bg_font_px * 1.15))
+                let (bx0, bx1, bh) = measure_layout_bounds(&l, self.bg_font_px * 1.15);
+                raw_min_x = raw_min_x.min(bx0);
+                raw_max_x = raw_max_x.max(bx1);
+                (Some(l), bh)
             } else {
                 (None, 0.0)
             };
@@ -574,11 +591,13 @@ impl LyricsLayoutEngine {
             } else {
                 0.0
             };
+            let min_x = x_off + raw_min_x.max(-16.0);
+            let max_x = x_off + raw_max_x.min(max_w + 16.0);
             let ink_bounds = graphene::Rect::new(
-                x_off - 8.0,
-                -8.0,
-                max_w + 16.0,
-                base_h + bg_extra_height + 16.0,
+                min_x - 12.0,
+                -10.0,
+                (max_x - min_x).max(40.0) + 24.0,
+                base_h + bg_extra_height + 20.0,
             );
 
             self.cached_lines.push(CachedLineVisuals {
@@ -599,6 +618,7 @@ impl LyricsLayoutEngine {
                 base_height: base_h,
                 bg_extra_height,
                 ink_bounds,
+                blurred_cache: None,
             });
 
             if rebuild_anims {
@@ -671,14 +691,19 @@ impl LyricsLayoutEngine {
         }
     }
 
-    /// 回收超出亮度活跃窗口且淡出完成的 L2 逐词缓存，保持大长歌词低内存占用。
+    /// 回收超出亮度活跃窗口且淡出完成的 L2 逐词缓存与远离视口的模糊贴图缓存，保持大长歌词低内存占用。
     pub fn trim_far_word_caches(&mut self, keep_from: usize, keep_to: usize) {
+        let blur_keep_from = keep_from.saturating_sub(6);
+        let blur_keep_to = keep_to.saturating_add(6);
         for (idx, (cached, anim)) in self
             .cached_lines
             .iter_mut()
             .zip(self.anims.iter_mut())
             .enumerate()
         {
+            if idx < blur_keep_from || idx > blur_keep_to {
+                cached.blurred_cache = None;
+            }
             if (idx < keep_from || idx > keep_to)
                 && !anim.main_anim.is_active
                 && anim.main_anim.bright_mix <= 0.001
@@ -721,6 +746,19 @@ impl LyricsLayoutEngine {
         }
         None
     }
+}
+
+fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32) {
+    let scale = pango::SCALE as f32;
+    let (ink, log) = layout.extents();
+    let mut min_x = (log.x() as f32) / scale;
+    let mut max_x = ((log.x() + log.width()) as f32) / scale;
+    if ink.width() > 0 {
+        min_x = min_x.min((ink.x() as f32) / scale);
+        max_x = max_x.max(((ink.x() + ink.width()) as f32) / scale);
+    }
+    let h = ((log.height() as f32) / scale).max(min_h);
+    (min_x, max_x, h)
 }
 
 fn extract_visual_lines(layout: &pango::Layout) -> Vec<VisualLineMetrics> {

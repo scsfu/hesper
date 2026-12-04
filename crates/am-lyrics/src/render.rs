@@ -13,10 +13,20 @@ use gtk4::{gdk, graphene, gsk, prelude::*};
 
 use crate::interlude::InterludeDotsSnapshot;
 use crate::layout_engine::{
-    CachedLineVisuals, CharUnit, LineAnimEntry, LyricsLayoutEngine, WordUnit,
+    BlurCacheKey, CachedLineVisuals, CharUnit, LineAnimEntry, LyricsLayoutEngine, WordUnit,
 };
 use crate::timeline::ProcessedLine;
 use crate::word_anim::{DEFAULT_WORD_FADE_WIDTH, WordCharTransform, compute_line_wave_pos};
+
+/// GTK4 `GskBlurNode` 半径约等价于 `2σ`（是 CSS `filter: blur(σ)` 强度的 1/2），因此需乘以 2.0 还原。
+const GTK_BLUR_RADIUS_SCALE: f32 = 2.0;
+const MAX_GTK_BLUR_RADIUS_PX: f32 = 12.0;
+/// GTK4 `gsk::Shadow` 同样采用 `2σ` 半径定义，对标 CSS `text-shadow` 需乘以 2.0。
+const GTK_SHADOW_RADIUS_SCALE: f32 = 2.0;
+/// 活跃正在扫光 / 已唱亮词的克制环境辉光强度与 CSS 半径（em）。
+const AMBIENT_GLOW_ALPHA: f32 = 0.24;
+const AMBIENT_GLOW_RADIUS_EM: f32 = 0.28;
+const MAX_BLUR_BAKES_PER_FRAME: usize = 2;
 
 #[derive(Clone, Copy)]
 pub struct LyricsColorSet {
@@ -27,6 +37,7 @@ pub struct LyricsColorSet {
     pub sub_active: gdk::RGBA,
     pub sub_inactive: gdk::RGBA,
     pub glow: gdk::RGBA,
+    pub glow_strength: f32,
     pub hover_pill: gdk::RGBA,
     pub dot_active: gdk::RGBA,
 }
@@ -73,6 +84,7 @@ pub fn build_lyrics_color_set(palette: &DynamicPalette, use_blend: bool) -> Lyri
                     lerp_f32(1.0, palette.accent.b, 0.22),
                     1.0,
                 ),
+                glow_strength: 1.0,
                 hover_pill: gdk::RGBA::new(1.0, 1.0, 1.0, 0.085),
                 dot_active: gdk::RGBA::new(0.96, 0.98, 1.0, 0.95),
             }
@@ -85,6 +97,7 @@ pub fn build_lyrics_color_set(palette: &DynamicPalette, use_blend: bool) -> Lyri
                 sub_active: gdk::RGBA::new(0.16, 0.18, 0.26, 0.80),
                 sub_inactive: gdk::RGBA::new(0.26, 0.28, 0.36, 0.40),
                 glow: gdk::RGBA::new(palette.accent.r, palette.accent.g, palette.accent.b, 1.0),
+                glow_strength: 0.45,
                 hover_pill: gdk::RGBA::new(0.0, 0.0, 0.0, 0.055),
                 dot_active: gdk::RGBA::new(0.10, 0.12, 0.18, 0.90),
             }
@@ -106,6 +119,7 @@ pub fn build_lyrics_color_set(palette: &DynamicPalette, use_blend: bool) -> Lyri
                 lerp_f32(active.blue(), palette.accent.b, 0.32),
                 1.0,
             ),
+            glow_strength: if palette.is_dark { 1.0 } else { 0.45 },
             hover_pill: if palette.is_dark {
                 gdk::RGBA::new(1.0, 1.0, 1.0, 0.08)
             } else {
@@ -116,7 +130,187 @@ pub fn build_lyrics_color_set(palette: &DynamicPalette, use_blend: bool) -> Lyri
     }
 }
 
-/// 在已进入顶部/底部透明遮罩后的纯歌词前景渲染入口。
+#[must_use]
+pub fn compute_blur_cache_key(
+    gtk_blur_radius: f32,
+    main_scale: f32,
+    show_translations: bool,
+    colors: &LyricsColorSet,
+) -> BlurCacheKey {
+    let q = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    let color_hash = u64::from_le_bytes([
+        q(colors.active.red()),
+        q(colors.active.green()),
+        q(colors.active.blue()),
+        q(colors.active.alpha()),
+        q(colors.sub_active.red()),
+        q(colors.sub_active.green()),
+        q(colors.sub_active.blue()),
+        q(colors.sub_active.alpha()),
+    ]);
+    BlurCacheKey {
+        blur_q: (gtk_blur_radius * 20.0).round() as u16,
+        color_hash,
+        show_translations,
+        scale_q: (main_scale * 1000.0).round() as u16,
+    }
+}
+
+#[inline]
+fn is_line_blur_cache_eligible(
+    cached: &CachedLineVisuals,
+    anim: &LineAnimEntry,
+    is_playing: bool,
+    gtk_blur_radius: f32,
+    hover_unblur: f32,
+) -> bool {
+    if gtk_blur_radius <= 0.35 || hover_unblur > 0.001 {
+        return false;
+    }
+    let slide_y = anim.bg_slide_y.position() as f32;
+    let bg_active_prog = (1.0 - slide_y.abs() / 80.0).clamp(0.0, 1.0);
+    let bg_visible =
+        cached.bg_layout.is_some() && (!is_playing || anim.is_active || bg_active_prog > 0.01);
+    !bg_visible
+        && !anim.is_active
+        && anim.main_anim.bright_mix <= 0.002
+        && !anim.main_anim.settling_words
+        && !anim.main_scale.is_moving()
+        && !anim.bg_slide_y.is_moving()
+        && !anim.bg_scale.is_moving()
+        && anim.hover_alpha <= 0.004
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_blurred_line_caches(
+    renderer: &gsk::Renderer,
+    engine: &mut LyricsLayoutEngine,
+    visible_indices: &[usize],
+    colors: &LyricsColorSet,
+    hover_unblur: f32,
+    blur_allowed: bool,
+    is_playing: bool,
+    is_unsynced: bool,
+    show_translations: bool,
+) {
+    if !blur_allowed || is_unsynced || hover_unblur > 0.001 {
+        return;
+    }
+    let Some(ref proc_lyrics) = engine.processed else {
+        return;
+    };
+    let content_w = engine.content_width;
+    let main_font_px = engine.main_font_px;
+    let has_duet = proc_lyrics.has_duet_line;
+    let mut bakes = 0usize;
+
+    for &idx in visible_indices {
+        if bakes >= MAX_BLUR_BAKES_PER_FRAME {
+            break;
+        }
+        let Some(line) = proc_lyrics.lines.get(idx) else {
+            continue;
+        };
+        let Some(anim) = engine.anims.get(idx) else {
+            continue;
+        };
+        let Some(cached) = engine.cached_lines.get_mut(idx) else {
+            continue;
+        };
+
+        let gtk_blur_radius = (anim.blur_px * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
+        if !is_line_blur_cache_eligible(cached, anim, is_playing, gtk_blur_radius, hover_unblur) {
+            continue;
+        }
+
+        let main_scale = ((anim.main_scale.position() as f32) / 100.0).clamp(0.7, 1.2);
+        let key = compute_blur_cache_key(gtk_blur_radius, main_scale, show_translations, colors);
+        if cached
+            .blurred_cache
+            .as_ref()
+            .is_some_and(|(k, _, _)| *k == key)
+        {
+            continue;
+        }
+
+        let line_x_off = if has_duet && line.is_duet_right {
+            content_w * 0.15
+        } else {
+            0.0
+        };
+        let anchor_x = if has_duet && line.is_duet_right {
+            content_w
+        } else {
+            0.0
+        };
+        let anchor_y = anim.current_height * 0.45;
+        let pad = (gtk_blur_radius * 1.8).ceil() + 20.0;
+        let clip_rect = graphene::Rect::new(
+            cached.ink_bounds.x() - pad,
+            cached.ink_bounds.y() - pad,
+            cached.ink_bounds.width() + pad * 2.0,
+            cached.ink_bounds.height() + pad * 2.0,
+        );
+        let sx0 = anchor_x + (clip_rect.x() - anchor_x) * main_scale;
+        let sy0 = anchor_y + (clip_rect.y() - anchor_y) * main_scale;
+        let render_rect = graphene::Rect::new(
+            sx0.floor(),
+            sy0.floor(),
+            (clip_rect.width() * main_scale).ceil() + 2.0,
+            (clip_rect.height() * main_scale).ceil() + 2.0,
+        );
+
+        let tmp = gtk::Snapshot::new();
+        if (main_scale - 1.0).abs() > 1e-5 {
+            tmp.translate(&graphene::Point::new(anchor_x, anchor_y));
+            tmp.scale(main_scale, main_scale);
+            tmp.translate(&graphene::Point::new(-anchor_x, -anchor_y));
+        }
+        tmp.push_clip(&clip_rect);
+        tmp.push_blur(f64::from(gtk_blur_radius));
+
+        let line_spacing_pad = main_font_px * 0.42;
+        let sub_gap = main_font_px * 0.16;
+        let mut cur_y = line_spacing_pad;
+
+        let main_color = with_alpha(colors.active, 0.20);
+        tmp.save();
+        tmp.translate(&graphene::Point::new(line_x_off, cur_y));
+        tmp.append_layout(&cached.main_layout, &main_color);
+        tmp.restore();
+        cur_y += cached.main_height;
+
+        if show_translations {
+            let sub_color = with_alpha(colors.sub_active, 0.30);
+            if let Some(ref tr) = cached.trans_layout {
+                cur_y += sub_gap;
+                tmp.save();
+                tmp.translate(&graphene::Point::new(line_x_off, cur_y));
+                tmp.append_layout(tr, &sub_color);
+                tmp.restore();
+                cur_y += cached.trans_height;
+            }
+            if let Some(ref rm) = cached.roman_layout {
+                cur_y += sub_gap * 0.8;
+                tmp.save();
+                tmp.translate(&graphene::Point::new(line_x_off, cur_y));
+                tmp.append_layout(rm, &sub_color);
+                tmp.restore();
+            }
+        }
+
+        tmp.pop();
+        tmp.pop();
+
+        if let Some(node) = tmp.to_node() {
+            let tex = renderer.render_texture(&node, Some(&render_rect));
+            cached.blurred_cache = Some((key, tex, render_rect));
+            bakes += 1;
+        }
+    }
+}
+
+/// 在仅对进入顶部/底部羽化区的歌词组施加透明遮罩的前提下渲染纯歌词前景。
 #[allow(clippy::too_many_arguments)]
 pub fn render_lyrics_foreground(
     snapshot: &gtk::Snapshot,
@@ -134,12 +328,38 @@ pub fn render_lyrics_foreground(
     top_fade_strength: f32,
     bottom_fade_strength: f32,
 ) {
-    let apply_edge_mask = top_fade_strength > 0.01 || bottom_fade_strength > 0.01;
-    if apply_edge_mask {
-        snapshot.push_mask(gsk::MaskMode::Alpha);
-    }
+    let vp_h = viewport_bounds.height();
+    let vp_y = viewport_bounds.y();
+    let top_px = (vp_h * 0.12).clamp(32.0, 96.0);
+    let bot_px = (vp_h * 0.14).clamp(40.0, 112.0);
+    let fade_top_limit = vp_y + top_px;
+    let fade_bot_limit = vp_y + vp_h - bot_px;
+
+    let band_clip_for = |y0: f32, y1: f32| -> Option<graphene::Rect> {
+        let hits_top = top_fade_strength > 0.01 && y0 < fade_top_limit;
+        let hits_bot = bottom_fade_strength > 0.01 && y1 > fade_bot_limit;
+        if !hits_top && !hits_bot {
+            return None;
+        }
+        let cy0 = y0.clamp(vp_y, vp_y + vp_h);
+        let cy1 = y1.clamp(cy0, vp_y + vp_h);
+        if cy1 > cy0 + 0.5 {
+            Some(graphene::Rect::new(
+                viewport_bounds.x(),
+                cy0,
+                viewport_bounds.width(),
+                cy1 - cy0,
+            ))
+        } else {
+            None
+        }
+    };
 
     if let Some((dots_snap, dots_x, dots_y)) = interlude_draw {
+        let mask_rect = band_clip_for(dots_y - 16.0, dots_y + engine.interlude_box_height + 16.0);
+        if mask_rect.is_some() {
+            snapshot.push_mask(gsk::MaskMode::Alpha);
+        }
         draw_interlude_dots(
             snapshot,
             dots_snap,
@@ -149,6 +369,17 @@ pub fn render_lyrics_foreground(
             engine.interlude_box_height,
             colors,
         );
+        if let Some(ref clip_rect) = mask_rect {
+            snapshot.pop();
+            append_top_bottom_feather_mask(
+                snapshot,
+                viewport_bounds,
+                clip_rect,
+                top_fade_strength,
+                bottom_fade_strength,
+            );
+            snapshot.pop();
+        }
     }
 
     if let Some(ref proc_lyrics) = engine.processed {
@@ -167,6 +398,12 @@ pub fn render_lyrics_foreground(
                 continue;
             };
 
+            let draw_y = anim.pos_y.position() as f32;
+            let mask_rect = band_clip_for(draw_y - 48.0, draw_y + anim.current_height + 48.0);
+            if mask_rect.is_some() {
+                snapshot.push_mask(gsk::MaskMode::Alpha);
+            }
+
             draw_single_line_group(
                 snapshot,
                 line,
@@ -184,28 +421,30 @@ pub fn render_lyrics_foreground(
                 show_translations,
                 colors,
             );
-        }
-    }
 
-    if apply_edge_mask {
-        snapshot.pop();
-        append_top_bottom_feather_mask(
-            snapshot,
-            viewport_bounds,
-            top_fade_strength,
-            bottom_fade_strength,
-        );
-        snapshot.pop();
+            if let Some(ref clip_rect) = mask_rect {
+                snapshot.pop();
+                append_top_bottom_feather_mask(
+                    snapshot,
+                    viewport_bounds,
+                    clip_rect,
+                    top_fade_strength,
+                    bottom_fade_strength,
+                );
+                snapshot.pop();
+            }
+        }
     }
 }
 
 fn append_top_bottom_feather_mask(
     snapshot: &gtk::Snapshot,
-    bounds: &graphene::Rect,
+    viewport_bounds: &graphene::Rect,
+    mask_clip_bounds: &graphene::Rect,
     top_strength: f32,
     bottom_strength: f32,
 ) {
-    let h = bounds.height();
+    let h = viewport_bounds.height();
     if h <= 1.0 {
         return;
     }
@@ -237,9 +476,9 @@ fn append_top_bottom_feather_mask(
     }
 
     snapshot.append_linear_gradient(
-        bounds,
-        &graphene::Point::new(0.0, bounds.y()),
-        &graphene::Point::new(0.0, bounds.y() + h),
+        mask_clip_bounds,
+        &graphene::Point::new(0.0, viewport_bounds.y()),
+        &graphene::Point::new(0.0, viewport_bounds.y() + h),
         &stops,
     );
 }
@@ -272,6 +511,28 @@ fn draw_single_line_group(
     snapshot.save();
     snapshot.translate(&graphene::Point::new(h_pad, draw_y));
 
+    let effective_css_blur = if blur_allowed && !is_unsynced {
+        anim.blur_px * (1.0 - hover_unblur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let gtk_blur_radius = (effective_css_blur * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
+    let main_scale = ((anim.main_scale.position() as f32) / 100.0).clamp(0.7, 1.2);
+
+    if blur_allowed
+        && !is_unsynced
+        && is_line_blur_cache_eligible(cached, anim, is_playing, gtk_blur_radius, hover_unblur)
+    {
+        let key = compute_blur_cache_key(gtk_blur_radius, main_scale, show_translations, colors);
+        if let Some((cached_key, ref tex, ref render_rect)) = cached.blurred_cache
+            && cached_key == key
+        {
+            snapshot.append_texture(tex, render_rect);
+            snapshot.restore();
+            return;
+        }
+    }
+
     if !is_unsynced && anim.hover_alpha > 0.004 {
         let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
         let hover_rect =
@@ -283,28 +544,22 @@ fn draw_single_line_group(
     }
 
     // 主行缩放（基于中心偏左/偏右锚点）
-    let main_scale = ((anim.main_scale.position() as f32) / 100.0).clamp(0.7, 1.2);
     let anchor_x = if has_duet && line.is_duet_right {
         content_w
     } else {
         0.0
     };
     let anchor_y = anim.current_height * 0.45;
-    if (main_scale - 1.0).abs() > 0.001 {
+    if (main_scale - 1.0).abs() > 1e-5 {
         snapshot.translate(&graphene::Point::new(anchor_x, anchor_y));
         snapshot.scale(main_scale, main_scale);
         snapshot.translate(&graphene::Point::new(-anchor_x, -anchor_y));
     }
 
-    // 景深模糊（受悬停平滑去模糊 hover_unblur 与 240Hz 看门狗控制；无裁剪闪烁）
-    let effective_blur = if blur_allowed && !is_unsynced {
-        anim.blur_px * (1.0 - hover_unblur).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let use_blur = effective_blur > 0.25;
+    // 景深模糊（CSS σ × 2.0 还原为 GTK4 模糊半径；严密内扩裁剪包住完整光晕）
+    let use_blur = gtk_blur_radius > 0.35;
     if use_blur {
-        let pad = (effective_blur * 3.0).ceil() + 24.0;
+        let pad = (gtk_blur_radius * 1.8).ceil() + 20.0;
         let clip_rect = graphene::Rect::new(
             cached.ink_bounds.x() - pad,
             cached.ink_bounds.y() - pad,
@@ -312,7 +567,7 @@ fn draw_single_line_group(
             cached.ink_bounds.height() + pad * 2.0,
         );
         snapshot.push_clip(&clip_rect);
-        snapshot.push_blur(f64::from(effective_blur));
+        snapshot.push_blur(f64::from(gtk_blur_radius));
     }
 
     let hover_boost = if is_unsynced { 0.0 } else { hover_unblur };
@@ -489,6 +744,7 @@ fn draw_main_line(
         bright_rgba,
         dark_rgba,
         colors.glow,
+        colors.glow_strength,
         mix,
     );
     snapshot.restore();
@@ -519,7 +775,7 @@ fn draw_bg_line(
 
     snapshot.save();
     snapshot.translate(&graphene::Point::new(line_x_off, y_top));
-    if (bg_scale - 1.0).abs() > 0.001 {
+    if (bg_scale - 1.0).abs() > 1e-5 {
         let ay = cached.bg_height * 0.5;
         snapshot.translate(&graphene::Point::new(local_anchor_x, ay));
         snapshot.scale(bg_scale, bg_scale);
@@ -567,6 +823,7 @@ fn draw_bg_line(
         bright_rgba,
         dark_rgba,
         colors.glow,
+        colors.glow_strength * 0.45 * bg_active_prog,
         mix,
     );
     snapshot.restore();
@@ -584,9 +841,49 @@ fn draw_word_units(
     bright_rgba: gdk::RGBA,
     dark_rgba: gdk::RGBA,
     glow_base: gdk::RGBA,
+    glow_strength: f32,
     bright_mix: f32,
 ) {
+    let ambient_radius =
+        (AMBIENT_GLOW_RADIUS_EM * font_px * GTK_SHADOW_RADIUS_SCALE).clamp(4.0, 26.0);
+    let full_ambient_alpha = (AMBIENT_GLOW_ALPHA * bright_mix * glow_strength).clamp(0.0, 0.30);
+
+    let is_fully_sung_normal = |word: &WordUnit| -> bool {
+        if !word.emp_chars.is_empty() {
+            return false;
+        }
+        let local_front = wave_pos - (word.width_before + fade_width);
+        local_front - fade_width >= word.width
+    };
+
+    if full_ambient_alpha > 0.015 && words.iter().any(is_fully_sung_normal) {
+        snapshot.push_shadow(&[gsk::Shadow::new(
+            with_alpha(glow_base, full_ambient_alpha),
+            0.0,
+            0.0,
+            ambient_radius,
+        )]);
+        for word in words {
+            if !is_fully_sung_normal(word) {
+                continue;
+            }
+            let float_y_px = word
+                .float_runtime_idx
+                .and_then(|idx| floats.get(idx))
+                .map(|r| r.offset_y_em() * font_px)
+                .unwrap_or(0.0);
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(word.x_left, word.y_top + float_y_px));
+            snapshot.append_layout(&word.layout, &bright_rgba);
+            snapshot.restore();
+        }
+        snapshot.pop();
+    }
+
     for word in words {
+        if is_fully_sung_normal(word) && full_ambient_alpha > 0.015 {
+            continue;
+        }
         if !word.emp_chars.is_empty() {
             for ch in &word.emp_chars {
                 let xform = emp_chars
@@ -603,6 +900,7 @@ fn draw_word_units(
                     bright_rgba,
                     dark_rgba,
                     glow_base,
+                    glow_strength,
                     bright_mix,
                 );
             }
@@ -615,8 +913,18 @@ fn draw_word_units(
             .map(|r| r.offset_y_em() * font_px)
             .unwrap_or(0.0);
 
+        let local_front = wave_pos - (word.width_before + fade_width);
+        let sung_frac = (local_front / (word.width + fade_width * 0.5)).clamp(0.0, 1.0);
+        let ambient_alpha =
+            (AMBIENT_GLOW_ALPHA * bright_mix * sung_frac * glow_strength).clamp(0.0, 0.30);
+
         snapshot.save();
         snapshot.translate(&graphene::Point::new(word.x_left, word.y_top + float_y_px));
+        let use_ambient = ambient_alpha > 0.015;
+        if use_ambient {
+            let shadow_color = with_alpha(glow_base, ambient_alpha);
+            snapshot.push_shadow(&[gsk::Shadow::new(shadow_color, 0.0, 0.0, ambient_radius)]);
+        }
         draw_swept_layout(
             snapshot,
             &word.layout,
@@ -628,6 +936,9 @@ fn draw_word_units(
             bright_rgba,
             dark_rgba,
         );
+        if use_ambient {
+            snapshot.pop();
+        }
         snapshot.restore();
     }
 }
@@ -643,6 +954,7 @@ fn draw_char_unit(
     bright_rgba: gdk::RGBA,
     dark_rgba: gdk::RGBA,
     glow_base: gdk::RGBA,
+    glow_strength: f32,
     bright_mix: f32,
 ) {
     let dx = xform.offset_x_em * font_px;
@@ -651,7 +963,7 @@ fn draw_char_unit(
     snapshot.save();
     snapshot.translate(&graphene::Point::new(ch.x_left + dx, ch.y_top + dy));
 
-    if (xform.scale - 1.0).abs() > 0.001 {
+    if (xform.scale - 1.0).abs() > 1e-5 {
         let ax = ch.width * 0.5;
         let ay = ch.baseline_local;
         snapshot.translate(&graphene::Point::new(ax, ay));
@@ -659,13 +971,36 @@ fn draw_char_unit(
         snapshot.translate(&graphene::Point::new(-ax, -ay));
     }
 
-    let glow_alpha = xform.glow_alpha * bright_mix;
-    let glow_radius_px = xform.glow_radius_em * font_px;
-    let use_shadow = glow_alpha > 0.01 && glow_radius_px > 0.25;
-    if use_shadow {
-        let shadow_color = with_alpha(glow_base, glow_alpha);
-        snapshot.push_shadow(&[gsk::Shadow::new(shadow_color, 0.0, 0.0, glow_radius_px)]);
-    }
+    let local_front = wave_pos - (ch.width_before + fade_width);
+    let sung_frac = (local_front / (ch.width + fade_width * 0.5)).clamp(0.0, 1.0);
+    let ambient_alpha =
+        (AMBIENT_GLOW_ALPHA * bright_mix * sung_frac * glow_strength).clamp(0.0, 0.30);
+    let emp_alpha = (xform.glow_alpha * bright_mix * glow_strength).clamp(0.0, 0.92);
+
+    let pushed_shadow = if emp_alpha > 0.02 {
+        let css_r = (xform.glow_radius_em * font_px).max(font_px * 0.22);
+        let inner_r = (css_r * 0.48 * GTK_SHADOW_RADIUS_SCALE).clamp(2.5, 16.0);
+        let inner_a = (emp_alpha * 0.72 + ambient_alpha * 0.35).clamp(0.0, 0.78);
+        let outer_r = (css_r * 1.15 * GTK_SHADOW_RADIUS_SCALE).clamp(7.0, 36.0);
+        let outer_a = (emp_alpha * 0.44 + ambient_alpha * 0.25).clamp(0.0, 0.50);
+        snapshot.push_shadow(&[
+            gsk::Shadow::new(with_alpha(glow_base, inner_a), 0.0, 0.0, inner_r),
+            gsk::Shadow::new(with_alpha(glow_base, outer_a), 0.0, 0.0, outer_r),
+        ]);
+        true
+    } else if ambient_alpha > 0.015 {
+        let ambient_r =
+            (AMBIENT_GLOW_RADIUS_EM * font_px * GTK_SHADOW_RADIUS_SCALE).clamp(4.0, 26.0);
+        snapshot.push_shadow(&[gsk::Shadow::new(
+            with_alpha(glow_base, ambient_alpha),
+            0.0,
+            0.0,
+            ambient_r,
+        )]);
+        true
+    } else {
+        false
+    };
 
     draw_swept_layout(
         snapshot,
@@ -679,7 +1014,7 @@ fn draw_char_unit(
         dark_rgba,
     );
 
-    if use_shadow {
+    if pushed_shadow {
         snapshot.pop();
     }
     snapshot.restore();
@@ -747,7 +1082,7 @@ fn draw_interlude_dots(
 
     snapshot.save();
     snapshot.translate(&graphene::Point::new(center_x, center_y));
-    if (snap.scale - 1.0).abs() > 0.001 {
+    if (snap.scale - 1.0).abs() > 1e-5 {
         snapshot.scale(snap.scale, snap.scale);
     }
     snapshot.translate(&graphene::Point::new(-total_w * 0.5, -d * 0.5));

@@ -356,25 +356,25 @@ impl EmphasizeParams {
         } else {
             amount.powi(3)
         };
-        let mut blur = du / 3_000.0;
-        blur = if blur > 1.0 {
-            blur.sqrt()
+        let blur_norm = du / 3_000.0;
+        let mut blur = if blur_norm >= 1.0 {
+            (0.55 + (blur_norm.sqrt() - 1.0) * 0.35).min(0.95)
         } else {
-            blur.powi(3)
+            let t = ((du - 1_000.0) / 2_000.0).clamp(0.0, 1.0);
+            0.34 + 0.21 * t.powf(1.3)
         };
 
         amount *= 0.6;
-        blur *= 0.5;
 
         if is_last_word {
             amount *= 1.6;
-            blur *= 1.5;
+            blur *= 1.25;
             du *= 1.2;
         }
 
         Self {
             amount: amount.min(1.2),
-            blur: blur.min(0.8),
+            blur: blur.min(0.95),
             du_ms: du,
             start_ms: start_ms as f64,
             anchor_char_count: (char_count.max(1)) as f64,
@@ -556,8 +556,8 @@ impl EmphasizeCharRuntime {
             offset_x_em,
             offset_y_em: (glow_offset_y_em + float_offset_y_em) as f32,
             scale,
-            glow_alpha: glow_level.clamp(0.0, 1.0) as f32,
-            glow_radius_em: (blur * 0.3).min(0.3) as f32,
+            glow_alpha: glow_level.clamp(0.0, 0.92) as f32,
+            glow_radius_em: (0.22 + blur * 0.30).clamp(0.22, 0.48) as f32,
         }
     }
 }
@@ -834,5 +834,31 @@ mod tests {
         assert!(anim.bright_mix > 0.05 && anim.bright_mix < 0.95);
         anim.step(0.25);
         assert_eq!(anim.bright_mix, 0.0);
+    }
+
+    #[test]
+    fn emphasize_glow_visible_and_monotonic_at_1000ms_to_3000ms() {
+        let peak = |dur_ms: u64| {
+            let p = EmphasizeParams::compute(0, dur_ms, 2, false, false);
+            let mut ch = EmphasizeCharRuntime::new(0, 2, p);
+            ch.sync_active(p.du_ms * 0.5);
+            ch.transform()
+        };
+
+        let t1000 = peak(1_000);
+        let t1500 = peak(1_500);
+        let t3000 = peak(3_000);
+
+        assert!(t1000.glow_alpha >= 0.30);
+        assert!(t1000.glow_radius_em >= 0.28);
+        assert!(t1500.glow_alpha > t1000.glow_alpha);
+        assert!(t3000.glow_alpha > t1500.glow_alpha);
+
+        let p = EmphasizeParams::compute(0, 1_500, 1, false, false);
+        let mut ch = EmphasizeCharRuntime::new(0, 1, p);
+        ch.sync_active(0.0);
+        assert_eq!(ch.transform().glow_alpha, 0.0);
+        ch.sync_active(p.du_ms);
+        assert_eq!(ch.transform().glow_alpha, 0.0);
     }
 }

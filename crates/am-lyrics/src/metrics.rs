@@ -5,7 +5,8 @@
 
 use std::collections::VecDeque;
 
-use am_core::{AudioClockReader, AudioClockSnapshot, compute_extrapolated_position};
+use am_core::clock::MAX_EXTRAPOLATION_DELTA_NS;
+use am_core::{AudioClockReader, AudioClockSnapshot};
 
 /// 240Hz 单帧总预算（1000 ms / 240 ≈ 4.167 ms）。
 pub const TARGET_FRAME_BUDGET_MS: f64 = 4.167;
@@ -213,6 +214,9 @@ impl SeekDetector {
 pub struct ClockTracker {
     last_generation: u64,
     last_effective_ms: u64,
+    last_effective_ms_f64: f64,
+    last_snap_key: (u64, i64, u64),
+    snap_observed_mono_ns: u64,
     seek_detector: SeekDetector,
 }
 
@@ -221,6 +225,7 @@ pub struct ClockSample {
     pub generation: u64,
     pub position_ms: u64,
     pub effective_ms: u64,
+    pub effective_ms_f64: f64,
     pub is_playing: bool,
     pub generation_jumped: bool,
     pub seek_detected: bool,
@@ -230,10 +235,15 @@ impl ClockTracker {
     pub fn reset(&mut self) {
         self.last_generation = 0;
         self.last_effective_ms = 0;
+        self.last_effective_ms_f64 = 0.0;
+        self.last_snap_key = (0, 0, 0);
+        self.snap_observed_mono_ns = 0;
         self.seek_detector.reset();
     }
 
     pub fn reset_seek_baseline(&mut self) {
+        self.last_snap_key = (0, 0, 0);
+        self.snap_observed_mono_ns = 0;
         self.seek_detector.reset();
     }
 
@@ -252,31 +262,74 @@ impl ClockTracker {
         widget_playing: bool,
     ) -> ClockSample {
         let snap: AudioClockSnapshot = reader.read_snapshot();
-        let Some(reading) = compute_extrapolated_position(&snap, now_pw_ns, offset_ms) else {
+        if snap.generation == 0 || snap.pw_rate_denom == 0 || snap.sample_rate_hz == 0 {
             return ClockSample {
                 generation: self.last_generation,
                 position_ms: self.last_effective_ms,
                 effective_ms: self.last_effective_ms,
+                effective_ms_f64: self.last_effective_ms_f64,
                 is_playing: widget_playing,
                 generation_jumped: false,
                 seek_detected: false,
             };
+        }
+
+        let snap_key = (snap.generation, snap.pw_now_ns, snap.pw_ticks);
+        if snap_key != self.last_snap_key {
+            self.last_snap_key = snap_key;
+            self.snap_observed_mono_ns = now_pw_ns;
+        }
+
+        let effective_now_pw_ns = if snap.pw_now_ns > 0 {
+            let pw_ns = snap.pw_now_ns as u64;
+            if now_pw_ns >= pw_ns && now_pw_ns - pw_ns < 5_000_000_000 {
+                now_pw_ns
+            } else {
+                pw_ns.saturating_add(now_pw_ns.saturating_sub(self.snap_observed_mono_ns))
+            }
+        } else {
+            now_pw_ns
         };
 
-        let eff = reading.effective_lyric_ms.max(0) as u64;
+        let played_ticks = (snap.pw_ticks as i128 - snap.pw_base_ticks as i128).max(0);
+        let played_ns = played_ticks * (snap.pw_rate_num.max(1) as i128) * 1_000_000_000
+            / (snap.pw_rate_denom as i128);
+
+        let delta_ns = if snap.is_playing {
+            (effective_now_pw_ns as i128 - snap.pw_now_ns as i128)
+                .clamp(0, MAX_EXTRAPOLATION_DELTA_NS)
+        } else {
+            0
+        };
+
+        let buffered_ns =
+            (snap.pw_buffered_frames as i128) * 1_000_000_000 / (snap.sample_rate_hz as i128);
+
+        let audible_pts_ns = (snap.logical_base_pts_ns as i128 + played_ns + delta_ns
+            - snap.pw_delay_ns as i128
+            - buffered_ns)
+            .max(0);
+
+        let position_ms = (audible_pts_ns / 1_000_000) as u64;
+        let effective_ms_f64 =
+            ((audible_pts_ns as f64) / 1_000_000.0 + f64::from(offset_ms)).max(0.0);
+        let eff = effective_ms_f64.floor() as u64;
+
         let generation_jumped =
-            self.last_generation != 0 && reading.generation != self.last_generation;
-        self.last_generation = reading.generation;
+            self.last_generation != 0 && snap.generation != self.last_generation;
+        self.last_generation = snap.generation;
         self.last_effective_ms = eff;
+        self.last_effective_ms_f64 = effective_ms_f64;
 
         let is_playing = snap.is_playing && widget_playing;
         let seek_detected =
             self.seek_detector.detect(eff, wall_ms, is_playing) || generation_jumped;
 
         ClockSample {
-            generation: reading.generation,
-            position_ms: reading.position_ms,
+            generation: snap.generation,
+            position_ms,
             effective_ms: eff,
+            effective_ms_f64,
             is_playing,
             generation_jumped,
             seek_detected,
@@ -310,7 +363,12 @@ mod tests {
 
         let s1 = tracker.sample(&store, 5_000_000_000, 0, 100.0, false);
         assert_eq!(s1.effective_ms, 2_000);
+        assert!((s1.effective_ms_f64 - 2_000.0).abs() < 1e-6);
         assert!(!s1.generation_jumped);
+
+        // 暂停期间即使时钟推进，effective_ms_f64 也必须冻结在 2000.0
+        let s1_later = tracker.sample(&store, 5_100_000_000, 0, 200.0, false);
+        assert!((s1_later.effective_ms_f64 - 2_000.0).abs() < 1e-6);
 
         store.publish(AudioClockSnapshot {
             generation: 2,
@@ -330,6 +388,43 @@ mod tests {
         assert!(s2.generation_jumped);
         assert!(s2.seek_detected);
         assert_eq!(s2.effective_ms, 45_000);
+        assert!((s2.effective_ms_f64 - 45_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clock_tracker_extrapolates_submillisecond_at_240hz_and_bridges_epochs() {
+        let store = AtomicClockStore::new();
+        let mut tracker = ClockTracker::default();
+
+        // 模拟 PipeWire 使用远离宿主 monotonic 的独立 epoch（相差 > 5s）
+        store.publish(AudioClockSnapshot {
+            generation: 1,
+            logical_base_pts_ns: 10_000_000_000,
+            pw_base_ticks: 0,
+            pw_now_ns: 50_000_000_000,
+            pw_delay_ns: 0,
+            pw_ticks: 0,
+            pw_rate_num: 1,
+            pw_rate_denom: 48_000,
+            pw_buffered_frames: 0,
+            sample_rate_hz: 48_000,
+            is_playing: true,
+        });
+
+        // 100 Hz / 240 Hz 连续 VSync 采样（每次 4.167ms = 4_166_667 ns）
+        let base_mono = 1_000_000_000u64;
+        let step_ns = 4_166_667u64;
+        let f0 = tracker.sample(&store, base_mono, 0, 100.0, true);
+        let f1 = tracker.sample(&store, base_mono + step_ns, 0, 104.167, true);
+        let f2 = tracker.sample(&store, base_mono + step_ns * 2, 0, 108.333, true);
+
+        assert!((f0.effective_ms_f64 - 10_000.0).abs() < 1e-4);
+        assert!((f1.effective_ms_f64 - 10_004.166_667).abs() < 0.01);
+        assert!((f2.effective_ms_f64 - 10_008.333_334).abs() < 0.01);
+        assert!(f1.effective_ms_f64 > f0.effective_ms_f64 + 4.0);
+        assert!(f2.effective_ms_f64 > f1.effective_ms_f64 + 4.0);
+        assert!(!f1.seek_detected);
+        assert!(!f2.seek_detected);
     }
 
     #[test]

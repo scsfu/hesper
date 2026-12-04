@@ -26,7 +26,9 @@ use crate::layout_engine::LyricsLayoutEngine;
 use crate::metrics::{
     ClockTracker, FrameLatencyStats, FrameLatencyTracker, MAX_FRAME_DT_SECS, RESUME_SNAP_GAP_SECS,
 };
-use crate::render::{build_lyrics_color_set, render_lyrics_foreground};
+use crate::render::{
+    build_lyrics_color_set, prepare_blurred_line_caches, render_lyrics_foreground,
+};
 use crate::spring::pos_y_spring_policy;
 use crate::timeline::{
     FocalTarget, FocusController, FocusResolveFlags, LayoutReason, TimelineController,
@@ -76,7 +78,6 @@ mod imp {
         pub(super) hovered_line: Cell<Option<usize>>,
         pub(super) transition_until_us: Cell<i64>,
         pub(super) needs_resume_snap: Cell<bool>,
-        pub(super) last_focus_line: Cell<Option<usize>>,
         pub(super) last_effective_ms: Cell<f64>,
         pub(super) last_tick_mono_us: Cell<Option<i64>>,
         pub(super) last_shared_bg_gen: Cell<u64>,
@@ -122,7 +123,6 @@ mod imp {
                 hovered_line: Cell::new(None),
                 transition_until_us: Cell::new(0),
                 needs_resume_snap: Cell::new(true),
-                last_focus_line: Cell::new(None),
                 last_effective_ms: Cell::new(0.0),
                 last_tick_mono_us: Cell::new(None),
                 last_shared_bg_gen: Cell::new(0),
@@ -149,6 +149,13 @@ mod imp {
             obj.set_vexpand(true);
             obj.set_overflow(gtk::Overflow::Hidden);
             obj.set_focusable(true);
+            if let Ok(mut font_opts) = gtk::cairo::FontOptions::new() {
+                font_opts.set_hint_style(gtk::cairo::HintStyle::None);
+                font_opts.set_hint_metrics(gtk::cairo::HintMetrics::Off);
+                font_opts.set_antialias(gtk::cairo::Antialias::Gray);
+                #[allow(deprecated)]
+                obj.set_font_options(Some(&font_opts));
+            }
             obj.pango_context().set_round_glyph_positions(false);
 
             let scroll_ctrl =
@@ -272,11 +279,7 @@ mod imp {
                 if !use_screen_blend && shared_bg.is_none() && self.render_background.get() {
                     let mut fluid = self.fluid_bg.borrow_mut();
                     let tex = fluid.ensure_texture();
-                    snapshot.append_scaled_texture(
-                        tex,
-                        gsk::ScalingFilter::Linear,
-                        &viewport_bounds,
-                    );
+                    snapshot.append_texture(tex, &viewport_bounds);
                 }
 
                 let mut engine = self.engine.borrow_mut();
@@ -348,7 +351,9 @@ mod imp {
                     true,
                     self.last_effective_ms.get(),
                 );
-            } else if self.needs_resume_snap.get() {
+            } else if self.needs_resume_snap.get()
+                && (!self.is_playing.get() || self.last_tick_mono_us.get().is_none())
+            {
                 widget.sync_timeline_and_layout(
                     LayoutReason::PlaybackTick,
                     true,
@@ -413,6 +418,23 @@ mod imp {
                     }
                 }
                 engine.trim_far_word_caches(win_from.saturating_sub(2), win_to.saturating_add(2));
+                if blur_allowed
+                    && !is_unsynced
+                    && self.hover_unblur.get() <= 0.001
+                    && let Some(renderer) = widget.native().and_then(|n| n.renderer())
+                {
+                    prepare_blurred_line_caches(
+                        &renderer,
+                        &mut engine,
+                        &visible_buf,
+                        &colors,
+                        self.hover_unblur.get(),
+                        blur_allowed,
+                        self.is_playing.get(),
+                        is_unsynced,
+                        self.show_translations.get(),
+                    );
+                }
             }
 
             let interlude_state = self.interlude_dots.borrow();
@@ -451,7 +473,7 @@ mod imp {
             } else if shared_bg.is_none() && self.render_background.get() {
                 let mut fluid = self.fluid_bg.borrow_mut();
                 let tex = fluid.ensure_texture();
-                snapshot.append_scaled_texture(tex, gsk::ScalingFilter::Linear, &viewport_bounds);
+                snapshot.append_texture(tex, &viewport_bounds);
             }
 
             {
@@ -494,11 +516,11 @@ mod imp {
             viewport_bounds: &graphene::Rect,
         ) {
             if let Some((tex, rect)) = shared_tex_and_rect {
-                snapshot.append_scaled_texture(tex, gsk::ScalingFilter::Linear, rect);
+                snapshot.append_texture(tex, rect);
             } else {
                 let mut fluid = self.fluid_bg.borrow_mut();
                 let tex = fluid.ensure_texture();
-                snapshot.append_scaled_texture(tex, gsk::ScalingFilter::Linear, viewport_bounds);
+                snapshot.append_texture(tex, viewport_bounds);
             }
         }
 
@@ -538,7 +560,6 @@ impl LyricsView {
         imp.auto_align_suspended.set(false);
         imp.scroll_end_us.set(None);
         imp.hovered_line.set(None);
-        imp.last_focus_line.set(None);
         imp.last_effective_ms.set(0.0);
         imp.last_tick_mono_us.set(None);
         imp.needs_resume_snap.set(true);
@@ -899,21 +920,21 @@ impl LyricsView {
         let long_gap = raw_dt > RESUME_SNAP_GAP_SECS || imp.needs_resume_snap.take();
         let dt_secs = raw_dt.clamp(0.0, MAX_FRAME_DT_SECS);
         let wall_ms = (glib::monotonic_time() as f64) / 1_000.0;
+        let frame_time_ns = (now_us.max(0) as u64).saturating_mul(1_000);
 
-        // 1. 无锁读取音频时钟（或保留暂停态）
+        // 1. 无锁读取音频时钟（VSync 帧时刻亚毫秒连续外推）
         let (effective_ms_f64, seek_detected, is_playing) = {
             let reader_ref = imp.clock_reader.borrow();
             if let Some(reader) = reader_ref.as_deref() {
-                let now_pw_ns = wall_now_ns_for_clock(reader);
                 let sample = imp.clock_tracker.borrow_mut().sample(
                     reader,
-                    now_pw_ns,
+                    frame_time_ns,
                     imp.offset_ms.get(),
                     wall_ms,
                     imp.is_playing.get(),
                 );
                 (
-                    sample.effective_ms as f64,
+                    sample.effective_ms_f64,
                     sample.seek_detected,
                     sample.is_playing,
                 )
@@ -922,7 +943,7 @@ impl LyricsView {
             }
         };
         imp.last_effective_ms.set(effective_ms_f64);
-        let effective_ms = effective_ms_f64.round().max(0.0) as u64;
+        let effective_ms = effective_ms_f64.floor().max(0.0) as u64;
 
         // 2. 独立/共享背景更新
         let mut bg_changed = false;
@@ -958,11 +979,7 @@ impl LyricsView {
 
         if diff.has_changed || long_gap {
             let snap = imp.timeline.borrow().snapshot().clone();
-            let focus_jump = imp
-                .last_focus_line
-                .get()
-                .is_some_and(|prev| prev.abs_diff(snap.scroll_to_index) >= 3);
-            let snap_immediately = long_gap || focus_jump;
+            let snap_immediately = long_gap;
 
             let should_resume_auto = !is_unsynced
                 && (diff.is_time_jumped
@@ -991,7 +1008,6 @@ impl LyricsView {
                 );
             }
 
-            imp.last_focus_line.set(Some(snap.scroll_to_index));
             self.sync_timeline_and_layout(
                 if diff.is_time_jumped {
                     LayoutReason::Seek
@@ -1055,7 +1071,18 @@ impl LyricsView {
                     next_pill
                 };
 
-                if pos_mv || slide_mv || ms_mv || bs_mv || m_mv || b_mv || pill_mv {
+                if pos_mv
+                    || anim.pos_y.is_moving()
+                    || slide_mv
+                    || anim.bg_slide_y.is_moving()
+                    || ms_mv
+                    || anim.main_scale.is_moving()
+                    || bs_mv
+                    || anim.bg_scale.is_moving()
+                    || m_mv
+                    || b_mv
+                    || pill_mv
+                {
                     any_anim_moving = true;
                 }
             }
@@ -1068,7 +1095,8 @@ impl LyricsView {
             active || dots.is_animating()
         };
 
-        if is_playing
+        let active_playing = is_playing || imp.is_playing.get();
+        if active_playing
             || any_anim_moving
             || interlude_moving
             || hover_moved
@@ -1080,9 +1108,9 @@ impl LyricsView {
 
         let bg_still_animating = imp.shared_bg.borrow().is_some()
             || (imp.render_background.get()
-                && (is_playing || !imp.fluid_bg.borrow().is_palette_settled()));
+                && (active_playing || !imp.fluid_bg.borrow().is_palette_settled()));
 
-        if is_playing
+        if active_playing
             || any_anim_moving
             || interlude_moving
             || hover_moved
@@ -1305,7 +1333,7 @@ impl LyricsView {
                     i.abs_diff(latest_idx)
                 };
                 let level = (1 + dist) as f32 * if is_narrow_vp { 0.8 } else { 1.0 };
-                level.min(5.0)
+                level.min(5.5)
             };
 
             let main_scale_target = if is_unsynced || is_active || !is_playing {
@@ -1351,26 +1379,5 @@ impl LyricsView {
                 }
             }
         }
-    }
-}
-
-/// 在仅持有 `AudioClockReader` 时读取单调纳秒（优先取最新快照 `pw_now_ns`，无须额外 FFI）。
-///
-/// 实际运行中 PipeWire 每帧会更新 `pw_now_ns`，这里使用 `glib::monotonic_time()` 与时钟对齐：
-/// 在 PipeWire 使用 `CLOCK_MONOTONIC` 时，`glib::monotonic_time() * 1000` 与 `pw_now_ns` 同源；
-/// 若外部 mock 时钟使用了自定义基准（如 `demo.rs`），`compute_extrapolated_position` 会自动将
-/// `delta_ns` 钳位在 `[0, 200ms]`，保证平滑且绝不倒跳。
-#[inline]
-fn wall_now_ns_for_clock(reader: &dyn AudioClockReader) -> u64 {
-    let mono_ns = (glib::monotonic_time().max(0) as u64).saturating_mul(1_000);
-    let snap = reader.read_snapshot();
-    if snap.pw_now_ns <= 0 {
-        return mono_ns;
-    }
-    let pw_ns = snap.pw_now_ns as u64;
-    if mono_ns.abs_diff(pw_ns) < 5_000_000_000 {
-        mono_ns
-    } else {
-        pw_ns
     }
 }
