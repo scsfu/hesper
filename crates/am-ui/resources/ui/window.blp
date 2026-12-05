@@ -716,6 +716,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     Gtk.Box new_genres_box {
                                       orientation: horizontal;
                                       spacing: 8;
+                                      margin-bottom: 14;
                                     }
                                   }
                                 }
@@ -761,6 +762,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     Gtk.Box new_top_albums_box {
                                       orientation: horizontal;
                                       spacing: 14;
+                                      margin-bottom: 14;
                                     }
                                   }
                                 }
@@ -784,6 +786,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     Gtk.Box new_top_playlists_box {
                                       orientation: horizontal;
                                       spacing: 14;
+                                      margin-bottom: 14;
                                     }
                                   }
                                 }
@@ -887,7 +890,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   visible: false;
 
                                   Gtk.Label {
-                                    label: "Recently Played Stations";
+                                    label: "Personal &amp; Recent Stations";
                                     xalign: 0.0;
                                     styles ["hesper-shelf-title"]
                                   }
@@ -900,6 +903,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     Gtk.Box radio_recent_box {
                                       orientation: horizontal;
                                       spacing: 14;
+                                      margin-bottom: 14;
                                     }
                                   }
                                 }

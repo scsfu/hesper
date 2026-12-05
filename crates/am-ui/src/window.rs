@@ -276,6 +276,7 @@ pub struct DiscoveryCardItem {
     pub subtitle: String,
     pub artwork_url: Option<String>,
     pub is_library: bool,
+    pub has_portrait_artwork: bool,
 }
 
 /// 发现页横向滚动货架视图模型。
@@ -3462,10 +3463,11 @@ fn clear_box_children(container: &gtk::Box) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CardGeometry {
     Square,
     HeroPoster,
+    HeroSquareComposite,
     Category,
 }
 
@@ -3586,18 +3588,30 @@ impl HesperWindow {
     {
         let (art_w, art_h, art_css, max_chars) = match geometry {
             CardGeometry::Square => (176, 176, "hesper-cover-card-art", 18),
-            CardGeometry::HeroPoster => (224, 320, "hesper-hero-card-art", 22),
+            CardGeometry::HeroPoster => (224, 298, "hesper-hero-card-art", 22),
+            CardGeometry::HeroSquareComposite => (224, 224, "hesper-hero-composite-art", 20),
             CardGeometry::Category => (176, 112, "hesper-cover-card-art", 18),
         };
 
-        let card_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let is_composite = geometry == CardGeometry::HeroSquareComposite;
+        let card_box = gtk::Box::new(gtk::Orientation::Vertical, if is_composite { 0 } else { 6 });
         card_box.set_size_request(art_w, -1);
         card_box.set_halign(gtk::Align::Start);
         card_box.set_hexpand(false);
+        if is_composite {
+            card_box.add_css_class("hesper-hero-composite-card");
+        }
 
         let thumb = self.create_bound_thumb_dimensions(artwork_url, art_w, art_h, art_css);
         thumb.set_halign(gtk::Align::Start);
         card_box.append(&thumb);
+
+        let footer_box = is_composite.then(|| {
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            b.add_css_class("hesper-hero-composite-footer");
+            b
+        });
+        let text_parent = footer_box.as_ref().unwrap_or(&card_box);
 
         let title_lbl = gtk::Label::new(Some(title));
         title_lbl.set_xalign(0.0);
@@ -3607,7 +3621,7 @@ impl HesperWindow {
         title_lbl.set_width_chars(1);
         title_lbl.set_max_width_chars(max_chars);
         title_lbl.add_css_class("hesper-card-title");
-        card_box.append(&title_lbl);
+        text_parent.append(&title_lbl);
 
         if !subtitle.trim().is_empty() {
             let sub_lbl = gtk::Label::new(Some(subtitle));
@@ -3618,7 +3632,11 @@ impl HesperWindow {
             sub_lbl.set_width_chars(1);
             sub_lbl.set_max_width_chars(max_chars);
             sub_lbl.add_css_class("hesper-card-subtitle");
-            card_box.append(&sub_lbl);
+            text_parent.append(&sub_lbl);
+        }
+
+        if let Some(footer) = footer_box {
+            card_box.append(&footer);
         }
 
         let clamped = adw::Clamp::builder()
@@ -3652,12 +3670,16 @@ impl HesperWindow {
         items: &[DiscoveryCardItem],
         is_hero: bool,
     ) {
-        let geom = if is_hero {
-            CardGeometry::HeroPoster
-        } else {
-            CardGeometry::Square
-        };
         for item in items {
+            let geom = if is_hero {
+                if item.has_portrait_artwork {
+                    CardGeometry::HeroPoster
+                } else {
+                    CardGeometry::HeroSquareComposite
+                }
+            } else {
+                CardGeometry::Square
+            };
             let item_clone = item.clone();
             let btn = self.build_cover_card_button(
                 item.artwork_url.as_deref(),
@@ -3687,6 +3709,7 @@ impl HesperWindow {
             section.append(&title_lbl);
 
             let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+            row_box.set_margin_bottom(14);
             self.append_horizontal_discovery_cards(&row_box, &shelf.items, shelf.is_hero);
 
             let scroll = gtk::ScrolledWindow::builder()
@@ -5410,14 +5433,26 @@ mod tests {
                         id: "hero".to_string(),
                         title: "Top Picks for You".to_string(),
                         is_hero: true,
-                        items: vec![DiscoveryCardItem {
-                            id: "pl.hero1".to_string(),
-                            kind: DiscoveryCardKind::Playlist,
-                            title: "Weekly Hero Selection".to_string(),
-                            subtitle: "Apple Music & Editors".to_string(),
-                            artwork_url: None,
-                            is_library: false,
-                        }],
+                        items: vec![
+                            DiscoveryCardItem {
+                                id: "pl.hero1".to_string(),
+                                kind: DiscoveryCardKind::Playlist,
+                                title: "Weekly Hero Selection".to_string(),
+                                subtitle: "Apple Music & Editors".to_string(),
+                                artwork_url: None,
+                                is_library: false,
+                                has_portrait_artwork: true,
+                            },
+                            DiscoveryCardItem {
+                                id: "pl.hero2".to_string(),
+                                kind: DiscoveryCardKind::Playlist,
+                                title: "Square Hero Composite".to_string(),
+                                subtitle: "Apple Music".to_string(),
+                                artwork_url: None,
+                                is_library: false,
+                                has_portrait_artwork: false,
+                            },
+                        ],
                     },
                     DiscoveryShelfViewModel {
                         id: "recent".to_string(),
@@ -5430,6 +5465,7 @@ mod tests {
                             subtitle: "Personal Radio".to_string(),
                             artwork_url: None,
                             is_library: false,
+                            has_portrait_artwork: false,
                         }],
                     },
                 ],
@@ -5439,7 +5475,48 @@ mod tests {
                 win.imp().home_stack.visible_child_name().as_deref(),
                 Some("content")
             );
-            assert!(win.imp().home_shelves_box.first_child().is_some());
+            let hero_section = win
+                .imp()
+                .home_shelves_box
+                .first_child()
+                .and_downcast::<gtk::Box>()
+                .expect("hero shelf box");
+            let hero_scroll = hero_section
+                .last_child()
+                .and_downcast::<gtk::ScrolledWindow>()
+                .expect("hero ScrolledWindow");
+            let hero_row = hero_scroll
+                .child()
+                .and_downcast::<gtk::Viewport>()
+                .and_then(|vp| vp.child())
+                .or_else(|| hero_scroll.child())
+                .and_downcast::<gtk::Box>()
+                .expect("hero horizontal GtkBox");
+            assert_eq!(hero_row.margin_bottom(), 14);
+            let first_hero_btn = hero_row
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .expect("portrait hero button");
+            assert!(
+                first_hero_btn
+                    .child()
+                    .and_downcast::<adw::Clamp>()
+                    .and_then(|c| c.child())
+                    .map(|w| !w.has_css_class("hesper-hero-composite-card"))
+                    .unwrap_or(false)
+            );
+            let second_hero_btn = first_hero_btn
+                .next_sibling()
+                .and_downcast::<gtk::Button>()
+                .expect("composite square hero button");
+            assert!(
+                second_hero_btn
+                    .child()
+                    .and_downcast::<adw::Clamp>()
+                    .and_then(|c| c.child())
+                    .map(|w| w.has_css_class("hesper-hero-composite-card"))
+                    .unwrap_or(false)
+            );
 
             // 测试超长中英混合标题的正方封面卡仍锁死在 <= 192px 宽，不撑爆网格列
             win.set_library(&LibraryViewModel {
@@ -5488,6 +5565,7 @@ mod tests {
                         subtitle: "Artist X".to_string(),
                         artwork_url: None,
                         is_library: false,
+                        has_portrait_artwork: false,
                     }],
                 }],
                 top_songs: vec![top_song.clone()],
@@ -5521,6 +5599,7 @@ mod tests {
                         subtitle: "On-Demand Radio".to_string(),
                         artwork_url: None,
                         is_library: false,
+                        has_portrait_artwork: false,
                     }],
                 }],
                 status_message: "1 shelf".to_string(),

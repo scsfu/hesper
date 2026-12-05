@@ -1729,6 +1729,7 @@ async fn run_backend_coordinator(
                 false,
                 &config,
                 amp,
+                &storefront,
                 !wrapper_state.is_authenticated_online(),
                 &mut library_signed_in,
                 active_library_tab,
@@ -1884,6 +1885,7 @@ async fn run_backend_coordinator(
                                     false,
                                     &config,
                                     amp,
+                                    &storefront,
                                     !wrapper_state.is_authenticated_online(),
                                     &mut library_signed_in,
                                     active_library_tab,
@@ -1956,6 +1958,7 @@ async fn run_backend_coordinator(
                                     false,
                                     &config,
                                     amp,
+                                    &storefront,
                                     !wrapper_state.is_authenticated_online(),
                                     &mut library_signed_in,
                                     active_library_tab,
@@ -2010,6 +2013,7 @@ async fn run_backend_coordinator(
                                     false,
                                     &config,
                                     amp,
+                                    &storefront,
                                     !wrapper_state.is_authenticated_online(),
                                     &mut library_signed_in,
                                     active_library_tab,
@@ -2071,6 +2075,7 @@ async fn run_backend_coordinator(
                                     false,
                                     &config,
                                     amp,
+                                    &storefront,
                                     !wrapper_state.is_authenticated_online(),
                                     &mut library_signed_in,
                                     active_library_tab,
@@ -2107,6 +2112,7 @@ async fn run_backend_coordinator(
                                 if active_library_tab == tab {
                                     spawn_library_tab_fetch(
                                         amp,
+                                        &storefront,
                                         tab,
                                         0,
                                         true,
@@ -2124,6 +2130,7 @@ async fn run_backend_coordinator(
                                 if active_library_tab == tab {
                                     spawn_library_tab_fetch(
                                         amp,
+                                        &storefront,
                                         tab,
                                         0,
                                         true,
@@ -2786,6 +2793,7 @@ async fn run_backend_coordinator(
                                         false,
                                         &config,
                                         amp,
+                                        &storefront,
                                         !wrapper_state.is_authenticated_online(),
                                         &mut library_signed_in,
                                         active_library_tab,
@@ -2893,6 +2901,7 @@ async fn run_backend_coordinator(
                                         false,
                                         &config,
                                         amp,
+                                        &storefront,
                                         !wrapper_state.is_authenticated_online(),
                                         &mut library_signed_in,
                                         active_library_tab,
@@ -3615,6 +3624,7 @@ async fn run_backend_coordinator(
                                     false,
                                     &config,
                                     amp,
+                                    &storefront,
                                     !wrapper_state.is_authenticated_online(),
                                     &mut library_signed_in,
                                     active_library_tab,
@@ -3627,6 +3637,7 @@ async fn run_backend_coordinator(
                             } else {
                                 spawn_library_prefetch_all(
                                     amp,
+                                    &storefront,
                                     !wrapper_state.is_authenticated_online(),
                                     &mut lib_cache.pages,
                                     &lib_fetch_tx,
@@ -3656,6 +3667,7 @@ async fn run_backend_coordinator(
                                     false,
                                     &config,
                                     amp,
+                                    &storefront,
                                     !wrapper_state.is_authenticated_online(),
                                     &mut library_signed_in,
                                     active_library_tab,
@@ -3673,6 +3685,7 @@ async fn run_backend_coordinator(
                                 // 手动刷新：不先清空旧列表，后台拉取完成后直接原地替换
                                 spawn_library_tab_fetch(
                                     amp,
+                                    &storefront,
                                     tab,
                                     0,
                                     true,
@@ -3688,6 +3701,7 @@ async fn run_backend_coordinator(
                                     if !cache_fresh && !st.in_flight {
                                         spawn_library_tab_fetch(
                                             amp,
+                                            &storefront,
                                             tab,
                                             0,
                                             true,
@@ -3699,6 +3713,7 @@ async fn run_backend_coordinator(
                                 } else {
                                     spawn_library_tab_fetch(
                                         amp,
+                                        &storefront,
                                         tab,
                                         0,
                                         true,
@@ -3731,6 +3746,7 @@ async fn run_backend_coordinator(
                                     let offset = st.next_offset;
                                     spawn_library_tab_fetch(
                                         amp,
+                                        &storefront,
                                         tab,
                                         offset,
                                         false,
@@ -4269,6 +4285,7 @@ async fn run_backend_coordinator(
                                                         artwork_url: p.artwork_url,
                                                         song: None,
                                                         is_library: false,
+                                                        has_portrait_artwork: false,
                                                     })
                                                     .collect::<Vec<_>>();
                                                 let shelves = if items.is_empty() {
@@ -4320,6 +4337,7 @@ async fn run_backend_coordinator(
                                                             artwork_url: a.artwork_url,
                                                             song: None,
                                                             is_library: false,
+                                                            has_portrait_artwork: false,
                                                         })
                                                         .collect(),
                                                 });
@@ -4340,6 +4358,7 @@ async fn run_backend_coordinator(
                                                             artwork_url: p.artwork_url,
                                                             song: None,
                                                             is_library: false,
+                                                            has_portrait_artwork: false,
                                                         })
                                                         .collect(),
                                                 });
@@ -5326,6 +5345,7 @@ async fn run_backend_coordinator(
                                                     true,
                                                     &config,
                                                     amp,
+                                                    &storefront,
                                                     !wrapper_state.is_authenticated_online(),
                                                     &mut library_signed_in,
                                                     active_library_tab,
@@ -5376,6 +5396,7 @@ async fn run_backend_coordinator(
                                             true,
                                             &config,
                                             amp,
+                                            &storefront,
                                             !wrapper_state.is_authenticated_online(),
                                             &mut library_signed_in,
                                             active_library_tab,
@@ -5420,6 +5441,7 @@ async fn run_backend_coordinator(
                                             true,
                                             &config,
                                             amp,
+                                            &storefront,
                                             !wrapper_state.is_authenticated_online(),
                                             &mut library_signed_in,
                                             active_library_tab,
@@ -5480,6 +5502,7 @@ async fn run_backend_coordinator(
                                     false,
                                     &config,
                                     amp,
+                                    &storefront,
                                     !wrapper_state.is_authenticated_online(),
                                     &mut library_signed_in,
                                     active_library_tab,
@@ -5552,6 +5575,7 @@ async fn run_backend_coordinator(
                                                 true,
                                                 &config,
                                                 amp,
+                                                &storefront,
                                                 !wrapper_state.is_authenticated_online(),
                                                 &mut library_signed_in,
                                                 active_library_tab,
@@ -5649,6 +5673,7 @@ async fn run_backend_coordinator(
                                             true,
                                             &config,
                                             amp,
+                                            &storefront,
                                             !wrapper_state.is_authenticated_online(),
                                             &mut library_signed_in,
                                             active_library_tab,
@@ -5715,6 +5740,7 @@ async fn run_backend_coordinator(
                                     true,
                                     &config,
                                     amp,
+                                    &storefront,
                                     !wrapper_state.is_authenticated_online(),
                                     &mut library_signed_in,
                                     active_library_tab,
@@ -6662,8 +6688,10 @@ impl LibraryPageState {
 }
 
 #[cfg(feature = "online")]
+#[allow(clippy::too_many_arguments)]
 fn spawn_library_tab_fetch(
     amp: &Arc<AmpClient<KeyringStore>>,
+    storefront: &str,
     tab: LibraryTab,
     offset: u32,
     reset: bool,
@@ -6678,6 +6706,7 @@ fn spawn_library_tab_fetch(
     state.request_seq = state.request_seq.wrapping_add(1);
     let request_seq = state.request_seq;
     let amp_bg = Arc::clone(amp);
+    let sf = storefront.to_string();
     let tx_bg = tx.clone();
     tokio::spawn(async move {
         let mut local_songs = HashMap::new();
@@ -6685,6 +6714,7 @@ fn spawn_library_tab_fetch(
         let mut local_artist_ids = Vec::new();
         let res = load_library_page_for_tab(
             &amp_bg,
+            &sf,
             tab,
             offset,
             preview_mode,
@@ -6718,6 +6748,7 @@ fn spawn_library_tab_fetch(
 #[cfg(feature = "online")]
 fn spawn_library_prefetch_all(
     amp: &Arc<AmpClient<KeyringStore>>,
+    storefront: &str,
     preview_mode: bool,
     pages: &mut [LibraryPageState; 6],
     tx: &tokio::sync::mpsc::Sender<LibraryFetchOutcome>,
@@ -6725,7 +6756,16 @@ fn spawn_library_prefetch_all(
     for tab in [LibraryTab::Songs, LibraryTab::Albums, LibraryTab::Playlists] {
         let idx = library_tab_index(tab);
         if !pages[idx].is_fresh(LIBRARY_CACHE_TTL) && !pages[idx].in_flight {
-            spawn_library_tab_fetch(amp, tab, 0, true, preview_mode, &mut pages[idx], tx);
+            spawn_library_tab_fetch(
+                amp,
+                storefront,
+                tab,
+                0,
+                true,
+                preview_mode,
+                &mut pages[idx],
+                tx,
+            );
         }
     }
 }
@@ -6792,7 +6832,7 @@ fn spawn_collection_fetch(
     let tx_bg = tx.clone();
     tokio::spawn(async move {
         let result = if from_library {
-            amp_bg.fetch_library_collection(kind, &cid).await
+            amp_bg.fetch_library_collection(&sf, kind, &cid).await
         } else {
             amp_bg.fetch_catalog_collection(&sf, kind, &cid).await
         };
@@ -6846,6 +6886,7 @@ async fn handle_auth_state_update(
     force_refresh: bool,
     config: &HesperConfig,
     amp: &Arc<AmpClient<KeyringStore>>,
+    storefront: &str,
     preview_mode: bool,
     library_signed_in: &mut bool,
     active_library_tab: LibraryTab,
@@ -6891,13 +6932,20 @@ async fn handle_auth_state_update(
             sidebar_pl_tx,
         );
     }
-    spawn_library_prefetch_all(amp, preview_mode, &mut lib_cache.pages, lib_fetch_tx);
+    spawn_library_prefetch_all(
+        amp,
+        storefront,
+        preview_mode,
+        &mut lib_cache.pages,
+        lib_fetch_tx,
+    );
     let active_idx = library_tab_index(active_library_tab);
     if !lib_cache.pages[active_idx].is_fresh(LIBRARY_CACHE_TTL)
         && !lib_cache.pages[active_idx].in_flight
     {
         spawn_library_tab_fetch(
             amp,
+            storefront,
             active_library_tab,
             0,
             true,
@@ -7252,6 +7300,7 @@ fn discovery_item_to_ui(
         subtitle: item.subtitle.clone(),
         artwork_url: item.artwork_url.clone(),
         is_library: item.is_library,
+        has_portrait_artwork: item.has_portrait_artwork,
     }
 }
 
@@ -7316,6 +7365,7 @@ fn collection_summary_to_discovery_card(
         subtitle: col.subtitle.clone(),
         artwork_url: col.artwork_url.clone(),
         is_library: false,
+        has_portrait_artwork: false,
     }
 }
 
@@ -7528,7 +7578,14 @@ fn spawn_artwork_thumbnail_task(
 
         if let Some(bytes) = bytes_opt {
             let byte_len = bytes.len();
-            match tokio::task::spawn_blocking(move || decode_thumbnail_rgba(&bytes, 320)).await {
+            let target_px = if trimmed.contains("480x640") || trimmed.contains("600x") {
+                600
+            } else {
+                480
+            };
+            match tokio::task::spawn_blocking(move || decode_thumbnail_rgba(&bytes, target_px))
+                .await
+            {
                 Ok(Some(decoded)) => {
                     let _ = ui_tx
                         .send(UiUpdate::ThumbnailDecoded {
@@ -7620,8 +7677,10 @@ fn collection_summary_to_search_item(
 }
 
 #[cfg(feature = "online")]
+#[allow(clippy::too_many_arguments)]
 async fn load_library_page_for_tab(
     amp: &AmpClient<KeyringStore>,
+    storefront: &str,
     tab: LibraryTab,
     offset: u32,
     preview_mode: bool,
@@ -7632,7 +7691,9 @@ async fn load_library_page_for_tab(
     const PAGE_SIZE: u32 = 25;
     match tab {
         LibraryTab::RecentlyAdded => {
-            let page = amp.fetch_library_recently_added(PAGE_SIZE, offset).await?;
+            let page = amp
+                .fetch_library_recently_added(storefront, PAGE_SIZE, offset)
+                .await?;
             let count = page.items.len() as u32;
             let out = page
                 .items
@@ -7673,7 +7734,9 @@ async fn load_library_page_for_tab(
             Ok((out, offset.saturating_add(count), page.total, page.has_more))
         }
         LibraryTab::Songs => {
-            let page = amp.fetch_library_songs(PAGE_SIZE, offset).await?;
+            let page = amp
+                .fetch_library_songs(storefront, PAGE_SIZE, offset)
+                .await?;
             let count = page.items.len() as u32;
             let out: Vec<SearchResultItem> = page
                 .items
@@ -7696,7 +7759,9 @@ async fn load_library_page_for_tab(
             Ok((out, offset.saturating_add(count), page.total, page.has_more))
         }
         LibraryTab::Albums => {
-            let page = amp.fetch_library_albums(PAGE_SIZE, offset).await?;
+            let page = amp
+                .fetch_library_albums(storefront, PAGE_SIZE, offset)
+                .await?;
             let count = page.items.len() as u32;
             let out = page
                 .items

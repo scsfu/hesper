@@ -907,6 +907,26 @@ label.hesper-preview-badge {
   box-shadow: 0px 6px 18px rgba(0, 0, 0, 0.24);
 }
 
+.hesper-hero-composite-card {
+  border-radius: 14px;
+  background-color: alpha(currentColor, 0.04);
+  background-image: linear-gradient(180deg, alpha(currentColor, 0.04), alpha(currentColor, 0.11));
+  border: 1px solid alpha(currentColor, 0.08);
+  padding: 0px;
+}
+
+.hesper-hero-composite-art {
+  border-radius: 12px 12px 6px 6px;
+  background-color: alpha(currentColor, 0.06);
+}
+
+.hesper-hero-composite-footer {
+  padding-top: 10px;
+  padding-bottom: 12px;
+  padding-left: 12px;
+  padding-right: 12px;
+}
+
 .hesper-shelf-title {
   font-size: 18px;
   font-weight: 700;

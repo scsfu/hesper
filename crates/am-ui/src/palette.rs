@@ -48,7 +48,7 @@ pub struct DecodedRgbaImage {
 
 /// 在后台线程将封面字节解码并按比例缩放为 RGBA8 缩略图（兼顾正方封面与竖版 Hero 海报；严禁在 GTK 主线程同步解码）。
 pub fn decode_thumbnail_rgba(bytes: &[u8], target_px: u32) -> Option<DecodedRgbaImage> {
-    let size = target_px.clamp(16, 512);
+    let size = target_px.clamp(16, 640);
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
