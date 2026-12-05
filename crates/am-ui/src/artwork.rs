@@ -17,8 +17,10 @@ mod imp {
         pub stack: OnceCell<gtk::Stack>,
         pub fallback_image: OnceCell<gtk::Image>,
         pub picture: OnceCell<gtk::Picture>,
-        pub min_size_px: Cell<i32>,
-        pub target_size_px: Cell<i32>,
+        pub min_width_px: Cell<i32>,
+        pub target_width_px: Cell<i32>,
+        pub min_height_px: Cell<i32>,
+        pub target_height_px: Cell<i32>,
     }
 
     impl Default for HesperArtworkFrame {
@@ -27,8 +29,10 @@ mod imp {
                 stack: OnceCell::new(),
                 fallback_image: OnceCell::new(),
                 picture: OnceCell::new(),
-                min_size_px: Cell::new(52),
-                target_size_px: Cell::new(52),
+                min_width_px: Cell::new(52),
+                target_width_px: Cell::new(52),
+                min_height_px: Cell::new(52),
+                target_height_px: Cell::new(52),
             }
         }
     }
@@ -85,25 +89,44 @@ mod imp {
     }
 
     impl WidgetImpl for HesperArtworkFrame {
-        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
-            let min = self.min_size_px.get().max(1);
-            let nat = self.target_size_px.get().max(min);
-            (min, nat, -1, -1)
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            match orientation {
+                gtk::Orientation::Horizontal => {
+                    let min = self.min_width_px.get().max(1);
+                    let nat = self.target_width_px.get().max(min);
+                    (min, nat, -1, -1)
+                }
+                _ => {
+                    let min = self.min_height_px.get().max(1);
+                    let nat = self.target_height_px.get().max(min);
+                    (min, nat, -1, -1)
+                }
+            }
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             if let Some(stack) = self.stack.get() {
-                let side = width.min(height).max(1);
-                let x = (width - side) / 2;
-                let y = (height - side) / 2;
-                stack.size_allocate(&gtk::Allocation::new(x, y, side, side), baseline);
+                let is_square = self.min_width_px.get() == self.min_height_px.get()
+                    && self.target_width_px.get() == self.target_height_px.get();
+                let (alloc_w, alloc_h) = if is_square {
+                    let side = width.min(height).max(1);
+                    (side, side)
+                } else {
+                    (
+                        width.min(self.target_width_px.get()).max(1),
+                        height.min(self.target_height_px.get()).max(1),
+                    )
+                };
+                let x = (width - alloc_w) / 2;
+                let y = (height - alloc_h) / 2;
+                stack.size_allocate(&gtk::Allocation::new(x, y, alloc_w, alloc_h), baseline);
             }
         }
     }
 }
 
 glib::wrapper! {
-    /// 锁死或响应式正方裁剪封面框（支持任意高分辨率 `gdk::Texture` 零撑爆缩放）。
+    /// 锁死或响应式正方/竖版裁剪封面框（支持任意高分辨率 `gdk::Texture` 零撑爆缩放）。
     pub struct HesperArtworkFrame(ObjectSubclass<imp::HesperArtworkFrame>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
@@ -122,14 +145,22 @@ impl HesperArtworkFrame {
 
     /// 严格锁定正方固定边长（底栏缩略图与窄屏紧凑封面专用）。
     pub fn set_fixed_size(&self, px: i32) {
-        let clamped = px.max(16);
+        self.set_fixed_dimensions(px, px);
+    }
+
+    /// 严格锁定自定义矩形固定尺寸（如 `176×176` 方卡、`224×320` Hero 竖版海报与分类横卡）。
+    pub fn set_fixed_dimensions(&self, width_px: i32, height_px: i32) {
+        let clamped_w = width_px.max(16);
+        let clamped_h = height_px.max(16);
         let imp = self.imp();
-        imp.min_size_px.set(clamped);
-        imp.target_size_px.set(clamped);
+        imp.min_width_px.set(clamped_w);
+        imp.target_width_px.set(clamped_w);
+        imp.min_height_px.set(clamped_h);
+        imp.target_height_px.set(clamped_h);
         if let Some(img) = imp.fallback_image.get() {
-            img.set_pixel_size((clamped * 42 / 100).clamp(16, 72));
+            img.set_pixel_size((clamped_w.min(clamped_h) * 42 / 100).clamp(16, 72));
         }
-        self.set_size_request(clamped, clamped);
+        self.set_size_request(clamped_w, clamped_h);
         self.queue_resize();
     }
 
@@ -138,8 +169,10 @@ impl HesperArtworkFrame {
         let min = min_px.max(32);
         let nat = target_px.max(min);
         let imp = self.imp();
-        imp.min_size_px.set(min);
-        imp.target_size_px.set(nat);
+        imp.min_width_px.set(min);
+        imp.target_width_px.set(nat);
+        imp.min_height_px.set(min);
+        imp.target_height_px.set(nat);
         if let Some(img) = imp.fallback_image.get() {
             img.set_pixel_size((nat * 30 / 100).clamp(24, 96));
         }

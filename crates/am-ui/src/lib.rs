@@ -47,7 +47,10 @@ pub use seek::{
     SeekDecision, SmoothClockSampler,
 };
 pub use window::{
-    ArtistDetailViewModel, CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel,
+    ArtistDetailViewModel, BrowseCategoryTargetUi, BrowseCategoryViewModel,
+    BrowseDrilldownViewModel, CollectionViewModel, DiscoveryCardItem, DiscoveryCardKind,
+    DiscoveryShelfViewModel, GenreChipViewModel, HesperWindow, HomePageViewModel, LibraryTab,
+    LibraryViewModel, NewPageViewModel, RadioPageViewModel, SearchLandingViewModel,
     SearchResultItem, SearchResultKind, SidebarPage, SidebarPlaylistItem, TrackListItem, UiAction,
     build_plain_toast,
 };

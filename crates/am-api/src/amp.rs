@@ -362,14 +362,26 @@ pub struct SongStationResult {
     pub tracks: Vec<CatalogSong>,
 }
 
-/// 将 Apple Music `artwork.url` 模板 (`{w}x{h}`) 展开为目标尺寸。
-pub fn format_artwork_url(template: &str, size_px: u32) -> Option<String> {
+/// 将 Apple Music `artwork.url` 模板（`{w}`、`{h}`、`{c}`、`{f}` 等）按指定宽高展开为实图 URL。
+pub fn format_artwork_url_wh(template: &str, width_px: u32, height_px: u32) -> Option<String> {
     let trimmed = template.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let size = size_px.clamp(64, 2048).to_string();
-    Some(trimmed.replace("{w}", &size).replace("{h}", &size))
+    let width = width_px.clamp(64, 2048).to_string();
+    let height = height_px.clamp(64, 2048).to_string();
+    Some(
+        trimmed
+            .replace("{w}", &width)
+            .replace("{h}", &height)
+            .replace("{c}", "bb")
+            .replace("{f}", "jpg"),
+    )
+}
+
+/// 将 Apple Music `artwork.url` 模板展开为目标正方形尺寸 URL。
+pub fn format_artwork_url(template: &str, size_px: u32) -> Option<String> {
+    format_artwork_url_wh(template, size_px, size_px)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -893,7 +905,7 @@ impl<S: SecretStorage> AmpClient<S> {
         parse_library_songs_page_json(&json, offset, clamped_limit)
     }
 
-    /// 分页获取用户个人资料库专辑。
+    /// 分页获取用户个人资料库专辑（附带 catalog 关系以便在自身封面缺失时回退）。
     pub async fn fetch_library_albums(
         &self,
         limit: u32,
@@ -901,7 +913,7 @@ impl<S: SecretStorage> AmpClient<S> {
     ) -> Result<LibraryPage<CatalogCollectionSummary>, AmpError> {
         let clamped_limit = limit.clamp(1, 100);
         let url = format!(
-            "{}/v1/me/library/albums?limit={clamped_limit}&offset={offset}",
+            "{}/v1/me/library/albums?limit={clamped_limit}&offset={offset}&include=catalog",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, true).await?;
@@ -998,7 +1010,7 @@ impl<S: SecretStorage> AmpClient<S> {
     ) -> Result<Vec<CatalogCollectionSummary>, AmpError> {
         let clamped_limit = limit.clamp(1, 100);
         let url = format!(
-            "{}/v1/me/library/artists/{library_artist_id}/albums?limit={clamped_limit}",
+            "{}/v1/me/library/artists/{library_artist_id}/albums?limit={clamped_limit}&include=catalog",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, true).await?;
@@ -1147,7 +1159,7 @@ impl<S: SecretStorage> AmpClient<S> {
             CatalogCollectionKind::Playlist => "playlists",
         };
         let url = format!(
-            "{}/v1/me/library/{resource}/{collection_id}?include=tracks&include[library-songs]=catalog&extend=extendedAssetUrls",
+            "{}/v1/me/library/{resource}/{collection_id}?include=tracks,catalog&include[library-songs]=catalog&extend=extendedAssetUrls",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, true).await?;
@@ -1948,9 +1960,11 @@ fn parse_catalog_artist_summary(item: &Value) -> Option<LibraryArtistSummary> {
         .unwrap_or("")
         .to_string();
     let artwork_url = attrs
-        .pointer("/artwork/url")
-        .and_then(Value::as_str)
-        .and_then(|u| format_artwork_url(u, 512));
+        .get("artwork")
+        .and_then(|_| {
+            non_empty_str(attrs.pointer("/artwork/url")).and_then(|u| format_artwork_url(u, 512))
+        })
+        .or_else(|| extract_best_artwork_url(attrs));
     Some(LibraryArtistSummary {
         id: id.clone(),
         catalog_id: Some(id),
@@ -1984,9 +1998,11 @@ fn parse_collection_summary(
             .to_string(),
     };
     let artwork_url = attrs
-        .pointer("/artwork/url")
-        .and_then(Value::as_str)
-        .and_then(|u| format_artwork_url(u, 512));
+        .get("artwork")
+        .and_then(|_| {
+            non_empty_str(attrs.pointer("/artwork/url")).and_then(|u| format_artwork_url(u, 512))
+        })
+        .or_else(|| extract_best_artwork_url(attrs));
 
     Some(CatalogCollectionSummary {
         id,
@@ -2037,9 +2053,11 @@ pub fn parse_catalog_collection_json(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let artwork_url = attrs
-        .pointer("/artwork/url")
-        .and_then(Value::as_str)
-        .and_then(|u| format_artwork_url(u, 512));
+        .get("artwork")
+        .and_then(|_| {
+            non_empty_str(attrs.pointer("/artwork/url")).and_then(|u| format_artwork_url(u, 512))
+        })
+        .or_else(|| extract_best_artwork_url(attrs));
 
     let tracks = item
         .pointer("/relationships/tracks/data")
@@ -2099,9 +2117,11 @@ fn parse_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let artwork_url = attrs
-        .pointer("/artwork/url")
-        .and_then(Value::as_str)
-        .and_then(|u| format_artwork_url(u, 512));
+        .get("artwork")
+        .and_then(|_| {
+            non_empty_str(attrs.pointer("/artwork/url")).and_then(|u| format_artwork_url(u, 512))
+        })
+        .or_else(|| extract_best_artwork_url(attrs));
     let audio_traits = attrs
         .get("audioTraits")
         .and_then(Value::as_array)
@@ -2149,11 +2169,13 @@ fn parse_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
 }
 
 /// 解析个人资料库单曲节点，优先将 `playParams.catalogId` / `relationships.catalog` 归一化为可播放 Catalog ID。
-fn parse_library_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
+fn parse_library_song_node(root: &Value, item: &Value) -> Result<CatalogSong, AmpError> {
     let attrs = item
         .get("attributes")
         .ok_or_else(|| AmpError::Parse("资料库曲目节点缺少 attributes".to_string()))?;
-    let catalog_node = item.pointer("/relationships/catalog/data/0");
+    let catalog_node = item
+        .pointer("/relationships/catalog/data/0")
+        .map(|c| resolve_map_node(root, c));
 
     let playable_id = attrs
         .pointer("/playParams/catalogId")
@@ -2200,11 +2222,7 @@ fn parse_library_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
         .or_else(|| catalog_attrs.and_then(|a| a.get("durationInMillis")))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let artwork_url = attrs
-        .pointer("/artwork/url")
-        .or_else(|| catalog_attrs.and_then(|a| a.pointer("/artwork/url")))
-        .and_then(Value::as_str)
-        .and_then(|u| format_artwork_url(u, 512));
+    let artwork_url = extract_item_artwork_url(root, item, 512);
 
     let audio_traits = catalog_attrs
         .and_then(|a| a.get("audioTraits"))
@@ -2276,7 +2294,7 @@ pub fn parse_library_songs_page_json(
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|node| parse_library_song_node(node).ok())
+                .filter_map(|node| parse_library_song_node(v, resolve_map_node(v, node)).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -2307,6 +2325,7 @@ fn resolve_map_node<'a>(root: &'a Value, item: &'a Value) -> &'a Value {
 }
 
 fn parse_library_collection_summary_node(
+    root: &Value,
     item: &Value,
     kind: CatalogCollectionKind,
     default_sub: &str,
@@ -2335,10 +2354,7 @@ fn parse_library_collection_summary_node(
             .unwrap_or(default_sub)
             .to_string(),
     };
-    let artwork_url = attrs
-        .pointer("/artwork/url")
-        .and_then(Value::as_str)
-        .and_then(|u| format_artwork_url(u, 512));
+    let artwork_url = extract_item_artwork_url(root, item, 512);
     let is_favorite_songs =
         kind == CatalogCollectionKind::Playlist && detect_favorite_songs_playlist(item);
     Some(CatalogCollectionSummary {
@@ -2368,7 +2384,7 @@ pub fn parse_library_collections_page_json(
             arr.iter()
                 .filter_map(|item| {
                     let resolved = resolve_map_node(v, item);
-                    parse_library_collection_summary_node(resolved, kind, default_sub)
+                    parse_library_collection_summary_node(v, resolved, kind, default_sub)
                 })
                 .collect()
         })
@@ -2414,7 +2430,7 @@ pub fn parse_library_recently_added_page_json(
                         }
                         _ => return None,
                     };
-                    parse_library_collection_summary_node(resolved, kind, default_sub)
+                    parse_library_collection_summary_node(v, resolved, kind, default_sub)
                 })
                 .collect()
         })
@@ -2580,16 +2596,65 @@ pub fn parse_catalog_artist_detail_json(
     })
 }
 
+fn non_empty_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_editorial_artwork_template(attrs: &Value) -> Option<&str> {
+    non_empty_str(attrs.pointer("/editorialArtwork/subscriptionCover/url"))
+        .or_else(|| non_empty_str(attrs.pointer("/editorialArtwork/subscriptionHero/url")))
+        .or_else(|| non_empty_str(attrs.pointer("/editorialArtwork/staticDetailTall/url")))
+        .or_else(|| non_empty_str(attrs.pointer("/editorialArtwork/superHeroTall/url")))
+        .or_else(|| non_empty_str(attrs.pointer("/editorialArtwork/brandLogo/url")))
+}
+
 fn extract_best_artwork_url(attrs: &Value) -> Option<String> {
-    let candidate = attrs
-        .pointer("/artwork/url")
-        .or_else(|| attrs.pointer("/editorialArtwork/subscriptionCover/url"))
-        .or_else(|| attrs.pointer("/editorialArtwork/subscriptionHero/url"))
-        .or_else(|| attrs.pointer("/editorialArtwork/staticDetailTall/url"))
-        .or_else(|| attrs.pointer("/editorialArtwork/superHeroTall/url"))
-        .or_else(|| attrs.pointer("/editorialArtwork/brandLogo/url"))
-        .and_then(Value::as_str)?;
+    let candidate = non_empty_str(attrs.pointer("/artwork/url"))
+        .or_else(|| extract_editorial_artwork_template(attrs))?;
     format_artwork_url(candidate, 512)
+}
+
+fn extract_item_artwork_url(root: &Value, item: &Value, size_px: u32) -> Option<String> {
+    let attrs = item.get("attributes");
+    let catalog_node = item
+        .pointer("/relationships/catalog/data/0")
+        .map(|c| resolve_map_node(root, c));
+    let catalog_attrs = catalog_node.and_then(|c| c.get("attributes"));
+
+    let candidate = attrs
+        .and_then(|a| non_empty_str(a.pointer("/artwork/url")))
+        .or_else(|| catalog_attrs.and_then(|a| non_empty_str(a.pointer("/artwork/url"))))
+        .or_else(|| attrs.and_then(extract_editorial_artwork_template))
+        .or_else(|| catalog_attrs.and_then(extract_editorial_artwork_template))?;
+    format_artwork_url(candidate, size_px)
+}
+
+fn extract_hero_item_artwork_url(root: &Value, item: &Value) -> Option<String> {
+    let attrs = item.get("attributes");
+    let catalog_attrs = item
+        .pointer("/relationships/catalog/data/0")
+        .map(|c| resolve_map_node(root, c))
+        .and_then(|c| c.get("attributes"));
+    let tall_template = attrs
+        .and_then(|a| {
+            non_empty_str(a.pointer("/editorialArtwork/superHeroTall/url"))
+                .or_else(|| non_empty_str(a.pointer("/editorialArtwork/staticDetailTall/url")))
+                .or_else(|| non_empty_str(a.pointer("/editorialArtwork/subscriptionHero/url")))
+                .or_else(|| non_empty_str(a.pointer("/editorialArtwork/subscriptionCover/url")))
+        })
+        .or_else(|| {
+            catalog_attrs.and_then(|a| {
+                non_empty_str(a.pointer("/editorialArtwork/superHeroTall/url"))
+                    .or_else(|| non_empty_str(a.pointer("/editorialArtwork/staticDetailTall/url")))
+                    .or_else(|| non_empty_str(a.pointer("/editorialArtwork/subscriptionHero/url")))
+            })
+        });
+    if let Some(tpl) = tall_template {
+        return format_artwork_url_wh(tpl, 420, 600);
+    }
+    extract_item_artwork_url(root, item, 512)
 }
 
 fn extract_query_param(raw_url: &str, key: &str) -> Option<String> {
@@ -2782,7 +2847,12 @@ pub fn parse_genres_json(v: &Value) -> Vec<GenreSummary> {
         .unwrap_or_default()
 }
 
-fn parse_discovery_item(root: &Value, raw: &Value, stations_only: bool) -> Option<DiscoveryItem> {
+fn parse_discovery_item(
+    root: &Value,
+    raw: &Value,
+    stations_only: bool,
+    prefer_hero: bool,
+) -> Option<DiscoveryItem> {
     let node = resolve_map_node(root, raw);
     let res_type = node
         .get("type")
@@ -2804,6 +2874,14 @@ fn parse_discovery_item(root: &Value, raw: &Value, stations_only: bool) -> Optio
     if id.is_empty() {
         return None;
     }
+
+    let resolve_art = || {
+        if prefer_hero {
+            extract_hero_item_artwork_url(root, node)
+        } else {
+            extract_item_artwork_url(root, node, 512)
+        }
+    };
 
     match res_type {
         "stations" => {
@@ -2828,14 +2906,14 @@ fn parse_discovery_item(root: &Value, raw: &Value, stations_only: bool) -> Optio
                 kind: DiscoveryItemKind::Station,
                 title,
                 subtitle,
-                artwork_url: extract_best_artwork_url(attrs),
+                artwork_url: resolve_art(),
                 song: None,
                 is_library: false,
             })
         }
         "songs" | "library-songs" => {
             let song = if res_type == "library-songs" {
-                parse_library_song_node(node).ok()?
+                parse_library_song_node(root, node).ok()?
             } else {
                 parse_song_node(node).ok()?
             };
@@ -2845,7 +2923,7 @@ fn parse_discovery_item(root: &Value, raw: &Value, stations_only: bool) -> Optio
             } else {
                 format!("{} — {}", song.artist_name, song.album_name)
             };
-            let artwork_url = song.artwork_url.clone();
+            let artwork_url = resolve_art().or_else(|| song.artwork_url.clone());
             Some(DiscoveryItem {
                 id: song.id.clone(),
                 kind: DiscoveryItemKind::Song,
@@ -2873,7 +2951,7 @@ fn parse_discovery_item(root: &Value, raw: &Value, stations_only: bool) -> Optio
                 kind: DiscoveryItemKind::Album,
                 title,
                 subtitle,
-                artwork_url: extract_best_artwork_url(attrs),
+                artwork_url: resolve_art(),
                 song: None,
                 is_library: res_type == "library-albums",
             })
@@ -2897,7 +2975,7 @@ fn parse_discovery_item(root: &Value, raw: &Value, stations_only: bool) -> Optio
                 kind: DiscoveryItemKind::Playlist,
                 title,
                 subtitle,
-                artwork_url: extract_best_artwork_url(attrs),
+                artwork_url: resolve_art(),
                 song: None,
                 is_library: res_type == "library-playlists",
             })
@@ -2921,7 +2999,7 @@ fn parse_discovery_item(root: &Value, raw: &Value, stations_only: bool) -> Optio
                 kind: DiscoveryItemKind::Artist,
                 title,
                 subtitle,
-                artwork_url: extract_best_artwork_url(attrs),
+                artwork_url: resolve_art(),
                 song: None,
                 is_library: res_type == "library-artists",
             })
@@ -2964,7 +3042,7 @@ pub fn parse_home_recommendations_json(v: &Value) -> HomePageData {
             .and_then(Value::as_array)
         {
             for entry in contents {
-                if let Some(item) = parse_discovery_item(v, entry, false) {
+                if let Some(item) = parse_discovery_item(v, entry, false, is_hero) {
                     items.push(item);
                 }
             }
@@ -2981,7 +3059,7 @@ pub fn parse_home_recommendations_json(v: &Value) -> HomePageData {
                     .and_then(Value::as_array)
                 {
                     for entry in contents {
-                        if let Some(item) = parse_discovery_item(v, entry, false) {
+                        if let Some(item) = parse_discovery_item(v, entry, false, is_hero) {
                             items.push(item);
                         }
                     }
@@ -3059,13 +3137,18 @@ fn collect_editorial_element(
     let Some(attrs) = elem_node.get("attributes") else {
         return;
     };
+    let elem_kind = attrs
+        .get("editorialElementKind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_hero = matches!(elem_kind, "316" | "317" | "322");
     if let Some(contents) = elem_node
         .pointer("/relationships/contents/data")
         .and_then(Value::as_array)
     {
         let mut items = Vec::new();
         for entry in contents {
-            if let Some(item) = parse_discovery_item(root, entry, stations_only) {
+            if let Some(item) = parse_discovery_item(root, entry, stations_only, is_hero) {
                 items.push(item);
             }
         }
@@ -3081,11 +3164,6 @@ fn collect_editorial_element(
             .filter(|s| !s.is_empty())
             .unwrap_or("Featured")
             .to_string();
-        let elem_kind = attrs
-            .get("editorialElementKind")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let is_hero = matches!(elem_kind, "316" | "317" | "322");
         shelves.push(DiscoveryShelf {
             id: elem_id.to_string(),
             title,
@@ -3192,7 +3270,7 @@ pub fn parse_recent_played_items_json(v: &Value) -> Vec<DiscoveryItem> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|raw| parse_discovery_item(v, raw, false))
+                .filter_map(|raw| parse_discovery_item(v, raw, false, false))
                 .collect()
         })
         .unwrap_or_default()
@@ -3204,7 +3282,7 @@ pub fn parse_recent_radio_stations_json(v: &Value) -> Vec<DiscoveryItem> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|raw| parse_discovery_item(v, raw, true))
+                .filter_map(|raw| parse_discovery_item(v, raw, true, false))
                 .collect()
         })
         .unwrap_or_default()
@@ -3247,20 +3325,17 @@ pub fn parse_library_collection_json(
         .pointer("/description/standard")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    let artwork_url = attrs
-        .pointer("/artwork/url")
-        .and_then(Value::as_str)
-        .and_then(|u| format_artwork_url(u, 512));
-
-    let tracks = item
+    let tracks: Vec<CatalogSong> = item
         .pointer("/relationships/tracks/data")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|node| parse_library_song_node(node).ok())
+                .filter_map(|node| parse_library_song_node(v, resolve_map_node(v, node)).ok())
                 .collect()
         })
         .unwrap_or_default();
+    let artwork_url = extract_item_artwork_url(v, item, 512)
+        .or_else(|| tracks.first().and_then(|t| t.artwork_url.clone()));
 
     Ok(CatalogCollection {
         id,
@@ -5194,5 +5269,115 @@ track_gr128.m3u8
         )
         .expect("no fav");
         assert!(no_fav_page.items.iter().all(|p| !p.is_favorite_songs));
+    }
+
+    #[test]
+    fn expands_all_artwork_template_placeholders_and_falls_back_to_catalog_artwork() {
+        assert_eq!(
+            format_artwork_url("https://is1-ssl.mzstatic.com/image/{w}x{h}bb.{f}", 512).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/512x512bb.jpg")
+        );
+        assert_eq!(
+            format_artwork_url("https://is1-ssl.mzstatic.com/image/{w}x{h}{c}.{f}", 320).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/320x320bb.jpg")
+        );
+        assert_eq!(
+            format_artwork_url_wh(
+                "https://is1-ssl.mzstatic.com/image/{w}x{h}{c}.{f}",
+                420,
+                600
+            )
+            .as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/420x600bb.jpg")
+        );
+
+        let albums_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "l.alb1",
+                    "type": "library-albums",
+                    "attributes": { "name": "Catalog Fallback Album", "artistName": "Artist A", "artwork": { "url": "" } },
+                    "relationships": {
+                        "catalog": {
+                            "data": [{
+                                "id": "1001",
+                                "type": "albums",
+                                "attributes": { "artwork": { "url": "https://cdn.example.com/{w}x{h}{c}.{f}" } }
+                            }]
+                        }
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let albums =
+            parse_library_collections_page_json(&albums_json, CatalogCollectionKind::Album, 0, 25)
+                .expect("library albums");
+        assert_eq!(
+            albums.items[0].artwork_url.as_deref(),
+            Some("https://cdn.example.com/512x512bb.jpg")
+        );
+
+        let songs_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "i.song1",
+                    "type": "library-songs",
+                    "attributes": { "name": "Track Fallback", "artistName": "Artist A", "albumName": "LP", "durationInMillis": 195000 },
+                    "relationships": {
+                        "catalog": {
+                            "data": [{
+                                "id": "2002",
+                                "type": "songs",
+                                "attributes": { "artwork": { "url": "https://cdn.example.com/s/{w}x{h}bb.{f}" } }
+                            }]
+                        }
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let songs = parse_library_songs_page_json(&songs_json, 0, 25).expect("library songs");
+        assert_eq!(
+            songs.items[0].artwork_url.as_deref(),
+            Some("https://cdn.example.com/s/512x512bb.jpg")
+        );
+
+        let recent_and_col_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{
+                    "id": "p.pl1",
+                    "type": "library-playlists",
+                    "attributes": { "name": "Fallback Mix", "curatorName": "Me" },
+                    "relationships": {
+                        "catalog": {
+                            "data": [{
+                                "id": "pl.u-123",
+                                "type": "playlists",
+                                "attributes": { "artwork": { "url": "https://cdn.example.com/p/{w}x{h}{c}.{f}" } }
+                            }]
+                        },
+                        "tracks": { "data": [] }
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let recent = parse_library_recently_added_page_json(&recent_and_col_json, 0, 25)
+            .expect("recently added");
+        assert_eq!(
+            recent.items[0].artwork_url.as_deref(),
+            Some("https://cdn.example.com/p/512x512bb.jpg")
+        );
+        let col = parse_library_collection_json(
+            &recent_and_col_json,
+            CatalogCollectionKind::Playlist,
+            "p.pl1",
+        )
+        .expect("library collection");
+        assert_eq!(
+            col.artwork_url.as_deref(),
+            Some("https://cdn.example.com/p/512x512bb.jpg")
+        );
     }
 }

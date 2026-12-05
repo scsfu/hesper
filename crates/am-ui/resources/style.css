@@ -90,10 +90,10 @@
   margin-top: 2px;
 }
 
-/* 资料库 / 艺人专辑正方形封面卡片与详情封面 */
+/* 资料库 / 艺人 / 发现页封面卡片与详情封面 */
 button.hesper-cover-card {
-  padding: 10px;
-  border-radius: 14px;
+  padding: 4px;
+  border-radius: 12px;
   background-color: transparent;
   border: 1px solid transparent;
   transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
@@ -899,4 +899,37 @@ label.hesper-preview-badge {
   background-color: alpha(currentColor, 0.06);
   border-radius: 8px;
   padding: 8px 10px;
+}
+
+.hesper-hero-card-art {
+  border-radius: 12px;
+  background-color: alpha(currentColor, 0.06);
+  box-shadow: 0px 6px 18px rgba(0, 0, 0, 0.24);
+}
+
+.hesper-shelf-title {
+  font-size: 18px;
+  font-weight: 700;
+}
+
+button.hesper-genre-chip {
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 500;
+  background-color: alpha(currentColor, 0.08);
+  border: 1px solid alpha(currentColor, 0.08);
+}
+
+button.hesper-genre-chip.is-selected {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+  border-color: transparent;
+}
+
+.hesper-guest-banner {
+  padding: 12px 16px;
+  border-radius: 12px;
+  background-color: alpha(currentColor, 0.06);
+  border: 1px solid alpha(currentColor, 0.10);
 }

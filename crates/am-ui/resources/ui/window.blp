@@ -433,13 +433,73 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                           Gtk.Stack search_results_stack {
                             vexpand: true;
+                            transition-type: none;
+
+                            Gtk.StackPage {
+                              name: "landing";
+                              child: Gtk.ScrolledWindow {
+                                vexpand: true;
+                                hscrollbar-policy: never;
+
+                                Gtk.Box {
+                                  orientation: vertical;
+                                  spacing: 20;
+                                  margin-bottom: 16;
+
+                                  Gtk.Label search_landing_status_label {
+                                    xalign: 0.0;
+                                    label: "Loading browse categories and trending songs...";
+                                    styles ["caption", "dim-label"]
+                                  }
+
+                                  Gtk.Box search_trending_section {
+                                    orientation: vertical;
+                                    spacing: 10;
+                                    visible: false;
+
+                                    Gtk.Label {
+                                      label: "Trending Songs";
+                                      xalign: 0.0;
+                                      styles ["hesper-shelf-title"]
+                                    }
+
+                                    Gtk.ListBox search_trending_list {
+                                      selection-mode: none;
+                                      styles ["boxed-list"]
+                                    }
+                                  }
+
+                                  Gtk.Box search_categories_section {
+                                    orientation: vertical;
+                                    spacing: 12;
+                                    visible: false;
+
+                                    Gtk.Label {
+                                      label: "Browse Categories";
+                                      xalign: 0.0;
+                                      styles ["hesper-shelf-title"]
+                                    }
+
+                                    Gtk.FlowBox search_categories_grid {
+                                      selection-mode: none;
+                                      homogeneous: true;
+                                      row-spacing: 22;
+                                      column-spacing: 18;
+                                      min-children-per-line: 1;
+                                      max-children-per-line: 10;
+                                      valign: start;
+                                    }
+                                  }
+                                }
+                              };
+                            }
 
                             Gtk.StackPage {
                               name: "empty";
                               child: Adw.StatusPage search_empty_status {
                                 icon-name: "system-search-symbolic";
-                                title: "Search Apple Music";
-                                description: "Search Hi-Res Lossless ALAC, AAC 256, and Spatial Audio tracks.";
+                                title: "No Results Found";
+                                description: "Try another artist, album, playlist, or song query.";
                               };
                             }
 
@@ -502,24 +562,30 @@ template $HesperWindow: Adw.ApplicationWindow {
                           }
 
                           Gtk.StackPage {
-                            name: "placeholder";
-                            child: Adw.StatusPage home_placeholder_status {
+                            name: "empty";
+                            child: Adw.StatusPage home_empty_status {
                               icon-name: "go-home-symbolic";
-                              title: "Home";
-                              description: "Personalized Top Picks, Recently Played, and Made For You shelves arrive in the next update.";
+                              title: "Personalized Home Unavailable";
+                              description: "No personalized shelves were returned yet. Try refreshing or jump to Recently Added or Search.";
 
                               child: Gtk.FlowBox {
                                 selection-mode: none;
                                 min-children-per-line: 1;
-                                max-children-per-line: 2;
+                                max-children-per-line: 3;
                                 column-spacing: 8;
                                 row-spacing: 8;
                                 halign: center;
 
+                                Gtk.Button home_refresh_btn {
+                                  label: "Refresh";
+                                  focus-on-click: false;
+                                  styles ["suggested-action", "pill"]
+                                }
+
                                 Gtk.Button home_open_recent_btn {
                                   label: "Recently Added";
                                   focus-on-click: false;
-                                  styles ["suggested-action", "pill"]
+                                  styles ["pill"]
                                 }
 
                                 Gtk.Button home_open_search_btn {
@@ -530,38 +596,321 @@ template $HesperWindow: Adw.ApplicationWindow {
                               };
                             };
                           }
+
+                          Gtk.StackPage {
+                            name: "content";
+                            child: Gtk.ScrolledWindow {
+                              vexpand: true;
+                              hscrollbar-policy: never;
+
+                              Gtk.Box {
+                                orientation: vertical;
+                                spacing: 18;
+                                margin-bottom: 16;
+
+                                Gtk.Box {
+                                  orientation: horizontal;
+                                  spacing: 12;
+
+                                  Gtk.Label home_status_label {
+                                    hexpand: true;
+                                    xalign: 0.0;
+                                    label: "Loading Home recommendations...";
+                                    styles ["caption", "dim-label"]
+                                  }
+
+                                  Gtk.Button home_content_refresh_btn {
+                                    icon-name: "view-refresh-symbolic";
+                                    tooltip-text: "Refresh Home";
+                                    focus-on-click: false;
+                                    styles ["flat", "circular"]
+                                  }
+                                }
+
+                                Gtk.Box home_shelves_box {
+                                  orientation: vertical;
+                                  spacing: 24;
+                                }
+                              }
+                            };
+                          }
                         };
                       }
 
                       Gtk.StackPage {
                         name: "new";
-                        child: Adw.StatusPage new_placeholder_status {
-                          icon-name: "view-grid-symbolic";
-                          title: "New";
-                          description: "Charts, Genres, and Editorial New Releases shelves arrive in the next update.";
+                        child: Gtk.Stack new_stack {
+                          vexpand: true;
+                          transition-type: none;
 
-                          child: Gtk.Button new_open_search_btn {
-                            label: "Search Catalog";
-                            halign: center;
-                            focus-on-click: false;
-                            styles ["suggested-action", "pill"]
-                          };
+                          Gtk.StackPage {
+                            name: "empty";
+                            child: Adw.StatusPage new_empty_status {
+                              icon-name: "view-grid-symbolic";
+                              title: "Nothing to Browse Yet";
+                              description: "Charts, Genres, and Editorial Picks could not be loaded right now.";
+
+                              child: Gtk.FlowBox {
+                                selection-mode: none;
+                                min-children-per-line: 1;
+                                max-children-per-line: 2;
+                                column-spacing: 8;
+                                row-spacing: 8;
+                                halign: center;
+
+                                Gtk.Button new_refresh_btn {
+                                  label: "Refresh";
+                                  focus-on-click: false;
+                                  styles ["suggested-action", "pill"]
+                                }
+
+                                Gtk.Button new_open_search_btn {
+                                  label: "Search Catalog";
+                                  focus-on-click: false;
+                                  styles ["pill"]
+                                }
+                              };
+                            };
+                          }
+
+                          Gtk.StackPage {
+                            name: "content";
+                            child: Gtk.ScrolledWindow {
+                              vexpand: true;
+                              hscrollbar-policy: never;
+
+                              Gtk.Box {
+                                orientation: vertical;
+                                spacing: 22;
+                                margin-bottom: 16;
+
+                                Gtk.Box {
+                                  orientation: horizontal;
+                                  spacing: 12;
+
+                                  Gtk.Label new_status_label {
+                                    hexpand: true;
+                                    xalign: 0.0;
+                                    label: "Loading New music &amp; charts...";
+                                    styles ["caption", "dim-label"]
+                                  }
+
+                                  Gtk.Button new_content_refresh_btn {
+                                    icon-name: "view-refresh-symbolic";
+                                    tooltip-text: "Refresh New";
+                                    focus-on-click: false;
+                                    styles ["flat", "circular"]
+                                  }
+                                }
+
+                                Gtk.Box new_genres_section {
+                                  orientation: vertical;
+                                  spacing: 8;
+                                  visible: false;
+
+                                  Gtk.ScrolledWindow {
+                                    hscrollbar-policy: automatic;
+                                    vscrollbar-policy: never;
+                                    propagate-natural-height: true;
+
+                                    Gtk.Box new_genres_box {
+                                      orientation: horizontal;
+                                      spacing: 8;
+                                    }
+                                  }
+                                }
+
+                                Gtk.Box new_shelves_box {
+                                  orientation: vertical;
+                                  spacing: 24;
+                                }
+
+                                Gtk.Box new_top_songs_section {
+                                  orientation: vertical;
+                                  spacing: 10;
+                                  visible: false;
+
+                                  Gtk.Label {
+                                    label: "Top Songs";
+                                    xalign: 0.0;
+                                    styles ["hesper-shelf-title"]
+                                  }
+
+                                  Gtk.ListBox new_top_songs_list {
+                                    selection-mode: none;
+                                    styles ["boxed-list"]
+                                  }
+                                }
+
+                                Gtk.Box new_top_albums_section {
+                                  orientation: vertical;
+                                  spacing: 10;
+                                  visible: false;
+
+                                  Gtk.Label {
+                                    label: "Top Albums";
+                                    xalign: 0.0;
+                                    styles ["hesper-shelf-title"]
+                                  }
+
+                                  Gtk.ScrolledWindow {
+                                    hscrollbar-policy: automatic;
+                                    vscrollbar-policy: never;
+                                    propagate-natural-height: true;
+
+                                    Gtk.Box new_top_albums_box {
+                                      orientation: horizontal;
+                                      spacing: 14;
+                                    }
+                                  }
+                                }
+
+                                Gtk.Box new_top_playlists_section {
+                                  orientation: vertical;
+                                  spacing: 10;
+                                  visible: false;
+
+                                  Gtk.Label {
+                                    label: "Top Playlists";
+                                    xalign: 0.0;
+                                    styles ["hesper-shelf-title"]
+                                  }
+
+                                  Gtk.ScrolledWindow {
+                                    hscrollbar-policy: automatic;
+                                    vscrollbar-policy: never;
+                                    propagate-natural-height: true;
+
+                                    Gtk.Box new_top_playlists_box {
+                                      orientation: horizontal;
+                                      spacing: 14;
+                                    }
+                                  }
+                                }
+                              }
+                            };
+                          }
                         };
                       }
 
                       Gtk.StackPage {
                         name: "radio";
-                        child: Adw.StatusPage radio_placeholder_status {
-                          icon-name: "radio-symbolic";
-                          title: "Radio";
-                          description: "Personal and genre on-demand Radio stations arrive in the next update.";
+                        child: Gtk.Stack radio_stack {
+                          vexpand: true;
+                          transition-type: none;
 
-                          child: Gtk.Button radio_open_search_btn {
-                            label: "Search Catalog";
-                            halign: center;
-                            focus-on-click: false;
-                            styles ["suggested-action", "pill"]
-                          };
+                          Gtk.StackPage {
+                            name: "empty";
+                            child: Adw.StatusPage radio_empty_status {
+                              icon-name: "radio-symbolic";
+                              title: "On-Demand Radio Unavailable";
+                              description: "No on-demand track stations were returned right now.";
+
+                              child: Gtk.FlowBox {
+                                selection-mode: none;
+                                min-children-per-line: 1;
+                                max-children-per-line: 2;
+                                column-spacing: 8;
+                                row-spacing: 8;
+                                halign: center;
+
+                                Gtk.Button radio_refresh_btn {
+                                  label: "Refresh";
+                                  focus-on-click: false;
+                                  styles ["suggested-action", "pill"]
+                                }
+
+                                Gtk.Button radio_open_search_btn {
+                                  label: "Search Catalog";
+                                  focus-on-click: false;
+                                  styles ["pill"]
+                                }
+                              };
+                            };
+                          }
+
+                          Gtk.StackPage {
+                            name: "content";
+                            child: Gtk.ScrolledWindow {
+                              vexpand: true;
+                              hscrollbar-policy: never;
+
+                              Gtk.Box {
+                                orientation: vertical;
+                                spacing: 22;
+                                margin-bottom: 16;
+
+                                Gtk.Box {
+                                  orientation: horizontal;
+                                  spacing: 12;
+
+                                  Gtk.Label radio_status_label {
+                                    hexpand: true;
+                                    xalign: 0.0;
+                                    label: "Loading on-demand stations...";
+                                    styles ["caption", "dim-label"]
+                                  }
+
+                                  Gtk.Button radio_content_refresh_btn {
+                                    icon-name: "view-refresh-symbolic";
+                                    tooltip-text: "Refresh Radio";
+                                    focus-on-click: false;
+                                    styles ["flat", "circular"]
+                                  }
+                                }
+
+                                Gtk.Box radio_guest_banner {
+                                  orientation: horizontal;
+                                  spacing: 12;
+                                  visible: false;
+                                  styles ["hesper-guest-banner"]
+
+                                  Gtk.Label {
+                                    hexpand: true;
+                                    wrap: true;
+                                    xalign: 0.0;
+                                    label: "Browse public on-demand stations below. Sign in via Account &amp; Wrapper to stream radio tracks and personal stations.";
+                                    styles ["caption"]
+                                  }
+
+                                  Gtk.Button radio_sign_in_btn {
+                                    label: "Account &amp; Wrapper";
+                                    valign: center;
+                                    focus-on-click: false;
+                                    styles ["suggested-action", "pill"]
+                                  }
+                                }
+
+                                Gtk.Box radio_recent_section {
+                                  orientation: vertical;
+                                  spacing: 10;
+                                  visible: false;
+
+                                  Gtk.Label {
+                                    label: "Recently Played Stations";
+                                    xalign: 0.0;
+                                    styles ["hesper-shelf-title"]
+                                  }
+
+                                  Gtk.ScrolledWindow {
+                                    hscrollbar-policy: automatic;
+                                    vscrollbar-policy: never;
+                                    propagate-natural-height: true;
+
+                                    Gtk.Box radio_recent_box {
+                                      orientation: horizontal;
+                                      spacing: 14;
+                                    }
+                                  }
+                                }
+
+                                Gtk.Box radio_shelves_box {
+                                  orientation: vertical;
+                                  spacing: 24;
+                                }
+                              }
+                            };
+                          }
                         };
                       }
 
@@ -675,10 +1024,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           Gtk.FlowBox library_recently_added_grid {
                                             selection-mode: none;
                                             homogeneous: true;
-                                            row-spacing: 14;
-                                            column-spacing: 14;
+                                            row-spacing: 22;
+                                            column-spacing: 18;
                                             min-children-per-line: 1;
-                                            max-children-per-line: 6;
+                                            max-children-per-line: 10;
                                             valign: start;
                                           }
 
@@ -768,10 +1117,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           Gtk.FlowBox library_albums_grid {
                                             selection-mode: none;
                                             homogeneous: true;
-                                            row-spacing: 14;
-                                            column-spacing: 14;
+                                            row-spacing: 22;
+                                            column-spacing: 18;
                                             min-children-per-line: 1;
-                                            max-children-per-line: 6;
+                                            max-children-per-line: 10;
                                             valign: start;
                                           }
 
@@ -861,10 +1210,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           Gtk.FlowBox library_made_for_you_grid {
                                             selection-mode: none;
                                             homogeneous: true;
-                                            row-spacing: 14;
-                                            column-spacing: 14;
+                                            row-spacing: 22;
+                                            column-spacing: 18;
                                             min-children-per-line: 1;
-                                            max-children-per-line: 6;
+                                            max-children-per-line: 10;
                                             valign: start;
                                           }
 
@@ -910,10 +1259,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           Gtk.FlowBox library_playlists_grid {
                                             selection-mode: none;
                                             homogeneous: true;
-                                            row-spacing: 14;
-                                            column-spacing: 14;
+                                            row-spacing: 22;
+                                            column-spacing: 18;
                                             min-children-per-line: 1;
-                                            max-children-per-line: 6;
+                                            max-children-per-line: 10;
                                             valign: start;
                                           }
 
@@ -1226,10 +1575,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       Gtk.FlowBox artist_library_albums_grid {
                                         selection-mode: none;
                                         homogeneous: true;
-                                        row-spacing: 14;
-                                        column-spacing: 14;
+                                        row-spacing: 22;
+                                        column-spacing: 18;
                                         min-children-per-line: 1;
-                                        max-children-per-line: 6;
+                                        max-children-per-line: 10;
                                         valign: start;
                                       }
                                     }
@@ -1265,10 +1614,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       Gtk.FlowBox artist_catalog_albums_grid {
                                         selection-mode: none;
                                         homogeneous: true;
-                                        row-spacing: 14;
-                                        column-spacing: 14;
+                                        row-spacing: 22;
+                                        column-spacing: 18;
                                         min-children-per-line: 1;
-                                        max-children-per-line: 6;
+                                        max-children-per-line: 10;
                                         valign: start;
                                       }
                                     }
@@ -1287,10 +1636,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       Gtk.FlowBox artist_singles_grid {
                                         selection-mode: none;
                                         homogeneous: true;
-                                        row-spacing: 14;
-                                        column-spacing: 14;
+                                        row-spacing: 22;
+                                        column-spacing: 18;
                                         min-children-per-line: 1;
-                                        max-children-per-line: 6;
+                                        max-children-per-line: 10;
                                         valign: start;
                                       }
                                     }
@@ -1305,6 +1654,90 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 }
                               };
                             }
+                          }
+                        };
+                      }
+
+                      Gtk.StackPage {
+                        name: "browse_drilldown";
+                        child: Gtk.Stack browse_drilldown_stack {
+                          vexpand: true;
+                          transition-type: none;
+
+                          Gtk.StackPage {
+                            name: "empty";
+                            child: Adw.StatusPage browse_drilldown_empty_status {
+                              icon-name: "view-grid-symbolic";
+                              title: "Nothing Here";
+                              description: "No collections or songs were returned for this category.";
+                            };
+                          }
+
+                          Gtk.StackPage {
+                            name: "content";
+                            child: Gtk.ScrolledWindow {
+                              vexpand: true;
+                              hscrollbar-policy: never;
+
+                              Gtk.Box {
+                                orientation: vertical;
+                                spacing: 20;
+                                margin-bottom: 16;
+
+                                Gtk.Box {
+                                  orientation: horizontal;
+                                  spacing: 12;
+
+                                  Gtk.Button browse_drilldown_back_btn {
+                                    icon-name: "go-previous-symbolic";
+                                    tooltip-text: "Back";
+                                    valign: center;
+                                    focus-on-click: false;
+                                    styles ["flat", "circular"]
+                                  }
+
+                                  Gtk.Box {
+                                    orientation: vertical;
+                                    spacing: 4;
+                                    hexpand: true;
+
+                                    Gtk.Label browse_drilldown_title_label {
+                                      xalign: 0.0;
+                                      wrap: true;
+                                      styles ["title-2"]
+                                    }
+
+                                    Gtk.Label browse_drilldown_subtitle_label {
+                                      xalign: 0.0;
+                                      wrap: true;
+                                      styles ["dim-label"]
+                                    }
+                                  }
+                                }
+
+                                Gtk.Box browse_drilldown_shelves_box {
+                                  orientation: vertical;
+                                  spacing: 24;
+                                }
+
+                                Gtk.Box browse_drilldown_songs_section {
+                                  orientation: vertical;
+                                  spacing: 10;
+                                  visible: false;
+
+                                  Gtk.Label {
+                                    label: "Songs";
+                                    xalign: 0.0;
+                                    styles ["hesper-shelf-title"]
+                                  }
+
+                                  Gtk.ListBox browse_drilldown_songs_list {
+                                    selection-mode: none;
+                                    styles ["boxed-list"]
+                                  }
+                                }
+                              }
+                            };
                           }
                         };
                       }
