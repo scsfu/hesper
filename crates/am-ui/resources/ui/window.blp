@@ -396,11 +396,11 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                   content: Gtk.Box main_content_box {
                     orientation: vertical;
-                    spacing: 8;
-                    margin-top: 8;
-                    margin-bottom: 8;
-                    margin-start: 16;
-                    margin-end: 16;
+                    spacing: 0;
+                    margin-top: 0;
+                    margin-bottom: 0;
+                    margin-start: 0;
+                    margin-end: 0;
 
                     Gtk.Stack content_stack {
                       hexpand: true;
@@ -416,6 +416,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                           Gtk.Box search_bar_box {
                             orientation: horizontal;
                             spacing: 8;
+                            margin-top: 20;
+                            margin-start: 24;
+                            margin-end: 24;
 
                             Gtk.SearchEntry search_entry {
                               hexpand: true;
@@ -440,11 +443,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                               child: Gtk.ScrolledWindow {
                                 vexpand: true;
                                 hscrollbar-policy: never;
+                                overlay-scrolling: false;
+                                styles ["hesper-main-scroll"]
 
                                 Gtk.Box {
                                   orientation: vertical;
                                   spacing: 20;
-                                  margin-bottom: 16;
+                                  margin-top: 8;
+                                  margin-bottom: 24;
+                                  margin-start: 24;
+                                  margin-end: 24;
 
                                   Gtk.Label search_landing_status_label {
                                     xalign: 0.0;
@@ -491,9 +499,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                               child: Gtk.ScrolledWindow {
                                 vexpand: true;
                                 hscrollbar-policy: never;
+                                overlay-scrolling: false;
+                                styles ["hesper-main-scroll"]
 
                                 Gtk.ListBox search_results_list {
                                   selection-mode: none;
+                                  margin-top: 8;
+                                  margin-bottom: 24;
+                                  margin-start: 24;
+                                  margin-end: 24;
                                   styles ["boxed-list"]
                                 }
                               };
@@ -585,11 +599,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Gtk.ScrolledWindow {
                               vexpand: true;
                               hscrollbar-policy: never;
+                              overlay-scrolling: false;
+                              styles ["hesper-main-scroll"]
 
                               Gtk.Box {
                                 orientation: vertical;
                                 spacing: 18;
-                                margin-bottom: 16;
+                                margin-top: 20;
+                                margin-bottom: 24;
+                                margin-start: 24;
+                                margin-end: 24;
 
                                 Gtk.Box {
                                   orientation: horizontal;
@@ -671,11 +690,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Gtk.ScrolledWindow {
                               vexpand: true;
                               hscrollbar-policy: never;
+                              overlay-scrolling: false;
+                              styles ["hesper-main-scroll"]
 
                               Gtk.Box {
                                 orientation: vertical;
                                 spacing: 22;
-                                margin-bottom: 16;
+                                margin-top: 20;
+                                margin-bottom: 24;
+                                margin-start: 24;
+                                margin-end: 24;
 
                                 Gtk.Box {
                                   orientation: horizontal;
@@ -845,11 +869,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Gtk.ScrolledWindow {
                               vexpand: true;
                               hscrollbar-policy: never;
+                              overlay-scrolling: false;
+                              styles ["hesper-main-scroll"]
 
                               Gtk.Box {
                                 orientation: vertical;
                                 spacing: 22;
-                                margin-bottom: 16;
+                                margin-top: 20;
+                                margin-bottom: 24;
+                                margin-start: 24;
+                                margin-end: 24;
 
                                 Gtk.Box {
                                   orientation: horizontal;
@@ -921,6 +950,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                           Gtk.Box library_header_box {
                             orientation: horizontal;
                             spacing: 10;
+                            margin-top: 20;
+                            margin-start: 24;
+                            margin-end: 24;
 
                             Gtk.Label library_heading_label {
                               label: "Songs";
@@ -1015,11 +1047,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
+                                        overlay-scrolling: false;
+                                        styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
-                                          margin-bottom: 12;
+                                          margin-top: 8;
+                                          margin-bottom: 24;
+                                          margin-start: 24;
+                                          margin-end: 24;
 
                                           Gtk.FlowBox library_recently_added_grid {
                                             selection-mode: none;
@@ -1064,11 +1101,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
+                                        overlay-scrolling: false;
+                                        styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
-                                          margin-bottom: 12;
+                                          margin-top: 8;
+                                          margin-bottom: 24;
+                                          margin-start: 24;
+                                          margin-end: 24;
 
                                           Gtk.ListBox library_artists_list {
                                             selection-mode: none;
@@ -1108,11 +1150,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
+                                        overlay-scrolling: false;
+                                        styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
-                                          margin-bottom: 12;
+                                          margin-top: 8;
+                                          margin-bottom: 24;
+                                          margin-start: 24;
+                                          margin-end: 24;
 
                                           Gtk.FlowBox library_albums_grid {
                                             selection-mode: none;
@@ -1157,11 +1204,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
+                                        overlay-scrolling: false;
+                                        styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
-                                          margin-bottom: 12;
+                                          margin-top: 8;
+                                          margin-bottom: 24;
+                                          margin-start: 24;
+                                          margin-end: 24;
 
                                           Gtk.ListBox library_songs_list {
                                             selection-mode: none;
@@ -1201,11 +1253,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
+                                        overlay-scrolling: false;
+                                        styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
-                                          margin-bottom: 12;
+                                          margin-top: 8;
+                                          margin-bottom: 24;
+                                          margin-start: 24;
+                                          margin-end: 24;
 
                                           Gtk.FlowBox library_made_for_you_grid {
                                             selection-mode: none;
@@ -1250,11 +1307,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
+                                        overlay-scrolling: false;
+                                        styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
-                                          margin-bottom: 12;
+                                          margin-top: 8;
+                                          margin-bottom: 24;
+                                          margin-start: 24;
+                                          margin-end: 24;
 
                                           Gtk.FlowBox library_playlists_grid {
                                             selection-mode: none;
@@ -1348,6 +1410,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 Gtk.Box collection_header_box {
                                   orientation: vertical;
                                   spacing: 10;
+                                  margin-top: 20;
+                                  margin-start: 24;
+                                  margin-end: 24;
                                   styles ["hesper-tonal-card"]
 
                                   Gtk.Box {
@@ -1435,9 +1500,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 Gtk.ScrolledWindow {
                                   vexpand: true;
                                   hscrollbar-policy: never;
+                                  overlay-scrolling: false;
+                                  styles ["hesper-main-scroll"]
 
                                   Gtk.ListBox collection_tracks_list {
                                     selection-mode: none;
+                                    margin-top: 8;
+                                    margin-bottom: 24;
+                                    margin-start: 24;
+                                    margin-end: 24;
                                     styles ["boxed-list"]
                                   }
                                 }
@@ -1475,6 +1546,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 Gtk.Box artist_header_box {
                                   orientation: vertical;
                                   spacing: 10;
+                                  margin-top: 20;
+                                  margin-start: 24;
+                                  margin-end: 24;
                                   styles ["hesper-tonal-card"]
 
                                   Gtk.Box {
@@ -1555,11 +1629,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 Gtk.ScrolledWindow {
                                   vexpand: true;
                                   hscrollbar-policy: never;
+                                  overlay-scrolling: false;
+                                  styles ["hesper-main-scroll"]
 
                                   Gtk.Box {
                                     orientation: vertical;
                                     spacing: 18;
-                                    margin-bottom: 16;
+                                    margin-top: 8;
+                                    margin-bottom: 24;
+                                    margin-start: 24;
+                                    margin-end: 24;
 
                                     Gtk.Box artist_library_albums_section {
                                       orientation: vertical;
@@ -1678,11 +1757,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Gtk.ScrolledWindow {
                               vexpand: true;
                               hscrollbar-policy: never;
+                              overlay-scrolling: false;
+                              styles ["hesper-main-scroll"]
 
                               Gtk.Box {
                                 orientation: vertical;
                                 spacing: 20;
-                                margin-bottom: 16;
+                                margin-top: 20;
+                                margin-bottom: 24;
+                                margin-start: 24;
+                                margin-end: 24;
 
                                 Gtk.Box {
                                   orientation: horizontal;
@@ -1752,6 +1836,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                       label: "Ready · Hesper";
                       xalign: 0.0;
                       ellipsize: end;
+                      margin-top: 4;
+                      margin-bottom: 8;
+                      margin-start: 24;
+                      margin-end: 24;
                       styles ["caption", "dim-label"]
                     }
                   };
