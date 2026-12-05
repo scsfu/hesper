@@ -178,6 +178,7 @@ pub struct DiscoveryItem {
     pub subtitle: String,
     pub artwork_url: Option<String>,
     pub has_portrait_artwork: bool,
+    pub has_wide_artwork: bool,
     pub song: Option<CatalogSong>,
     pub is_library: bool,
 }
@@ -817,6 +818,62 @@ impl<S: SecretStorage> AmpClient<S> {
         ))
     }
 
+    /// 拉取 Apple Curator 完整多货架分组（优先 `/v1/catalog/{sf}/apple-curators/{id}/grouping`，空或失败时回退到歌单列表）。
+    pub async fn fetch_curator_grouping(
+        &self,
+        storefront: &str,
+        curator_id: &str,
+    ) -> Result<Vec<DiscoveryShelf>, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let lang = amp_locale_tag();
+        let url = format!(
+            "{}/v1/catalog/{sf}/apple-curators/{curator_id}/grouping?art[url]=c,f&extend=editorialArtwork&format[resources]=map&include[albums]=artists&include[songs]=artists&include[stations]=events,radio-show&omit[resource:artists]=autos&l={lang}&platform=web",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, false).await?;
+        Ok(parse_editorial_groupings_map_json(&json, false))
+    }
+
+    /// Search 分类卡片下钻（Apple Curator 多货架优先，无分组时平滑回退到推荐歌单列表）。
+    pub async fn fetch_curator_drilldown(
+        &self,
+        storefront: &str,
+        curator_id: &str,
+    ) -> Result<Vec<DiscoveryShelf>, AmpError> {
+        if let Ok(shelves) = self.fetch_curator_grouping(storefront, curator_id).await
+            && !shelves.is_empty()
+        {
+            return Ok(shelves);
+        }
+        let pls = self
+            .fetch_curator_playlists(storefront, curator_id, 25)
+            .await?;
+        if pls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let items = pls
+            .into_iter()
+            .map(|p| DiscoveryItem {
+                id: p.id,
+                kind: DiscoveryItemKind::Playlist,
+                title: p.name,
+                subtitle: p.subtitle,
+                artwork_url: p.artwork_url,
+                has_portrait_artwork: false,
+                has_wide_artwork: false,
+                song: None,
+                is_library: false,
+            })
+            .collect();
+        Ok(vec![DiscoveryShelf {
+            id: format!("curator-{curator_id}"),
+            title: "Curated Playlists".to_string(),
+            is_hero: false,
+            is_wide_hero: false,
+            items,
+        }])
+    }
+
     /// 拉取编辑分类分组详情（`/v1/editorial/{sf}/groupings/{id}`，自动跳过音乐视频分组）。
     pub async fn fetch_editorial_grouping(
         &self,
@@ -835,7 +892,7 @@ impl<S: SecretStorage> AmpClient<S> {
             "nonsubscriber"
         };
         let url = format!(
-            "{}/v1/editorial/{sf}/groupings/{grouping_id}?tabs={tabs}&art[url]=c,f&format[resources]=map&include[albums]=artists&include[songs]=artists&include[stations]=events,radio-show&l={lang}&platform=web",
+            "{}/v1/editorial/{sf}/groupings/{grouping_id}?tabs={tabs}&art[url]=c,f&extend=editorialArtwork&format[resources]=map&include[albums]=artists&include[songs]=artists&include[stations]=events,radio-show&l={lang}&platform=web",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, false).await?;
@@ -2772,7 +2829,7 @@ fn extract_category_artwork_url(attrs: &Value) -> Option<String> {
         .or_else(|| non_empty_str(attrs.pointer("/editorialArtwork/subscriptionCover/url")))
         .or_else(|| non_empty_str(attrs.pointer("/artwork/url")))
         .or_else(|| extract_editorial_artwork_template(attrs))?;
-    format_artwork_url_crop(candidate, 640, 360, "sr")
+    format_artwork_url_crop(candidate, 640, 366, "sr")
 }
 
 fn artwork_obj_aspect_ratio(art: &Value) -> Option<f32> {
@@ -2795,6 +2852,13 @@ fn artwork_obj_is_portrait(art: &Value) -> bool {
     match artwork_obj_aspect_ratio(art) {
         Some(ratio) => ratio < 0.92,
         None => true,
+    }
+}
+
+fn artwork_obj_is_wide(art: &Value) -> bool {
+    match artwork_obj_aspect_ratio(art) {
+        Some(ratio) => ratio >= 1.35,
+        None => false,
     }
 }
 
@@ -2846,14 +2910,14 @@ fn extract_item_artwork_url(root: &Value, item: &Value, size_px: u32) -> Option<
         .map(|c| resolve_map_node(root, c));
     let catalog_attrs = catalog_node.and_then(|c| c.get("attributes"));
 
-    // 若自身 artwork 为正方形（或未标注宽高的普通曲目/专辑封面），优先直接使用 bb 完整方图
+    // 1. 若自身 artwork 为正方形（或未标注宽高的普通曲目/专辑封面），严格使用不裁切的 bb 完整方图
     if let Some(art) = attrs.and_then(|a| a.get("artwork"))
         && let Some(u) = non_empty_str(art.get("url"))
         && artwork_obj_is_square(art)
     {
         return format_artwork_url_crop(u, size_px, size_px, "bb");
     }
-    // 优先取专用正方形编辑图
+    // 2. 优先取官方专用正方形 editorialArtwork（3840x3840 staticDetailSquare），同样不裁切
     if let Some(u) = attrs
         .and_then(|a| non_empty_str(a.pointer("/editorialArtwork/staticDetailSquare/url")))
         .or_else(|| {
@@ -2863,21 +2927,13 @@ fn extract_item_artwork_url(root: &Value, item: &Value, size_px: u32) -> Option<
     {
         return format_artwork_url_crop(u, size_px, size_px, "bb");
     }
-    // 对 4:1 横幅封面若配有竖版海报（如 Radio 风格电台/专属混合），以 cc 居中正方形裁切，杜绝 512x128 模糊带状图
-    if let Some(u) = attrs
-        .and_then(|a| {
-            non_empty_str(a.pointer("/editorialArtwork/superHeroTall/url"))
-                .or_else(|| non_empty_str(a.pointer("/editorialArtwork/staticDetailTall/url")))
-        })
-        .or_else(|| {
-            catalog_attrs.and_then(|a| {
-                non_empty_str(a.pointer("/editorialArtwork/superHeroTall/url"))
-                    .or_else(|| non_empty_str(a.pointer("/editorialArtwork/staticDetailTall/url")))
-            })
-        })
+    // 3. 官方对 4320x1080 专辑/电台方卡使用 attrs.artwork + cc 居中取正方中心区（而非竖版 superHeroTall），对齐 Web 版 592x592cc
+    if let Some(art) = attrs.and_then(|a| a.get("artwork"))
+        && let Some(u) = non_empty_str(art.get("url"))
     {
         return format_artwork_url_crop(u, size_px, size_px, "cc");
     }
+    // 4. 资料库条目回退至 catalog.artwork（正方形用 bb，横幅中心用 cc）
     if let Some(art) = catalog_attrs.and_then(|a| a.get("artwork"))
         && let Some(u) = non_empty_str(art.get("url"))
     {
@@ -2889,8 +2945,7 @@ fn extract_item_artwork_url(root: &Value, item: &Value, size_px: u32) -> Option<
     }
 
     let candidate = attrs
-        .and_then(|a| non_empty_str(a.pointer("/artwork/url")))
-        .or_else(|| attrs.and_then(extract_editorial_artwork_template))
+        .and_then(extract_editorial_artwork_template)
         .or_else(|| catalog_attrs.and_then(extract_editorial_artwork_template))?;
     format_artwork_url_crop(candidate, size_px, size_px, "cc")
 }
@@ -2917,37 +2972,29 @@ fn extract_hero_item_artwork_url(root: &Value, item: &Value) -> (Option<String>,
     (extract_item_artwork_url(root, item, 600), false)
 }
 
-fn extract_wide_hero_item_artwork_url(root: &Value, item: &Value) -> Option<String> {
+fn extract_wide_hero_item_artwork_url(root: &Value, item: &Value) -> (Option<String>, bool) {
     let attrs = item.get("attributes");
     let catalog_attrs = item
         .pointer("/relationships/catalog/data/0")
         .map(|c| resolve_map_node(root, c))
         .and_then(|c| c.get("attributes"));
-    let candidate = attrs
-        .and_then(|a| non_empty_str(a.pointer("/editorialArtwork/superHeroWide/url")))
-        .or_else(|| {
-            catalog_attrs
-                .and_then(|a| non_empty_str(a.pointer("/editorialArtwork/superHeroWide/url")))
-        })
-        .or_else(|| {
-            attrs.and_then(|a| non_empty_str(a.pointer("/editorialArtwork/subscriptionHero/url")))
-        })
-        .or_else(|| {
-            catalog_attrs
-                .and_then(|a| non_empty_str(a.pointer("/editorialArtwork/subscriptionHero/url")))
-        })
-        .or_else(|| {
-            attrs.and_then(|a| non_empty_str(a.pointer("/editorialArtwork/subscriptionCover/url")))
-        })
-        .or_else(|| {
-            catalog_attrs
-                .and_then(|a| non_empty_str(a.pointer("/editorialArtwork/subscriptionCover/url")))
-        })
-        .or_else(|| attrs.and_then(|a| non_empty_str(a.pointer("/artwork/url"))))
-        .or_else(|| catalog_attrs.and_then(|a| non_empty_str(a.pointer("/artwork/url"))))
-        .or_else(|| attrs.and_then(extract_editorial_artwork_template))
-        .or_else(|| catalog_attrs.and_then(extract_editorial_artwork_template))?;
-    format_artwork_url_crop(candidate, 800, 450, "sr")
+    let wide_candidates = [
+        attrs.and_then(|a| a.pointer("/editorialArtwork/subscriptionHero")),
+        catalog_attrs.and_then(|a| a.pointer("/editorialArtwork/subscriptionHero")),
+        attrs.and_then(|a| a.pointer("/editorialArtwork/superHeroWide")),
+        catalog_attrs.and_then(|a| a.pointer("/editorialArtwork/superHeroWide")),
+        attrs.and_then(|a| a.pointer("/editorialArtwork/subscriptionCover")),
+        catalog_attrs.and_then(|a| a.pointer("/editorialArtwork/subscriptionCover")),
+    ];
+    for cand in wide_candidates.into_iter().flatten() {
+        if let Some(tpl) = non_empty_str(cand.get("url"))
+            && artwork_obj_is_wide(cand)
+        {
+            return (format_artwork_url_crop(tpl, 800, 458, "sr"), true);
+        }
+    }
+    // 无专属横幅编辑图时保留完整 1:1 方图并标记 has_wide_artwork=false，禁止将方形封面硬裁成宽幅横图
+    (extract_item_artwork_url(root, item, 600), false)
 }
 
 fn extract_query_param(raw_url: &str, key: &str) -> Option<String> {
@@ -3201,9 +3248,15 @@ fn parse_discovery_item(
     }
 
     let resolve_art = || match hero_mode {
-        HeroArtMode::WideHero => (extract_wide_hero_item_artwork_url(root, node), false),
-        HeroArtMode::PortraitHero => extract_hero_item_artwork_url(root, node),
-        HeroArtMode::Standard => (extract_item_artwork_url(root, node, 600), false),
+        HeroArtMode::WideHero => {
+            let (url, has_wide) = extract_wide_hero_item_artwork_url(root, node);
+            (url, false, has_wide)
+        }
+        HeroArtMode::PortraitHero => {
+            let (url, has_portrait) = extract_hero_item_artwork_url(root, node);
+            (url, has_portrait, false)
+        }
+        HeroArtMode::Standard => (extract_item_artwork_url(root, node, 600), false, false),
     };
 
     match res_type {
@@ -3224,7 +3277,7 @@ fn parse_discovery_item(
                 .and_then(Value::as_str)
                 .unwrap_or("On-Demand Radio")
                 .to_string();
-            let (artwork_url, has_portrait_artwork) = resolve_art();
+            let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
                 id,
                 kind: DiscoveryItemKind::Station,
@@ -3232,6 +3285,7 @@ fn parse_discovery_item(
                 subtitle,
                 artwork_url,
                 has_portrait_artwork,
+                has_wide_artwork,
                 song: None,
                 is_library: false,
             })
@@ -3248,7 +3302,7 @@ fn parse_discovery_item(
             } else {
                 format!("{} — {}", song.artist_name, song.album_name)
             };
-            let (art_opt, has_portrait_artwork) = resolve_art();
+            let (art_opt, has_portrait_artwork, has_wide_artwork) = resolve_art();
             let artwork_url = art_opt.or_else(|| song.artwork_url.clone());
             Some(DiscoveryItem {
                 id: song.id.clone(),
@@ -3257,6 +3311,7 @@ fn parse_discovery_item(
                 subtitle,
                 artwork_url,
                 has_portrait_artwork,
+                has_wide_artwork,
                 song: Some(song),
                 is_library: res_type == "library-songs",
             })
@@ -3273,7 +3328,7 @@ fn parse_discovery_item(
                 .and_then(Value::as_str)
                 .unwrap_or("Album")
                 .to_string();
-            let (artwork_url, has_portrait_artwork) = resolve_art();
+            let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
                 id,
                 kind: DiscoveryItemKind::Album,
@@ -3281,6 +3336,7 @@ fn parse_discovery_item(
                 subtitle,
                 artwork_url,
                 has_portrait_artwork,
+                has_wide_artwork,
                 song: None,
                 is_library: res_type == "library-albums",
             })
@@ -3299,7 +3355,7 @@ fn parse_discovery_item(
                 .and_then(Value::as_str)
                 .unwrap_or("Playlist")
                 .to_string();
-            let (artwork_url, has_portrait_artwork) = resolve_art();
+            let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
                 id,
                 kind: DiscoveryItemKind::Playlist,
@@ -3307,6 +3363,7 @@ fn parse_discovery_item(
                 subtitle,
                 artwork_url,
                 has_portrait_artwork,
+                has_wide_artwork,
                 song: None,
                 is_library: res_type == "library-playlists",
             })
@@ -3325,7 +3382,7 @@ fn parse_discovery_item(
                 .and_then(Value::as_str)
                 .unwrap_or("Artist")
                 .to_string();
-            let (artwork_url, has_portrait_artwork) = resolve_art();
+            let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
                 id,
                 kind: DiscoveryItemKind::Artist,
@@ -3333,6 +3390,7 @@ fn parse_discovery_item(
                 subtitle,
                 artwork_url,
                 has_portrait_artwork,
+                has_wide_artwork,
                 song: None,
                 is_library: res_type == "library-artists",
             })
@@ -6044,14 +6102,166 @@ track_gr128.m3u8
         assert!(shelves[0].is_wide_hero);
         assert_eq!(shelves[0].items.len(), 1);
         assert_eq!(shelves[0].items[0].id, "alb.h3");
+        assert!(shelves[0].items[0].has_wide_artwork);
         assert_eq!(shelves[0].items[0].subtitle, "正在巡演中");
         assert_eq!(
             shelves[0].items[0].artwork_url.as_deref(),
-            Some("https://cdn.example.com/wide/800x450sr.jpg")
+            Some("https://cdn.example.com/wide/800x458sr.jpg")
         );
         assert_eq!(shelves[1].title, "2026 热门歌曲");
         assert!(!shelves[1].is_wide_hero);
         assert_eq!(shelves[1].items.len(), 2);
+
+        // 验证无 wide editorialArtwork 的纯正方形歌单（如排行榜歌单）在 Hero 行不会强制裁为宽图，保留完整 600x600bb
+        let square_hero: Value = serde_json::from_str(
+            r#"{
+                "data": [{"id": "g-sq", "type": "groupings"}],
+                "resources": {
+                    "groupings": {
+                        "g-sq": {
+                            "id": "g-sq",
+                            "type": "groupings",
+                            "relationships": {"tabs": {"data": [{"id": "tab-sq", "type": "editorial-elements"}]}}
+                        }
+                    },
+                    "editorial-elements": {
+                        "tab-sq": {
+                            "id": "tab-sq",
+                            "type": "editorial-elements",
+                            "relationships": {"children": {"data": [{"id": "hero-sq", "type": "editorial-elements"}]}}
+                        },
+                        "hero-sq": {
+                            "id": "hero-sq",
+                            "type": "editorial-elements",
+                            "attributes": {"editorialElementKind": "316"},
+                            "relationships": {"contents": {"data": [{"id": "pl.sq1", "type": "playlists"}]}}
+                        }
+                    },
+                    "playlists": {
+                        "pl.sq1": {
+                            "id": "pl.sq1",
+                            "type": "playlists",
+                            "attributes": {
+                                "name": "Square Only Chart",
+                                "artwork": {"url": "https://cdn.example.com/sq/{w}x{h}{c}.{f}", "width": 2400, "height": 2400}
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let sq_shelves = parse_editorial_groupings_map_json(&square_hero, false);
+        assert_eq!(sq_shelves.len(), 1);
+        assert!(sq_shelves[0].is_wide_hero);
+        assert!(!sq_shelves[0].items[0].has_wide_artwork);
+        assert_eq!(
+            sq_shelves[0].items[0].artwork_url.as_deref(),
+            Some("https://cdn.example.com/sq/600x600bb.jpg")
+        );
+    }
+
+    #[test]
+    fn parses_apple_curator_multi_shelf_grouping_and_skips_empty_video_shelf() {
+        let curator_grouping_json: Value = serde_json::from_str(
+            r#"{
+                "data": [{"id": "170724", "type": "groupings"}],
+                "resources": {
+                    "groupings": {
+                        "170724": {
+                            "id": "170724",
+                            "type": "groupings",
+                            "relationships": {"tabs": {"data": [{"id": "tab-kpop", "type": "editorial-elements"}]}}
+                        }
+                    },
+                    "editorial-elements": {
+                        "tab-kpop": {
+                            "id": "tab-kpop",
+                            "type": "editorial-elements",
+                            "relationships": {
+                                "children": {
+                                    "data": [
+                                        {"id": "k-hero", "type": "editorial-elements"},
+                                        {"id": "k-pls", "type": "editorial-elements"},
+                                        {"id": "k-vid", "type": "editorial-elements"},
+                                        {"id": "k-artists", "type": "editorial-elements"}
+                                    ]
+                                }
+                            }
+                        },
+                        "k-hero": {
+                            "id": "k-hero",
+                            "type": "editorial-elements",
+                            "attributes": {"editorialElementKind": "316"},
+                            "relationships": {"children": {"data": [{"id": "k-hero-1", "type": "editorial-elements"}]}}
+                        },
+                        "k-hero-1": {
+                            "id": "k-hero-1",
+                            "type": "editorial-elements",
+                            "attributes": {"editorialElementKind": "317", "designBadge": "2026 年度最佳"},
+                            "relationships": {"contents": {"data": [{"id": "pl.k1", "type": "playlists"}]}}
+                        },
+                        "k-pls": {
+                            "id": "k-pls",
+                            "type": "editorial-elements",
+                            "attributes": {"editorialElementKind": "326", "name": "歌单"},
+                            "relationships": {"contents": {"data": [{"id": "pl.k2", "type": "playlists"}]}}
+                        },
+                        "k-vid": {
+                            "id": "k-vid",
+                            "type": "editorial-elements",
+                            "attributes": {"editorialElementKind": "326", "name": "视频"},
+                            "relationships": {"contents": {"data": []}}
+                        },
+                        "k-artists": {
+                            "id": "k-artists",
+                            "type": "editorial-elements",
+                            "attributes": {"editorialElementKind": "326", "name": "我们喜欢的艺人"},
+                            "relationships": {"contents": {"data": [{"id": "ar.k1", "type": "artists"}]}}
+                        }
+                    },
+                    "playlists": {
+                        "pl.k1": {
+                            "id": "pl.k1",
+                            "type": "playlists",
+                            "attributes": {
+                                "name": "KPOPWRLD: Best of 2026",
+                                "editorialArtwork": {"subscriptionHero": {"url": "https://cdn.example.com/kp/{w}x{h}{c}.{f}", "width": 4320, "height": 1080}}
+                            }
+                        },
+                        "pl.k2": {
+                            "id": "pl.k2",
+                            "type": "playlists",
+                            "attributes": {
+                                "name": "K-Pop Replay",
+                                "artwork": {"url": "https://cdn.example.com/k2/{w}x{h}{c}.{f}", "width": 1080, "height": 1080}
+                            }
+                        }
+                    },
+                    "artists": {
+                        "ar.k1": {
+                            "id": "ar.k1",
+                            "type": "artists",
+                            "attributes": {"name": "NewJeans", "genreNames": ["K-Pop"], "artwork": {"url": "https://cdn.example.com/nj/{w}x{h}{c}.{f}", "width": 1200, "height": 1200}}
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let shelves = parse_editorial_groupings_map_json(&curator_grouping_json, false);
+        assert_eq!(shelves.len(), 3);
+        assert!(shelves[0].is_wide_hero);
+        assert!(shelves[0].items[0].has_wide_artwork);
+        assert_eq!(shelves[0].items[0].subtitle, "2026 年度最佳");
+        assert_eq!(shelves[1].title, "歌单");
+        assert_eq!(
+            shelves[1].items[0].artwork_url.as_deref(),
+            Some("https://cdn.example.com/k2/600x600bb.jpg")
+        );
+        assert_eq!(shelves[2].title, "我们喜欢的艺人");
+        assert_eq!(shelves[2].items[0].kind, DiscoveryItemKind::Artist);
     }
 
     #[test]
@@ -6211,7 +6421,7 @@ track_gr128.m3u8
         assert_eq!(categories[0].bg_color.as_deref(), Some("e46689"));
         assert_eq!(
             categories[0].artwork_url.as_deref(),
-            Some("https://cdn.example.com/hero/640x360sr.jpg")
+            Some("https://cdn.example.com/hero/640x366sr.jpg")
         );
         assert_eq!(categories[1].name, "嘻哈/说唱");
         assert_eq!(categories[1].bg_color.as_deref(), Some("6b8ce9"));
@@ -6361,7 +6571,7 @@ track_gr128.m3u8
                             "type": "playlists",
                             "attributes": {
                                 "name": "音乐新发现",
-                                "artwork": {"url": "https://cdn.example.com/banner/{w}x{h}.{f}", "width": 4320, "height": 1080},
+                                "artwork": {"url": "https://cdn.example.com/banner/{w}x{h}{c}.{f}", "width": 4320, "height": 1080},
                                 "editorialArtwork": {
                                     "superHeroTall": {"url": "https://cdn.example.com/tall/{w}x{h}{c}.{f}", "width": 1680, "height": 2240}
                                 }
@@ -6401,12 +6611,10 @@ track_gr128.m3u8
             !home.shelves[0].is_hero,
             "专属推荐歌单 must render 1:1 square cards"
         );
-        assert!(
-            home.shelves[0].items[0]
-                .artwork_url
-                .as_deref()
-                .is_some_and(|u| u.contains("/tall/")),
-            "must avoid blurry 4320x1080 banner when tall/square editorial artwork is present"
+        assert_eq!(
+            home.shelves[0].items[0].artwork_url.as_deref(),
+            Some("https://cdn.example.com/banner/600x600cc.jpg"),
+            "must resolve 4320x1080 square cards via center-crop cc without tall portrait distortion"
         );
         assert!(home.shelves[1].is_hero);
         assert!(!home.shelves[1].items[0].has_portrait_artwork);

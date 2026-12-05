@@ -22,6 +22,7 @@ mod imp {
         pub min_height_px: Cell<i32>,
         pub target_height_px: Cell<i32>,
         pub fill_allocation: Cell<bool>,
+        pub aspect_ratio_wh: Cell<Option<f64>>,
     }
 
     impl Default for HesperArtworkFrame {
@@ -35,6 +36,7 @@ mod imp {
                 min_height_px: Cell::new(52),
                 target_height_px: Cell::new(52),
                 fill_allocation: Cell::new(false),
+                aspect_ratio_wh: Cell::new(None),
             }
         }
     }
@@ -91,7 +93,15 @@ mod imp {
     }
 
     impl WidgetImpl for HesperArtworkFrame {
-        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            if self.aspect_ratio_wh.get().is_some() {
+                gtk::SizeRequestMode::HeightForWidth
+            } else {
+                gtk::SizeRequestMode::ConstantSize
+            }
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
             match orientation {
                 gtk::Orientation::Horizontal => {
                     let min = self.min_width_px.get().max(1);
@@ -99,6 +109,13 @@ mod imp {
                     (min, nat, -1, -1)
                 }
                 _ => {
+                    if for_size > 0
+                        && let Some(ratio) = self.aspect_ratio_wh.get()
+                    {
+                        let min_h = self.min_height_px.get().max(1) as f64;
+                        let h = ((for_size as f64) / ratio).round().clamp(min_h, 360.0) as i32;
+                        return (h, h, -1, -1);
+                    }
                     let min = self.min_height_px.get().max(1);
                     let nat = self.target_height_px.get().max(min);
                     (min, nat, -1, -1)
@@ -156,16 +173,24 @@ impl HesperArtworkFrame {
         self.set_fixed_dimensions(px, px);
     }
 
-    /// 严格锁定自定义矩形固定尺寸（如 `176×176` 方卡、`224×298` Hero 竖版海报与 `340×192` 宽幅精选）。
+    /// 严格锁定自定义矩形固定尺寸（`1:1` 方卡使用 `Contain` 零裁切，竖版/宽版使用 `Cover`）。
     pub fn set_fixed_dimensions(&self, width_px: i32, height_px: i32) {
         let clamped_w = width_px.max(16);
         let clamped_h = height_px.max(16);
         let imp = self.imp();
         imp.fill_allocation.set(false);
+        imp.aspect_ratio_wh.set(None);
         imp.min_width_px.set(clamped_w);
         imp.target_width_px.set(clamped_w);
         imp.min_height_px.set(clamped_h);
         imp.target_height_px.set(clamped_h);
+        if let Some(pic) = imp.picture.get() {
+            pic.set_content_fit(if clamped_w == clamped_h {
+                gtk::ContentFit::Contain
+            } else {
+                gtk::ContentFit::Cover
+            });
+        }
         if let Some(img) = imp.fallback_image.get() {
             img.set_pixel_size((clamped_w.min(clamped_h) * 42 / 100).clamp(16, 72));
         }
@@ -173,18 +198,30 @@ impl HesperArtworkFrame {
         self.queue_resize();
     }
 
-    /// 设定可随容器均匀伸展的 `16:9` 弹性矩形尺寸（用于 Search 空态 5 列类别浏览彩色网格）。
-    pub fn set_responsive_dimensions(&self, min_w: i32, nat_w: i32, min_h: i32, nat_h: i32) {
+    /// 设定可随容器均匀伸展且保持指定宽高比（如 `1.75:1`）的弹性矩形尺寸（用于 Search 空态 5 列类别浏览彩色网格）。
+    pub fn set_responsive_dimensions(
+        &self,
+        min_w: i32,
+        nat_w: i32,
+        min_h: i32,
+        nat_h: i32,
+        aspect_ratio_wh: Option<f64>,
+    ) {
         let mw = min_w.max(32);
         let nw = nat_w.max(mw);
         let mh = min_h.max(24);
         let nh = nat_h.max(mh);
         let imp = self.imp();
         imp.fill_allocation.set(true);
+        imp.aspect_ratio_wh
+            .set(aspect_ratio_wh.filter(|r| *r > 0.1));
         imp.min_width_px.set(mw);
         imp.target_width_px.set(nw);
         imp.min_height_px.set(mh);
         imp.target_height_px.set(nh);
+        if let Some(pic) = imp.picture.get() {
+            pic.set_content_fit(gtk::ContentFit::Cover);
+        }
         if let Some(img) = imp.fallback_image.get() {
             img.set_pixel_size((mh * 34 / 100).clamp(18, 56));
         }
@@ -198,6 +235,10 @@ impl HesperArtworkFrame {
         let nat = target_px.max(min);
         let imp = self.imp();
         imp.fill_allocation.set(false);
+        imp.aspect_ratio_wh.set(None);
+        if let Some(pic) = imp.picture.get() {
+            pic.set_content_fit(gtk::ContentFit::Contain);
+        }
         imp.min_width_px.set(min);
         imp.target_width_px.set(nat);
         imp.min_height_px.set(min);

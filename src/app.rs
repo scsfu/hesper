@@ -4264,41 +4264,16 @@ async fn run_backend_coordinator(
                                 .await;
                             tokio::spawn(async move {
                                 let res = match target {
-                                    BrowseCategoryTargetUi::Curator(cid) => {
-                                        amp_bg.fetch_curator_playlists(&sf, &cid, 25).await.map(
-                                            |pls| {
-                                                let items = pls
-                                                    .into_iter()
-                                                    .map(|p| DiscoveryItem {
-                                                        id: p.id,
-                                                        kind: DiscoveryItemKind::Playlist,
-                                                        title: p.name,
-                                                        subtitle: p.subtitle,
-                                                        artwork_url: p.artwork_url,
-                                                        song: None,
-                                                        is_library: false,
-                                                        has_portrait_artwork: false,
-                                                    })
-                                                    .collect::<Vec<_>>();
-                                                let shelves = if items.is_empty() {
-                                                    Vec::new()
-                                                } else {
-                                                    vec![DiscoveryShelf {
-                                                        id: format!("curator-{cid}"),
-                                                        title: "Curated Playlists".to_string(),
-                                                        is_hero: false,
-                                                        is_wide_hero: false,
-                                                        items,
-                                                    }]
-                                                };
-                                                (
-                                                    shelves,
-                                                    Vec::new(),
-                                                    "Apple Music Curator".to_string(),
-                                                )
-                                            },
-                                        )
-                                    }
+                                BrowseCategoryTargetUi::Curator(cid) => amp_bg
+                                        .fetch_curator_drilldown(&sf, &cid)
+                                        .await
+                                        .map(|shelves| {
+                                            (
+                                                shelves,
+                                                Vec::new(),
+                                                "Apple Music Curator".to_string(),
+                                            )
+                                        }),
                                     BrowseCategoryTargetUi::Grouping(gid) => amp_bg
                                         .fetch_editorial_grouping(&sf, &gid, signed_in)
                                         .await
@@ -4332,6 +4307,7 @@ async fn run_backend_coordinator(
                                                             song: None,
                                                             is_library: false,
                                                             has_portrait_artwork: false,
+                                                            has_wide_artwork: false,
                                                         })
                                                         .collect(),
                                                 });
@@ -4354,6 +4330,7 @@ async fn run_backend_coordinator(
                                                             song: None,
                                                             is_library: false,
                                                             has_portrait_artwork: false,
+                                                            has_wide_artwork: false,
                                                         })
                                                         .collect(),
                                                 });
@@ -7291,6 +7268,7 @@ fn discovery_item_to_ui(
         artwork_url: item.artwork_url.clone(),
         is_library: item.is_library,
         has_portrait_artwork: item.has_portrait_artwork,
+        has_wide_artwork: item.has_wide_artwork,
     }
 }
 
@@ -7357,6 +7335,7 @@ fn collection_summary_to_discovery_card(
         artwork_url: col.artwork_url.clone(),
         is_library: false,
         has_portrait_artwork: false,
+        has_wide_artwork: false,
     }
 }
 
@@ -7504,7 +7483,7 @@ fn spawn_artwork_thumbnail_task(
         return;
     }
     let decoded_target_px = target_px.clamp(160, 800);
-    let cache_key = format!("v2:{decoded_target_px}:{trimmed}");
+    let cache_key = format!("v3:{decoded_target_px}:{trimmed}");
     if !in_flight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
