@@ -40,6 +40,71 @@ const WHEEL_IDLE_TIMEOUT_US: i64 = 150_000;
 const AUTO_ALIGN_RESUME_DELAY_US: i64 = 500_000;
 const BRIGHTNESS_WINDOW_LINES: usize = 2;
 
+/// Retained lyrics foreground for the fullscreen page's visibility animation.
+#[derive(Clone)]
+pub struct LyricsRenderLayer {
+    foreground: gsk::RenderNode,
+    backdrop: Option<LyricsBlendBackdrop>,
+    viewport: graphene::Rect,
+}
+
+#[derive(Clone)]
+struct LyricsBlendBackdrop {
+    texture: gdk::MemoryTexture,
+    bounds: graphene::Rect,
+    mode: gsk::BlendMode,
+    shared: Option<glib::WeakRef<FluidBackgroundView>>,
+}
+
+impl LyricsRenderLayer {
+    pub fn snapshot(&self, snapshot: &gtk::Snapshot, opacity: f64, defocus_radius: f64) {
+        // GTK's radius is about twice the CSS sigma. Keep both the blur and
+        // blend offscreen passes within the lyric ink and its blur halo.
+        let blur_bounds = if defocus_radius > 0.0 {
+            let pad = (defocus_radius as f32 * 1.8).ceil() + 20.0;
+            self.foreground.bounds().inset_r(-pad, -pad)
+        } else {
+            self.viewport
+        };
+        let Some(clip) = blur_bounds.intersection(&self.viewport) else {
+            return;
+        };
+        snapshot.push_clip(&clip);
+        if let Some(backdrop) = &self.backdrop {
+            snapshot.push_blend(backdrop.mode);
+            // A retained foreground can outlive the live widget on fade-out.
+            // Keep its blend sample in sync with the fluid background below.
+            let current = if defocus_radius > 0.0 {
+                backdrop
+                    .shared
+                    .as_ref()
+                    .and_then(glib::WeakRef::upgrade)
+                    .map(|bg| bg.ensure_texture_clone())
+            } else {
+                None
+            };
+            snapshot.append_texture(
+                current.as_ref().unwrap_or(&backdrop.texture),
+                &backdrop.bounds,
+            );
+            snapshot.pop();
+        }
+        snapshot.push_opacity(opacity);
+        if defocus_radius > 0.0 {
+            snapshot.push_blur(defocus_radius);
+            snapshot.append_node(&self.foreground);
+            snapshot.pop();
+        } else {
+            snapshot.append_node(&self.foreground);
+        }
+        snapshot.pop();
+        if self.backdrop.is_some() {
+            snapshot.pop();
+        }
+        snapshot.pop();
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -78,6 +143,7 @@ mod imp {
         pub(super) hover_unblur: Cell<f32>,
         pub(super) hovered_line: Cell<Option<usize>>,
         pub(super) transition_until_us: Cell<i64>,
+        pub(super) visibility_transition: Cell<bool>,
         pub(super) needs_resume_snap: Cell<bool>,
         pub(super) last_effective_ms: Cell<f64>,
         pub(super) last_tick_mono_us: Cell<Option<i64>>,
@@ -86,6 +152,7 @@ mod imp {
         pub(super) tick_id: RefCell<Option<gtk::TickCallbackId>>,
         pub(super) seek_callbacks: RefCell<Vec<SeekCallback>>,
         pub(super) scratch_visible: RefCell<Vec<usize>>,
+        pub(super) render_layer: RefCell<Option<LyricsRenderLayer>>,
     }
 
     impl Default for LyricsView {
@@ -123,6 +190,7 @@ mod imp {
                 hover_unblur: Cell::new(0.0),
                 hovered_line: Cell::new(None),
                 transition_until_us: Cell::new(0),
+                visibility_transition: Cell::new(false),
                 needs_resume_snap: Cell::new(true),
                 last_effective_ms: Cell::new(0.0),
                 last_tick_mono_us: Cell::new(None),
@@ -131,6 +199,7 @@ mod imp {
                 tick_id: RefCell::new(None),
                 seek_callbacks: RefCell::new(Vec::new()),
                 scratch_visible: RefCell::new(Vec::with_capacity(24)),
+                render_layer: RefCell::new(None),
             }
         }
     }
@@ -226,6 +295,11 @@ mod imp {
             if let Some(id) = self.tick_id.borrow_mut().take() {
                 id.remove();
             }
+            // Hiding the slot can remove it from hit testing without a leave
+            // event. Do not carry an unblurred hover state into the next map.
+            self.pointer_hovering.set(false);
+            self.hover_unblur.set(0.0);
+            self.hovered_line.set(None);
             self.needs_resume_snap.set(true);
             self.last_tick_mono_us.set(None);
             self.parent_unmap();
@@ -276,7 +350,8 @@ mod imp {
             pango_ctx.set_round_glyph_positions(false);
 
             // 纯音乐 / 无歌词居中占位分支（不施加顶底羽化遮罩）
-            let Some(lyrics) = lyrics_opt.as_deref().filter(|l| !l.lines.is_empty()) else {
+            if !lyrics_opt.as_deref().is_some_and(|l| !l.lines.is_empty()) {
+                self.render_layer.take();
                 if !use_screen_blend && shared_bg.is_none() && self.render_background.get() {
                     let mut fluid = self.fluid_bg.borrow_mut();
                     let tex = fluid.ensure_texture();
@@ -322,7 +397,7 @@ mod imp {
                 drop(palette);
                 self.record_frame_time(frame_start);
                 return;
-            };
+            }
 
             let remeasured = {
                 let mut engine = self.engine.borrow_mut();
@@ -337,21 +412,7 @@ mod imp {
             };
 
             if remeasured {
-                let engine = self.engine.borrow_mut();
-                let bounds = engine
-                    .processed
-                    .as_ref()
-                    .map(|p| p.time_bounds())
-                    .unwrap_or_default();
-                drop(engine);
-                self.timeline.borrow_mut().set_time_bounds(bounds);
-                self.focus_ctrl.borrow_mut().reset();
-                self.interlude_dots.borrow_mut().clear_interlude(true);
-                widget.sync_timeline_and_layout(
-                    LayoutReason::RebuildView,
-                    true,
-                    self.last_effective_ms.get(),
-                );
+                widget.sync_remeasured_layout();
             } else if self.needs_resume_snap.get()
                 && (!self.is_playing.get() || self.last_tick_mono_us.get().is_none())
             {
@@ -362,8 +423,6 @@ mod imp {
                 );
             }
 
-            let mono_us = glib::monotonic_time();
-            let in_transition = mono_us < self.transition_until_us.get();
             let user_scroll_active = self.auto_align_suspended.get();
             let is_unsynced = {
                 let engine = self.engine.borrow();
@@ -373,9 +432,9 @@ mod imp {
                 let engine = self.engine.borrow();
                 engine.processed.as_ref().is_some_and(|p| p.is_non_dynamic)
             };
-            let _ = lyrics;
-
-            let depth_blur_enabled = !in_transition && !user_scroll_active && !is_unsynced;
+            // The page transition can keep requesting frames, but it does not
+            // change the focus of a synced line.
+            let depth_blur_enabled = !user_scroll_active && !is_unsynced;
             let blur_allowed =
                 depth_blur_enabled && !self.latency_tracker.borrow().is_blur_downgraded();
 
@@ -418,7 +477,12 @@ mod imp {
                     }
                 }
                 engine.trim_far_word_caches(win_from.saturating_sub(2), win_to.saturating_add(2));
-                if let Some(renderer) = widget.native().and_then(|n| n.renderer()) {
+                // Cache misses still draw with clipped GPU blur. Keep
+                // synchronous texture baking off the visibility animation's
+                // frame path, especially on the first frame after remapping.
+                if !self.visibility_transition.get()
+                    && let Some(renderer) = widget.native().and_then(|n| n.renderer())
+                {
                     let word_bakes = prepare_word_glyph_caches(
                         &renderer,
                         &mut engine,
@@ -473,26 +537,38 @@ mod imp {
                 (1.0, 1.0)
             };
 
-            if use_screen_blend {
-                snapshot.push_clip(&viewport_bounds);
+            let backdrop = if use_screen_blend {
                 let mode = if palette.is_dark {
                     gsk::BlendMode::Screen
                 } else {
                     gsk::BlendMode::Multiply
                 };
-                snapshot.push_blend(mode);
-                self.append_blend_backdrop(snapshot, &shared_tex_and_rect, &viewport_bounds);
-                snapshot.pop();
-            } else if shared_bg.is_none() && self.render_background.get() {
-                let mut fluid = self.fluid_bg.borrow_mut();
-                let tex = fluid.ensure_texture();
-                snapshot.append_texture(tex, &viewport_bounds);
-            }
+                let (texture, bounds) = shared_tex_and_rect.unwrap_or_else(|| {
+                    (
+                        self.fluid_bg.borrow_mut().ensure_texture().clone(),
+                        viewport_bounds,
+                    )
+                });
+                Some(LyricsBlendBackdrop {
+                    texture,
+                    bounds,
+                    mode,
+                    shared: shared_bg.as_ref().map(ObjectExt::downgrade),
+                })
+            } else {
+                if shared_bg.is_none() && self.render_background.get() {
+                    let mut fluid = self.fluid_bg.borrow_mut();
+                    let tex = fluid.ensure_texture();
+                    snapshot.append_texture(tex, &viewport_bounds);
+                }
+                None
+            };
 
+            let foreground = gtk::Snapshot::new();
             {
                 let engine = self.engine.borrow();
                 render_lyrics_foreground(
-                    snapshot,
+                    &foreground,
                     &viewport_bounds,
                     &engine,
                     &colors,
@@ -510,10 +586,23 @@ mod imp {
                 );
             }
 
-            if use_screen_blend {
-                snapshot.pop();
-                snapshot.pop();
-            }
+            let layer = if let Some(foreground) = foreground.to_node() {
+                let layer = LyricsRenderLayer {
+                    foreground,
+                    backdrop,
+                    viewport: viewport_bounds,
+                };
+                layer.snapshot(snapshot, 1.0, 0.0);
+                Some(layer)
+            } else {
+                if let Some(backdrop) = backdrop {
+                    snapshot.push_clip(&viewport_bounds);
+                    snapshot.append_texture(&backdrop.texture, &backdrop.bounds);
+                    snapshot.pop();
+                }
+                None
+            };
+            self.render_layer.replace(layer);
 
             drop(interlude_state);
             drop(visible_buf);
@@ -558,6 +647,16 @@ impl LyricsView {
         let view: Self = glib::Object::new();
         *view.imp().clock_reader.borrow_mut() = Some(clock_reader);
         view
+    }
+
+    pub fn render_layer(&self) -> Option<LyricsRenderLayer> {
+        self.imp().render_layer.borrow().clone()
+    }
+
+    pub fn set_visibility_transition(&self, active: bool) {
+        if self.imp().visibility_transition.replace(active) != active {
+            self.queue_draw();
+        }
     }
 
     pub fn set_lyrics(&self, lyrics: Option<Arc<ParsedLyrics>>) {
@@ -609,21 +708,7 @@ impl LyricsView {
             imp.show_translations.get(),
         );
         if remeasured {
-            let bounds = imp
-                .engine
-                .borrow()
-                .processed
-                .as_ref()
-                .map(|p| p.time_bounds())
-                .unwrap_or_default();
-            imp.timeline.borrow_mut().set_time_bounds(bounds);
-            imp.focus_ctrl.borrow_mut().reset();
-            imp.interlude_dots.borrow_mut().clear_interlude(true);
-            self.sync_timeline_and_layout(
-                LayoutReason::RebuildView,
-                true,
-                imp.last_effective_ms.get(),
-            );
+            self.sync_remeasured_layout();
         }
 
         let is_unsynced = imp
@@ -659,6 +744,28 @@ impl LyricsView {
                 engine.ensure_line_words(&pango_ctx, i);
             }
         }
+    }
+
+    fn sync_remeasured_layout(&self) {
+        let imp = self.imp();
+        let bounds = imp
+            .engine
+            .borrow()
+            .processed
+            .as_ref()
+            .map(|lyrics| lyrics.time_bounds())
+            .unwrap_or_default();
+        let now_ms = imp.last_effective_ms.get();
+        {
+            let mut timeline = imp.timeline.borrow_mut();
+            timeline.set_time_bounds(bounds);
+            // Restoring the playback position here gives the first resized
+            // frame its active line, surrounding blur, and intro dots.
+            timeline.sync(now_ms.max(0.0) as u64, true);
+        }
+        imp.focus_ctrl.borrow_mut().reset();
+        imp.interlude_dots.borrow_mut().clear_interlude(true);
+        self.sync_timeline_and_layout(LayoutReason::RebuildView, true, now_ms);
     }
 
     pub fn notify_transition_started(&self, duration_ms: u64) {

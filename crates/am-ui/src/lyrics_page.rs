@@ -8,6 +8,7 @@ use am_core::{
     AudioClockReader, BitPerfectBadge, DynamicPalette, NonBitPerfectReason, PlaybackControlState,
     PlaybackError, PlaybackSnapshot, PlaybackState, RepeatMode,
 };
+use am_lyrics::view::LyricsRenderLayer;
 use am_lyrics::{FluidBackgroundView, LyricsView, NARROW_FULLSCREEN_LYRICS_INSET_PX};
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
@@ -30,6 +31,8 @@ pub const CONTROLS_IDLE_HIDE_DELAY_MS: u64 = 2_500;
 const NARROW_LYRICS_WIDTH: i32 = 880;
 const COMPACT_COVER_SIDE: i32 = 92;
 const NARROW_CHROME_MARGIN: i32 = 14;
+// GTK blur radius (about twice the CSS sigma).
+const MAX_LYRICS_DEFOCUS_RADIUS: f64 = 12.0;
 
 /// 未喜爱空心圆角五角星内置符号图标名称（registered via `/io/github/hesper/Hesper/icons`）。
 pub const STAR_OUTLINE_ICON: &str = "hesper-star-outline-symbolic";
@@ -417,28 +420,69 @@ impl CoverPlacement {
 #[derive(Clone)]
 struct MetadataLayer {
     node: gsk::RenderNode,
-    anchor: graphene::Point,
 }
 
 impl MetadataLayer {
+    fn anchor(&self) -> graphene::Point {
+        self.node.bounds().center()
+    }
+
     fn snapshot_at(&self, snapshot: &gtk::Snapshot, anchor: graphene::Point) {
+        let origin = self.anchor();
         snapshot.save();
         snapshot.translate(&graphene::Point::new(
-            anchor.x() - self.anchor.x(),
-            anchor.y() - self.anchor.y(),
+            anchor.x() - origin.x(),
+            anchor.y() - origin.y(),
         ));
         snapshot.append_node(&self.node);
         snapshot.restore();
     }
 }
 
+const METADATA_PARTS: usize = 4;
+
+#[derive(Clone)]
+struct MetadataPart {
+    poster: Option<MetadataLayer>,
+    lyrics: Option<MetadataLayer>,
+    anchor: graphene::Point,
+}
+
+#[derive(Clone)]
+struct LyricsLayer {
+    node: gsk::RenderNode,
+    foreground: Option<(LyricsRenderLayer, graphene::Point)>,
+}
+
+impl LyricsLayer {
+    fn snapshot(&self, snapshot: &gtk::Snapshot, opacity: f64) {
+        if opacity <= 0.0 {
+            return;
+        }
+
+        let radius = MAX_LYRICS_DEFOCUS_RADIUS * (1.0 - opacity);
+        if radius > 0.0
+            && let Some((layer, origin)) = &self.foreground
+        {
+            snapshot.save();
+            // Keep the shared backdrop registered to the page while defocusing
+            // only the foreground.
+            snapshot.translate(origin);
+            layer.snapshot(snapshot, opacity, radius);
+            snapshot.restore();
+        } else {
+            snapshot.push_opacity(opacity);
+            snapshot.append_node(&self.node);
+            snapshot.pop();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct LyricsBodyFrame {
-    poster_meta: Option<MetadataLayer>,
-    lyrics_meta: Option<MetadataLayer>,
-    meta_anchor: graphene::Point,
+    metadata: [Option<MetadataPart>; METADATA_PARTS],
     placement: CoverPlacement,
-    lyrics: Option<gsk::RenderNode>,
+    lyrics: Option<LyricsLayer>,
     lyrics_opacity: f64,
 }
 
@@ -449,6 +493,7 @@ mod body_imp {
     pub struct HesperLyricsBody {
         pub(super) cover: glib::WeakRef<HesperArtworkFrame>,
         pub(super) metadata: glib::WeakRef<gtk::Box>,
+        pub(super) metadata_children: [glib::WeakRef<gtk::Widget>; METADATA_PARTS],
         pub(super) last_frame: RefCell<Option<LyricsBodyFrame>>,
         pub(super) from_frame: RefCell<Option<LyricsBodyFrame>>,
         pub(super) pending_animation: RefCell<Option<adw::SpringAnimation>>,
@@ -481,6 +526,20 @@ mod body_imp {
             let transform = gsk::Transform::new().translate(&offset);
             Some(gsk::TransformNode::new(node, Some(&transform)).upcast())
         }
+
+        fn capture_lyrics(&self, slot: &gtk::Widget) -> Option<LyricsLayer> {
+            let node = self.capture(slot)?;
+            let foreground = slot
+                .first_child()
+                .and_downcast::<LyricsView>()
+                .and_then(|lyrics| {
+                    Some((
+                        lyrics.render_layer()?,
+                        lyrics.compute_point(&*self.obj(), &graphene::Point::zero())?,
+                    ))
+                });
+            Some(LyricsLayer { node, foreground })
+        }
     }
 
     impl WidgetImpl for HesperLyricsBody {
@@ -495,10 +554,7 @@ mod body_imp {
                 self.parent_snapshot(snapshot);
                 return;
             };
-            let (Some(cover_bounds), Some(meta_bounds)) = (
-                cover.compute_bounds(&*body),
-                metadata.compute_bounds(&*body),
-            ) else {
+            let Some(cover_bounds) = cover.compute_bounds(&*body) else {
                 self.parent_snapshot(snapshot);
                 return;
             };
@@ -514,47 +570,74 @@ mod body_imp {
                 side: cover_bounds.width(),
             };
             let lyrics_visible = lyrics_slot.is_visible();
-            let meta_anchor = graphene::Point::new(
-                if lyrics_visible {
-                    meta_bounds.x()
-                } else {
-                    meta_bounds.center().x()
-                },
-                meta_bounds.y(),
-            );
-            let meta = self.capture(&metadata).map(|node| MetadataLayer {
-                node,
-                anchor: meta_anchor,
-            });
             let mut frame = LyricsBodyFrame {
-                poster_meta: if lyrics_visible { None } else { meta.clone() },
-                lyrics_meta: if lyrics_visible { meta } else { None },
-                meta_anchor,
+                metadata: self.metadata_children.each_ref().map(|weak| {
+                    let child = weak.upgrade()?;
+                    if !child.is_mapped() {
+                        return None;
+                    }
+                    let layer = MetadataLayer {
+                        node: self.capture(&child)?,
+                    };
+                    let anchor = layer.anchor();
+                    let (poster, lyrics) = if lyrics_visible {
+                        (None, Some(layer))
+                    } else {
+                        (Some(layer), None)
+                    };
+                    Some(MetadataPart {
+                        poster,
+                        lyrics,
+                        anchor,
+                    })
+                }),
                 placement,
-                lyrics: lyrics_visible.then(|| self.capture(&lyrics_slot)).flatten(),
+                lyrics: lyrics_visible
+                    .then(|| self.capture_lyrics(&lyrics_slot))
+                    .flatten(),
                 lyrics_opacity: f64::from(lyrics_visible),
             };
             let from_frame = self.from_frame.borrow();
             if let Some(from) = from_frame.as_ref() {
                 let progress = self.progress.get().clamp(0.0, 1.0);
                 frame.placement = from.placement.interpolate(placement, progress as f32);
-                frame.meta_anchor = from.meta_anchor.interpolate(&meta_anchor, progress);
-                // Keep one untransformed node per metadata layout on reversals.
-                if lyrics_visible {
-                    frame.poster_meta.clone_from(&from.poster_meta);
-                } else {
-                    frame.lyrics_meta.clone_from(&from.lyrics_meta);
+                let cover_dx = placement.center.x() - from.placement.center.x();
+                let cover_dy = placement.center.y() - from.placement.center.y();
+                for (part, old) in frame.metadata.iter_mut().zip(&from.metadata) {
+                    match (part.as_mut(), old) {
+                        (Some(target), Some(old)) => {
+                            target.anchor = old.anchor.interpolate(&target.anchor, progress);
+                            if lyrics_visible {
+                                target.poster.clone_from(&old.poster);
+                            } else {
+                                target.lyrics.clone_from(&old.lyrics);
+                            }
+                        }
+                        (Some(target), None) => {
+                            target.anchor = graphene::Point::new(
+                                target.anchor.x() - cover_dx * (1.0 - progress as f32),
+                                target.anchor.y() - cover_dy * (1.0 - progress as f32),
+                            );
+                        }
+                        (None, Some(old)) => {
+                            let mut departing = old.clone();
+                            departing.anchor = graphene::Point::new(
+                                old.anchor.x() + cover_dx * progress as f32,
+                                old.anchor.y() + cover_dy * progress as f32,
+                            );
+                            *part = Some(departing);
+                        }
+                        (None, None) => {}
+                    }
+                }
+                if !lyrics_visible {
                     frame.lyrics.clone_from(&from.lyrics);
                 }
                 frame.lyrics_opacity =
                     from.lyrics_opacity + (frame.lyrics_opacity - from.lyrics_opacity) * progress;
             }
             if let Some(lyrics) = &frame.lyrics {
-                // The node can include a sample of the shared fluid background.
-                // Fade it in place so the sampled background stays aligned.
-                snapshot.push_opacity(frame.lyrics_opacity);
-                snapshot.append_node(lyrics);
-                snapshot.pop();
+                lyrics.snapshot(snapshot, frame.lyrics_opacity);
             }
             if from_frame.is_some() {
                 if let Some(artwork) = self.capture(&cover) {
@@ -563,19 +646,21 @@ mod body_imp {
                     snapshot.append_node(&artwork);
                     snapshot.restore();
                 }
-                match (&frame.poster_meta, &frame.lyrics_meta) {
-                    (Some(poster), Some(header)) => {
-                        snapshot.push_cross_fade(frame.lyrics_opacity);
-                        poster.snapshot_at(snapshot, frame.meta_anchor);
-                        snapshot.pop();
-                        header.snapshot_at(snapshot, frame.meta_anchor);
-                        snapshot.pop();
+                snapshot.push_opacity(metadata.opacity());
+                snapshot.push_cross_fade(frame.lyrics_opacity);
+                for part in frame.metadata.iter().flatten() {
+                    if let Some(layer) = &part.poster {
+                        layer.snapshot_at(snapshot, part.anchor);
                     }
-                    (Some(layer), None) | (None, Some(layer)) => {
-                        layer.snapshot_at(snapshot, frame.meta_anchor);
-                    }
-                    (None, None) => {}
                 }
+                snapshot.pop();
+                for part in frame.metadata.iter().flatten() {
+                    if let Some(layer) = &part.lyrics {
+                        layer.snapshot_at(snapshot, part.anchor);
+                    }
+                }
+                snapshot.pop();
+                snapshot.pop();
             } else if let Some(left) = left {
                 snapshot.append_node(left);
             }
@@ -922,8 +1007,17 @@ mod imp {
     impl ObjectImpl for HesperLyricsPage {
         fn constructed(&self) {
             self.parent_constructed();
-            self.body_box.imp().cover.set(Some(&*self.cover_frame));
-            self.body_box.imp().metadata.set(Some(&*self.meta_text_box));
+            let body = self.body_box.imp();
+            body.cover.set(Some(&*self.cover_frame));
+            body.metadata.set(Some(&*self.meta_text_box));
+            for (slot, widget) in body.metadata_children.iter().zip([
+                self.title_label.upcast_ref::<gtk::Widget>(),
+                self.quality_badge_button.upcast_ref(),
+                self.subtitle_label.upcast_ref(),
+                self.album_label.upcast_ref(),
+            ]) {
+                slot.set(Some(widget));
+            }
             let fluid_bg = FluidBackgroundView::new();
             self.root_overlay.set_child(Some(&fluid_bg));
             let _ = self.fluid_bg.set(fluid_bg);
@@ -1859,7 +1953,19 @@ impl HesperLyricsPage {
             anim.skip();
         }
         imp.body_box.imp().from_frame.take();
+        self.set_lyrics_visibility_transition(false);
         imp.body_box.queue_draw();
+    }
+
+    fn set_lyrics_visibility_transition(&self, active: bool) {
+        if let Some(lyrics) = self
+            .imp()
+            .lyrics_slot
+            .first_child()
+            .and_downcast::<LyricsView>()
+        {
+            lyrics.set_visibility_transition(active);
+        }
     }
 
     fn cancel_track_fade_animation(&self) {
@@ -1957,6 +2063,7 @@ impl HesperLyricsPage {
         let Some(from) = from else {
             return;
         };
+        self.set_lyrics_visibility_transition(true);
         body.from_frame.replace(Some(from));
         body.progress.set(0.0);
         imp.body_box.queue_draw();
@@ -1992,6 +2099,7 @@ impl HesperLyricsPage {
             }
             imp.body_box.imp().pending_animation.take();
             imp.body_box.imp().from_frame.take();
+            page.set_lyrics_visibility_transition(false);
             imp.body_box.queue_draw();
         });
         *imp.poster_anim.borrow_mut() = Some(anim.clone());
@@ -2651,6 +2759,16 @@ mod tests {
             let imp = page.imp();
             let body = imp.body_box.imp();
             let lyrics = LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
+            lyrics.set_lyrics(Some(Arc::new(
+                am_lyrics::parse_ttml(
+                    r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Line"><body><div>
+                        <p begin="00:00.000" end="00:03.000">The first line</p>
+                        <p begin="00:03.200" end="00:06.000">The second line<span ttm:role="x-bg">(echo)</span></p>
+                        <p begin="00:06.100" end="00:08.200">The third line<span ttm:role="x-bg">(echo)</span></p>
+                    </div></body></tt>"#,
+                )
+                .unwrap(),
+            )));
             page.mount_lyrics_view(&lyrics);
             let artwork = gdk::MemoryTexture::new(
                 2,
@@ -2746,6 +2864,7 @@ mod tests {
                 page.imp().track_fade_anim.borrow().as_ref(),
                 Some(&current_fade)
             );
+            current_fade.skip();
 
             let toggle = page.lyrics_visibility_toggle();
             toggle.set_active(false);
@@ -2767,9 +2886,25 @@ mod tests {
             assert!(mid.placement.center.y() > start.placement.center.y());
             assert!((mid.lyrics_opacity - 0.6).abs() < f64::EPSILON);
             assert_rendered_cover(800, mid.placement);
+            let assert_rendered_defocus = |frame: &LyricsBodyFrame, expect_blur| {
+                let layer = frame.lyrics.as_ref().unwrap();
+                let snapshot = gtk::Snapshot::new();
+                layer.snapshot(&snapshot, frame.lyrics_opacity);
+                let node = snapshot.to_node().unwrap();
+                let count_blurs = |node: &gsk::RenderNode| {
+                    String::from_utf8_lossy(node.serialize().as_ref())
+                        .matches("blur {")
+                        .count()
+                };
+                assert_eq!(
+                    count_blurs(&node),
+                    count_blurs(&layer.node) + usize::from(expect_blur)
+                );
+            };
+            assert_rendered_defocus(&mid, true);
             assert_eq!(
-                mid.lyrics.as_ref().unwrap().bounds(),
-                start.lyrics.as_ref().unwrap().bounds()
+                mid.lyrics.as_ref().unwrap().node.bounds(),
+                start.lyrics.as_ref().unwrap().node.bounds()
             );
             assert_eq!(imp.cover_frame.width_request(), size_request);
             assert_eq!(imp.left_inner_box.width_request(), column_request);
@@ -2780,6 +2915,7 @@ mod tests {
             assert_eq!(reversed.placement.center, mid.placement.center);
             assert_eq!(reversed.placement.side, mid.placement.side);
             assert!((reversed.lyrics_opacity - mid.lyrics_opacity).abs() < f64::EPSILON);
+            assert_rendered_defocus(&reversed, true);
             assert_rendered_cover(800, reversed.placement);
             toggle.set_active(false);
             let current = imp.poster_anim.borrow().clone().unwrap();
@@ -2810,12 +2946,35 @@ mod tests {
             let fade_in = imp.poster_anim.borrow().clone().unwrap();
             fade_in.skip();
             assert!(imp.poster_anim.borrow().is_none());
-            assert!((draw(800).lyrics_opacity - 1.0).abs() < f64::EPSILON);
+            let shown = draw(800);
+            assert!((shown.lyrics_opacity - 1.0).abs() < f64::EPSILON);
+            assert_rendered_defocus(&shown, false);
 
+            let assert_depth_blur = |frame: &LyricsBodyFrame, width| {
+                let node = &frame.lyrics.as_ref().unwrap().node;
+                let serialized = node.serialize();
+                assert!(
+                    String::from_utf8_lossy(serialized.as_ref()).contains("blur {"),
+                    "live depth blur missing at {width}px"
+                );
+                assert!(!lyrics.frame_latency_stats().blur_downgraded);
+            };
+            lyrics.notify_transition_started(380);
+            assert_depth_blur(&draw(800), 800);
             page.prepare_for_window_size(1280, 800);
             let wide_start = draw(1280);
+            assert_depth_blur(&wide_start, 1280);
+            let anchors = |frame: &LyricsBodyFrame| {
+                frame
+                    .metadata
+                    .each_ref()
+                    .map(|part| part.as_ref().unwrap().anchor)
+            };
+            let lyrics_anchors = anchors(&wide_start);
             toggle.set_active(false);
-            assert_eq!(draw(1280).placement.center, wide_start.placement.center);
+            let wide_leaving = draw(1280);
+            assert_eq!(wide_leaving.placement.center, wide_start.placement.center);
+            assert_eq!(anchors(&wide_leaving), lyrics_anchors);
             body.progress.set(0.4);
             imp.body_box.queue_draw();
             let wide_mid = draw(1280);
@@ -2825,6 +2984,28 @@ mod tests {
                     > 0.01
             );
             assert_rendered_cover(1280, wide_mid.placement);
+            let wide_exit = imp.poster_anim.borrow().clone().unwrap();
+            wide_exit.skip();
+            let poster_anchors = anchors(&draw(1280));
+            let assert_metadata_path = |frame: &LyricsBodyFrame, from, to| {
+                for ((actual, from), to) in anchors(frame).into_iter().zip(from).zip(to) {
+                    let from: graphene::Point = from;
+                    let expected = from.interpolate(&to, 0.4);
+                    assert!(actual.distance(&expected).0 < 0.01);
+                }
+            };
+            for (from, to) in lyrics_anchors.into_iter().zip(poster_anchors) {
+                assert!(to.x() > from.x());
+            }
+            assert_metadata_path(&wide_mid, lyrics_anchors, poster_anchors);
+            toggle.set_active(true);
+            assert_eq!(anchors(&draw(1280)), poster_anchors);
+            body.progress.set(0.4);
+            imp.body_box.queue_draw();
+            let wide_return = draw(1280);
+            assert_metadata_path(&wide_return, poster_anchors, lyrics_anchors);
+            toggle.set_active(false);
+            assert_eq!(anchors(&draw(1280)), anchors(&wide_return));
             window.close();
             settings.set_gtk_enable_animations(animations_were_enabled);
         });

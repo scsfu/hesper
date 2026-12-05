@@ -20,8 +20,8 @@ use crate::word_anim::{
 };
 
 pub const ALIGN_POSITION: f64 = 0.35;
-const NARROW_FULLSCREEN_ALIGN_POSITION: f64 = 0.25;
-pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 46;
+const NARROW_FULLSCREEN_ALIGN_POSITION: f64 = 0.19;
+pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 62;
 pub const OVERSCAN_PX: f64 = 300.0;
 pub const UNSYNCED_TOP_PAD_PX: f64 = 32.0;
 pub const UNSYNCED_BOTTOM_PAD_PX: f64 = 48.0;
@@ -1124,7 +1124,7 @@ mod tests {
 
         for (narrow, focus_y, max_scroll) in [
             (false, 280.0, 505.0),
-            (true, 200.0, 425.0),
+            (true, 152.0, 377.0),
             (false, 280.0, 505.0),
         ] {
             engine.set_narrow_fullscreen_layout(narrow);
