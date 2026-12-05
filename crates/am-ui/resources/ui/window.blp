@@ -614,6 +614,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     icon-name: "view-refresh-symbolic";
                                     tooltip-text: "Refresh Home";
                                     valign: center;
+                                    margin-end: 16;
                                     focus-on-click: false;
                                     styles ["flat", "circular"]
                                   }
@@ -699,6 +700,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     icon-name: "view-refresh-symbolic";
                                     tooltip-text: "Refresh New";
                                     valign: center;
+                                    margin-end: 16;
                                     focus-on-click: false;
                                     styles ["flat", "circular"]
                                   }
@@ -707,16 +709,20 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 Gtk.Box new_genres_section {
                                   orientation: vertical;
                                   spacing: 8;
+                                  margin-top: 10;
+                                  margin-bottom: 18;
                                   visible: false;
 
-                                  Gtk.ScrolledWindow {
-                                    hscrollbar-policy: external;
-                                    vscrollbar-policy: never;
-                                    propagate-natural-height: true;
+                                  Gtk.Overlay new_genres_overlay {
+                                    Gtk.ScrolledWindow new_genres_scroll {
+                                      hscrollbar-policy: external;
+                                      vscrollbar-policy: never;
+                                      propagate-natural-height: true;
 
-                                    Gtk.Box new_genres_box {
-                                      orientation: horizontal;
-                                      spacing: 8;
+                                      Gtk.Box new_genres_box {
+                                        orientation: horizontal;
+                                        spacing: 8;
+                                      }
                                     }
                                   }
                                 }
@@ -748,43 +754,22 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   spacing: 10;
                                   visible: false;
 
-                                  Gtk.Box {
-                                    orientation: horizontal;
-                                    spacing: 8;
-
-                                    Gtk.Label {
-                                      label: "Top Albums";
-                                      hexpand: true;
-                                      xalign: 0.0;
-                                      valign: center;
-                                      styles ["hesper-shelf-title"]
-                                    }
-
-                                    Gtk.Button new_top_albums_prev_btn {
-                                      icon-name: "go-previous-symbolic";
-                                      tooltip-text: "Previous";
-                                      valign: center;
-                                      focus-on-click: false;
-                                      styles ["flat", "circular", "hesper-shelf-pager-btn"]
-                                    }
-
-                                    Gtk.Button new_top_albums_next_btn {
-                                      icon-name: "go-next-symbolic";
-                                      tooltip-text: "Next";
-                                      valign: center;
-                                      focus-on-click: false;
-                                      styles ["flat", "circular", "hesper-shelf-pager-btn"]
-                                    }
+                                  Gtk.Label {
+                                    label: "Top Albums";
+                                    xalign: 0.0;
+                                    styles ["hesper-shelf-title"]
                                   }
 
-                                  Gtk.ScrolledWindow new_top_albums_scroll {
-                                    hscrollbar-policy: external;
-                                    vscrollbar-policy: never;
-                                    propagate-natural-height: true;
+                                  Gtk.Overlay new_top_albums_overlay {
+                                    Gtk.ScrolledWindow new_top_albums_scroll {
+                                      hscrollbar-policy: external;
+                                      vscrollbar-policy: never;
+                                      propagate-natural-height: true;
 
-                                    Gtk.Box new_top_albums_box {
-                                      orientation: horizontal;
-                                      spacing: 14;
+                                      Gtk.Box new_top_albums_box {
+                                        orientation: horizontal;
+                                        spacing: 14;
+                                      }
                                     }
                                   }
                                 }
@@ -794,43 +779,22 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   spacing: 10;
                                   visible: false;
 
-                                  Gtk.Box {
-                                    orientation: horizontal;
-                                    spacing: 8;
-
-                                    Gtk.Label {
-                                      label: "Top Playlists";
-                                      hexpand: true;
-                                      xalign: 0.0;
-                                      valign: center;
-                                      styles ["hesper-shelf-title"]
-                                    }
-
-                                    Gtk.Button new_top_playlists_prev_btn {
-                                      icon-name: "go-previous-symbolic";
-                                      tooltip-text: "Previous";
-                                      valign: center;
-                                      focus-on-click: false;
-                                      styles ["flat", "circular", "hesper-shelf-pager-btn"]
-                                    }
-
-                                    Gtk.Button new_top_playlists_next_btn {
-                                      icon-name: "go-next-symbolic";
-                                      tooltip-text: "Next";
-                                      valign: center;
-                                      focus-on-click: false;
-                                      styles ["flat", "circular", "hesper-shelf-pager-btn"]
-                                    }
+                                  Gtk.Label {
+                                    label: "Top Playlists";
+                                    xalign: 0.0;
+                                    styles ["hesper-shelf-title"]
                                   }
 
-                                  Gtk.ScrolledWindow new_top_playlists_scroll {
-                                    hscrollbar-policy: external;
-                                    vscrollbar-policy: never;
-                                    propagate-natural-height: true;
+                                  Gtk.Overlay new_top_playlists_overlay {
+                                    Gtk.ScrolledWindow new_top_playlists_scroll {
+                                      hscrollbar-policy: external;
+                                      vscrollbar-policy: never;
+                                      propagate-natural-height: true;
 
-                                    Gtk.Box new_top_playlists_box {
-                                      orientation: horizontal;
-                                      spacing: 14;
+                                      Gtk.Box new_top_playlists_box {
+                                        orientation: horizontal;
+                                        spacing: 14;
+                                      }
                                     }
                                   }
                                 }
@@ -910,6 +874,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     icon-name: "view-refresh-symbolic";
                                     tooltip-text: "Refresh Radio";
                                     valign: center;
+                                    margin-end: 16;
                                     focus-on-click: false;
                                     styles ["flat", "circular"]
                                   }

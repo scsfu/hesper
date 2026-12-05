@@ -875,6 +875,10 @@ mod imp {
         #[template_child]
         pub new_genres_section: TemplateChild<gtk::Box>,
         #[template_child]
+        pub new_genres_overlay: TemplateChild<gtk::Overlay>,
+        #[template_child]
+        pub new_genres_scroll: TemplateChild<gtk::ScrolledWindow>,
+        #[template_child]
         pub new_genres_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub new_shelves_box: TemplateChild<gtk::Box>,
@@ -885,9 +889,7 @@ mod imp {
         #[template_child]
         pub new_top_albums_section: TemplateChild<gtk::Box>,
         #[template_child]
-        pub new_top_albums_prev_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub new_top_albums_next_btn: TemplateChild<gtk::Button>,
+        pub new_top_albums_overlay: TemplateChild<gtk::Overlay>,
         #[template_child]
         pub new_top_albums_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
@@ -895,9 +897,7 @@ mod imp {
         #[template_child]
         pub new_top_playlists_section: TemplateChild<gtk::Box>,
         #[template_child]
-        pub new_top_playlists_prev_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub new_top_playlists_next_btn: TemplateChild<gtk::Button>,
+        pub new_top_playlists_overlay: TemplateChild<gtk::Overlay>,
         #[template_child]
         pub new_top_playlists_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
@@ -1180,18 +1180,18 @@ mod imp {
                 new_status_label: Default::default(),
                 new_content_refresh_btn: Default::default(),
                 new_genres_section: Default::default(),
+                new_genres_overlay: Default::default(),
+                new_genres_scroll: Default::default(),
                 new_genres_box: Default::default(),
                 new_shelves_box: Default::default(),
                 new_top_songs_section: Default::default(),
                 new_top_songs_list: Default::default(),
                 new_top_albums_section: Default::default(),
-                new_top_albums_prev_btn: Default::default(),
-                new_top_albums_next_btn: Default::default(),
+                new_top_albums_overlay: Default::default(),
                 new_top_albums_scroll: Default::default(),
                 new_top_albums_box: Default::default(),
                 new_top_playlists_section: Default::default(),
-                new_top_playlists_prev_btn: Default::default(),
-                new_top_playlists_next_btn: Default::default(),
+                new_top_playlists_overlay: Default::default(),
                 new_top_playlists_scroll: Default::default(),
                 new_top_playlists_box: Default::default(),
                 radio_stack: Default::default(),
@@ -1646,15 +1646,16 @@ impl HesperWindow {
             }
         });
 
-        bind_shelf_pager_buttons(
+        attach_horizontal_edge_pagers(&imp.new_genres_overlay, &imp.new_genres_scroll, true);
+        attach_horizontal_edge_pagers(
+            &imp.new_top_albums_overlay,
             &imp.new_top_albums_scroll,
-            &imp.new_top_albums_prev_btn,
-            &imp.new_top_albums_next_btn,
+            false,
         );
-        bind_shelf_pager_buttons(
+        attach_horizontal_edge_pagers(
+            &imp.new_top_playlists_overlay,
             &imp.new_top_playlists_scroll,
-            &imp.new_top_playlists_prev_btn,
-            &imp.new_top_playlists_next_btn,
+            false,
         );
 
         let wire_jump_btn = |btn: &gtk::Button, target: SidebarPage| {
@@ -3521,31 +3522,152 @@ fn shelf_click_step_px(page_size: f64) -> f64 {
     (page_size * 0.45).clamp(240.0, 440.0)
 }
 
-fn bind_shelf_pager_buttons(
-    scroll: &gtk::ScrolledWindow,
-    prev_btn: &gtk::Button,
-    next_btn: &gtk::Button,
-) {
-    let hadj = scroll.hadjustment();
-    let sync_state = |adj: &gtk::Adjustment, prev: &gtk::Button, next: &gtk::Button| {
-        let max_val = (adj.upper() - adj.page_size()).max(adj.lower());
-        let can_scroll = max_val > adj.lower() + 2.0;
-        prev.set_visible(can_scroll);
-        next.set_visible(can_scroll);
-        prev.set_sensitive(can_scroll && adj.value() > adj.lower() + 1.0);
-        next.set_sensitive(can_scroll && adj.value() < max_val - 1.0);
-    };
-    sync_state(&hadj, prev_btn, next_btn);
+fn edge_pager_visibility(
+    hovered: bool,
+    value: f64,
+    lower: f64,
+    upper: f64,
+    page_size: f64,
+) -> (bool, bool) {
+    if !hovered {
+        return (false, false);
+    }
+    let max_val = (upper - page_size).max(lower);
+    if max_val <= lower + 2.0 {
+        return (false, false);
+    }
+    let show_left = value > lower + 1.0;
+    let show_right = value + page_size < upper - 1.0;
+    (show_left, show_right)
+}
 
-    let prev_c = prev_btn.clone();
-    let next_c = next_btn.clone();
-    hadj.connect_changed(move |adj| sync_state(adj, &prev_c, &next_c));
-    let prev_v = prev_btn.clone();
-    let next_v = next_btn.clone();
-    hadj.connect_value_changed(move |adj| sync_state(adj, &prev_v, &next_v));
+fn attach_horizontal_edge_pagers(
+    overlay: &gtk::Overlay,
+    scroll: &gtk::ScrolledWindow,
+    compact: bool,
+) {
+    let build_edge = |is_start: bool| -> (gtk::Box, gtk::Button) {
+        let edge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        edge.set_halign(if is_start {
+            gtk::Align::Start
+        } else {
+            gtk::Align::End
+        });
+        edge.set_valign(gtk::Align::Fill);
+        edge.set_vexpand(true);
+        edge.set_can_target(false);
+        if !is_start {
+            // 右侧避让主页面纵向滚动条
+            edge.set_margin_end(12);
+        }
+        edge.add_css_class("hesper-hscroll-edge");
+        edge.add_css_class(if is_start {
+            "hesper-hscroll-edge-start"
+        } else {
+            "hesper-hscroll-edge-end"
+        });
+        if compact {
+            edge.add_css_class("hesper-hscroll-edge-compact");
+        }
+
+        let btn = gtk::Button::builder()
+            .icon_name(if is_start {
+                "go-previous-symbolic"
+            } else {
+                "go-next-symbolic"
+            })
+            .tooltip_text(if is_start { "Previous" } else { "Next" })
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .focus_on_click(false)
+            .focusable(false)
+            .build();
+        btn.add_css_class("flat");
+        btn.add_css_class("circular");
+        btn.add_css_class("hesper-shelf-pager-btn");
+        if compact {
+            btn.add_css_class("hesper-shelf-pager-btn-compact");
+        }
+        edge.append(&btn);
+        (edge, btn)
+    };
+
+    let (left_edge, prev_btn) = build_edge(true);
+    let (right_edge, next_btn) = build_edge(false);
+    overlay.add_overlay(&left_edge);
+    overlay.add_overlay(&right_edge);
+
+    let hadj = scroll.hadjustment();
+    let hovered = std::rc::Rc::new(std::cell::Cell::new(false));
+    let sync_edges = {
+        let hovered_c = std::rc::Rc::clone(&hovered);
+        let adj_c = hadj.clone();
+        let left_c = left_edge.clone();
+        let right_c = right_edge.clone();
+        move || {
+            let (show_left, show_right) = edge_pager_visibility(
+                hovered_c.get(),
+                adj_c.value(),
+                adj_c.lower(),
+                adj_c.upper(),
+                adj_c.page_size(),
+            );
+            let update_edge = |edge: &gtk::Box, show: bool| {
+                if show {
+                    edge.add_css_class("is-visible");
+                } else {
+                    edge.remove_css_class("is-visible");
+                }
+                edge.set_can_target(show);
+            };
+            update_edge(&left_c, show_left);
+            update_edge(&right_c, show_right);
+        }
+    };
+    sync_edges();
+
+    {
+        let sync_c = sync_edges.clone();
+        hadj.connect_changed(move |_| sync_c());
+    }
+    {
+        let sync_c = sync_edges.clone();
+        hadj.connect_value_changed(move |_| sync_c());
+    }
+
+    let motion = gtk::EventControllerMotion::new();
+    motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let hovered_c = std::rc::Rc::clone(&hovered);
+        let sync_c = sync_edges.clone();
+        motion.connect_enter(move |_, _, _| {
+            hovered_c.set(true);
+            sync_c();
+        });
+    }
+    {
+        let hovered_c = std::rc::Rc::clone(&hovered);
+        let sync_c = sync_edges.clone();
+        motion.connect_motion(move |_, _, _| {
+            if !hovered_c.get() {
+                hovered_c.set(true);
+                sync_c();
+            }
+        });
+    }
+    {
+        let hovered_c = std::rc::Rc::clone(&hovered);
+        let sync_c = sync_edges;
+        motion.connect_leave(move |_| {
+            hovered_c.set(false);
+            sync_c();
+        });
+    }
+    overlay.add_controller(motion);
 
     let anim_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
-    let wire_step = |btn: &gtk::Button, direction: f64| {
+    let wire_step = |btn: &gtk::Button, edge: &gtk::Box, direction: f64| {
         let hold_active = std::rc::Rc::new(std::cell::Cell::new(false));
         let did_hold_scroll = std::rc::Rc::new(std::cell::Cell::new(false));
         let hold_timer: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>> =
@@ -3553,6 +3675,7 @@ fn bind_shelf_pager_buttons(
 
         let gesture = gtk::GestureClick::new();
         gesture.set_button(1);
+        gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
 
         {
             let scroll_w = scroll.downgrade();
@@ -3561,7 +3684,7 @@ fn bind_shelf_pager_buttons(
             let hold_c = std::rc::Rc::clone(&hold_active);
             let did_hold_c = std::rc::Rc::clone(&did_hold_scroll);
             let timer_c = std::rc::Rc::clone(&hold_timer);
-            let btn_w = btn.downgrade();
+            let edge_w = edge.downgrade();
             gesture.connect_pressed(move |_, _, _, _| {
                 hold_c.set(true);
                 did_hold_c.set(false);
@@ -3575,17 +3698,17 @@ fn bind_shelf_pager_buttons(
                 let hold2 = std::rc::Rc::clone(&hold_c);
                 let did_hold2 = std::rc::Rc::clone(&did_hold_c);
                 let timer2 = std::rc::Rc::clone(&timer_c);
-                let btn_w2 = btn_w.clone();
+                let edge_w2 = edge_w.clone();
 
                 let sid = glib::timeout_add_local_once(
                     std::time::Duration::from_millis(220),
                     move || {
                         *timer2.borrow_mut() = None;
-                        let (Some(sc), Some(b)) = (scroll_w2.upgrade(), btn_w2.upgrade()) else {
+                        let (Some(sc), Some(e)) = (scroll_w2.upgrade(), edge_w2.upgrade()) else {
                             hold2.set(false);
                             return;
                         };
-                        if !hold2.get() || !b.is_sensitive() || !b.is_visible() {
+                        if !hold2.get() || !e.can_target() {
                             return;
                         }
                         did_hold2.set(true);
@@ -3612,6 +3735,7 @@ fn bind_shelf_pager_buttons(
                                 (cur + direction * 720.0 * dt_sec).clamp(adj2.lower(), max_val);
                             adj2.set_value(next);
                             if (next - cur).abs() < 0.05 && dt_sec > 0.0 {
+                                hold2.set(false);
                                 glib::ControlFlow::Break
                             } else {
                                 glib::ControlFlow::Continue
@@ -3649,6 +3773,10 @@ fn bind_shelf_pager_buttons(
         {
             let stop = make_stop_hold();
             gesture.connect_unpaired_release(move |_, _, _, _, _| stop());
+        }
+        {
+            let stop = make_stop_hold();
+            gesture.connect_cancel(move |_, _| stop());
         }
         btn.add_controller(gesture);
 
@@ -3698,8 +3826,17 @@ fn bind_shelf_pager_buttons(
             });
         });
     };
-    wire_step(prev_btn, -1.0);
-    wire_step(next_btn, 1.0);
+    wire_step(&prev_btn, &left_edge, -1.0);
+    wire_step(&next_btn, &right_edge, 1.0);
+}
+
+fn build_horizontal_edge_pager_overlay(
+    scroll: &gtk::ScrolledWindow,
+    compact: bool,
+) -> gtk::Overlay {
+    let overlay = gtk::Overlay::builder().child(scroll).build();
+    attach_horizontal_edge_pagers(&overlay, scroll, compact);
+    overlay
 }
 
 fn build_sidebar_user_playlist_row(item: &SidebarPlaylistItem) -> gtk::ListBoxRow {
@@ -4090,38 +4227,12 @@ impl HesperWindow {
                 continue;
             }
             let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
-            let header_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let title_lbl = gtk::Label::new(Some(&shelf.title));
-            title_lbl.set_hexpand(true);
             title_lbl.set_xalign(0.0);
             title_lbl.set_valign(gtk::Align::Center);
             title_lbl.set_wrap(true);
             title_lbl.add_css_class("hesper-shelf-title");
-            header_box.append(&title_lbl);
-
-            let prev_btn = gtk::Button::builder()
-                .icon_name("go-previous-symbolic")
-                .tooltip_text("Previous")
-                .valign(gtk::Align::Center)
-                .focus_on_click(false)
-                .build();
-            prev_btn.add_css_class("flat");
-            prev_btn.add_css_class("circular");
-            prev_btn.add_css_class("hesper-shelf-pager-btn");
-
-            let next_btn = gtk::Button::builder()
-                .icon_name("go-next-symbolic")
-                .tooltip_text("Next")
-                .valign(gtk::Align::Center)
-                .focus_on_click(false)
-                .build();
-            next_btn.add_css_class("flat");
-            next_btn.add_css_class("circular");
-            next_btn.add_css_class("hesper-shelf-pager-btn");
-
-            header_box.append(&prev_btn);
-            header_box.append(&next_btn);
-            section.append(&header_box);
+            section.append(&title_lbl);
 
             let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 14);
             self.append_horizontal_discovery_cards(
@@ -4137,8 +4248,8 @@ impl HesperWindow {
                 .propagate_natural_height(true)
                 .child(&row_box)
                 .build();
-            bind_shelf_pager_buttons(&scroll, &prev_btn, &next_btn);
-            section.append(&scroll);
+            let overlay = build_horizontal_edge_pager_overlay(&scroll, false);
+            section.append(&overlay);
             container.append(&section);
         }
     }
@@ -5932,16 +6043,77 @@ mod tests {
                 .first_child()
                 .and_downcast::<gtk::Box>()
                 .expect("hero shelf box");
-            let hero_scroll = hero_section
+            assert!(
+                hero_section.first_child().and_downcast::<gtk::Label>().is_some(),
+                "shelf header must be plain title Label without header pager buttons"
+            );
+            let hero_overlay = hero_section
                 .last_child()
+                .and_downcast::<gtk::Overlay>()
+                .expect("hero GtkOverlay wrapper");
+            let hero_scroll = hero_overlay
+                .child()
                 .and_downcast::<gtk::ScrolledWindow>()
-                .expect("hero ScrolledWindow");
+                .expect("hero ScrolledWindow inside GtkOverlay");
             assert_eq!(hero_scroll.hscrollbar_policy(), gtk::PolicyType::External);
-            let hero_header = hero_section
+            let mut left_edge_opt = None;
+            let mut right_edge_opt = None;
+            let mut sibling = hero_overlay.first_child();
+            while let Some(child) = sibling {
+                sibling = child.next_sibling();
+                if let Ok(edge) = child.downcast::<gtk::Box>() {
+                    if edge.has_css_class("hesper-hscroll-edge-start") {
+                        left_edge_opt = Some(edge);
+                    } else if edge.has_css_class("hesper-hscroll-edge-end") {
+                        right_edge_opt = Some(edge);
+                    }
+                }
+            }
+            let left_edge = left_edge_opt.expect("left edge-fade overlay");
+            let right_edge = right_edge_opt.expect("right edge-fade overlay");
+            assert!(!left_edge.can_target());
+            assert!(!right_edge.can_target());
+            assert!(!left_edge.has_css_class("is-visible"));
+            assert!(!right_edge.has_css_class("is-visible"));
+            assert_eq!(right_edge.margin_end(), 12);
+            let right_pager_btn = right_edge
                 .first_child()
-                .and_downcast::<gtk::Box>()
-                .expect("hero header box with pagers");
-            assert!(hero_header.last_child().and_downcast::<gtk::Button>().is_some());
+                .and_downcast::<gtk::Button>()
+                .expect("right edge pager button");
+            let ctrls = right_pager_btn.observe_controllers();
+            let has_capture_click = (0..ctrls.n_items()).any(|idx| {
+                ctrls
+                    .item(idx)
+                    .and_downcast::<gtk::GestureClick>()
+                    .is_some_and(|g| g.propagation_phase() == gtk::PropagationPhase::Capture)
+            });
+            assert!(
+                has_capture_click,
+                "edge pager button must register GestureClick in Capture phase for hold-to-scroll"
+            );
+            assert_eq!(
+                edge_pager_visibility(false, 200.0, 0.0, 1200.0, 400.0),
+                (false, false)
+            );
+            assert_eq!(
+                edge_pager_visibility(true, 0.0, 0.0, 400.0, 400.0),
+                (false, false)
+            );
+            assert_eq!(
+                edge_pager_visibility(true, 0.0, 0.0, 1200.0, 400.0),
+                (false, true)
+            );
+            assert_eq!(
+                edge_pager_visibility(true, 200.0, 0.0, 1200.0, 400.0),
+                (true, true)
+            );
+            assert_eq!(
+                edge_pager_visibility(true, 800.0, 0.0, 1200.0, 400.0),
+                (true, false)
+            );
+            assert_eq!(win.imp().home_content_refresh_btn.margin_end(), 16);
+            assert_eq!(win.imp().new_content_refresh_btn.margin_end(), 16);
+            assert_eq!(win.imp().radio_content_refresh_btn.margin_end(), 16);
             let hero_row = hero_scroll
                 .child()
                 .and_downcast::<gtk::Viewport>()
@@ -6056,12 +6228,25 @@ mod tests {
                 win.imp().new_stack.visible_child_name().as_deref(),
                 Some("content")
             );
+            assert_eq!(win.imp().new_genres_section.margin_top(), 10);
+            assert_eq!(win.imp().new_genres_section.margin_bottom(), 18);
+            let mut compact_edges = 0;
+            let mut g_sib = win.imp().new_genres_overlay.first_child();
+            while let Some(child) = g_sib {
+                g_sib = child.next_sibling();
+                if child.has_css_class("hesper-hscroll-edge-compact") {
+                    compact_edges += 1;
+                }
+            }
+            assert_eq!(compact_edges, 2);
             let new_hero_row = win
                 .imp()
                 .new_shelves_box
                 .first_child()
                 .and_downcast::<gtk::Box>()
                 .and_then(|s| s.last_child())
+                .and_downcast::<gtk::Overlay>()
+                .and_then(|ov| ov.child())
                 .and_downcast::<gtk::ScrolledWindow>()
                 .and_then(|sc| {
                     sc.child()

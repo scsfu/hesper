@@ -1020,20 +1020,82 @@ button.hesper-category-card {
   background-color: #8a732a;
 }
 
+.hesper-hscroll-edge {
+  min-width: 52px;
+  opacity: 0;
+  transition: opacity 180ms ease;
+  backdrop-filter: none;
+}
+
+.hesper-hscroll-edge.hesper-hscroll-edge-compact {
+  min-width: 44px;
+}
+
+.hesper-hscroll-edge.is-visible {
+  opacity: 1;
+}
+
+.hesper-hscroll-edge-start {
+  background-image: linear-gradient(to right, rgba(18, 18, 22, 0.92) 25%, transparent);
+}
+
+.hesper-hscroll-edge-end {
+  background-image: linear-gradient(to left, rgba(18, 18, 22, 0.92) 25%, transparent);
+}
+
+.hesper-opaque.hesper-dark .hesper-hscroll-edge-start {
+  background-image: linear-gradient(to right, rgb(20, 20, 24) 25%, transparent);
+}
+
+.hesper-opaque.hesper-dark .hesper-hscroll-edge-end {
+  background-image: linear-gradient(to left, rgb(20, 20, 24) 25%, transparent);
+}
+
+.hesper-light .hesper-hscroll-edge-start {
+  background-image: linear-gradient(to right, rgba(246, 245, 250, 0.92) 25%, transparent);
+}
+
+.hesper-light .hesper-hscroll-edge-end {
+  background-image: linear-gradient(to left, rgba(246, 245, 250, 0.92) 25%, transparent);
+}
+
+.hesper-opaque.hesper-light .hesper-hscroll-edge-start {
+  background-image: linear-gradient(to right, rgb(246, 245, 250) 25%, transparent);
+}
+
+.hesper-opaque.hesper-light .hesper-hscroll-edge-end {
+  background-image: linear-gradient(to left, rgb(246, 245, 250) 25%, transparent);
+}
+
 button.hesper-shelf-pager-btn {
-  min-width: 28px;
-  min-height: 28px;
+  min-width: 34px;
+  min-height: 34px;
   padding: 0px;
   border-radius: 9999px;
-  background-color: alpha(currentColor, 0.07);
+  background-color: alpha(var(--hesper-surface-container-high), 0.86);
+  border: 1px solid alpha(currentColor, 0.12);
+  box-shadow: 0px 2px 8px rgba(0, 0, 0, 0.24);
+  color: var(--hesper-on-surface);
+  transition: background-color 140ms ease, transform 120ms ease;
+}
+
+button.hesper-shelf-pager-btn.hesper-shelf-pager-btn-compact {
+  min-width: 28px;
+  min-height: 28px;
 }
 
 button.hesper-shelf-pager-btn:hover {
-  background-color: alpha(currentColor, 0.14);
+  background-color: var(--hesper-surface-container-high);
 }
 
-button.hesper-shelf-pager-btn:disabled {
-  opacity: 0.32;
+button.hesper-shelf-pager-btn:active {
+  transform: scale(0.94);
+}
+
+button.hesper-shelf-pager-btn:focus:not(:focus-visible) {
+  outline-width: 0px;
+  outline-color: transparent;
+  box-shadow: 0px 2px 8px rgba(0, 0, 0, 0.24);
 }
 
 button.hesper-genre-chip {
