@@ -33,50 +33,151 @@ use crate::player_bar::{
     HesperPlayerBar, format_duration_ms, repeat_mode_icon_name, repeat_mode_tooltip,
 };
 
-/// 侧边栏主导航页标识（精简后仅保留 Search / Library / Settings 与详情页 Collection）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 侧边栏主导航与内容区页面路由标识（对齐 Apple Music Web 官方三大分组，纯音频跳过音乐视频）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarPage {
     Search,
-    Library,
+    Home,
+    New,
+    Radio,
+    LibraryRecentlyAdded,
+    LibraryArtists,
+    LibraryAlbums,
+    LibrarySongs,
+    LibraryMadeForYou,
+    PlaylistsAll,
+    PlaylistsFavorites,
+    UserPlaylist(String),
+    Artist,
     Collection,
     Settings,
 }
 
 impl SidebarPage {
-    /// 持久化键（排除临时专辑/歌单详情页与全屏歌词页）。
-    pub fn persist_key(self) -> Option<&'static str> {
+    /// 持久化键（排除临时歌单/艺人/合集详情页与全屏歌词页）。
+    pub fn persist_key(&self) -> Option<&'static str> {
         match self {
             Self::Search => Some("search"),
-            Self::Library => Some("library"),
+            Self::Home => Some("home"),
+            Self::New => Some("new"),
+            Self::Radio => Some("radio"),
+            Self::LibraryRecentlyAdded => Some("library_recently_added"),
+            Self::LibraryArtists => Some("library_artists"),
+            Self::LibraryAlbums => Some("library_albums"),
+            Self::LibrarySongs => Some("library_songs"),
+            Self::LibraryMadeForYou => Some("library_made_for_you"),
+            Self::PlaylistsAll => Some("playlists_all"),
+            Self::PlaylistsFavorites => Some("playlists_favorites"),
             Self::Settings => Some("settings"),
-            Self::Collection => None,
+            Self::UserPlaylist(_) | Self::Artist | Self::Collection => None,
         }
     }
 
-    /// 从持久化配置恢复启动页，非法或不存在键值安全回退默认 `Search`（C1 阶段兼容 Phase C 新路由键）。
+    /// 归一化单键启动页（历史 `"library"` 无损映射到 `LibrarySongs`，未知值回退 `New`）。
     pub fn from_persist_key(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "library"
-            | "library_songs"
-            | "library_albums"
-            | "library_artists"
-            | "library_recently_added"
-            | "library_made_for_you"
-            | "playlists_all"
-            | "playlists_favorites" => Self::Library,
-            "settings" => Self::Settings,
-            _ => Self::Search,
+        match am_core::normalize_persisted_page_key(raw) {
+            Some("search") => Self::Search,
+            Some("home") => Self::Home,
+            Some("new") => Self::New,
+            Some("radio") => Self::Radio,
+            Some("library_recently_added") => Self::LibraryRecentlyAdded,
+            Some("library_artists") => Self::LibraryArtists,
+            Some("library_albums") => Self::LibraryAlbums,
+            Some("library_songs") => Self::LibrarySongs,
+            Some("library_made_for_you") => Self::LibraryMadeForYou,
+            Some("playlists_all") => Self::PlaylistsAll,
+            Some("playlists_favorites") => Self::PlaylistsFavorites,
+            Some("settings") => Self::Settings,
+            _ => Self::New,
+        }
+    }
+
+    /// 双态默认启动页解析：有合法保存键则恢复，否则已登录默认 `Home`、未登录默认 `New`。
+    pub fn for_startup(last_page: Option<&str>, signed_in: bool) -> Self {
+        if let Some(raw) = last_page
+            && let Some(norm) = am_core::normalize_persisted_page_key(raw)
+        {
+            return Self::from_persist_key(norm);
+        }
+        if signed_in { Self::Home } else { Self::New }
+    }
+
+    /// 返回该页面关联的资料库子视图；非资料库网格/列表页返回 `None`。
+    pub fn library_tab(&self) -> Option<LibraryTab> {
+        match self {
+            Self::LibraryRecentlyAdded => Some(LibraryTab::RecentlyAdded),
+            Self::LibraryArtists => Some(LibraryTab::Artists),
+            Self::LibraryAlbums => Some(LibraryTab::Albums),
+            Self::LibrarySongs => Some(LibraryTab::Songs),
+            Self::LibraryMadeForYou => Some(LibraryTab::MadeForYou),
+            Self::PlaylistsAll => Some(LibraryTab::Playlists),
+            _ => None,
         }
     }
 }
 
-/// 个人资料库分栏页签。
+/// 个人资料库及歌单总览分栏页签（与官方侧边栏顺序对齐，零音乐视频入口）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LibraryTab {
+    RecentlyAdded,
+    Artists,
+    Albums,
     #[default]
     Songs,
-    Albums,
+    MadeForYou,
     Playlists,
+}
+
+impl LibraryTab {
+    pub const ALL: [Self; 6] = [
+        Self::RecentlyAdded,
+        Self::Artists,
+        Self::Albums,
+        Self::Songs,
+        Self::MadeForYou,
+        Self::Playlists,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::RecentlyAdded => 0,
+            Self::Artists => 1,
+            Self::Albums => 2,
+            Self::Songs => 3,
+            Self::MadeForYou => 4,
+            Self::Playlists => 5,
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::RecentlyAdded => "Recently Added",
+            Self::Artists => "Artists",
+            Self::Albums => "Albums",
+            Self::Songs => "Songs",
+            Self::MadeForYou => "Made For You",
+            Self::Playlists => "All Playlists",
+        }
+    }
+
+    pub const fn sidebar_page(self) -> SidebarPage {
+        match self {
+            Self::RecentlyAdded => SidebarPage::LibraryRecentlyAdded,
+            Self::Artists => SidebarPage::LibraryArtists,
+            Self::Albums => SidebarPage::LibraryAlbums,
+            Self::Songs => SidebarPage::LibrarySongs,
+            Self::MadeForYou => SidebarPage::LibraryMadeForYou,
+            Self::Playlists => SidebarPage::PlaylistsAll,
+        }
+    }
+}
+
+/// 侧边栏「播放列表」区动态用户歌单条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarPlaylistItem {
+    pub id: String,
+    pub name: String,
+    pub is_favorite_songs: bool,
 }
 
 /// 个人资料库页面视图模型。
@@ -88,6 +189,20 @@ pub struct LibraryViewModel {
     pub total: Option<u64>,
     pub has_more: bool,
     pub status_message: String,
+}
+
+/// 艺人详情页视图模型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistDetailViewModel {
+    pub id: String,
+    pub catalog_id: Option<String>,
+    pub name: String,
+    pub genre: String,
+    pub artwork_url: Option<String>,
+    pub library_albums: Vec<SearchResultItem>,
+    pub top_songs: Vec<TrackListItem>,
+    pub catalog_albums: Vec<SearchResultItem>,
+    pub singles: Vec<SearchResultItem>,
 }
 
 /// 搜索结果条目类型。
@@ -162,6 +277,9 @@ pub enum UiAction {
     PlayCollection {
         collection_id: String,
     },
+    ShuffleCollection {
+        collection_id: String,
+    },
     PlayCollectionTrack {
         collection_id: String,
         track_index: usize,
@@ -182,6 +300,20 @@ pub enum UiAction {
     OpenLibraryItem(SearchResultItem),
     OpenCollection {
         collection_id: String,
+    },
+    OpenFavoriteSongs,
+    OpenLibraryPlaylist {
+        playlist_id: String,
+        title: String,
+    },
+    RefreshSidebarPlaylists,
+    PlayArtistTopSongs {
+        artist_id: String,
+        shuffle: bool,
+    },
+    PlayArtistTrack {
+        artist_id: String,
+        track_index: usize,
     },
     ImportCookieFile(PathBuf),
     ImportCookieText(String),
@@ -290,6 +422,10 @@ impl fmt::Debug for UiAction {
                 .debug_struct("PlayCollection")
                 .field("collection_id", collection_id)
                 .finish(),
+            Self::ShuffleCollection { collection_id } => f
+                .debug_struct("ShuffleCollection")
+                .field("collection_id", collection_id)
+                .finish(),
             Self::PlayCollectionTrack {
                 collection_id,
                 track_index,
@@ -322,6 +458,26 @@ impl fmt::Debug for UiAction {
             Self::OpenCollection { collection_id } => f
                 .debug_struct("OpenCollection")
                 .field("collection_id", collection_id)
+                .finish(),
+            Self::OpenFavoriteSongs => f.write_str("OpenFavoriteSongs"),
+            Self::OpenLibraryPlaylist { playlist_id, title } => f
+                .debug_struct("OpenLibraryPlaylist")
+                .field("playlist_id", playlist_id)
+                .field("title", title)
+                .finish(),
+            Self::RefreshSidebarPlaylists => f.write_str("RefreshSidebarPlaylists"),
+            Self::PlayArtistTopSongs { artist_id, shuffle } => f
+                .debug_struct("PlayArtistTopSongs")
+                .field("artist_id", artist_id)
+                .field("shuffle", shuffle)
+                .finish(),
+            Self::PlayArtistTrack {
+                artist_id,
+                track_index,
+            } => f
+                .debug_struct("PlayArtistTrack")
+                .field("artist_id", artist_id)
+                .field("track_index", track_index)
                 .finish(),
             Self::ImportCookieFile(path) => f.debug_tuple("ImportCookieFile").field(path).finish(),
             Self::ImportCookieText(_) => f.write_str("ImportCookieText(<redacted>)"),
@@ -470,11 +626,39 @@ mod imp {
         #[template_child]
         pub split_view: TemplateChild<adw::NavigationSplitView>,
         #[template_child]
-        pub nav_list: TemplateChild<gtk::ListBox>,
+        pub sidebar_scroll: TemplateChild<gtk::ScrolledWindow>,
+        #[template_child]
+        pub nav_discovery_list: TemplateChild<gtk::ListBox>,
         #[template_child]
         pub nav_search_row: TemplateChild<gtk::ListBoxRow>,
         #[template_child]
-        pub nav_library_row: TemplateChild<gtk::ListBoxRow>,
+        pub nav_home_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_new_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_radio_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_library_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub nav_library_recently_added_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_library_artists_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_library_albums_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_library_songs_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_library_made_for_you_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_playlists_static_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub nav_playlists_all_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_playlists_favorites_row: TemplateChild<gtk::ListBoxRow>,
+        #[template_child]
+        pub nav_playlists_user_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub nav_footer_list: TemplateChild<gtk::ListBox>,
         #[template_child]
         pub nav_settings_row: TemplateChild<gtk::ListBoxRow>,
         #[template_child]
@@ -496,11 +680,23 @@ mod imp {
         #[template_child]
         pub search_results_list: TemplateChild<gtk::ListBox>,
         #[template_child]
-        pub library_tab_songs: TemplateChild<gtk::ToggleButton>,
+        pub home_stack: TemplateChild<gtk::Stack>,
         #[template_child]
-        pub library_tab_albums: TemplateChild<gtk::ToggleButton>,
+        pub home_sign_in_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub library_tab_playlists: TemplateChild<gtk::ToggleButton>,
+        pub home_jump_new_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub home_jump_search_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub home_open_recent_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub home_open_search_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub new_open_search_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub radio_open_search_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub library_heading_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub library_summary_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -510,7 +706,29 @@ mod imp {
         #[template_child]
         pub library_sign_in_btn: TemplateChild<gtk::Button>,
         #[template_child]
+        pub library_jump_new_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub library_jump_search_btn: TemplateChild<gtk::Button>,
+        #[template_child]
         pub library_tabs_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub library_recently_added_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub library_recently_added_grid: TemplateChild<gtk::FlowBox>,
+        #[template_child]
+        pub library_recently_added_more_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub library_artists_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub library_artists_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub library_artists_more_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub library_albums_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub library_albums_grid: TemplateChild<gtk::FlowBox>,
+        #[template_child]
+        pub library_albums_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub library_songs_stack: TemplateChild<gtk::Stack>,
         #[template_child]
@@ -518,21 +736,31 @@ mod imp {
         #[template_child]
         pub library_songs_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub library_albums_stack: TemplateChild<gtk::Stack>,
+        pub library_made_for_you_stack: TemplateChild<gtk::Stack>,
         #[template_child]
-        pub library_albums_list: TemplateChild<gtk::ListBox>,
+        pub library_made_for_you_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
-        pub library_albums_more_btn: TemplateChild<gtk::Button>,
+        pub library_made_for_you_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub library_playlists_stack: TemplateChild<gtk::Stack>,
         #[template_child]
-        pub library_playlists_list: TemplateChild<gtk::ListBox>,
+        pub library_playlists_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
         pub library_playlists_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub collection_stack: TemplateChild<gtk::Stack>,
         #[template_child]
+        pub collection_empty_status: TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub collection_sign_in_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub collection_jump_new_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub collection_jump_search_btn: TemplateChild<gtk::Button>,
+        #[template_child]
         pub collection_back_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub collection_artwork: TemplateChild<HesperArtworkFrame>,
         #[template_child]
         pub collection_title_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -540,9 +768,43 @@ mod imp {
         #[template_child]
         pub collection_play_all_btn: TemplateChild<gtk::Button>,
         #[template_child]
+        pub collection_shuffle_btn: TemplateChild<gtk::Button>,
+        #[template_child]
         pub collection_queue_all_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub collection_tracks_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub artist_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
+        pub artist_back_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub artist_artwork: TemplateChild<HesperArtworkFrame>,
+        #[template_child]
+        pub artist_title_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub artist_genre_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub artist_play_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub artist_shuffle_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub artist_library_albums_section: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_library_albums_grid: TemplateChild<gtk::FlowBox>,
+        #[template_child]
+        pub artist_top_songs_section: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_top_songs_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub artist_catalog_albums_section: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_catalog_albums_grid: TemplateChild<gtk::FlowBox>,
+        #[template_child]
+        pub artist_singles_section: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_singles_grid: TemplateChild<gtk::FlowBox>,
+        #[template_child]
+        pub artist_empty_content_status: TemplateChild<adw::StatusPage>,
         #[template_child]
         pub settings_page: TemplateChild<HesperSettingsPage>,
         #[template_child]
@@ -594,12 +856,17 @@ mod imp {
         pub wrapper_health: RefCell<WrapperHealth>,
         pub offset_state: RefCell<OffsetState>,
         pub current_collection_id: RefCell<Option<String>>,
+        pub current_artist_id: RefCell<Option<String>>,
         pub active_library_tab: Cell<LibraryTab>,
-        pub library_signed_in: Cell<bool>,
-        pub library_tab_caches: RefCell<[LibraryTabCacheSlot; 3]>,
-        pub last_browse_page: Cell<SidebarPage>,
+        pub signed_in: Cell<bool>,
+        pub user_has_navigated: Cell<bool>,
+        pub library_tab_caches: RefCell<[LibraryTabCacheSlot; 6]>,
+        pub sidebar_playlists: RefCell<Vec<SidebarPlaylistItem>>,
+        pub favorite_playlist_id: RefCell<Option<String>>,
+        pub current_page: RefCell<SidebarPage>,
+        pub nav_history: RefCell<Vec<SidebarPage>>,
+        pub last_browse_page: RefCell<SidebarPage>,
         pub is_opaque: Cell<bool>,
-        pub suppress_library_tab_sync: Cell<bool>,
         pub active_palette_pair: RefCell<Option<PalettePair>>,
         pub suppress_drawer_sync: Cell<bool>,
         pub suppress_mode_sync: Cell<bool>,
@@ -626,9 +893,23 @@ mod imp {
                 queue_drawer_split: Default::default(),
                 root_view_stack: Default::default(),
                 split_view: Default::default(),
-                nav_list: Default::default(),
+                sidebar_scroll: Default::default(),
+                nav_discovery_list: Default::default(),
                 nav_search_row: Default::default(),
-                nav_library_row: Default::default(),
+                nav_home_row: Default::default(),
+                nav_new_row: Default::default(),
+                nav_radio_row: Default::default(),
+                nav_library_list: Default::default(),
+                nav_library_recently_added_row: Default::default(),
+                nav_library_artists_row: Default::default(),
+                nav_library_albums_row: Default::default(),
+                nav_library_songs_row: Default::default(),
+                nav_library_made_for_you_row: Default::default(),
+                nav_playlists_static_list: Default::default(),
+                nav_playlists_all_row: Default::default(),
+                nav_playlists_favorites_row: Default::default(),
+                nav_playlists_user_list: Default::default(),
+                nav_footer_list: Default::default(),
                 nav_settings_row: Default::default(),
                 content_nav_page: Default::default(),
                 header_title: Default::default(),
@@ -639,30 +920,69 @@ mod imp {
                 search_submit_button: Default::default(),
                 search_results_stack: Default::default(),
                 search_results_list: Default::default(),
-                library_tab_songs: Default::default(),
-                library_tab_albums: Default::default(),
-                library_tab_playlists: Default::default(),
+                home_stack: Default::default(),
+                home_sign_in_btn: Default::default(),
+                home_jump_new_btn: Default::default(),
+                home_jump_search_btn: Default::default(),
+                home_open_recent_btn: Default::default(),
+                home_open_search_btn: Default::default(),
+                new_open_search_btn: Default::default(),
+                radio_open_search_btn: Default::default(),
+                library_heading_label: Default::default(),
                 library_summary_label: Default::default(),
                 library_refresh_btn: Default::default(),
                 library_stack: Default::default(),
                 library_sign_in_btn: Default::default(),
+                library_jump_new_btn: Default::default(),
+                library_jump_search_btn: Default::default(),
                 library_tabs_stack: Default::default(),
+                library_recently_added_stack: Default::default(),
+                library_recently_added_grid: Default::default(),
+                library_recently_added_more_btn: Default::default(),
+                library_artists_stack: Default::default(),
+                library_artists_list: Default::default(),
+                library_artists_more_btn: Default::default(),
+                library_albums_stack: Default::default(),
+                library_albums_grid: Default::default(),
+                library_albums_more_btn: Default::default(),
                 library_songs_stack: Default::default(),
                 library_songs_list: Default::default(),
                 library_songs_more_btn: Default::default(),
-                library_albums_stack: Default::default(),
-                library_albums_list: Default::default(),
-                library_albums_more_btn: Default::default(),
+                library_made_for_you_stack: Default::default(),
+                library_made_for_you_grid: Default::default(),
+                library_made_for_you_more_btn: Default::default(),
                 library_playlists_stack: Default::default(),
-                library_playlists_list: Default::default(),
+                library_playlists_grid: Default::default(),
                 library_playlists_more_btn: Default::default(),
                 collection_stack: Default::default(),
+                collection_empty_status: Default::default(),
+                collection_sign_in_btn: Default::default(),
+                collection_jump_new_btn: Default::default(),
+                collection_jump_search_btn: Default::default(),
                 collection_back_btn: Default::default(),
+                collection_artwork: Default::default(),
                 collection_title_label: Default::default(),
                 collection_subtitle_label: Default::default(),
                 collection_play_all_btn: Default::default(),
+                collection_shuffle_btn: Default::default(),
                 collection_queue_all_btn: Default::default(),
                 collection_tracks_list: Default::default(),
+                artist_stack: Default::default(),
+                artist_back_btn: Default::default(),
+                artist_artwork: Default::default(),
+                artist_title_label: Default::default(),
+                artist_genre_label: Default::default(),
+                artist_play_btn: Default::default(),
+                artist_shuffle_btn: Default::default(),
+                artist_library_albums_section: Default::default(),
+                artist_library_albums_grid: Default::default(),
+                artist_top_songs_section: Default::default(),
+                artist_top_songs_list: Default::default(),
+                artist_catalog_albums_section: Default::default(),
+                artist_catalog_albums_grid: Default::default(),
+                artist_singles_section: Default::default(),
+                artist_singles_grid: Default::default(),
+                artist_empty_content_status: Default::default(),
                 settings_page: Default::default(),
                 status_label: Default::default(),
                 player_bar: Default::default(),
@@ -693,12 +1013,17 @@ mod imp {
                 wrapper_health: RefCell::new(WrapperHealth::default()),
                 offset_state: RefCell::new(OffsetState::default()),
                 current_collection_id: RefCell::new(None),
+                current_artist_id: RefCell::new(None),
                 active_library_tab: Cell::new(LibraryTab::Songs),
-                library_signed_in: Cell::new(false),
+                signed_in: Cell::new(false),
+                user_has_navigated: Cell::new(false),
                 library_tab_caches: RefCell::new(Default::default()),
-                last_browse_page: Cell::new(SidebarPage::Search),
+                sidebar_playlists: RefCell::new(Vec::new()),
+                favorite_playlist_id: RefCell::new(None),
+                current_page: RefCell::new(SidebarPage::New),
+                nav_history: RefCell::new(Vec::new()),
+                last_browse_page: RefCell::new(SidebarPage::New),
                 is_opaque: Cell::new(true),
-                suppress_library_tab_sync: Cell::new(false),
                 active_palette_pair: RefCell::new(None),
                 suppress_drawer_sync: Cell::new(false),
                 suppress_mode_sync: Cell::new(false),
@@ -723,6 +1048,7 @@ mod imp {
         type ParentType = adw::ApplicationWindow;
 
         fn class_init(klass: &mut Self::Class) {
+            HesperArtworkFrame::ensure_type();
             HesperPlayerBar::ensure_type();
             HesperLyricsPage::ensure_type();
             HesperSettingsPage::ensure_type();
@@ -825,10 +1151,10 @@ impl HesperWindow {
             }
         });
 
-        window
-            .imp()
-            .nav_list
-            .select_row(Some(&*window.imp().nav_search_row));
+        window.imp().collection_artwork.set_fixed_size(64);
+        window.imp().artist_artwork.set_fixed_size(64);
+        window.set_signed_in(false);
+        window.restore_startup_page(SidebarPage::New);
 
         window
     }
@@ -896,46 +1222,64 @@ impl HesperWindow {
             }
         });
 
-        // 侧边栏导航切换（精简后仅 Search / Library / Settings）
-        let win_weak = self.downgrade();
-        imp.nav_list.connect_row_activated(move |_, row| {
-            let Some(win) = win_weak.upgrade() else {
-                return;
-            };
-            match row.widget_name().as_str() {
-                "search" => win.navigate_to(SidebarPage::Search),
-                "library" => {
-                    win.navigate_to(SidebarPage::Library);
-                    win.emit_action(UiAction::PrefetchLibrary);
+        // 侧边栏官方三大分组 + 底部设置行统一激活路由
+        let wire_sidebar_list = |list: &gtk::ListBox| {
+            let win_weak = self.downgrade();
+            list.connect_row_activated(move |_, row| {
+                let Some(win) = win_weak.upgrade() else {
+                    return;
+                };
+                win.imp().user_has_navigated.set(true);
+                match row.widget_name().as_str() {
+                    "search" => win.navigate_to(SidebarPage::Search),
+                    "home" => win.navigate_to(SidebarPage::Home),
+                    "new" => win.navigate_to(SidebarPage::New),
+                    "radio" => win.navigate_to(SidebarPage::Radio),
+                    "library_recently_added" => win.navigate_to(SidebarPage::LibraryRecentlyAdded),
+                    "library_artists" => win.navigate_to(SidebarPage::LibraryArtists),
+                    "library_albums" => win.navigate_to(SidebarPage::LibraryAlbums),
+                    "library_songs" => win.navigate_to(SidebarPage::LibrarySongs),
+                    "library_made_for_you" => win.navigate_to(SidebarPage::LibraryMadeForYou),
+                    "playlists_all" => win.navigate_to(SidebarPage::PlaylistsAll),
+                    "playlists_favorites" => win.navigate_to(SidebarPage::PlaylistsFavorites),
+                    "settings" => win.navigate_to(SidebarPage::Settings),
+                    other if other.starts_with("user_playlist:") => {
+                        let pid = other.trim_start_matches("user_playlist:").to_string();
+                        let title = win
+                            .imp()
+                            .sidebar_playlists
+                            .borrow()
+                            .iter()
+                            .find(|p| p.id == pid)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "Playlist".to_string());
+                        win.open_sidebar_user_playlist(pid, title);
+                    }
+                    _ => {}
                 }
-                "settings" => win.navigate_to(SidebarPage::Settings),
-                _ => {}
-            }
-        });
+            });
+        };
+        wire_sidebar_list(&imp.nav_discovery_list);
+        wire_sidebar_list(&imp.nav_library_list);
+        wire_sidebar_list(&imp.nav_playlists_static_list);
+        wire_sidebar_list(&imp.nav_playlists_user_list);
+        wire_sidebar_list(&imp.nav_footer_list);
 
         let win_weak = self.downgrade();
         imp.collection_back_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                let back = win.imp().last_browse_page.get();
-                win.navigate_to(back);
+                win.imp().user_has_navigated.set(true);
+                win.navigate_back();
             }
         });
 
-        let wire_lib_tab = |btn: &gtk::ToggleButton, tab: LibraryTab| {
-            let win_weak = self.downgrade();
-            btn.connect_toggled(move |b| {
-                if let Some(win) = win_weak.upgrade()
-                    && b.is_active()
-                    && !win.imp().suppress_library_tab_sync.get()
-                {
-                    win.switch_library_tab_immediate(tab);
-                    win.emit_action(UiAction::LoadLibrary { tab, reset: false });
-                }
-            });
-        };
-        wire_lib_tab(&imp.library_tab_songs, LibraryTab::Songs);
-        wire_lib_tab(&imp.library_tab_albums, LibraryTab::Albums);
-        wire_lib_tab(&imp.library_tab_playlists, LibraryTab::Playlists);
+        let win_weak = self.downgrade();
+        imp.artist_back_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.imp().user_has_navigated.set(true);
+                win.navigate_back();
+            }
+        });
 
         let win_weak = self.downgrade();
         imp.library_refresh_btn.connect_clicked(move |_| {
@@ -953,20 +1297,53 @@ impl HesperWindow {
                 }
             });
         };
-        wire_more_btn(&imp.library_songs_more_btn, LibraryTab::Songs);
+        wire_more_btn(
+            &imp.library_recently_added_more_btn,
+            LibraryTab::RecentlyAdded,
+        );
+        wire_more_btn(&imp.library_artists_more_btn, LibraryTab::Artists);
         wire_more_btn(&imp.library_albums_more_btn, LibraryTab::Albums);
+        wire_more_btn(&imp.library_songs_more_btn, LibraryTab::Songs);
+        wire_more_btn(&imp.library_made_for_you_more_btn, LibraryTab::MadeForYou);
         wire_more_btn(&imp.library_playlists_more_btn, LibraryTab::Playlists);
 
-        let win_weak = self.downgrade();
-        imp.library_sign_in_btn.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.navigate_to_account_settings();
-            }
-        });
+        let wire_sign_in = |btn: &gtk::Button| {
+            let win_weak = self.downgrade();
+            btn.connect_clicked(move |_| {
+                if let Some(win) = win_weak.upgrade() {
+                    win.imp().user_has_navigated.set(true);
+                    win.navigate_to_account_settings();
+                }
+            });
+        };
+        wire_sign_in(&imp.home_sign_in_btn);
+        wire_sign_in(&imp.library_sign_in_btn);
+        wire_sign_in(&imp.collection_sign_in_btn);
+
+        let wire_jump_btn = |btn: &gtk::Button, target: SidebarPage| {
+            let win_weak = self.downgrade();
+            btn.connect_clicked(move |_| {
+                if let Some(win) = win_weak.upgrade() {
+                    win.imp().user_has_navigated.set(true);
+                    win.navigate_to(target.clone());
+                }
+            });
+        };
+        wire_jump_btn(&imp.home_jump_new_btn, SidebarPage::New);
+        wire_jump_btn(&imp.home_jump_search_btn, SidebarPage::Search);
+        wire_jump_btn(&imp.home_open_recent_btn, SidebarPage::LibraryRecentlyAdded);
+        wire_jump_btn(&imp.home_open_search_btn, SidebarPage::Search);
+        wire_jump_btn(&imp.new_open_search_btn, SidebarPage::Search);
+        wire_jump_btn(&imp.radio_open_search_btn, SidebarPage::Search);
+        wire_jump_btn(&imp.library_jump_new_btn, SidebarPage::New);
+        wire_jump_btn(&imp.library_jump_search_btn, SidebarPage::Search);
+        wire_jump_btn(&imp.collection_jump_new_btn, SidebarPage::New);
+        wire_jump_btn(&imp.collection_jump_search_btn, SidebarPage::Search);
 
         let win_weak = self.downgrade();
         imp.open_auth_button.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
+                win.imp().user_has_navigated.set(true);
                 win.navigate_to_account_settings();
             }
         });
@@ -974,6 +1351,7 @@ impl HesperWindow {
         let win_weak = self.downgrade();
         imp.open_settings_button.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
+                win.imp().user_has_navigated.set(true);
                 win.navigate_to(SidebarPage::Settings);
             }
         });
@@ -1005,7 +1383,7 @@ impl HesperWindow {
             }
         });
 
-        // 专辑/歌单批量播放/入队
+        // 专辑/歌单批量播放/随机/入队
         let win_weak = self.downgrade();
         imp.collection_play_all_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade()
@@ -1016,11 +1394,45 @@ impl HesperWindow {
         });
 
         let win_weak = self.downgrade();
+        imp.collection_shuffle_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade()
+                && let Some(id) = win.imp().current_collection_id.borrow().clone()
+            {
+                win.emit_action(UiAction::ShuffleCollection { collection_id: id });
+            }
+        });
+
+        let win_weak = self.downgrade();
         imp.collection_queue_all_btn.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade()
                 && let Some(id) = win.imp().current_collection_id.borrow().clone()
             {
                 win.emit_action(UiAction::EnqueueCollection { collection_id: id });
+            }
+        });
+
+        // 艺人详情页 Play / Shuffle 热门曲目
+        let win_weak = self.downgrade();
+        imp.artist_play_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade()
+                && let Some(artist_id) = win.imp().current_artist_id.borrow().clone()
+            {
+                win.emit_action(UiAction::PlayArtistTopSongs {
+                    artist_id,
+                    shuffle: false,
+                });
+            }
+        });
+
+        let win_weak = self.downgrade();
+        imp.artist_shuffle_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade()
+                && let Some(artist_id) = win.imp().current_artist_id.borrow().clone()
+            {
+                win.emit_action(UiAction::PlayArtistTopSongs {
+                    artist_id,
+                    shuffle: true,
+                });
             }
         });
 
@@ -1383,15 +1795,15 @@ impl HesperWindow {
     pub fn set_search_results(&self, items: &[SearchResultItem]) {
         let imp = self.imp();
         clear_list_box(&imp.search_results_list);
+        self.prune_dead_thumb_slots();
         if items.is_empty() {
             imp.search_results_stack.set_visible_child_name("empty");
             return;
         }
 
-        append_catalog_result_rows(
+        self.append_catalog_result_rows(
             &imp.search_results_list,
             items,
-            &imp.action_tx,
             UiAction::OpenSearchResult,
         );
         imp.search_results_stack.set_visible_child_name("list");
@@ -1403,59 +1815,86 @@ impl HesperWindow {
     ) -> (
         &'static str,
         &gtk::Stack,
-        &gtk::ListBox,
+        LibraryContainer<'_>,
         &gtk::Button,
         usize,
     ) {
         let imp = self.imp();
         match tab {
-            LibraryTab::Songs => (
-                "songs",
-                &imp.library_songs_stack,
-                &imp.library_songs_list,
-                &imp.library_songs_more_btn,
-                0,
+            LibraryTab::RecentlyAdded => (
+                "recently_added",
+                &imp.library_recently_added_stack,
+                LibraryContainer::Grid(&imp.library_recently_added_grid),
+                &imp.library_recently_added_more_btn,
+                tab.index(),
+            ),
+            LibraryTab::Artists => (
+                "artists",
+                &imp.library_artists_stack,
+                LibraryContainer::List(&imp.library_artists_list),
+                &imp.library_artists_more_btn,
+                tab.index(),
             ),
             LibraryTab::Albums => (
                 "albums",
                 &imp.library_albums_stack,
-                &imp.library_albums_list,
+                LibraryContainer::Grid(&imp.library_albums_grid),
                 &imp.library_albums_more_btn,
-                1,
+                tab.index(),
+            ),
+            LibraryTab::Songs => (
+                "songs",
+                &imp.library_songs_stack,
+                LibraryContainer::List(&imp.library_songs_list),
+                &imp.library_songs_more_btn,
+                tab.index(),
+            ),
+            LibraryTab::MadeForYou => (
+                "made_for_you",
+                &imp.library_made_for_you_stack,
+                LibraryContainer::Grid(&imp.library_made_for_you_grid),
+                &imp.library_made_for_you_more_btn,
+                tab.index(),
             ),
             LibraryTab::Playlists => (
                 "playlists",
                 &imp.library_playlists_stack,
-                &imp.library_playlists_list,
+                LibraryContainer::Grid(&imp.library_playlists_grid),
                 &imp.library_playlists_more_btn,
-                2,
+                tab.index(),
             ),
         }
     }
 
-    /// 切换 Library 子标签时 0ms 切页，保留各子页现有列表行与滚动位置。
+    /// 切换 Library 子视图时 0ms 切页，保留各子页现有卡片/列表行与滚动位置。
     fn switch_library_tab_immediate(&self, tab: LibraryTab) {
         let imp = self.imp();
         imp.active_library_tab.set(tab);
         let (stack_name, _, _, _, idx) = self.library_tab_widgets(tab);
+        imp.library_heading_label.set_label(tab.title());
         imp.library_tabs_stack.set_visible_child_name(stack_name);
-        if imp.library_signed_in.get() {
+        if imp.signed_in.get() {
             imp.library_stack.set_visible_child_name("tabs");
         } else {
             imp.library_stack.set_visible_child_name("signed_out");
         }
         let summary = imp.library_tab_caches.borrow()[idx].summary.clone();
         if summary.is_empty() {
-            imp.library_summary_label.set_label("Personal Library");
+            imp.library_summary_label
+                .set_label(if tab == LibraryTab::Playlists {
+                    "Playlists"
+                } else {
+                    "Personal Library"
+                });
         } else {
             imp.library_summary_label.set_label(&summary);
         }
     }
 
-    /// 更新个人资料库视图（三类独立子页、按差异增量更新，消除切换延迟与重建卡顿）。
+    /// 更新个人资料库视图（6 类独立子页、按差异增量更新，消除切换延迟与重建卡顿）。
     pub fn set_library(&self, vm: &LibraryViewModel) {
         let imp = self.imp();
-        imp.library_signed_in.set(vm.signed_in);
+        self.set_signed_in(vm.signed_in);
 
         let summary = if !vm.status_message.is_empty() {
             vm.status_message.clone()
@@ -1465,7 +1904,7 @@ impl HesperWindow {
             format!("{} items", vm.items.len())
         };
 
-        let (stack_name, tab_stack, list_box, more_btn, idx) = self.library_tab_widgets(vm.tab);
+        let (stack_name, tab_stack, container, more_btn, idx) = self.library_tab_widgets(vm.tab);
 
         // 先检测与上次渲染列表的差异：一致则跳过重建，前缀追加则增量 append
         let prev_items = imp.library_tab_caches.borrow()[idx].items.clone();
@@ -1491,6 +1930,7 @@ impl HesperWindow {
         if !vm.signed_in {
             more_btn.set_visible(false);
             if imp.active_library_tab.get() == vm.tab {
+                imp.library_heading_label.set_label(vm.tab.title());
                 imp.library_summary_label.set_label(&summary);
             }
             imp.library_stack.set_visible_child_name("signed_out");
@@ -1500,33 +1940,110 @@ impl HesperWindow {
         imp.library_stack.set_visible_child_name("tabs");
 
         if vm.items.is_empty() {
-            clear_list_box(list_box);
+            match container {
+                LibraryContainer::List(list_box) => clear_list_box(list_box),
+                LibraryContainer::Grid(flow_box) => clear_flow_box(flow_box),
+            }
             more_btn.set_visible(false);
             tab_stack.set_visible_child_name("empty");
         } else {
-            if let Some(tail) = append_tail {
-                append_catalog_result_rows(
-                    list_box,
-                    tail,
-                    &imp.action_tx,
-                    UiAction::OpenLibraryItem,
-                );
+            let items_to_render = if let Some(tail) = append_tail {
+                Some(tail)
             } else if !is_exact_same {
-                clear_list_box(list_box);
-                append_catalog_result_rows(
-                    list_box,
-                    &vm.items,
-                    &imp.action_tx,
-                    UiAction::OpenLibraryItem,
-                );
+                match container {
+                    LibraryContainer::List(list_box) => clear_list_box(list_box),
+                    LibraryContainer::Grid(flow_box) => clear_flow_box(flow_box),
+                }
+                Some(vm.items.as_slice())
+            } else {
+                None
+            };
+            if let Some(render_items) = items_to_render {
+                self.prune_dead_thumb_slots();
+                match container {
+                    LibraryContainer::List(list_box) => {
+                        self.append_catalog_result_rows(
+                            list_box,
+                            render_items,
+                            UiAction::OpenLibraryItem,
+                        );
+                    }
+                    LibraryContainer::Grid(flow_box) => {
+                        self.append_square_cover_cards(
+                            flow_box,
+                            render_items,
+                            UiAction::OpenLibraryItem,
+                        );
+                    }
+                }
             }
             more_btn.set_visible(vm.has_more);
             tab_stack.set_visible_child_name("list");
         }
 
         if imp.active_library_tab.get() == vm.tab {
+            imp.library_heading_label.set_label(vm.tab.title());
             imp.library_summary_label.set_label(&summary);
             imp.library_tabs_stack.set_visible_child_name(stack_name);
+        }
+    }
+
+    /// 同步登录态至各双态引导视图（Home / Library / Favorite Songs）。
+    pub fn set_signed_in(&self, signed_in: bool) {
+        let imp = self.imp();
+        imp.signed_in.set(signed_in);
+        imp.home_stack.set_visible_child_name(if signed_in {
+            "placeholder"
+        } else {
+            "signed_out"
+        });
+        if signed_in {
+            imp.library_stack.set_visible_child_name("tabs");
+        } else {
+            imp.library_stack.set_visible_child_name("signed_out");
+            if *imp.current_page.borrow() == SidebarPage::PlaylistsFavorites {
+                imp.collection_stack.set_visible_child_name("signed_out");
+            }
+        }
+    }
+
+    pub fn has_user_navigated(&self) -> bool {
+        self.imp().user_has_navigated.get()
+    }
+
+    /// 动态填充侧边栏「Playlists」区用户自定义歌单列表（置顶置空去重「喜爱歌曲」）。
+    pub fn set_sidebar_playlists(&self, items: &[SidebarPlaylistItem]) {
+        let imp = self.imp();
+        clear_list_box(&imp.nav_playlists_user_list);
+
+        let fav_id = items
+            .iter()
+            .find(|it| it.is_favorite_songs && !it.id.trim().is_empty())
+            .map(|it| it.id.clone());
+        *imp.favorite_playlist_id.borrow_mut() = fav_id;
+
+        let mut seen = HashSet::new();
+        let mut user_items = Vec::new();
+        for it in items {
+            let trimmed_id = it.id.trim();
+            if it.is_favorite_songs || trimmed_id.is_empty() || !seen.insert(trimmed_id.to_string())
+            {
+                continue;
+            }
+            let normalized = SidebarPlaylistItem {
+                id: trimmed_id.to_string(),
+                name: it.name.clone(),
+                is_favorite_songs: false,
+            };
+            let row = build_sidebar_user_playlist_row(&normalized);
+            imp.nav_playlists_user_list.append(&row);
+            user_items.push(normalized);
+        }
+        *imp.sidebar_playlists.borrow_mut() = user_items;
+
+        let current = imp.current_page.borrow().clone();
+        if matches!(current, SidebarPage::UserPlaylist(_)) {
+            self.sync_sidebar_selection(&current);
         }
     }
 
@@ -1534,22 +2051,193 @@ impl HesperWindow {
     pub fn set_collection(&self, collection: Option<&CollectionViewModel>) {
         let imp = self.imp();
         clear_list_box(&imp.collection_tracks_list);
+        self.prune_dead_thumb_slots();
 
         let Some(col) = collection else {
             *imp.current_collection_id.borrow_mut() = None;
+            self.bind_static_artwork_url(&imp.collection_artwork, None);
+            imp.collection_play_all_btn.set_sensitive(false);
+            imp.collection_shuffle_btn.set_sensitive(false);
+            imp.collection_queue_all_btn.set_sensitive(false);
             imp.collection_stack.set_visible_child_name("empty");
             return;
         };
 
         *imp.current_collection_id.borrow_mut() = Some(col.id.clone());
+        self.bind_static_artwork_url(&imp.collection_artwork, col.artwork_url.as_deref());
         imp.collection_title_label.set_label(&col.title);
         imp.collection_subtitle_label.set_label(&col.subtitle);
 
+        let has_tracks = !col.tracks.is_empty();
+        imp.collection_play_all_btn.set_sensitive(has_tracks);
+        imp.collection_shuffle_btn.set_sensitive(has_tracks);
+        imp.collection_queue_all_btn.set_sensitive(has_tracks);
+
         for (idx, track) in col.tracks.iter().enumerate() {
-            let row = build_collection_track_row(&col.id, idx, track, imp.action_tx.clone());
+            let thumb = (!track.is_current && track.artwork_url.is_some()).then(|| {
+                self.create_bound_thumb(track.artwork_url.as_deref(), 40, "hesper-drawer-thumb")
+            });
+            let row = build_track_list_row(
+                track,
+                imp.action_tx.clone(),
+                thumb,
+                UiAction::PlayCollectionTrack {
+                    collection_id: col.id.clone(),
+                    track_index: idx,
+                },
+            );
             imp.collection_tracks_list.append(&row);
         }
         imp.collection_stack.set_visible_child_name("loaded");
+    }
+
+    /// 设置集合详情空状态文案（用于「喜爱歌曲」缺省等优雅占位，严禁复用全局无选中文案）。
+    pub fn set_collection_empty_state(&self, icon_name: &str, title: &str, description: &str) {
+        let imp = self.imp();
+        *imp.current_collection_id.borrow_mut() = None;
+        self.bind_static_artwork_url(&imp.collection_artwork, None);
+        imp.collection_empty_status.set_icon_name(Some(icon_name));
+        imp.collection_empty_status.set_title(title);
+        imp.collection_empty_status
+            .set_description(Some(description));
+        imp.collection_stack.set_visible_child_name("empty");
+    }
+
+    /// 绑定并展示已加载的专辑/歌单详情页，按 `target_page` 维护导航返回栈与侧边栏选中态。
+    pub fn present_loaded_collection(&self, col: &CollectionViewModel, target_page: SidebarPage) {
+        let imp = self.imp();
+        self.set_collection(Some(col));
+        let prev = imp.current_page.borrow().clone();
+        match &target_page {
+            SidebarPage::Collection => {
+                if prev != SidebarPage::Collection {
+                    Self::push_nav_history(&mut imp.nav_history.borrow_mut(), prev);
+                }
+            }
+            SidebarPage::PlaylistsFavorites | SidebarPage::UserPlaylist(_) => {
+                imp.nav_history.borrow_mut().clear();
+                *imp.last_browse_page.borrow_mut() = target_page.clone();
+            }
+            _ => {}
+        }
+        *imp.current_page.borrow_mut() = target_page.clone();
+        imp.content_stack.set_visible_child_name("collection");
+        imp.content_nav_page.set_title(&col.title);
+        imp.header_title.set_subtitle(&col.subtitle);
+        self.sync_sidebar_selection(&target_page);
+        imp.split_view.set_show_content(true);
+        if !imp.suppress_page_persist.get()
+            && let Some(key) = target_page.persist_key()
+        {
+            self.emit_action(UiAction::PersistLastPage(key.to_string()));
+        }
+    }
+
+    /// 更新艺人详情页（资料库内专辑 + 热门歌曲 + Catalog 专辑 + 单曲）。
+    pub fn set_artist_detail(&self, detail: Option<&ArtistDetailViewModel>) {
+        let imp = self.imp();
+        clear_flow_box(&imp.artist_library_albums_grid);
+        clear_list_box(&imp.artist_top_songs_list);
+        clear_flow_box(&imp.artist_catalog_albums_grid);
+        clear_flow_box(&imp.artist_singles_grid);
+        self.prune_dead_thumb_slots();
+
+        let Some(artist) = detail else {
+            *imp.current_artist_id.borrow_mut() = None;
+            self.bind_static_artwork_url(&imp.artist_artwork, None);
+            imp.artist_play_btn.set_sensitive(false);
+            imp.artist_shuffle_btn.set_sensitive(false);
+            imp.artist_stack.set_visible_child_name("empty");
+            return;
+        };
+
+        *imp.current_artist_id.borrow_mut() = Some(artist.id.clone());
+        self.bind_static_artwork_url(&imp.artist_artwork, artist.artwork_url.as_deref());
+        imp.artist_title_label.set_label(&artist.name);
+        let genre_text = if artist.genre.trim().is_empty() {
+            "Artist"
+        } else {
+            artist.genre.as_str()
+        };
+        imp.artist_genre_label.set_label(genre_text);
+
+        let has_top_songs = !artist.top_songs.is_empty();
+        imp.artist_play_btn.set_sensitive(has_top_songs);
+        imp.artist_shuffle_btn.set_sensitive(has_top_songs);
+
+        imp.artist_library_albums_section
+            .set_visible(!artist.library_albums.is_empty());
+        if !artist.library_albums.is_empty() {
+            self.append_square_cover_cards(
+                &imp.artist_library_albums_grid,
+                &artist.library_albums,
+                UiAction::OpenLibraryItem,
+            );
+        }
+
+        imp.artist_top_songs_section.set_visible(has_top_songs);
+        for (idx, track) in artist.top_songs.iter().enumerate() {
+            let thumb = (!track.is_current && track.artwork_url.is_some()).then(|| {
+                self.create_bound_thumb(track.artwork_url.as_deref(), 40, "hesper-drawer-thumb")
+            });
+            let row = build_track_list_row(
+                track,
+                imp.action_tx.clone(),
+                thumb,
+                UiAction::PlayArtistTrack {
+                    artist_id: artist.id.clone(),
+                    track_index: idx,
+                },
+            );
+            imp.artist_top_songs_list.append(&row);
+        }
+
+        imp.artist_catalog_albums_section
+            .set_visible(!artist.catalog_albums.is_empty());
+        if !artist.catalog_albums.is_empty() {
+            self.append_square_cover_cards(
+                &imp.artist_catalog_albums_grid,
+                &artist.catalog_albums,
+                UiAction::OpenSearchResult,
+            );
+        }
+
+        imp.artist_singles_section
+            .set_visible(!artist.singles.is_empty());
+        if !artist.singles.is_empty() {
+            self.append_square_cover_cards(
+                &imp.artist_singles_grid,
+                &artist.singles,
+                UiAction::OpenSearchResult,
+            );
+        }
+
+        let all_empty = artist.library_albums.is_empty()
+            && artist.top_songs.is_empty()
+            && artist.catalog_albums.is_empty()
+            && artist.singles.is_empty();
+        imp.artist_empty_content_status.set_visible(all_empty);
+        imp.artist_stack.set_visible_child_name("loaded");
+    }
+
+    /// 绑定并导航至艺人详情页，将上一页压入 `nav_history` 返回栈（保留当前侧边栏高亮）。
+    pub fn present_artist_detail(&self, detail: &ArtistDetailViewModel) {
+        let imp = self.imp();
+        self.set_artist_detail(Some(detail));
+        let prev = imp.current_page.borrow().clone();
+        if prev != SidebarPage::Artist {
+            Self::push_nav_history(&mut imp.nav_history.borrow_mut(), prev);
+        }
+        *imp.current_page.borrow_mut() = SidebarPage::Artist;
+        imp.content_stack.set_visible_child_name("artist");
+        imp.content_nav_page.set_title(&detail.name);
+        imp.header_title
+            .set_subtitle(if detail.genre.trim().is_empty() {
+                "Artist"
+            } else {
+                &detail.genre
+            });
+        imp.split_view.set_show_content(true);
     }
 
     /// 同步待播队列至右侧柔和抽屉 Up Next 视图（含来源标题与 `∞` 自动推荐分割行）。
@@ -1573,7 +2261,11 @@ impl HesperWindow {
                     imp.drawer_up_next_list
                         .append(&build_drawer_autoplay_divider_row());
                 }
-                let thumb = self.create_bound_drawer_thumb(track.artwork_url.as_deref());
+                let thumb = self.create_bound_thumb(
+                    track.artwork_url.as_deref(),
+                    40,
+                    "hesper-drawer-thumb",
+                );
                 let drawer_row = build_drawer_queue_row(track, imp.action_tx.clone(), thumb);
                 imp.drawer_up_next_list.append(&drawer_row);
             }
@@ -1593,7 +2285,11 @@ impl HesperWindow {
             imp.drawer_history_stack.set_visible_child_name("empty");
         } else {
             for (idx, track) in tracks.iter().enumerate() {
-                let thumb = self.create_bound_drawer_thumb(track.artwork_url.as_deref());
+                let thumb = self.create_bound_thumb(
+                    track.artwork_url.as_deref(),
+                    40,
+                    "hesper-drawer-thumb",
+                );
                 let row = build_drawer_history_row(idx, track, imp.action_tx.clone(), thumb);
                 imp.drawer_history_list.append(&row);
             }
@@ -1602,7 +2298,7 @@ impl HesperWindow {
         self.sync_drawer_subtitle();
     }
 
-    /// 将后台线程解码好的封面缩略图注入内存缓存并刷新抽屉中所有绑定该 URL 的行封面。
+    /// 将后台线程解码好的封面缩略图注入内存缓存并刷新所有绑定该 URL 的槽位封面。
     pub fn set_artwork_thumbnail(&self, url: &str, texture: &gdk::Texture) {
         let imp = self.imp();
         imp.pending_thumbs.borrow_mut().remove(url);
@@ -1642,30 +2338,51 @@ impl HesperWindow {
         imp.pending_thumbs.borrow_mut().clear();
     }
 
-    fn create_bound_drawer_thumb(&self, artwork_url: Option<&str>) -> HesperArtworkFrame {
+    fn bind_frame_to_url(&self, frame: &HesperArtworkFrame, url: &str) {
+        let imp = self.imp();
+        if let Some(tex) = imp.thumbnail_cache.borrow().get(url).cloned() {
+            frame.set_texture(Some(&tex));
+        } else {
+            imp.thumb_slots
+                .borrow_mut()
+                .entry(url.to_string())
+                .or_default()
+                .push(frame.downgrade());
+            if imp.pending_thumbs.borrow_mut().insert(url.to_string()) {
+                self.emit_action(UiAction::RequestArtworkThumbnail {
+                    url: url.to_string(),
+                });
+            }
+        }
+    }
+
+    fn create_bound_thumb(
+        &self,
+        artwork_url: Option<&str>,
+        size_px: i32,
+        css_class: &str,
+    ) -> HesperArtworkFrame {
         let frame = HesperArtworkFrame::new();
-        frame.set_fixed_size(40);
-        frame.add_css_class("hesper-drawer-thumb");
+        frame.set_fixed_size(size_px);
+        frame.add_css_class(css_class);
         frame.set_valign(gtk::Align::Center);
 
         if let Some(url) = artwork_url.map(str::trim).filter(|s| !s.is_empty()) {
-            let imp = self.imp();
-            if let Some(tex) = imp.thumbnail_cache.borrow().get(url).cloned() {
-                frame.set_texture(Some(&tex));
-            } else {
-                imp.thumb_slots
-                    .borrow_mut()
-                    .entry(url.to_string())
-                    .or_default()
-                    .push(frame.downgrade());
-                if imp.pending_thumbs.borrow_mut().insert(url.to_string()) {
-                    self.emit_action(UiAction::RequestArtworkThumbnail {
-                        url: url.to_string(),
-                    });
-                }
-            }
+            self.bind_frame_to_url(&frame, url);
         }
         frame
+    }
+
+    fn bind_static_artwork_url(&self, frame: &HesperArtworkFrame, artwork_url: Option<&str>) {
+        frame.set_texture(None);
+        let frame_ptr = frame.as_ptr();
+        self.imp().thumb_slots.borrow_mut().retain(|_, list| {
+            list.retain(|weak| weak.upgrade().is_some_and(|w| w.as_ptr() != frame_ptr));
+            !list.is_empty()
+        });
+        if let Some(url) = artwork_url.map(str::trim).filter(|s| !s.is_empty()) {
+            self.bind_frame_to_url(frame, url);
+        }
     }
 
     fn prune_dead_thumb_slots(&self) {
@@ -1799,71 +2516,260 @@ impl HesperWindow {
         &self.imp().lyrics_page
     }
 
-    /// 切换主内容区页面（记忆顶层大页供下次启动自动恢复）。
-    pub fn navigate_to(&self, page: SidebarPage) {
+    fn push_nav_history(history: &mut Vec<SidebarPage>, prev: SidebarPage) {
+        if history.last() == Some(&prev) {
+            return;
+        }
+        if history.len() >= 32 {
+            history.remove(0);
+        }
+        history.push(prev);
+    }
+
+    fn sync_sidebar_selection(&self, page: &SidebarPage) {
+        if matches!(page, SidebarPage::Collection | SidebarPage::Artist) {
+            return;
+        }
         let imp = self.imp();
+        for lb in [
+            &imp.nav_discovery_list,
+            &imp.nav_library_list,
+            &imp.nav_playlists_static_list,
+            &imp.nav_playlists_user_list,
+            &imp.nav_footer_list,
+        ] {
+            lb.unselect_all();
+        }
         match page {
+            SidebarPage::Search => imp
+                .nav_discovery_list
+                .select_row(Some(&*imp.nav_search_row)),
+            SidebarPage::Home => imp.nav_discovery_list.select_row(Some(&*imp.nav_home_row)),
+            SidebarPage::New => imp.nav_discovery_list.select_row(Some(&*imp.nav_new_row)),
+            SidebarPage::Radio => imp.nav_discovery_list.select_row(Some(&*imp.nav_radio_row)),
+            SidebarPage::LibraryRecentlyAdded => imp
+                .nav_library_list
+                .select_row(Some(&*imp.nav_library_recently_added_row)),
+            SidebarPage::LibraryArtists => imp
+                .nav_library_list
+                .select_row(Some(&*imp.nav_library_artists_row)),
+            SidebarPage::LibraryAlbums => imp
+                .nav_library_list
+                .select_row(Some(&*imp.nav_library_albums_row)),
+            SidebarPage::LibrarySongs => imp
+                .nav_library_list
+                .select_row(Some(&*imp.nav_library_songs_row)),
+            SidebarPage::LibraryMadeForYou => imp
+                .nav_library_list
+                .select_row(Some(&*imp.nav_library_made_for_you_row)),
+            SidebarPage::PlaylistsAll => imp
+                .nav_playlists_static_list
+                .select_row(Some(&*imp.nav_playlists_all_row)),
+            SidebarPage::PlaylistsFavorites => imp
+                .nav_playlists_static_list
+                .select_row(Some(&*imp.nav_playlists_favorites_row)),
+            SidebarPage::UserPlaylist(pid) => {
+                let target_name = format!("user_playlist:{pid}");
+                let mut idx = 0i32;
+                while let Some(row) = imp.nav_playlists_user_list.row_at_index(idx) {
+                    if row.widget_name() == target_name {
+                        imp.nav_playlists_user_list.select_row(Some(&row));
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            SidebarPage::Settings => imp.nav_footer_list.select_row(Some(&*imp.nav_settings_row)),
+            SidebarPage::Collection | SidebarPage::Artist => {}
+        }
+    }
+
+    fn apply_page_transition(&self, page: SidebarPage, preserve_history: bool) {
+        let imp = self.imp();
+        let prev = imp.current_page.borrow().clone();
+        if !preserve_history {
+            match &page {
+                SidebarPage::Collection | SidebarPage::Artist => {
+                    if prev != page {
+                        Self::push_nav_history(&mut imp.nav_history.borrow_mut(), prev);
+                    }
+                }
+                SidebarPage::Settings => {
+                    imp.nav_history.borrow_mut().clear();
+                }
+                other => {
+                    imp.nav_history.borrow_mut().clear();
+                    *imp.last_browse_page.borrow_mut() = other.clone();
+                }
+            }
+        }
+
+        match &page {
             SidebarPage::Search => {
-                imp.last_browse_page.set(SidebarPage::Search);
                 imp.content_stack.set_visible_child_name("search");
                 imp.content_nav_page.set_title("Search");
                 imp.header_title.set_subtitle("Search Catalog");
-                imp.nav_list.select_row(Some(&*imp.nav_search_row));
-                imp.split_view.set_show_content(true);
             }
-            SidebarPage::Library => {
-                imp.last_browse_page.set(SidebarPage::Library);
+            SidebarPage::Home => {
+                self.set_signed_in(imp.signed_in.get());
+                imp.content_stack.set_visible_child_name("home");
+                imp.content_nav_page.set_title("Home");
+                imp.header_title.set_subtitle("For You");
+            }
+            SidebarPage::New => {
+                imp.content_stack.set_visible_child_name("new");
+                imp.content_nav_page.set_title("New");
+                imp.header_title.set_subtitle("Browse Music");
+            }
+            SidebarPage::Radio => {
+                imp.content_stack.set_visible_child_name("radio");
+                imp.content_nav_page.set_title("Radio");
+                imp.header_title.set_subtitle("On-Demand Radio");
+            }
+            SidebarPage::LibraryRecentlyAdded
+            | SidebarPage::LibraryArtists
+            | SidebarPage::LibraryAlbums
+            | SidebarPage::LibrarySongs
+            | SidebarPage::LibraryMadeForYou
+            | SidebarPage::PlaylistsAll => {
+                let tab = page.library_tab().expect("library tab");
                 imp.content_stack.set_visible_child_name("library");
-                imp.content_nav_page.set_title("Library");
-                imp.header_title.set_subtitle("Personal Library");
-                imp.nav_list.select_row(Some(&*imp.nav_library_row));
-                imp.split_view.set_show_content(true);
+                imp.content_nav_page.set_title(tab.title());
+                imp.header_title
+                    .set_subtitle(if tab == LibraryTab::Playlists {
+                        "Playlists"
+                    } else {
+                        "Personal Library"
+                    });
+                self.switch_library_tab_immediate(tab);
+                if !preserve_history {
+                    self.emit_action(UiAction::LoadLibrary { tab, reset: false });
+                }
+            }
+            SidebarPage::PlaylistsFavorites => {
+                imp.content_stack.set_visible_child_name("collection");
+                imp.content_nav_page.set_title("Favorite Songs");
+                imp.header_title.set_subtitle("Playlists");
+                if !imp.signed_in.get() {
+                    imp.collection_stack.set_visible_child_name("signed_out");
+                } else if !preserve_history {
+                    self.set_collection_empty_state(
+                        "starred-symbolic",
+                        "Favorite Songs",
+                        "Loading your Favorite Songs playlist…",
+                    );
+                    self.emit_action(UiAction::OpenFavoriteSongs);
+                }
+            }
+            SidebarPage::UserPlaylist(pid) => {
+                let title = imp
+                    .sidebar_playlists
+                    .borrow()
+                    .iter()
+                    .find(|p| p.id == *pid)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "Playlist".to_string());
+                imp.content_stack.set_visible_child_name("collection");
+                imp.content_nav_page.set_title(&title);
+                imp.header_title.set_subtitle("Playlist");
+                if !preserve_history {
+                    self.emit_action(UiAction::OpenLibraryPlaylist {
+                        playlist_id: pid.clone(),
+                        title,
+                    });
+                }
+            }
+            SidebarPage::Artist => {
+                imp.content_stack.set_visible_child_name("artist");
+                imp.content_nav_page.set_title("Artist");
+                imp.header_title.set_subtitle("Artist Detail");
             }
             SidebarPage::Collection => {
                 imp.content_stack.set_visible_child_name("collection");
                 imp.content_nav_page.set_title("Album / Playlist");
                 imp.header_title.set_subtitle("Collection");
-                imp.split_view.set_show_content(true);
             }
             SidebarPage::Settings => {
                 imp.settings_page.pop_to_root();
                 imp.content_stack.set_visible_child_name("settings");
                 imp.content_nav_page.set_title("Settings");
                 imp.header_title.set_subtitle("Preferences");
-                imp.nav_list.select_row(Some(&*imp.nav_settings_row));
-                imp.split_view.set_show_content(true);
                 self.emit_action(UiAction::RefreshCacheStats);
             }
         }
+
+        *imp.current_page.borrow_mut() = page.clone();
+        self.sync_sidebar_selection(&page);
+        imp.split_view.set_show_content(true);
         if !imp.suppress_page_persist.get()
+            && !preserve_history
             && let Some(key) = page.persist_key()
         {
             self.emit_action(UiAction::PersistLastPage(key.to_string()));
         }
     }
 
-    /// 启动时恢复上次关闭前所在的顶层页面（不会反写配置）。
+    /// 切换主内容区页面（记忆顶层大页供下次启动自动恢复）。
+    pub fn navigate_to(&self, page: SidebarPage) {
+        self.apply_page_transition(page, false);
+    }
+
+    fn open_sidebar_user_playlist(&self, playlist_id: String, _title: String) {
+        self.navigate_to(SidebarPage::UserPlaylist(playlist_id));
+    }
+
+    /// 返回上一浏览页面（支持多级 `LibraryArtists -> Artist -> Collection` 返回栈）。
+    pub fn navigate_back(&self) {
+        let popped = self.imp().nav_history.borrow_mut().pop();
+        if let Some(target) = popped {
+            let prev = self.imp().suppress_page_persist.replace(true);
+            self.apply_page_transition(target, true);
+            self.imp().suppress_page_persist.set(prev);
+            return;
+        }
+        let current = self.imp().current_page.borrow().clone();
+        let fallback = if matches!(
+            current,
+            SidebarPage::UserPlaylist(_) | SidebarPage::PlaylistsFavorites
+        ) {
+            SidebarPage::PlaylistsAll
+        } else {
+            let last = self.imp().last_browse_page.borrow().clone();
+            if last == current {
+                SidebarPage::Search
+            } else {
+                last
+            }
+        };
+        let prev = self.imp().suppress_page_persist.replace(true);
+        self.navigate_to(fallback);
+        self.imp().suppress_page_persist.set(prev);
+    }
+
+    /// 启动时恢复上次关闭前所在的顶层页面（不会反写配置，也不锁定用户导航标志）。
     pub fn restore_startup_page(&self, page: SidebarPage) {
+        let signed_in = self.imp().signed_in.get();
         let target = match page {
-            SidebarPage::Collection => SidebarPage::Search,
+            SidebarPage::Collection | SidebarPage::Artist | SidebarPage::UserPlaylist(_) => {
+                SidebarPage::for_startup(None, signed_in)
+            }
             other => other,
         };
         let prev = self.imp().suppress_page_persist.replace(true);
         self.navigate_to(target);
         self.imp().suppress_page_persist.set(prev);
-        if target == SidebarPage::Library {
-            self.emit_action(UiAction::PrefetchLibrary);
-        }
     }
 
     /// 切换至主内容区 Settings 页并压入内置 `Account & Wrapper v2` 子页面（零全窗对话框遮罩）。
     pub fn navigate_to_account_settings(&self) {
         let imp = self.imp();
         self.set_lyrics_open(false);
+        imp.nav_history.borrow_mut().clear();
+        *imp.current_page.borrow_mut() = SidebarPage::Settings;
         imp.content_stack.set_visible_child_name("settings");
         imp.content_nav_page.set_title("Settings");
         imp.header_title.set_subtitle("Account & Wrapper v2");
-        imp.nav_list.select_row(Some(&*imp.nav_settings_row));
+        self.sync_sidebar_selection(&SidebarPage::Settings);
         imp.split_view.set_show_content(true);
         imp.settings_page.open_account_subpage();
     }
@@ -1917,87 +2823,186 @@ pub fn build_plain_toast(message: &str) -> adw::Toast {
     toast
 }
 
+enum LibraryContainer<'a> {
+    List(&'a gtk::ListBox),
+    Grid(&'a gtk::FlowBox),
+}
+
 fn clear_list_box(list: &gtk::ListBox) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
 }
 
-fn append_catalog_result_rows(
-    list: &gtk::ListBox,
-    items: &[SearchResultItem],
-    tx: &async_channel::Sender<UiAction>,
-    make_action: fn(SearchResultItem) -> UiAction,
-) {
-    for item in items {
-        // 必须先关闭 use_markup 再设置 title/subtitle，防止含 `&` 的艺人/曲目名触发 Pango 解析错误并变空白
-        let row = adw::ActionRow::new();
-        row.set_use_markup(false);
-        row.set_title(&item.title);
-        row.set_subtitle(&item.subtitle);
-        row.set_activatable(true);
-
-        let icon_name = match item.kind {
-            SearchResultKind::Song => "audio-x-generic-symbolic",
-            SearchResultKind::Album => "media-optical-symbolic",
-            SearchResultKind::Playlist => "view-list-symbolic",
-            SearchResultKind::Artist => "avatar-default-symbolic",
-        };
-        row.add_prefix(&gtk::Image::from_icon_name(icon_name));
-
-        if let Some(dur) = item.duration_ms {
-            let dur_label = gtk::Label::builder()
-                .label(format_duration_ms(dur))
-                .valign(gtk::Align::Center)
-                .build();
-            dur_label.add_css_class("caption");
-            dur_label.add_css_class("dim-label");
-            row.add_suffix(&dur_label);
-        }
-        if item.preview_only {
-            let badge = gtk::Label::builder()
-                .label("Preview")
-                .valign(gtk::Align::Center)
-                .halign(gtk::Align::Center)
-                .vexpand(false)
-                .hexpand(false)
-                .build();
-            badge.add_css_class("hesper-preview-badge");
-            row.add_suffix(&badge);
-        }
-
-        let action_btn = gtk::Button::builder()
-            .icon_name(if item.kind == SearchResultKind::Song {
-                "media-playback-start-symbolic"
-            } else {
-                "go-next-symbolic"
-            })
-            .valign(gtk::Align::Center)
-            .build();
-        action_btn.add_css_class("flat");
-        row.add_suffix(&action_btn);
-
-        let tx_row = tx.clone();
-        let item_row = item.clone();
-        row.connect_activated(move |_| {
-            let _ = tx_row.try_send(make_action(item_row.clone()));
-        });
-
-        let tx_btn = tx.clone();
-        let item_btn = item.clone();
-        action_btn.connect_clicked(move |_| {
-            let _ = tx_btn.try_send(make_action(item_btn.clone()));
-        });
-
-        list.append(&row);
+fn clear_flow_box(flow: &gtk::FlowBox) {
+    while let Some(child) = flow.first_child() {
+        flow.remove(&child);
     }
 }
 
-fn build_collection_track_row(
-    collection_id: &str,
-    track_index: usize,
+fn build_sidebar_user_playlist_row(item: &SidebarPlaylistItem) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.set_widget_name(&format!("user_playlist:{}", item.id));
+
+    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    hbox.set_valign(gtk::Align::Center);
+
+    let icon = gtk::Image::from_icon_name("folder-music-symbolic");
+    icon.set_pixel_size(16);
+    icon.set_valign(gtk::Align::Center);
+    icon.add_css_class("hesper-nav-icon");
+
+    let label = gtk::Label::new(Some(&item.name));
+    label.set_xalign(0.0);
+    label.set_valign(gtk::Align::Center);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_single_line_mode(true);
+    label.add_css_class("hesper-nav-label");
+
+    hbox.append(&icon);
+    hbox.append(&label);
+    row.set_child(Some(&hbox));
+    row
+}
+
+impl HesperWindow {
+    fn append_catalog_result_rows(
+        &self,
+        list: &gtk::ListBox,
+        items: &[SearchResultItem],
+        make_action: fn(SearchResultItem) -> UiAction,
+    ) {
+        let tx = &self.imp().action_tx;
+        for item in items {
+            // 必须先关闭 use_markup 再设置 title/subtitle，防止含 `&` 的艺人/曲目名触发 Pango 解析错误并变空白
+            let row = adw::ActionRow::new();
+            row.set_use_markup(false);
+            row.set_title(&item.title);
+            row.set_subtitle(&item.subtitle);
+            row.set_activatable(true);
+
+            if item.artwork_url.is_some() {
+                let thumb =
+                    self.create_bound_thumb(item.artwork_url.as_deref(), 40, "hesper-drawer-thumb");
+                row.add_prefix(&thumb);
+            } else {
+                let icon_name = match item.kind {
+                    SearchResultKind::Song => "audio-x-generic-symbolic",
+                    SearchResultKind::Album => "media-optical-symbolic",
+                    SearchResultKind::Playlist => "view-list-symbolic",
+                    SearchResultKind::Artist => "audio-input-microphone-symbolic",
+                };
+                row.add_prefix(&gtk::Image::from_icon_name(icon_name));
+            }
+
+            if let Some(dur) = item.duration_ms {
+                let dur_label = gtk::Label::builder()
+                    .label(format_duration_ms(dur))
+                    .valign(gtk::Align::Center)
+                    .build();
+                dur_label.add_css_class("caption");
+                dur_label.add_css_class("dim-label");
+                row.add_suffix(&dur_label);
+            }
+            if item.preview_only {
+                let badge = gtk::Label::builder()
+                    .label("Preview")
+                    .valign(gtk::Align::Center)
+                    .halign(gtk::Align::Center)
+                    .vexpand(false)
+                    .hexpand(false)
+                    .build();
+                badge.add_css_class("hesper-preview-badge");
+                row.add_suffix(&badge);
+            }
+
+            let action_btn = gtk::Button::builder()
+                .icon_name(if item.kind == SearchResultKind::Song {
+                    "media-playback-start-symbolic"
+                } else {
+                    "go-next-symbolic"
+                })
+                .valign(gtk::Align::Center)
+                .focus_on_click(false)
+                .build();
+            action_btn.add_css_class("flat");
+            row.add_suffix(&action_btn);
+
+            let tx_row = tx.clone();
+            let item_row = item.clone();
+            row.connect_activated(move |_| {
+                let _ = tx_row.try_send(make_action(item_row.clone()));
+            });
+
+            let tx_btn = tx.clone();
+            let item_btn = item.clone();
+            action_btn.connect_clicked(move |_| {
+                let _ = tx_btn.try_send(make_action(item_btn.clone()));
+            });
+
+            list.append(&row);
+        }
+    }
+
+    fn append_square_cover_cards(
+        &self,
+        flow: &gtk::FlowBox,
+        items: &[SearchResultItem],
+        make_action: fn(SearchResultItem) -> UiAction,
+    ) {
+        let tx = &self.imp().action_tx;
+        for item in items {
+            let card_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            card_box.set_size_request(144, -1);
+            card_box.set_halign(gtk::Align::Center);
+
+            let thumb =
+                self.create_bound_thumb(item.artwork_url.as_deref(), 144, "hesper-cover-card-art");
+            card_box.append(&thumb);
+
+            let title_lbl = gtk::Label::new(Some(&item.title));
+            title_lbl.set_xalign(0.0);
+            title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            title_lbl.set_single_line_mode(true);
+            title_lbl.set_width_chars(8);
+            title_lbl.add_css_class("hesper-card-title");
+            card_box.append(&title_lbl);
+
+            let sub_lbl = gtk::Label::new(Some(&item.subtitle));
+            sub_lbl.set_xalign(0.0);
+            sub_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            sub_lbl.set_single_line_mode(true);
+            sub_lbl.set_width_chars(8);
+            sub_lbl.add_css_class("hesper-card-subtitle");
+            card_box.append(&sub_lbl);
+
+            let btn = gtk::Button::builder()
+                .child(&card_box)
+                .focus_on_click(false)
+                .valign(gtk::Align::Start)
+                .build();
+            btn.add_css_class("flat");
+            btn.add_css_class("hesper-cover-card");
+
+            let tx_btn = tx.clone();
+            let item_btn = item.clone();
+            btn.connect_clicked(move |_| {
+                let _ = tx_btn.try_send(make_action(item_btn.clone()));
+            });
+
+            flow.insert(&btn, -1);
+            if let Some(fb_child) = btn.parent().and_downcast::<gtk::FlowBoxChild>() {
+                fb_child.set_focusable(false);
+            }
+        }
+    }
+}
+
+fn build_track_list_row(
     track: &TrackListItem,
     tx: async_channel::Sender<UiAction>,
+    thumb: Option<HesperArtworkFrame>,
+    activate_action: UiAction,
 ) -> adw::ActionRow {
     let rate_khz = if track.sample_rate_hz == 0 {
         String::new()
@@ -2032,6 +3037,8 @@ fn build_collection_track_row(
             "media-playback-pause-symbolic"
         });
         row.add_prefix(&playing_icon);
+    } else if let Some(art) = thumb {
+        row.add_prefix(&art);
     }
 
     let dur_label = gtk::Label::new(Some(&format_duration_ms(track.duration_ms)));
@@ -2043,6 +3050,7 @@ fn build_collection_track_row(
         .icon_name("list-add-symbolic")
         .tooltip_text("Add to Queue")
         .valign(gtk::Align::Center)
+        .focus_on_click(false)
         .build();
     queue_btn.add_css_class("flat");
     let tx_q = tx.clone();
@@ -2054,12 +3062,8 @@ fn build_collection_track_row(
     });
     row.add_suffix(&queue_btn);
 
-    let col_id = collection_id.to_string();
     row.connect_activated(move |_| {
-        let _ = tx.try_send(UiAction::PlayCollectionTrack {
-            collection_id: col_id.clone(),
-            track_index,
-        });
+        let _ = tx.try_send(activate_action.clone());
     });
 
     row
@@ -2300,17 +3304,60 @@ mod tests {
     #[test]
     fn sidebar_page_persist_key_and_fallback_work() {
         assert_eq!(SidebarPage::Search.persist_key(), Some("search"));
-        assert_eq!(SidebarPage::Library.persist_key(), Some("library"));
+        assert_eq!(SidebarPage::Home.persist_key(), Some("home"));
+        assert_eq!(SidebarPage::New.persist_key(), Some("new"));
+        assert_eq!(SidebarPage::Radio.persist_key(), Some("radio"));
+        assert_eq!(
+            SidebarPage::LibraryRecentlyAdded.persist_key(),
+            Some("library_recently_added")
+        );
+        assert_eq!(
+            SidebarPage::LibraryArtists.persist_key(),
+            Some("library_artists")
+        );
+        assert_eq!(
+            SidebarPage::LibraryAlbums.persist_key(),
+            Some("library_albums")
+        );
+        assert_eq!(
+            SidebarPage::LibrarySongs.persist_key(),
+            Some("library_songs")
+        );
+        assert_eq!(
+            SidebarPage::LibraryMadeForYou.persist_key(),
+            Some("library_made_for_you")
+        );
+        assert_eq!(
+            SidebarPage::PlaylistsAll.persist_key(),
+            Some("playlists_all")
+        );
+        assert_eq!(
+            SidebarPage::PlaylistsFavorites.persist_key(),
+            Some("playlists_favorites")
+        );
         assert_eq!(SidebarPage::Settings.persist_key(), Some("settings"));
         assert_eq!(SidebarPage::Collection.persist_key(), None);
+        assert_eq!(SidebarPage::Artist.persist_key(), None);
+        assert_eq!(
+            SidebarPage::UserPlaylist("p.123".to_string()).persist_key(),
+            None
+        );
 
         assert_eq!(
             SidebarPage::from_persist_key("library"),
-            SidebarPage::Library
+            SidebarPage::LibrarySongs
         );
         assert_eq!(
             SidebarPage::from_persist_key("library_songs"),
-            SidebarPage::Library
+            SidebarPage::LibrarySongs
+        );
+        assert_eq!(
+            SidebarPage::from_persist_key("library_artists"),
+            SidebarPage::LibraryArtists
+        );
+        assert_eq!(
+            SidebarPage::from_persist_key("playlists_favorites"),
+            SidebarPage::PlaylistsFavorites
         );
         assert_eq!(
             SidebarPage::from_persist_key("settings"),
@@ -2318,7 +3365,14 @@ mod tests {
         );
         assert_eq!(
             SidebarPage::from_persist_key("unknown_page"),
-            SidebarPage::Search
+            SidebarPage::New
+        );
+
+        assert_eq!(SidebarPage::for_startup(None, true), SidebarPage::Home);
+        assert_eq!(SidebarPage::for_startup(None, false), SidebarPage::New);
+        assert_eq!(
+            SidebarPage::for_startup(Some("library"), false),
+            SidebarPage::LibrarySongs
         );
     }
 
@@ -3112,6 +4166,39 @@ mod tests {
             assert_eq!(plain_toast.title().as_deref(), Some(raw_toast));
             win.show_toast(raw_toast);
 
+            // 验证双态未登录默认启动页为 New，且窄屏平铺预算 <= 500px，冷启动未触碰用户导航标记
+            assert!(!win.has_user_navigated());
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("new")
+            );
+            win.set_signed_in(false);
+            win.navigate_to(SidebarPage::Home);
+            assert_eq!(
+                win.imp().home_stack.visible_child_name().as_deref(),
+                Some("signed_out")
+            );
+            assert_eq!(
+                win.imp().library_stack.visible_child_name().as_deref(),
+                Some("signed_out")
+            );
+            win.imp().home_jump_new_btn.emit_clicked();
+            assert!(win.has_user_navigated());
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("new")
+            );
+            win.navigate_to(SidebarPage::PlaylistsFavorites);
+            assert_eq!(
+                win.imp().collection_stack.visible_child_name().as_deref(),
+                Some("signed_out")
+            );
+            win.imp().collection_jump_search_btn.emit_clicked();
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("search")
+            );
+
             win.set_library(&LibraryViewModel {
                 tab: LibraryTab::Songs,
                 signed_in: true,
@@ -3146,6 +4233,57 @@ mod tests {
                 has_more: false,
                 status_message: "Loaded 1 of 1".to_string(),
             });
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::RecentlyAdded,
+                signed_in: true,
+                items: vec![SearchResultItem {
+                    id: "rec-1".to_string(),
+                    kind: SearchResultKind::Album,
+                    title: "Recent & Drop".to_string(),
+                    subtitle: "Recent Artist".to_string(),
+                    artwork_url: None,
+                    audio_traits: Vec::new(),
+                    duration_ms: None,
+                    preview_only: false,
+                }],
+                total: Some(1),
+                has_more: false,
+                status_message: "Loaded 1".to_string(),
+            });
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::MadeForYou,
+                signed_in: true,
+                items: vec![SearchResultItem {
+                    id: "pl.pm-mix".to_string(),
+                    kind: SearchResultKind::Playlist,
+                    title: "Get Up! Mix".to_string(),
+                    subtitle: "Made For You".to_string(),
+                    artwork_url: None,
+                    audio_traits: Vec::new(),
+                    duration_ms: None,
+                    preview_only: false,
+                }],
+                total: Some(1),
+                has_more: false,
+                status_message: "1 personal mixes".to_string(),
+            });
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::Playlists,
+                signed_in: true,
+                items: vec![SearchResultItem {
+                    id: "pl.fav".to_string(),
+                    kind: SearchResultKind::Playlist,
+                    title: "Favorite Songs".to_string(),
+                    subtitle: "Playlists".to_string(),
+                    artwork_url: None,
+                    audio_traits: Vec::new(),
+                    duration_ms: None,
+                    preview_only: false,
+                }],
+                total: Some(1),
+                has_more: false,
+                status_message: "1 playlist".to_string(),
+            });
             assert!(win.imp().library_songs_more_btn.property::<bool>("visible"));
             let lib_row = win
                 .imp()
@@ -3156,10 +4294,236 @@ mod tests {
                 .expect("ActionRow");
             assert!(!lib_row.uses_markup());
             assert_eq!(lib_row.subtitle().as_deref(), Some("Artist A & Artist B"));
+            assert!(win.imp().library_albums_grid.first_child().is_some());
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::Albums,
+                signed_in: true,
+                items: vec![
+                    SearchResultItem {
+                        id: "alb-1".to_string(),
+                        kind: SearchResultKind::Album,
+                        title: "Album & One".to_string(),
+                        subtitle: "Curator & Co".to_string(),
+                        artwork_url: None,
+                        audio_traits: Vec::new(),
+                        duration_ms: None,
+                        preview_only: false,
+                    },
+                    SearchResultItem {
+                        id: "alb-2".to_string(),
+                        kind: SearchResultKind::Album,
+                        title: "Album & Two".to_string(),
+                        subtitle: "Curator & Co".to_string(),
+                        artwork_url: None,
+                        audio_traits: Vec::new(),
+                        duration_ms: None,
+                        preview_only: false,
+                    },
+                ],
+                total: Some(2),
+                has_more: false,
+                status_message: "Loaded 2 of 2".to_string(),
+            });
+            assert_eq!(
+                {
+                    let mut n = 0usize;
+                    let mut cur = win.imp().library_albums_grid.first_child();
+                    while let Some(c) = cur {
+                        n += 1;
+                        cur = c.next_sibling();
+                    }
+                    n
+                },
+                2
+            );
+            assert!(
+                win.imp()
+                    .library_recently_added_grid
+                    .first_child()
+                    .is_some()
+            );
+            assert!(win.imp().library_made_for_you_grid.first_child().is_some());
+            assert!(win.imp().library_playlists_grid.first_child().is_some());
             win.switch_library_tab_immediate(LibraryTab::Songs);
             assert_eq!(
                 win.imp().library_tabs_stack.visible_child_name().as_deref(),
                 Some("songs")
+            );
+
+            // 验证侧边栏官方三大分组行数、喜爱歌曲去重与动态歌单点击路由
+            fn count_rows(lb: &gtk::ListBox) -> usize {
+                let mut count = 0usize;
+                while lb.row_at_index(count as i32).is_some() {
+                    count += 1;
+                }
+                count
+            }
+            assert_eq!(count_rows(&win.imp().nav_discovery_list), 4);
+            assert_eq!(count_rows(&win.imp().nav_library_list), 5);
+            assert_eq!(count_rows(&win.imp().nav_playlists_static_list), 2);
+            assert_eq!(count_rows(&win.imp().nav_footer_list), 1);
+
+            win.set_sidebar_playlists(&[
+                SidebarPlaylistItem {
+                    id: "p.fav".to_string(),
+                    name: "Favorite Songs".to_string(),
+                    is_favorite_songs: true,
+                },
+                SidebarPlaylistItem {
+                    id: "p.u1".to_string(),
+                    name: "Late Night & Chill".to_string(),
+                    is_favorite_songs: false,
+                },
+                SidebarPlaylistItem {
+                    id: "p.u1".to_string(),
+                    name: "Late Night & Chill".to_string(),
+                    is_favorite_songs: false,
+                },
+                SidebarPlaylistItem {
+                    id: "p.u2".to_string(),
+                    name: "Focus Mix".to_string(),
+                    is_favorite_songs: false,
+                },
+            ]);
+            assert_eq!(count_rows(&win.imp().nav_playlists_user_list), 2);
+            assert_eq!(
+                win.imp().favorite_playlist_id.borrow().as_deref(),
+                Some("p.fav")
+            );
+            while win.action_receiver().try_recv().is_ok() {}
+            win.imp()
+                .nav_playlists_user_list
+                .row_at_index(0)
+                .expect("first dynamic playlist row")
+                .emit_activate();
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::OpenLibraryPlaylist {
+                    playlist_id: "p.u1".to_string(),
+                    title: "Late Night & Chill".to_string(),
+                })
+            );
+            assert!(win.imp().nav_discovery_list.selected_rows().is_empty());
+            assert_eq!(win.imp().nav_playlists_user_list.selected_rows().len(), 1);
+
+            win.set_signed_in(true);
+            while win.action_receiver().try_recv().is_ok() {}
+            win.imp().nav_playlists_favorites_row.emit_activate();
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::OpenFavoriteSongs)
+            );
+
+            // 验证多级返回栈 (`LibraryArtists -> Artist -> Collection -> Back -> Artist -> Back -> LibraryArtists`) 与 Shuffle 按钮
+            while win.action_receiver().try_recv().is_ok() {}
+            win.navigate_to(SidebarPage::LibraryArtists);
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("library")
+            );
+            assert_eq!(
+                win.imp().library_tabs_stack.visible_child_name().as_deref(),
+                Some("artists")
+            );
+
+            let top_song = TrackListItem {
+                track_id: "ts-1".to_string(),
+                title: "Top & Song".to_string(),
+                artist: "Artist A".to_string(),
+                album: "Album A".to_string(),
+                duration_ms: 190_000,
+                codec: "ALAC".to_string(),
+                sample_rate_hz: 96_000,
+                bit_depth: 24,
+                is_playing: false,
+                is_current: false,
+                artwork_url: None,
+                queue_index: 0,
+                is_autoplay: false,
+            };
+            win.present_artist_detail(&ArtistDetailViewModel {
+                id: "r.artist1".to_string(),
+                catalog_id: Some("1001".to_string()),
+                name: "Artist & Co".to_string(),
+                genre: "Electronic".to_string(),
+                artwork_url: None,
+                library_albums: vec![SearchResultItem {
+                    id: "l.alb1".to_string(),
+                    kind: SearchResultKind::Album,
+                    title: "Saved Album".to_string(),
+                    subtitle: "Artist & Co".to_string(),
+                    artwork_url: None,
+                    audio_traits: Vec::new(),
+                    duration_ms: None,
+                    preview_only: false,
+                }],
+                top_songs: vec![top_song.clone()],
+                catalog_albums: Vec::new(),
+                singles: Vec::new(),
+            });
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("artist")
+            );
+            let (artist_min_w, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                artist_min_w <= 500,
+                "artist detail page min width {artist_min_w}px exceeds 500px"
+            );
+
+            while win.action_receiver().try_recv().is_ok() {}
+            win.imp().artist_shuffle_btn.emit_clicked();
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::PlayArtistTopSongs {
+                    artist_id: "r.artist1".to_string(),
+                    shuffle: true,
+                })
+            );
+
+            win.present_loaded_collection(
+                &CollectionViewModel {
+                    id: "l.alb1".to_string(),
+                    title: "Saved Album".to_string(),
+                    subtitle: "Artist & Co".to_string(),
+                    description: None,
+                    artwork_url: None,
+                    tracks: vec![top_song],
+                },
+                SidebarPage::Collection,
+            );
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("collection")
+            );
+            let (col_min_w, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                col_min_w <= 500,
+                "collection page min width {col_min_w}px exceeds 500px"
+            );
+
+            while win.action_receiver().try_recv().is_ok() {}
+            win.imp().collection_shuffle_btn.emit_clicked();
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::ShuffleCollection {
+                    collection_id: "l.alb1".to_string(),
+                })
+            );
+
+            win.imp().collection_back_btn.emit_clicked();
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("artist")
+            );
+            win.imp().artist_back_btn.emit_clicked();
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("library")
+            );
+            assert_eq!(
+                win.imp().library_tabs_stack.visible_child_name().as_deref(),
+                Some("artists")
             );
 
             let manual_track = TrackListItem {
@@ -3225,19 +4589,21 @@ mod tests {
             );
             win.set_artwork_thumbnail("https://example.com/art1.jpg", &big_tex);
 
-            // 验证侧边栏精简为 3 个核心入口（Search / Library / Settings；移除冗余 Queue）
-            let mut nav_rows = 0usize;
-            while win.imp().nav_list.row_at_index(nav_rows as i32).is_some() {
-                nav_rows += 1;
-            }
-            assert_eq!(nav_rows, 3);
-
-            // 验证启动大页恢复不会额外触发持久化循环，正常导航才派发 PersistLastPage
+            // 验证双态启动大页恢复（已登录 Home / 历史 LibrarySongs）不额外触发 PersistLastPage 循环
             while win.action_receiver().try_recv().is_ok() {}
-            win.restore_startup_page(SidebarPage::Library);
+            win.restore_startup_page(SidebarPage::for_startup(None, true));
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("home")
+            );
+            win.restore_startup_page(SidebarPage::for_startup(Some("library"), true));
             assert_eq!(
                 win.imp().content_stack.visible_child_name().as_deref(),
                 Some("library")
+            );
+            assert_eq!(
+                win.imp().library_tabs_stack.visible_child_name().as_deref(),
+                Some("songs")
             );
             let mut saw_persist = false;
             while let Ok(act) = win.action_receiver().try_recv() {

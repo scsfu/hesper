@@ -50,17 +50,26 @@
   backdrop-filter: none;
 }
 
-/* 侧边栏胶囊行与主搜索栏统一圆角与垂直居中 */
+/* 侧边栏官方三大分组、胶囊行与用户歌单列表 */
+.hesper-nav-section-header {
+  padding: 10px 24px 2px 24px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  opacity: 0.72;
+}
+
 .hesper-nav-list {
   background-color: transparent;
-  padding: 4px 0px;
+  padding: 2px 0px;
 }
 
 .hesper-nav-list > row {
-  min-height: 40px;
+  min-height: 36px;
   border-radius: 9999px;
   padding: 0px 14px;
-  margin: 2px 10px;
+  margin: 1px 10px;
 }
 
 .hesper-nav-list > row .hesper-nav-icon {
@@ -73,6 +82,63 @@
   font-size: 14px;
   font-weight: 500;
   line-height: 1.25;
+}
+
+.hesper-nav-footer {
+  border-top: 1px solid alpha(currentColor, 0.08);
+  padding-top: 6px;
+  margin-top: 2px;
+}
+
+/* 资料库 / 艺人专辑正方形封面卡片与详情封面 */
+button.hesper-cover-card {
+  padding: 10px;
+  border-radius: 14px;
+  background-color: transparent;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+button.hesper-cover-card:hover {
+  background-color: alpha(currentColor, 0.06);
+  border-color: alpha(currentColor, 0.06);
+}
+
+button.hesper-cover-card:active {
+  transform: scale(0.98);
+}
+
+button.hesper-cover-card:focus:not(:focus-visible) {
+  outline-width: 0px;
+  outline-color: transparent;
+  box-shadow: none;
+}
+
+button.hesper-cover-card:focus-visible {
+  outline: 2px solid alpha(var(--accent-bg-color), 0.72);
+  outline-offset: -2px;
+}
+
+.hesper-cover-card-art {
+  border-radius: 10px;
+  background-color: alpha(currentColor, 0.06);
+  box-shadow: 0px 4px 14px rgba(0, 0, 0, 0.20);
+}
+
+.hesper-card-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.hesper-card-subtitle {
+  font-size: 12px;
+  opacity: 0.72;
+}
+
+.hesper-detail-artwork {
+  border-radius: 10px;
+  background-color: alpha(currentColor, 0.06);
+  box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.22);
 }
 
 searchentry.hesper-search-entry,

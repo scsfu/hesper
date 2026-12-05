@@ -47,8 +47,9 @@ pub use seek::{
     SeekDecision, SmoothClockSampler,
 };
 pub use window::{
-    CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel, SearchResultItem,
-    SearchResultKind, SidebarPage, TrackListItem, UiAction, build_plain_toast,
+    ArtistDetailViewModel, CollectionViewModel, HesperWindow, LibraryTab, LibraryViewModel,
+    SearchResultItem, SearchResultKind, SidebarPage, SidebarPlaylistItem, TrackListItem, UiAction,
+    build_plain_toast,
 };
 
 pub const RESOURCE_PREFIX: &str = "/io/github/hesper/Hesper";
@@ -137,6 +138,10 @@ mod tests {
         assert!(css.contains("border-radius: 0px;"));
         assert!(css.contains("padding: 1px 2px 0px 2px;"));
         assert!(css.contains(".hesper-nav-icon"));
+        assert!(css.contains(".hesper-nav-section-header"));
+        assert!(css.contains(".hesper-nav-footer"));
+        assert!(css.contains("button.hesper-cover-card"));
+        assert!(css.contains(".hesper-detail-artwork"));
         assert!(css.contains("hesper-play-paused"));
         assert!(css.contains(".hesper-queue-drawer"));
         assert!(css.contains(".hesper-drawer-list"));
@@ -162,7 +167,7 @@ mod tests {
             "GTK4 CSS must use physical margin-left/margin-right"
         );
 
-        // 校验 window.ui 与 lyrics_page.ui 契约：主窗顶层 GtkStack + AdwOverlaySplitView，严禁外套 GtkScrolledWindow 包裹 lyrics_slot
+        // 校验 window.ui 与 lyrics_page.ui 契约：官方三大分组侧边栏 + 零音乐视频 + 艺人详情 + 集合 Shuffle + 严禁外套 GtkScrolledWindow 包裹 lyrics_slot
         let win_ui_bytes = gio::resources_lookup_data(
             "/io/github/hesper/Hesper/ui/window.ui",
             gio::ResourceLookupFlags::NONE,
@@ -171,18 +176,35 @@ mod tests {
         let win_ui = std::str::from_utf8(&win_ui_bytes).expect("utf-8 window.ui");
         assert!(win_ui.contains("id=\"root_view_stack\""));
         assert!(win_ui.contains("id=\"lyrics_page\""));
-        assert!(win_ui.contains("id=\"nav_library_row\""));
+        assert!(win_ui.contains("id=\"nav_discovery_list\""));
+        assert!(win_ui.contains("id=\"nav_library_list\""));
+        assert!(win_ui.contains("id=\"nav_playlists_static_list\""));
+        assert!(win_ui.contains("id=\"nav_playlists_user_list\""));
+        assert!(win_ui.contains("id=\"nav_footer_list\""));
+        assert!(win_ui.contains("id=\"nav_home_row\""));
+        assert!(win_ui.contains("id=\"nav_new_row\""));
+        assert!(win_ui.contains("id=\"nav_radio_row\""));
+        assert!(win_ui.contains("id=\"nav_library_recently_added_row\""));
+        assert!(win_ui.contains("id=\"nav_library_artists_row\""));
+        assert!(win_ui.contains("id=\"nav_library_made_for_you_row\""));
+        assert!(win_ui.contains("id=\"nav_playlists_favorites_row\""));
         assert!(win_ui.contains("id=\"library_tabs_stack\""));
+        assert!(win_ui.contains("id=\"collection_shuffle_btn\""));
+        assert!(win_ui.contains("id=\"artist_stack\""));
         assert!(win_ui.contains("id=\"drawer_shuffle_btn\""));
         assert!(win_ui.contains("id=\"drawer_repeat_btn\""));
         assert!(win_ui.contains("id=\"drawer_autoplay_btn\""));
+        assert!(!win_ui.contains("Music Videos"));
+        assert!(!win_ui.contains("音乐视频"));
         assert!(!win_ui.contains("id=\"nav_queue_row\""));
         assert!(!win_ui.contains("id=\"nav_collection_row\""));
         assert!(!win_ui.contains("id=\"nav_account_row\""));
         assert!(!win_ui.contains("id=\"sidebar_status_card\""));
         assert!(!win_ui.contains("AdwBottomSheet"));
         assert!(win_ui.contains("AdwOverlaySplitView"));
-        assert!(win_ui.contains("user-bookmarks-symbolic"));
+        assert!(win_ui.contains("document-open-recent-symbolic"));
+        assert!(win_ui.contains("audio-input-microphone-symbolic"));
+        assert!(win_ui.contains("starred-symbolic"));
         assert!(win_ui.contains("AdwNavigationSplitView"));
         assert!(win_ui.contains("AdwBreakpoint"));
 
