@@ -27,6 +27,9 @@ use crate::window::UiAction;
 /// 播放期间鼠标未悬停控制区时保持显示后的静止自动隐藏延迟（毫秒）。
 pub const CONTROLS_IDLE_HIDE_DELAY_MS: u64 = 2_500;
 
+const NARROW_LYRICS_WIDTH: i32 = 880;
+const COMPACT_COVER_SIDE: i32 = 56;
+
 /// 未喜爱空心圆角五角星内置符号图标名称（registered via `/io/github/hesper/Hesper/icons`）。
 pub const STAR_OUTLINE_ICON: &str = "hesper-star-outline-symbolic";
 /// 已喜爱实心圆底镂空五角星内置符号图标名称。
@@ -179,7 +182,7 @@ pub fn compute_lyrics_cover_side(width: i32, height: i32) -> i32 {
 pub fn compute_poster_cover_side(width: i32, height: i32) -> i32 {
     let w = f64::from(width.max(320));
     let h = f64::from(height.max(320));
-    if width <= 760 {
+    if width < NARROW_LYRICS_WIDTH {
         (w * 0.56).min(h * 0.44).clamp(180.0, 340.0).round() as i32
     } else {
         ((w * 0.56).min(h * 0.48).clamp(260.0, 480.0).round() as i32)
@@ -447,6 +450,8 @@ mod imp {
         #[template_child]
         pub title_label: TemplateChild<gtk::Label>,
         #[template_child]
+        pub secondary_meta_box: TemplateChild<gtk::Box>,
+        #[template_child]
         pub quality_badge_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub quality_dot: TemplateChild<gtk::Box>,
@@ -599,6 +604,7 @@ mod imp {
                 meta_text_box: Default::default(),
                 title_badge_row: Default::default(),
                 title_label: Default::default(),
+                secondary_meta_box: Default::default(),
                 quality_badge_button: Default::default(),
                 quality_dot: Default::default(),
                 quality_label_stack: Default::default(),
@@ -685,7 +691,7 @@ mod imp {
     impl ObjectSubclass for HesperLyricsPage {
         const NAME: &'static str = "HesperLyricsPage";
         type Type = super::HesperLyricsPage;
-        type ParentType = gtk::Box;
+        type ParentType = gtk::Widget;
 
         fn class_init(klass: &mut Self::Class) {
             HesperArtworkFrame::ensure_type();
@@ -728,6 +734,14 @@ mod imp {
     }
 
     impl WidgetImpl for HesperLyricsPage {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            self.root_overlay.request_mode()
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            self.root_overlay.measure(orientation, for_size)
+        }
+
         fn map(&self) {
             self.parent_map();
             self.clock_sampler.borrow_mut().reset();
@@ -757,11 +771,13 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
-            self.parent_size_allocate(width, height, baseline);
+            self.root_overlay.allocate(width, height, baseline, None);
             if width <= 0 || height <= 0 {
                 return;
             }
-            if self.last_alloc_size.get() != (width, height) {
+            if self.last_alloc_size.get() != (width, height)
+                || self.known_size.get() != (width, height)
+            {
                 self.last_alloc_size.set((width, height));
                 self.known_size.set((width, height));
                 if !self.pending_layout_sync.replace(true) {
@@ -778,14 +794,13 @@ mod imp {
             }
         }
     }
-    impl BoxImpl for HesperLyricsPage {}
 }
 
 glib::wrapper! {
-    /// SPlayer-Next 风格全屏沉浸歌词页组件（含 `< 760sp` 窄屏单栏自适应、左栏 5 行等宽对齐与能力过滤更多菜单）。
+    /// 全屏沉浸歌词页（宽度 `< 880px` 时将紧凑曲目头放在歌词上方）。
     pub struct HesperLyricsPage(ObjectSubclass<imp::HesperLyricsPage>)
-        @extends gtk::Box, gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
 impl Default for HesperLyricsPage {
@@ -811,11 +826,6 @@ impl HesperLyricsPage {
     }
 
     fn effective_viewport_size(&self) -> (i32, i32) {
-        let w = self.width();
-        let h = self.height();
-        if w > 0 && h > 0 {
-            return (w, h);
-        }
         let (kw, kh) = self.imp().known_size.get();
         if kw > 0 && kh > 0 {
             return (kw, kh);
@@ -830,7 +840,7 @@ impl HesperLyricsPage {
         }
         let imp = self.imp();
         imp.known_size.set((width, height));
-        let should_narrow = width <= 760;
+        let should_narrow = width < NARROW_LYRICS_WIDTH;
         if imp.narrow.get() != should_narrow {
             imp.narrow.set(should_narrow);
             self.apply_lyrics_layout_mode(false);
@@ -846,12 +856,13 @@ impl HesperLyricsPage {
                 || imp.last_col_gap.get() != metrics.column_gap
                 || imp.last_seek_bar_w.get() != metrics.seek_bar_width
             {
-                imp.pending_layout_sync.set(false);
+                self.cancel_poster_animation();
                 self.apply_wide_metrics_with_cover(metrics, cover_side);
             }
         } else if self.is_poster_mode() {
             let poster_side = compute_poster_cover_side(width, height);
             if poster_side != imp.last_cover_side.get() {
+                self.cancel_poster_animation();
                 imp.last_cover_side.set(poster_side);
                 imp.left_clamp.set_maximum_size(poster_side.max(220));
                 imp.cover_frame.set_responsive_size(120, poster_side);
@@ -891,7 +902,7 @@ impl HesperLyricsPage {
         self.sync_seek_tick_state();
     }
 
-    /// 将冻结契约下的 [`LyricsView`] 挂载进右栏槽位，并绑定外层共享 `FluidBackgroundView` 以启用 `Screen` 融合。
+    /// 将 [`LyricsView`] 挂载进歌词区，并绑定外层共享 `FluidBackgroundView` 以启用 `Screen` 融合。
     pub fn mount_lyrics_view(&self, lv: &LyricsView) {
         if let Some(bg) = self.imp().fluid_bg.get() {
             lv.bind_shared_background(bg);
@@ -1615,7 +1626,9 @@ impl HesperLyricsPage {
 
     fn cancel_poster_animation(&self) {
         let imp = self.imp();
-        if let Some(anim) = imp.poster_anim.borrow_mut().take() {
+        // `skip()` emits `done` synchronously.
+        let anim = imp.poster_anim.borrow_mut().take();
+        if let Some(anim) = anim {
             anim.skip();
         }
         imp.left_column.set_margin_start(0);
@@ -1729,6 +1742,7 @@ impl HesperLyricsPage {
 
         let narrow = imp.narrow.get();
         let poster_mode = self.is_poster_mode();
+        let compact_header = narrow && !poster_mode;
         let (vw, vh) = self.effective_viewport_size();
         let prev_cover_side = {
             let allocated = imp.cover_frame.width();
@@ -1758,8 +1772,22 @@ impl HesperLyricsPage {
             imp.left_column.remove_css_class("is-poster-mode");
         }
         self.apply_meta_text_alignment(poster_mode);
+        imp.secondary_meta_box.set_orientation(if compact_header {
+            gtk::Orientation::Horizontal
+        } else {
+            gtk::Orientation::Vertical
+        });
+        imp.album_row
+            .set_visible(!compact_header && !imp.album_label.label().is_empty());
+        if compact_header {
+            imp.meta_header_box
+                .add_css_class("hesper-lyrics-compact-header");
+        } else {
+            imp.meta_header_box
+                .remove_css_class("hesper-lyrics-compact-header");
+        }
 
-        let mut target_cover_side = 84;
+        let mut target_cover_side = COMPACT_COVER_SIDE;
         let mut wide_left_col_w = 0;
 
         if !narrow {
@@ -1835,19 +1863,19 @@ impl HesperLyricsPage {
                     .remove_css_class("hesper-lyrics-artwork-compact");
                 imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
             } else {
-                imp.last_cover_side.set(84);
+                imp.last_cover_side.set(COMPACT_COVER_SIDE);
                 imp.body_box.set_spacing(12);
                 imp.left_column.set_hexpand(false);
                 imp.left_column.set_vexpand(false);
                 imp.left_column.set_halign(gtk::Align::Fill);
                 imp.left_column.set_valign(gtk::Align::Start);
-                imp.left_clamp.set_maximum_size(760);
+                imp.left_clamp.set_maximum_size(NARROW_LYRICS_WIDTH);
                 imp.left_clamp.set_halign(gtk::Align::Fill);
                 imp.meta_header_box
                     .set_orientation(gtk::Orientation::Horizontal);
                 imp.meta_header_box.set_halign(gtk::Align::Fill);
                 imp.meta_header_box.set_spacing(12);
-                imp.cover_frame.set_fixed_size(84);
+                imp.cover_frame.set_fixed_size(COMPACT_COVER_SIDE);
                 imp.cover_frame
                     .remove_css_class("hesper-lyrics-artwork-frame");
                 imp.cover_frame
@@ -1931,9 +1959,16 @@ impl HesperLyricsPage {
                 let anim = adw::TimedAnimation::new(&*imp.body_box, 1.0, 0.0, 340, target);
                 anim.set_easing(adw::Easing::EaseOutCubic);
                 let page_done = self.downgrade();
-                anim.connect_done(move |_| {
+                anim.connect_done(move |anim| {
                     if let Some(page) = page_done.upgrade() {
                         let imp = page.imp();
+                        {
+                            let mut current = imp.poster_anim.borrow_mut();
+                            if !current.as_ref().is_some_and(|active| active == anim) {
+                                return;
+                            }
+                            current.take();
+                        }
                         imp.left_column.set_margin_start(0);
                         imp.left_column.set_margin_end(0);
                         imp.lyrics_slot.set_opacity(1.0);
@@ -1944,7 +1979,6 @@ impl HesperLyricsPage {
                                 imp.left_inner_box.set_size_request(target_cover_side, -1);
                             }
                         }
-                        let _ = imp.poster_anim.borrow_mut().take();
                     }
                 });
                 *imp.poster_anim.borrow_mut() = Some(anim.clone());
@@ -1953,7 +1987,7 @@ impl HesperLyricsPage {
         }
     }
 
-    /// 窄屏（`< 760sp`）自动回退为干净的单栏竖排布局，防止左右平铺裁切。
+    /// 将歌词页切换为窄屏或宽屏布局。
     pub fn set_narrow(&self, narrow: bool) {
         self.imp().narrow.set(narrow);
         self.apply_lyrics_layout_mode(false);
@@ -1983,13 +2017,10 @@ impl HesperLyricsPage {
         if let Some(track) = &snap.current_track {
             imp.title_label.set_label(&track.title);
             imp.subtitle_label.set_label(&track.artist);
-            if track.album.is_empty() {
-                imp.album_label.set_label("");
-                imp.album_row.set_visible(false);
-            } else {
-                imp.album_label.set_label(&track.album);
-                imp.album_row.set_visible(true);
-            }
+            imp.album_label.set_label(&track.album);
+            imp.album_row.set_visible(
+                !track.album.is_empty() && (!imp.narrow.get() || self.is_poster_mode()),
+            );
             imp.duration_ms.set(track.duration_ms);
             imp.seek_controller.set_duration_ms(track.duration_ms);
             imp.seek_adjustment
@@ -2321,6 +2352,106 @@ impl HesperLyricsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocated_width_switches_between_stacked_lyrics_and_two_columns() {
+        crate::run_gtk_test(|| {
+            crate::init_resources();
+            let page = HesperLyricsPage::new();
+            let imp = page.imp();
+            let lyrics = LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
+            page.mount_lyrics_view(&lyrics);
+            let context = glib::MainContext::default();
+            let allocate = |width| {
+                page.allocate(width, 800, -1, None);
+                while imp.pending_layout_sync.get() {
+                    context.iteration(false);
+                }
+                page.allocate(width, 800, -1, None);
+            };
+
+            allocate(879);
+            assert!(page.is_narrow());
+            assert!(page.lyrics_slot().is_visible());
+            assert_eq!(imp.body_box.orientation(), gtk::Orientation::Vertical);
+            assert_eq!(
+                imp.meta_header_box.orientation(),
+                gtk::Orientation::Horizontal
+            );
+            assert_eq!(
+                imp.secondary_meta_box.orientation(),
+                gtk::Orientation::Horizontal
+            );
+            assert_eq!(
+                (page.cover_frame().width(), page.cover_frame().height()),
+                (56, 56)
+            );
+            assert_eq!(lyrics.width(), imp.body_box.width());
+
+            page.set_has_lyrics(false);
+            allocate(879);
+            assert!(page.is_poster_mode());
+            assert!(!page.lyrics_slot().is_visible());
+            assert_eq!(imp.left_column.halign(), gtk::Align::Center);
+            assert!(page.cover_frame().width() > 56);
+            page.set_has_lyrics(true);
+            allocate(879);
+            assert!(page.lyrics_slot().is_visible());
+            assert_eq!(page.cover_frame().width(), 56);
+
+            allocate(880);
+            assert!(!page.is_narrow());
+            assert_eq!(imp.body_box.orientation(), gtk::Orientation::Horizontal);
+            assert_eq!(
+                imp.secondary_meta_box.orientation(),
+                gtk::Orientation::Vertical
+            );
+            assert_ne!(lyrics.width(), imp.body_box.width());
+        });
+    }
+
+    #[test]
+    fn rapid_lyrics_visibility_toggles_interrupt_poster_animation() {
+        crate::run_gtk_test(|| {
+            crate::init_resources();
+            let page = HesperLyricsPage::new();
+            let window = gtk::Window::builder()
+                .child(&page)
+                .default_width(1280)
+                .default_height(800)
+                .build();
+            let settings = window.settings();
+            let animations_were_enabled = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            window.present();
+            page.allocate(1280, 800, -1, None);
+            page.prepare_for_window_size(1280, 800);
+            assert!(page.is_mapped());
+
+            let toggle = page.lyrics_visibility_toggle();
+            toggle.set_active(false);
+            let interrupted = page.imp().poster_anim.borrow().clone().unwrap();
+            toggle.set_active(true);
+            toggle.set_active(false);
+            let current = page.imp().poster_anim.borrow().clone().unwrap();
+            assert_ne!(interrupted, current);
+            interrupted.emit_by_name::<()>("done", &[]);
+            assert_eq!(page.imp().poster_anim.borrow().as_ref(), Some(&current));
+
+            for _ in 0..12 {
+                toggle.set_active(true);
+                assert!(page.lyrics_slot().is_visible());
+                toggle.set_active(false);
+                assert!(page.is_poster_mode());
+            }
+            toggle.set_active(true);
+            assert!(page.effective_lyrics_visible());
+            page.cancel_poster_animation();
+            assert!(page.imp().poster_anim.borrow().is_none());
+            window.close();
+            settings.set_gtk_enable_animations(animations_were_enabled);
+        });
+    }
 
     #[test]
     fn track_menu_capabilities_default_hides_all_unwired_shells() {

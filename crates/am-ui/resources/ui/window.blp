@@ -15,10 +15,6 @@ template $HesperWindow: Adw.ApplicationWindow {
     }
   }
 
-  Adw.Breakpoint lyrics_narrow_breakpoint {
-    condition ("max-width: 760sp")
-  }
-
   Adw.Breakpoint compact_breakpoint {
     condition ("max-width: 680sp")
   }
@@ -1830,17 +1826,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                         name: "settings";
                         child: $HesperSettingsPage settings_page {};
                       }
-                    }
-
-                    Gtk.Label status_label {
-                      label: "Ready · Hesper";
-                      xalign: 0.0;
-                      ellipsize: end;
-                      margin-top: 4;
-                      margin-bottom: 8;
-                      margin-start: 24;
-                      margin-end: 20;
-                      styles ["caption", "dim-label"]
                     }
                   };
                 };

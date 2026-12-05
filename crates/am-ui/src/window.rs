@@ -771,8 +771,6 @@ mod imp {
         #[template_child]
         pub narrow_breakpoint: TemplateChild<adw::Breakpoint>,
         #[template_child]
-        pub lyrics_narrow_breakpoint: TemplateChild<adw::Breakpoint>,
-        #[template_child]
         pub compact_breakpoint: TemplateChild<adw::Breakpoint>,
         #[template_child]
         pub toast_overlay: TemplateChild<adw::ToastOverlay>,
@@ -1047,8 +1045,6 @@ mod imp {
         #[template_child]
         pub settings_page: TemplateChild<HesperSettingsPage>,
         #[template_child]
-        pub status_label: TemplateChild<gtk::Label>,
-        #[template_child]
         pub player_bar: TemplateChild<HesperPlayerBar>,
         #[template_child]
         pub lyrics_page: TemplateChild<HesperLyricsPage>,
@@ -1128,7 +1124,6 @@ mod imp {
             let (action_tx, action_rx) = async_channel::unbounded();
             Self {
                 narrow_breakpoint: Default::default(),
-                lyrics_narrow_breakpoint: Default::default(),
                 compact_breakpoint: Default::default(),
                 toast_overlay: Default::default(),
                 queue_drawer_split: Default::default(),
@@ -1266,7 +1261,6 @@ mod imp {
                 browse_drilldown_songs_section: Default::default(),
                 browse_drilldown_songs_list: Default::default(),
                 settings_page: Default::default(),
-                status_label: Default::default(),
                 player_bar: Default::default(),
                 lyrics_page: Default::default(),
                 drawer_tab_up_next: Default::default(),
@@ -1461,20 +1455,6 @@ impl HesperWindow {
         imp.compact_breakpoint.connect_unapply(move |_| {
             if let Some(win) = win_weak.upgrade() {
                 win.imp().player_bar.set_compact(false);
-            }
-        });
-
-        // 歌词页窄屏断点（< 760sp 回退为单栏竖排防裁切）
-        let win_weak = self.downgrade();
-        imp.lyrics_narrow_breakpoint.connect_apply(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.imp().lyrics_page.set_narrow(true);
-            }
-        });
-        let win_weak = self.downgrade();
-        imp.lyrics_narrow_breakpoint.connect_unapply(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.imp().lyrics_page.set_narrow(false);
             }
         });
 
@@ -1984,10 +1964,8 @@ impl HesperWindow {
         self.imp().action_tx.clone()
     }
 
-    /// 更新底部状态栏文本。
-    pub fn set_status_text(&self, text: &str) {
-        self.imp().status_label.set_label(text);
-    }
+    /// 兼容应用层的状态文本更新。重要提示通过独立的 Toast 或对话框显示。
+    pub fn set_status_text(&self, _text: &str) {}
 
     /// 更新底部音质/直通徽章展示。
     pub fn set_badge(&self, badge: &BitPerfectBadge) {
@@ -4785,10 +4763,10 @@ mod tests {
 
     #[test]
     fn window_and_dialogs_preserve_mount_contract_and_bindings_when_display_available() {
-        if gtk::init().is_err() {
-            eprintln!("跳过 window GTK 测试：当前环境无可用图形显示会话");
-            return;
-        }
+        crate::run_gtk_test(check_window_and_dialogs_mount_contract_and_bindings);
+    }
+
+    fn check_window_and_dialogs_mount_contract_and_bindings() {
         crate::init_resources();
         let app = adw::Application::builder()
             .application_id("io.github.hesper.HesperTest")
@@ -5327,7 +5305,7 @@ mod tests {
                 .lyrics_page()
                 .cover_frame()
                 .measure(gtk::Orientation::Horizontal, -1);
-            assert_eq!((narrow_cov_min, narrow_cov_nat), (84, 84));
+            assert_eq!((narrow_cov_min, narrow_cov_nat), (56, 56));
             let (narrow_two_col_min, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
             assert!(
                 narrow_two_col_min <= 500,

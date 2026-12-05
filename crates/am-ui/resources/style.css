@@ -178,6 +178,11 @@ button.hesper-search-btn {
   backdrop-filter: none;
 }
 
+.hesper-player-bar-row {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
 .hesper-bar-title {
   font-size: 14.5px;
   font-weight: 600;
@@ -341,11 +346,12 @@ scale.hesper-volume-scale:active trough slider {
   opacity: 1;
 }
 
-/* 底栏顶部全宽极细叠边进度条：常态 2px 贴顶（隐藏滑块圆点），悬停/拖拽加粗至 4px 并显现精致小圆点 */
+/* 透明的下方留白扩大点击区，进度线始终贴顶。 */
 scale.hesper-top-seek-scale {
   min-height: 0px;
-  padding: 0px;
+  padding: 0px 0px 10px;
   margin: 0px;
+  border: none;
 }
 
 scale.hesper-top-seek-scale > contents {
@@ -358,41 +364,24 @@ scale.hesper-top-seek-scale trough {
   min-height: 2px;
   border-radius: 0px;
   background-color: alpha(currentColor, 0.10);
-  transition: min-height 140ms ease, background-color 140ms ease;
-}
-
-scale.hesper-top-seek-scale:hover trough,
-scale.hesper-top-seek-scale:active trough {
-  min-height: 4px;
-  background-color: alpha(currentColor, 0.16);
+  transition: none;
 }
 
 scale.hesper-top-seek-scale trough highlight {
   min-height: 2px;
   border-radius: 0px 9999px 9999px 0px;
   background-color: var(--accent-bg-color);
-  transition: min-height 140ms ease;
-}
-
-scale.hesper-top-seek-scale:hover trough highlight,
-scale.hesper-top-seek-scale:active trough highlight {
-  min-height: 4px;
+  transition: none;
 }
 
 scale.hesper-top-seek-scale trough slider {
-  min-width: 0px;
-  min-height: 0px;
-  margin: 0px;
+  /* 滑块保持 10px，负的垂直边距使它居中叠在 2px 的进度线上。 */
+  margin: -4px 0px;
   padding: 0px;
-  opacity: 0;
-  transition: opacity 140ms ease, min-width 140ms ease, min-height 140ms ease, margin 140ms ease;
+  transition: opacity 140ms ease;
 }
 
-scale.hesper-top-seek-scale:hover trough slider,
-scale.hesper-top-seek-scale:active trough slider {
-  min-width: 10px;
-  min-height: 10px;
-  margin: -3px;
+scale.hesper-top-seek-scale.dragging trough slider {
   opacity: 1;
 }
 
@@ -640,12 +629,14 @@ togglebutton.hesper-drawer-toggle:checked {
   border-radius: 10px;
   background-color: alpha(currentColor, 0.08);
   box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.24);
-  transform: scale(1.0);
-  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 420ms ease;
 }
 
-.hesper-lyrics-artwork-compact.is-paused {
-  transform: scale(0.94);
+.hesper-lyrics-compact-header .hesper-lyrics-track-title {
+  font-size: 18px;
+}
+
+.hesper-lyrics-compact-header .hesper-lyrics-track-subtitle {
+  font-size: 13px;
 }
 
 /* 全屏歌词页纤细素雅进度条：清空水平内缩，严格与封面/歌名/时间戳齐平 */

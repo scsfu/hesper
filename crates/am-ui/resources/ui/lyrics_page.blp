@@ -2,9 +2,8 @@ using Gtk 4.0;
 using Adw 1;
 
 // SPlayer-Next 风格全屏沉浸歌词页：
-// 底层为共享 64×64 离屏流体渐变背景（FluidBackgroundView），前景采用平衡留白、左栏 5 行与封面等宽对齐及 <760sp 单栏回退结构。
-template $HesperLyricsPage: Gtk.Box {
-  orientation: vertical;
+// 底层为共享流体渐变背景，前景在宽度小于 880px 时将曲目信息放到歌词上方。
+template $HesperLyricsPage: Gtk.Widget {
   hexpand: true;
   vexpand: true;
   styles ["hesper-lyrics-page"]
@@ -408,7 +407,7 @@ template $HesperLyricsPage: Gtk.Box {
         margin-start: 0;
         margin-end: 0;
 
-        // 左栏（约占宽屏 39%，左留白克制，封面垂直居中）/ 顶栏（< 760sp 窄屏）
+        // 宽屏左栏 / 窄屏曲目头 / 居中海报
         Gtk.Box left_column {
           orientation: vertical;
           hexpand: false;
@@ -454,6 +453,7 @@ template $HesperLyricsPage: Gtk.Box {
                   spacing: 6;
                   hexpand: true;
                   halign: fill;
+                  valign: center;
 
                   // 第 1 行：歌名（22px Bold，单行省略，与封面左缘齐平）
                   Gtk.Box title_badge_row {
@@ -474,78 +474,83 @@ template $HesperLyricsPage: Gtk.Box {
                     }
                   }
 
-                  // 第 2 行：无框低饱和半透明音质胶囊（左对齐，保留点击详情交互）
-                  Gtk.Button quality_badge_button {
-                    hexpand: false;
-                    halign: start;
-                    valign: center;
-                    focus-on-click: false;
-                    tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
-                    styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
-
-                    child: Gtk.Box {
-                      orientation: horizontal;
-                      spacing: 5;
-                      valign: center;
-
-                      Gtk.Box quality_dot {
-                        width-request: 5;
-                        height-request: 5;
-                        valign: center;
-                        halign: center;
-                        styles ["hesper-quality-dot", "hesper-dot-neutral"]
-                      }
-
-                      Gtk.Stack quality_label_stack {
-                        transition-type: crossfade;
-                        transition-duration: 220;
-                        hhomogeneous: false;
-                        vhomogeneous: true;
-                        valign: center;
-
-                        Gtk.StackPage {
-                          name: "a";
-                          child: Gtk.Label quality_label_a {
-                            label: "Idle";
-                            single-line-mode: true;
-                            styles ["numeric"]
-                          };
-                        }
-
-                        Gtk.StackPage {
-                          name: "b";
-                          child: Gtk.Label quality_label_b {
-                            label: "Idle";
-                            single-line-mode: true;
-                            styles ["numeric"]
-                          };
-                        }
-                      }
-                    };
-                  }
-
-                  // 第 3 行：歌手 + 麦克风符号图标
-                  Gtk.Box artist_row {
-                    orientation: horizontal;
+                  Gtk.Box secondary_meta_box {
+                    orientation: vertical;
                     spacing: 6;
-                    hexpand: true;
-                    valign: center;
 
-                    Gtk.Image {
-                      icon-name: "audio-input-microphone-symbolic";
-                      pixel-size: 13;
+                    // 第 2 行：无框低饱和半透明音质胶囊（左对齐，保留点击详情交互）
+                    Gtk.Button quality_badge_button {
+                      hexpand: false;
+                      halign: start;
                       valign: center;
-                      styles ["hesper-lyrics-meta-icon"]
+                      focus-on-click: false;
+                      tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
+                      styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
+
+                      child: Gtk.Box {
+                        orientation: horizontal;
+                        spacing: 5;
+                        valign: center;
+
+                        Gtk.Box quality_dot {
+                          width-request: 5;
+                          height-request: 5;
+                          valign: center;
+                          halign: center;
+                          styles ["hesper-quality-dot", "hesper-dot-neutral"]
+                        }
+
+                        Gtk.Stack quality_label_stack {
+                          transition-type: crossfade;
+                          transition-duration: 220;
+                          hhomogeneous: false;
+                          vhomogeneous: true;
+                          valign: center;
+
+                          Gtk.StackPage {
+                            name: "a";
+                            child: Gtk.Label quality_label_a {
+                              label: "Idle";
+                              single-line-mode: true;
+                              styles ["numeric"]
+                            };
+                          }
+
+                          Gtk.StackPage {
+                            name: "b";
+                            child: Gtk.Label quality_label_b {
+                              label: "Idle";
+                              single-line-mode: true;
+                              styles ["numeric"]
+                            };
+                          }
+                        }
+                      };
                     }
 
-                    Gtk.Label subtitle_label {
-                      label: "Select a track to play";
+                    // 第 3 行：歌手 + 麦克风符号图标
+                    Gtk.Box artist_row {
+                      orientation: horizontal;
+                      spacing: 6;
                       hexpand: true;
-                      xalign: 0.0;
-                      width-chars: 6;
-                      ellipsize: end;
-                      single-line-mode: true;
-                      styles ["hesper-lyrics-track-subtitle"]
+                      valign: center;
+
+                      Gtk.Image {
+                        icon-name: "audio-input-microphone-symbolic";
+                        pixel-size: 13;
+                        valign: center;
+                        styles ["hesper-lyrics-meta-icon"]
+                      }
+
+                      Gtk.Label subtitle_label {
+                        label: "Select a track to play";
+                        hexpand: true;
+                        xalign: 0.0;
+                        width-chars: 6;
+                        ellipsize: end;
+                        single-line-mode: true;
+                        styles ["hesper-lyrics-track-subtitle"]
+                      }
                     }
                   }
 
