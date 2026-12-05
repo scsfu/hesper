@@ -84,61 +84,6 @@ pub(crate) fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
     }
 }
 
-mod center_width_layout {
-    use gtk4 as gtk;
-    use gtk4::glib;
-    use gtk4::prelude::*;
-    use gtk4::subclass::prelude::*;
-
-    #[derive(Default)]
-    pub struct CenterWidthLayout;
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for CenterWidthLayout {
-        const NAME: &'static str = "HesperCenterWidthLayout";
-        type Type = super::CenterWidthLayout;
-        type ParentType = gtk::LayoutManager;
-    }
-
-    impl ObjectImpl for CenterWidthLayout {}
-
-    impl LayoutManagerImpl for CenterWidthLayout {
-        fn measure(
-            &self,
-            widget: &gtk::Widget,
-            orientation: gtk::Orientation,
-            for_size: i32,
-        ) -> (i32, i32, i32, i32) {
-            let Some(child) = widget.first_child() else {
-                return (0, 0, -1, -1);
-            };
-            let (min, nat, min_b, nat_b) = child.measure(orientation, for_size);
-            if orientation == gtk::Orientation::Horizontal {
-                (min, nat.max(520), min_b, nat_b)
-            } else {
-                (min, nat, min_b, nat_b)
-            }
-        }
-
-        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, baseline: i32) {
-            if let Some(child) = widget.first_child() {
-                child.allocate(width, height, baseline, None);
-            }
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct CenterWidthLayout(ObjectSubclass<center_width_layout::CenterWidthLayout>)
-        @extends gtk::LayoutManager;
-}
-
-impl CenterWidthLayout {
-    fn new() -> Self {
-        glib::Object::new()
-    }
-}
-
 mod imp {
     use super::*;
 
@@ -148,11 +93,11 @@ mod imp {
         #[template_child]
         pub main_row_box: TemplateChild<gtk::CenterBox>,
         #[template_child]
-        pub center_width_box: TemplateChild<gtk::Box>,
-        #[template_child]
         pub controls_right_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub open_lyrics_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub track_info_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub artwork_frame: TemplateChild<HesperArtworkFrame>,
         #[template_child]
@@ -173,6 +118,8 @@ mod imp {
         pub next_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub repeat_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub time_display_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub position_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -198,7 +145,7 @@ mod imp {
         #[template_child]
         pub badge_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub queue_drawer_button: TemplateChild<gtk::ToggleButton>,
+        pub volume_menu_button: TemplateChild<gtk::MenuButton>,
         #[template_child]
         pub volume_box: TemplateChild<gtk::Box>,
         #[template_child]
@@ -207,6 +154,12 @@ mod imp {
         pub volume_scale: TemplateChild<gtk::Scale>,
         #[template_child]
         pub volume_adjustment: TemplateChild<gtk::Adjustment>,
+        #[template_child]
+        pub volume_percent_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub queue_drawer_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
+        pub lyrics_toggle_button: TemplateChild<gtk::Button>,
 
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub suppress_signals: Cell<bool>,
@@ -226,9 +179,9 @@ mod imp {
         fn default() -> Self {
             Self {
                 main_row_box: Default::default(),
-                center_width_box: Default::default(),
                 controls_right_box: Default::default(),
                 open_lyrics_button: Default::default(),
+                track_info_box: Default::default(),
                 artwork_frame: Default::default(),
                 track_meta_box: Default::default(),
                 track_title_label: Default::default(),
@@ -239,6 +192,7 @@ mod imp {
                 play_pause_button: Default::default(),
                 next_button: Default::default(),
                 repeat_button: Default::default(),
+                time_display_box: Default::default(),
                 position_label: Default::default(),
                 seek_scale: Default::default(),
                 seek_adjustment: Default::default(),
@@ -251,11 +205,14 @@ mod imp {
                 quality_explanation_label: Default::default(),
                 strict_switch: Default::default(),
                 badge_button: Default::default(),
-                queue_drawer_button: Default::default(),
+                volume_menu_button: Default::default(),
                 volume_box: Default::default(),
                 mute_button: Default::default(),
                 volume_scale: Default::default(),
                 volume_adjustment: Default::default(),
+                volume_percent_label: Default::default(),
+                queue_drawer_button: Default::default(),
+                lyrics_toggle_button: Default::default(),
                 action_tx: RefCell::new(None),
                 suppress_signals: Cell::new(false),
                 seek_controller: SeekScaleController::new(),
@@ -292,8 +249,6 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             self.artwork_frame.set_fixed_size(52);
-            self.center_width_box
-                .set_layout_manager(Some(CenterWidthLayout::new()));
             self.obj().wire_signals();
         }
 
@@ -522,22 +477,33 @@ impl HesperPlayerBar {
             bar.imp().volume_adjustment.set_value(f64::from(next));
         });
 
-        let scroll_ctrl =
-            gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         let bar_weak = self.downgrade();
-        scroll_ctrl.connect_scroll(move |_, _dx, dy| {
-            let Some(bar) = bar_weak.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            if bar.is_volume_locked() {
-                return glib::Propagation::Stop;
+        imp.lyrics_toggle_button.connect_clicked(move |_| {
+            if let Some(bar) = bar_weak.upgrade() {
+                bar.emit_action(UiAction::ToggleLyricsPage);
             }
-            let current = bar.imp().volume_adjustment.value();
-            let next = (current - dy * 0.05).clamp(0.0, 1.0);
-            bar.imp().volume_adjustment.set_value(next);
-            glib::Propagation::Stop
         });
-        imp.volume_box.add_controller(scroll_ctrl);
+
+        let wire_volume_scroll = |widget: &gtk::Widget| {
+            let scroll_ctrl =
+                gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+            let bar_weak = self.downgrade();
+            scroll_ctrl.connect_scroll(move |_, _dx, dy| {
+                let Some(bar) = bar_weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if bar.is_volume_locked() {
+                    return glib::Propagation::Stop;
+                }
+                let current = bar.imp().volume_adjustment.value();
+                let next = (current - dy * 0.05).clamp(0.0, 1.0);
+                bar.imp().volume_adjustment.set_value(next);
+                glib::Propagation::Stop
+            });
+            widget.add_controller(scroll_ctrl);
+        };
+        wire_volume_scroll(imp.volume_box.upcast_ref());
+        wire_volume_scroll(imp.volume_menu_button.upcast_ref());
 
         let bar_weak_sup = self.downgrade();
         let bar_weak_commit = self.downgrade();
@@ -560,15 +526,24 @@ impl HesperPlayerBar {
     fn update_volume_visuals(&self, volume: f32, locked: bool) {
         let imp = self.imp();
         let pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+        imp.volume_percent_label.set_label(&format!("{pct}%"));
         if locked {
             imp.mute_button.set_icon_name("audio-volume-high-symbolic");
+            imp.volume_menu_button
+                .set_icon_name("audio-volume-high-symbolic");
             imp.mute_button
+                .set_tooltip_text(Some("Volume locked at 100% (Strict Bit-Perfect)"));
+            imp.volume_menu_button
                 .set_tooltip_text(Some("Volume locked at 100% (Strict Bit-Perfect)"));
         } else {
             let icon = volume_icon_name(volume);
             imp.mute_button.set_icon_name(icon);
+            imp.volume_menu_button.set_icon_name(icon);
             imp.mute_button
                 .set_tooltip_text(Some(&format!("Volume {pct}% (click to mute)")));
+            imp.volume_menu_button.set_tooltip_text(Some(&format!(
+                "Volume {pct}% (click for slider, scroll to adjust)"
+            )));
         }
     }
 
@@ -773,17 +748,37 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 窄屏（半屏平铺）紧凑模式切换：收起内联音量滑块并收紧左右边距与 5 键间距。
+    /// 窄屏（半屏平铺）紧凑模式切换：收起次级右栏控件与外侧模式键，保持封面+歌名宽裕且居中播放键不偏心。
     pub fn set_compact(&self, compact: bool) {
         let imp = self.imp();
+        if compact {
+            self.add_css_class("is-compact");
+        } else {
+            self.remove_css_class("is-compact");
+        }
         imp.volume_scale.set_visible(!compact);
-        let margin = if compact { 8 } else { 14 };
+        imp.volume_menu_button.set_visible(!compact);
+        imp.time_display_box.set_visible(!compact);
+        imp.quality_menu_button.set_visible(!compact);
+        imp.lyrics_toggle_button.set_visible(!compact);
+        imp.shuffle_button.set_visible(!compact);
+        imp.repeat_button.set_visible(!compact);
+
+        let margin = if compact { 10 } else { 16 };
         imp.main_row_box.set_margin_start(margin);
         imp.main_row_box.set_margin_end(margin);
+        imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
         imp.transport_buttons_box
-            .set_spacing(if compact { 4 } else { 8 });
-        imp.controls_right_box
             .set_spacing(if compact { 4 } else { 10 });
+        imp.controls_right_box
+            .set_spacing(if compact { 4 } else { 6 });
+
+        let side_btn_px = if compact { 32 } else { 34 };
+        let play_btn_px = if compact { 38 } else { 42 };
+        imp.prev_button.set_size_request(side_btn_px, side_btn_px);
+        imp.next_button.set_size_request(side_btn_px, side_btn_px);
+        imp.play_pause_button
+            .set_size_request(play_btn_px, play_btn_px);
     }
 
     pub fn badge_button(&self) -> &gtk::Button {
@@ -894,5 +889,13 @@ mod tests {
         assert!(both.shuffle);
         assert_eq!(both.repeat, RepeatMode::One);
         assert!(both.autoplay);
+    }
+
+    #[test]
+    fn maps_volume_levels_to_expected_icons() {
+        assert_eq!(volume_icon_name(0.0), "audio-volume-muted-symbolic");
+        assert_eq!(volume_icon_name(0.2), "audio-volume-low-symbolic");
+        assert_eq!(volume_icon_name(0.5), "audio-volume-medium-symbolic");
+        assert_eq!(volume_icon_name(0.9), "audio-volume-high-symbolic");
     }
 }
