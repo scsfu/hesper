@@ -821,6 +821,8 @@ mod imp {
         #[template_child]
         pub header_title: TemplateChild<adw::WindowTitle>,
         #[template_child]
+        pub content_back_button: TemplateChild<gtk::Button>,
+        #[template_child]
         pub open_settings_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub open_auth_button: TemplateChild<gtk::Button>,
@@ -1117,6 +1119,8 @@ mod imp {
         pub thumbnail_order: RefCell<VecDeque<String>>,
         pub pending_thumbs: RefCell<HashSet<String>>,
         pub thumb_slots: RefCell<HashMap<String, Vec<glib::WeakRef<HesperArtworkFrame>>>>,
+        pub track_row_indicators: RefCell<HashMap<String, Vec<glib::WeakRef<gtk::Image>>>>,
+        pub active_track_row: RefCell<Option<(String, &'static str)>>,
     }
 
     impl Default for HesperWindow {
@@ -1149,6 +1153,7 @@ mod imp {
                 nav_settings_row: Default::default(),
                 content_nav_page: Default::default(),
                 header_title: Default::default(),
+                content_back_button: Default::default(),
                 open_settings_button: Default::default(),
                 open_auth_button: Default::default(),
                 content_stack: Default::default(),
@@ -1315,6 +1320,8 @@ mod imp {
                 thumbnail_order: RefCell::new(VecDeque::new()),
                 pending_thumbs: RefCell::new(HashSet::new()),
                 thumb_slots: RefCell::new(HashMap::new()),
+                track_row_indicators: RefCell::new(HashMap::new()),
+                active_track_row: RefCell::new(None),
             }
         }
     }
@@ -1443,6 +1450,37 @@ impl HesperWindow {
 
     fn wire_signals(&self, lyrics_view: &LyricsView) {
         let imp = self.imp();
+
+        let win_weak = self.downgrade();
+        imp.settings_page.connect_subpage_changed(move || {
+            if let Some(win) = win_weak.upgrade() {
+                win.sync_content_header();
+            }
+        });
+        let win_weak = self.downgrade();
+        imp.content_stack
+            .connect_visible_child_name_notify(move |_| {
+                if let Some(win) = win_weak.upgrade() {
+                    win.sync_content_header();
+                }
+            });
+        let win_weak = self.downgrade();
+        imp.split_view.connect_collapsed_notify(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                win.sync_content_header();
+            }
+        });
+        let win_weak = self.downgrade();
+        imp.content_back_button.connect_clicked(move |_| {
+            if let Some(win) = win_weak.upgrade() {
+                let imp = win.imp();
+                if win.showing_account_subpage() {
+                    imp.settings_page.pop_to_root();
+                } else if imp.split_view.is_collapsed() {
+                    imp.split_view.set_show_content(false);
+                }
+            }
+        });
 
         // 窄屏断点同步控制栏紧凑态（隐藏内联音量滑块以防 1/2 屏平铺右侧裁切）
         let win_weak = self.downgrade();
@@ -1987,6 +2025,19 @@ impl HesperWindow {
         imp.player_bar.bind_snapshot(snapshot);
         imp.lyrics_page.bind_snapshot(snapshot);
 
+        let indicator = match snapshot.state {
+            PlaybackState::Playing => Some("media-playback-pause-symbolic"),
+            PlaybackState::Paused => Some("media-playback-start-symbolic"),
+            _ => None,
+        };
+        self.set_track_row_indicator(
+            snapshot
+                .current_track
+                .as_ref()
+                .zip(indicator)
+                .map(|(track, icon)| (track.track_id.as_str(), icon)),
+        );
+
         if let Some(lv) = self.lyrics_view() {
             lv.set_playing(matches!(snapshot.state, PlaybackState::Playing));
         }
@@ -2089,6 +2140,15 @@ impl HesperWindow {
     /// 切歌时预同步当前曲目 ID 并立即重置 ⭐ 为未喜爱态，避免旧曲残留与快照回写竞态。
     pub fn set_active_track_id(&self, track_id: Option<&str>) {
         self.imp().lyrics_page.set_active_track_id(track_id);
+        let changed = self
+            .imp()
+            .active_track_row
+            .borrow()
+            .as_ref()
+            .is_some_and(|(id, _)| Some(id.as_str()) != track_id);
+        if changed {
+            self.set_track_row_indicator(None);
+        }
     }
 
     /// 同步当前播放曲目的喜爱状态至全屏歌词页 ⭐ 按钮与 `⋮` 菜单。
@@ -2422,13 +2482,10 @@ impl HesperWindow {
         imp.new_top_songs_section
             .set_visible(!vm.top_songs.is_empty());
         for (idx, track) in vm.top_songs.iter().enumerate() {
-            let thumb = track.artwork_url.is_some().then(|| {
-                self.create_bound_thumb(track.artwork_url.as_deref(), 40, "hesper-drawer-thumb")
-            });
             let row = build_track_list_row(
                 track,
                 imp.action_tx.clone(),
-                thumb,
+                self.create_track_row_thumb(&track.track_id, track.artwork_url.as_deref()),
                 UiAction::PlayNewChartSongs { start_index: idx },
             );
             imp.new_top_songs_list.append(&row);
@@ -2526,13 +2583,10 @@ impl HesperWindow {
         imp.browse_drilldown_songs_section
             .set_visible(!vm.songs.is_empty());
         for (idx, track) in vm.songs.iter().enumerate() {
-            let thumb = track.artwork_url.is_some().then(|| {
-                self.create_bound_thumb(track.artwork_url.as_deref(), 40, "hesper-drawer-thumb")
-            });
             let row = build_track_list_row(
                 track,
                 imp.action_tx.clone(),
-                thumb,
+                self.create_track_row_thumb(&track.track_id, track.artwork_url.as_deref()),
                 UiAction::PlayDrilldownSongs { start_index: idx },
             );
             imp.browse_drilldown_songs_list.append(&row);
@@ -2624,13 +2678,10 @@ impl HesperWindow {
         imp.collection_queue_all_btn.set_sensitive(has_tracks);
 
         for (idx, track) in col.tracks.iter().enumerate() {
-            let thumb = (!track.is_current && track.artwork_url.is_some()).then(|| {
-                self.create_bound_thumb(track.artwork_url.as_deref(), 40, "hesper-drawer-thumb")
-            });
             let row = build_track_list_row(
                 track,
                 imp.action_tx.clone(),
-                thumb,
+                self.create_track_row_thumb(&track.track_id, track.artwork_url.as_deref()),
                 UiAction::PlayCollectionTrack {
                     collection_id: col.id.clone(),
                     track_index: idx,
@@ -2727,13 +2778,10 @@ impl HesperWindow {
 
         imp.artist_top_songs_section.set_visible(has_top_songs);
         for (idx, track) in artist.top_songs.iter().enumerate() {
-            let thumb = (!track.is_current && track.artwork_url.is_some()).then(|| {
-                self.create_bound_thumb(track.artwork_url.as_deref(), 40, "hesper-drawer-thumb")
-            });
             let row = build_track_list_row(
                 track,
                 imp.action_tx.clone(),
-                thumb,
+                self.create_track_row_thumb(&track.track_id, track.artwork_url.as_deref()),
                 UiAction::PlayArtistTrack {
                     artist_id: artist.id.clone(),
                     track_index: idx,
@@ -2918,6 +2966,68 @@ impl HesperWindow {
         self.create_bound_thumb_dimensions(artwork_url, size_px, size_px, css_class)
     }
 
+    fn create_track_row_thumb(&self, track_id: &str, artwork_url: Option<&str>) -> gtk::Overlay {
+        let art = self.create_bound_thumb(artwork_url, 40, "hesper-drawer-thumb");
+        let thumb = gtk::Overlay::builder()
+            .child(&art)
+            .valign(gtk::Align::Center)
+            .build();
+        let indicator = gtk::Image::builder()
+            .pixel_size(16)
+            .can_target(false)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        indicator.add_css_class("hesper-track-row-playback");
+        let imp = self.imp();
+        let icon = imp
+            .active_track_row
+            .borrow()
+            .as_ref()
+            .and_then(|(id, icon)| (id == track_id).then_some(*icon));
+        indicator.set_icon_name(icon);
+        indicator.set_visible(icon.is_some());
+        thumb.add_overlay(&indicator);
+        imp.track_row_indicators
+            .borrow_mut()
+            .entry(track_id.to_owned())
+            .or_default()
+            .push(indicator.downgrade());
+        thumb
+    }
+
+    fn set_track_row_indicator(&self, next: Option<(&str, &'static str)>) {
+        let imp = self.imp();
+        let prev = {
+            let mut active = imp.active_track_row.borrow_mut();
+            if active.as_ref().map(|(id, icon)| (id.as_str(), *icon)) == next {
+                return;
+            }
+            std::mem::replace(&mut *active, next.map(|(id, icon)| (id.to_owned(), icon)))
+        };
+        let update = |id: &str, icon| {
+            let indicators: Vec<_> = imp
+                .track_row_indicators
+                .borrow()
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter_map(glib::WeakRef::upgrade)
+                .collect();
+            for indicator in indicators {
+                indicator.set_icon_name(icon);
+                indicator.set_visible(icon.is_some());
+            }
+        };
+        if let Some((id, _)) = prev
+            && next.is_none_or(|(next_id, _)| next_id != id)
+        {
+            update(&id, None);
+        }
+        if let Some((id, icon)) = next {
+            update(id, Some(icon));
+        }
+    }
+
     fn create_bound_thumb_dimensions(
         &self,
         artwork_url: Option<&str>,
@@ -2954,6 +3064,13 @@ impl HesperWindow {
             list.retain(|weak| weak.upgrade().is_some());
             !list.is_empty()
         });
+        self.imp()
+            .track_row_indicators
+            .borrow_mut()
+            .retain(|_, indicators| {
+                indicators.retain(|weak| weak.upgrade().is_some());
+                !indicators.is_empty()
+            });
     }
 
     fn sync_drawer_subtitle(&self) {
@@ -2991,6 +3108,41 @@ impl HesperWindow {
             format!("{auth_summary} · Wrapper v2: {wrapper_detail}")
         };
         imp.settings_page.set_account_summary(&summary);
+    }
+
+    fn showing_account_subpage(&self) -> bool {
+        let imp = self.imp();
+        imp.content_stack.visible_child_name().as_deref() == Some("settings")
+            && imp.settings_page.is_account_subpage_visible()
+    }
+
+    fn sync_content_header(&self) {
+        let imp = self.imp();
+        let settings_visible =
+            imp.content_stack.visible_child_name().as_deref() == Some("settings");
+        let account_visible = settings_visible && imp.settings_page.is_account_subpage_visible();
+        if account_visible {
+            let title = imp
+                .settings_page
+                .account_page()
+                .expect("embedded account subpage")
+                .title();
+            imp.header_title.set_title(&title);
+            imp.header_title.set_subtitle("");
+        } else if settings_visible {
+            imp.header_title.set_title("Settings");
+            imp.header_title.set_subtitle("Preferences");
+        } else {
+            imp.header_title.set_title("Hesper");
+        }
+        imp.content_back_button
+            .set_visible(account_visible || imp.split_view.is_collapsed());
+        imp.content_back_button
+            .set_tooltip_text(Some(if account_visible {
+                "Back to Settings"
+            } else {
+                "Back to Sidebar"
+            }));
     }
 
     /// 绑定账号认证状态到内置设置页与 Account & Wrapper 子页面。
@@ -3279,7 +3431,6 @@ impl HesperWindow {
                 imp.settings_page.pop_to_root();
                 imp.content_stack.set_visible_child_name("settings");
                 imp.content_nav_page.set_title("Settings");
-                imp.header_title.set_subtitle("Preferences");
                 self.emit_action(UiAction::RefreshCacheStats);
             }
         }
@@ -3354,7 +3505,6 @@ impl HesperWindow {
         *imp.current_page.borrow_mut() = SidebarPage::Settings;
         imp.content_stack.set_visible_child_name("settings");
         imp.content_nav_page.set_title("Settings");
-        imp.header_title.set_subtitle("Account & Wrapper v2");
         self.sync_sidebar_selection(&SidebarPage::Settings);
         imp.split_view.set_show_content(true);
         imp.settings_page.open_account_subpage();
@@ -3957,7 +4107,9 @@ impl HesperWindow {
             row.set_subtitle(&item.subtitle);
             row.set_activatable(true);
 
-            if item.artwork_url.is_some() {
+            if item.kind == SearchResultKind::Song {
+                row.add_prefix(&self.create_track_row_thumb(&item.id, item.artwork_url.as_deref()));
+            } else if item.artwork_url.is_some() {
                 let thumb =
                     self.create_bound_thumb(item.artwork_url.as_deref(), 40, "hesper-drawer-thumb");
                 row.add_prefix(&thumb);
@@ -4359,7 +4511,7 @@ impl HesperWindow {
 fn build_track_list_row(
     track: &TrackListItem,
     tx: async_channel::Sender<UiAction>,
-    thumb: Option<HesperArtworkFrame>,
+    thumb: gtk::Overlay,
     activate_action: UiAction,
 ) -> adw::ActionRow {
     let rate_khz = if track.sample_rate_hz == 0 {
@@ -4388,16 +4540,7 @@ fn build_track_list_row(
     row.set_subtitle(&subtitle);
     row.set_activatable(true);
 
-    if track.is_current {
-        let playing_icon = gtk::Image::from_icon_name(if track.is_playing {
-            "media-playback-start-symbolic"
-        } else {
-            "media-playback-pause-symbolic"
-        });
-        row.add_prefix(&playing_icon);
-    } else if let Some(art) = thumb {
-        row.add_prefix(&art);
-    }
+    row.add_prefix(&thumb);
 
     let dur_label = gtk::Label::new(Some(&format_duration_ms(track.duration_ms)));
     dur_label.add_css_class("caption");
@@ -5608,13 +5751,14 @@ mod tests {
             win.bind_playback_snapshot(&playing_snap);
 
             // 4. 列表（含 `&` 字符防腐）与独立三子页 Library 缓存保留校验
+            let preview_art_url = "https://example.com/preview-art.jpg";
             win.set_search_results(&[
                 SearchResultItem {
                     id: "123".to_string(),
                     kind: SearchResultKind::Song,
                     title: "Test Track & Echo".to_string(),
                     subtitle: "HOYO-MiX & 黄霄雲 — Original".to_string(),
-                    artwork_url: None,
+                    artwork_url: Some(preview_art_url.to_owned()),
                     audio_traits: vec!["lossless".to_string()],
                     duration_ms: Some(180_000),
                     preview_only: true,
@@ -5671,6 +5815,63 @@ mod tests {
                 found_preview_badge,
                 "preview_only row must render Preview badge"
             );
+
+            let indicator = win.imp().track_row_indicators.borrow()["123"][0]
+                .upgrade()
+                .expect("preview song playback indicator");
+            let cover_overlay = indicator
+                .parent()
+                .and_downcast::<gtk::Overlay>()
+                .expect("playback indicator overlays the album cover");
+            let cover = cover_overlay
+                .child()
+                .and_downcast::<HesperArtworkFrame>()
+                .expect("album cover remains underneath");
+            let indicator_visible = || indicator.property::<bool>("visible");
+            assert!(!indicator_visible());
+
+            let mut preview = playing_snap.clone();
+            let track = preview.current_track.as_mut().unwrap();
+            track.track_id = "123".to_owned();
+            track.title = "Test Track & Echo [Preview]".to_owned();
+            win.bind_playback_snapshot(&preview);
+            assert!(indicator_visible());
+            assert_eq!(
+                indicator.icon_name().as_deref(),
+                Some("media-playback-pause-symbolic")
+            );
+            win.set_artwork_thumbnail(preview_art_url, 160, &big_tex);
+
+            let measure = |orientation| {
+                let (min, natural, _, _) = cover_overlay.measure(orientation, -1);
+                (min, natural)
+            };
+            assert_eq!(measure(gtk::Orientation::Horizontal), (40, 40));
+            assert_eq!(measure(gtk::Orientation::Vertical), (40, 40));
+            let artwork_paintable = big_tex.clone().upcast::<gdk::Paintable>();
+            assert_eq!(cover.picture().unwrap().paintable(), Some(artwork_paintable.clone()));
+
+            preview.state = PlaybackState::Paused;
+            win.bind_playback_snapshot(&preview);
+            assert!(indicator_visible());
+            assert_eq!(
+                indicator.icon_name().as_deref(),
+                Some("media-playback-start-symbolic")
+            );
+            preview.state = PlaybackState::Idle;
+            win.bind_playback_snapshot(&preview);
+            assert!(!indicator_visible());
+            preview.state = PlaybackState::Playing;
+            win.bind_playback_snapshot(&preview);
+            assert!(indicator_visible());
+            win.set_active_track_id(playing_snap.current_track.as_ref().map(|t| t.track_id.as_str()));
+            assert!(!indicator_visible());
+            win.bind_playback_snapshot(&playing_snap);
+            assert_eq!(
+                cover_overlay.child().as_ref(),
+                Some(cover.upcast_ref::<gtk::Widget>())
+            );
+            assert_eq!(cover.picture().unwrap().paintable(), Some(artwork_paintable));
 
             // 校验含 & / < / > 的 Toast 禁用 markup 且完整保留原文，不触发空白药丸
             let raw_toast = "Wrapper v2 not signed in — playing 30s Preview (<Account & Wrapper>)";
@@ -6152,7 +6353,7 @@ mod tests {
             }
             assert!(!saw_persist, "restore_startup_page must not re-persist");
 
-            // 验证内置 Account & Wrapper v2 子页面（AdwNavigationView 内嵌切换，无全窗 AdwDialog）
+            // 验证 Account 子页复用主顶栏，窄屏下同一按钮依次返回设置和侧边栏。
             assert!(!win.imp().settings_page.is_account_subpage_visible());
             win.set_auth_status(&AuthStatus::default());
             win.set_wrapper_health(&WrapperHealth::default());
@@ -6162,6 +6363,23 @@ mod tests {
                 .account_page()
                 .expect("embedded account subpage");
             assert!(account_page.validate_current_wrapper_url().is_ok());
+            assert!(account_page.child().and_downcast::<gtk::ScrolledWindow>().is_some());
+
+            let imp = win.imp();
+            let split_was_collapsed = imp.split_view.is_collapsed();
+            imp.split_view.set_collapsed(true);
+            let header = imp
+                .header_title
+                .ancestor(adw::HeaderBar::static_type())
+                .and_downcast::<adw::HeaderBar>()
+                .expect("main content header");
+            assert!(!header.shows_back_button());
+            let back = &imp.content_back_button;
+            let back_visible = || back.property::<bool>("visible");
+            assert_eq!(
+                back.ancestor(adw::HeaderBar::static_type()).as_ref(),
+                Some(header.upcast_ref())
+            );
 
             win.navigate_to_account_settings();
             assert_eq!(
@@ -6169,6 +6387,9 @@ mod tests {
                 Some("settings")
             );
             assert!(win.imp().settings_page.is_account_subpage_visible());
+            assert_eq!(imp.header_title.title(), "Account & Wrapper v2");
+            assert!(back_visible());
+            assert_eq!(back.tooltip_text().as_deref(), Some("Back to Settings"));
 
             let mut saw_open_account = false;
             while let Ok(act) = win.action_receiver().try_recv() {
@@ -6177,6 +6398,23 @@ mod tests {
                 }
             }
             assert!(saw_open_account);
+
+            back.emit_clicked();
+            assert!(!imp.settings_page.is_account_subpage_visible());
+            assert!(imp.split_view.shows_content());
+            assert_eq!(imp.header_title.title(), "Settings");
+            assert_eq!(imp.header_title.subtitle(), "Preferences");
+            assert!(back_visible());
+            assert_eq!(back.tooltip_text().as_deref(), Some("Back to Sidebar"));
+            back.emit_clicked();
+            assert!(!imp.split_view.shows_content());
+            imp.split_view.set_collapsed(false);
+            assert!(!back_visible());
+            imp.split_view.set_show_content(true);
+            imp.settings_page.open_account_subpage();
+            assert!(back_visible());
+            assert_eq!(imp.header_title.title(), "Account & Wrapper v2");
+            imp.split_view.set_collapsed(split_was_collapsed);
 
             let settings_page = HesperSettingsPage::new(win.action_sender());
             settings_page.set_strict_bit_perfect(true);

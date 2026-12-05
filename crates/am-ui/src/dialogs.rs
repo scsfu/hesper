@@ -787,6 +787,12 @@ impl HesperSettingsPage {
             == Some("account")
     }
 
+    pub(crate) fn connect_subpage_changed(&self, callback: impl Fn() + 'static) {
+        self.imp()
+            .settings_nav_view
+            .connect_visible_page_notify(move |_| callback());
+    }
+
     pub fn apply_auth_status(&self, status: &AuthStatus) {
         if let Some(account_page) = self.imp().account_page.get() {
             account_page.apply_auth_status(status);

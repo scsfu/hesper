@@ -29,6 +29,23 @@ pub const CONTROLS_IDLE_HIDE_DELAY_MS: u64 = 2_500;
 
 const NARROW_LYRICS_WIDTH: i32 = 880;
 const COMPACT_COVER_SIDE: i32 = 56;
+const NARROW_LYRICS_MARGIN: i32 = 14;
+
+// Match the immersive LyricsView text inset within its allocated content area.
+fn compact_lyrics_text_inset(width: i32, height: i32) -> i32 {
+    if width <= 500 {
+        return 20;
+    }
+    let main_font_px = if width <= 768 {
+        (width as f32 * 0.072).clamp(22.0, 42.0)
+    } else {
+        (height as f32 * 0.05)
+            .max(width as f32 * 0.025)
+            .clamp(26.0, 50.0)
+    };
+    main_font_px.clamp(24.0, 48.0).round() as i32
+}
+const LYRICS_TRANSITION_MS: u32 = 220;
 
 /// 未喜爱空心圆角五角星内置符号图标名称（registered via `/io/github/hesper/Hesper/icons`）。
 pub const STAR_OUTLINE_ICON: &str = "hesper-star-outline-symbolic";
@@ -760,7 +777,7 @@ mod imp {
                 src.remove();
             }
             let page = self.obj();
-            page.cancel_poster_animation();
+            page.apply_lyrics_layout_mode(false);
             page.cancel_track_fade_animation();
             self.cursor_hidden.set(false);
             page.set_cursor(None::<&gdk::Cursor>);
@@ -777,6 +794,14 @@ mod imp {
             }
             if self.last_alloc_size.get() != (width, height)
                 || self.known_size.get() != (width, height)
+                || (self.narrow.get()
+                    && self.lyrics_slot.is_visible()
+                    && !self.body_box.has_css_class("is-poster-mode")
+                    && self.meta_header_box.margin_start()
+                        != compact_lyrics_text_inset(
+                            self.lyrics_slot.width(),
+                            self.lyrics_slot.height(),
+                        ))
             {
                 self.last_alloc_size.set((width, height));
                 self.known_size.set((width, height));
@@ -856,18 +881,40 @@ impl HesperLyricsPage {
                 || imp.last_col_gap.get() != metrics.column_gap
                 || imp.last_seek_bar_w.get() != metrics.seek_bar_width
             {
-                self.cancel_poster_animation();
-                self.apply_wide_metrics_with_cover(metrics, cover_side);
+                self.apply_lyrics_layout_mode(false);
             }
-        } else if self.is_poster_mode() {
-            let poster_side = compute_poster_cover_side(width, height);
-            if poster_side != imp.last_cover_side.get() {
-                self.cancel_poster_animation();
-                imp.last_cover_side.set(poster_side);
-                imp.left_clamp.set_maximum_size(poster_side.max(220));
-                imp.cover_frame.set_responsive_size(120, poster_side);
+        } else {
+            self.apply_narrow_seek_width(width);
+            if !self.is_poster_mode() {
+                self.apply_compact_header_inset(width, height);
+            } else if compute_poster_cover_side(width, height) != imp.last_cover_side.get() {
+                self.apply_lyrics_layout_mode(false);
             }
         }
+    }
+
+    fn apply_narrow_seek_width(&self, viewport_width: i32) {
+        let imp = self.imp();
+        let width = (viewport_width / 2).clamp(260, 400);
+        if imp.last_seek_bar_w.replace(width) != width {
+            imp.seek_scale.set_size_request(width, -1);
+        }
+    }
+
+    fn apply_compact_header_inset(&self, viewport_width: i32, viewport_height: i32) {
+        let imp = self.imp();
+        let (width, height) = if imp.last_alloc_size.get() == (viewport_width, viewport_height)
+            && imp.body_box.orientation() == gtk::Orientation::Vertical
+            && imp.lyrics_slot.width() > 0
+            && imp.lyrics_slot.height() > 0
+        {
+            (imp.lyrics_slot.width(), imp.lyrics_slot.height())
+        } else {
+            (viewport_width - 2 * NARROW_LYRICS_MARGIN, viewport_height)
+        };
+        let inset = compact_lyrics_text_inset(width, height);
+        imp.meta_header_box.set_margin_start(inset);
+        imp.meta_header_box.set_margin_end(inset);
     }
 
     fn apply_wide_metrics_with_cover(&self, metrics: FullscreenLayoutMetrics, cover_side: i32) {
@@ -1638,7 +1685,9 @@ impl HesperLyricsPage {
 
     fn cancel_track_fade_animation(&self) {
         let imp = self.imp();
-        if let Some(anim) = imp.track_fade_anim.borrow_mut().take() {
+        // `skip()` emits `done` synchronously.
+        let anim = imp.track_fade_anim.borrow_mut().take();
+        if let Some(anim) = anim {
             anim.skip();
         }
         imp.meta_text_box.set_opacity(1.0);
@@ -1660,11 +1709,19 @@ impl HesperLyricsPage {
         let anim = adw::TimedAnimation::new(&*imp.meta_text_box, 0.55, 1.0, 260, target);
         anim.set_easing(adw::Easing::EaseOutCubic);
         let page_done = self.downgrade();
-        anim.connect_done(move |_| {
-            if let Some(page) = page_done.upgrade() {
-                page.imp().meta_text_box.set_opacity(1.0);
-                let _ = page.imp().track_fade_anim.borrow_mut().take();
+        anim.connect_done(move |anim| {
+            let Some(page) = page_done.upgrade() else {
+                return;
+            };
+            let imp = page.imp();
+            {
+                let mut current = imp.track_fade_anim.borrow_mut();
+                if !current.as_ref().is_some_and(|active| active == anim) {
+                    return;
+                }
+                current.take();
             }
+            imp.meta_text_box.set_opacity(1.0);
         });
         *imp.track_fade_anim.borrow_mut() = Some(anim.clone());
         anim.play();
@@ -1689,7 +1746,7 @@ impl HesperLyricsPage {
             imp.suppress_signals.set(prev);
         }
         if self.effective_lyrics_visible() != prev_effective {
-            self.apply_lyrics_layout_mode(self.is_mapped());
+            self.transition_lyrics_visibility();
         }
     }
 
@@ -1705,8 +1762,59 @@ impl HesperLyricsPage {
                 "No lyrics available for this track"
             }));
         if self.effective_lyrics_visible() != prev_effective {
-            self.apply_lyrics_layout_mode(self.is_mapped());
+            self.transition_lyrics_visibility();
         }
+    }
+
+    fn transition_lyrics_visibility(&self) {
+        let imp = self.imp();
+        let from_opacity = imp.lyrics_slot.opacity();
+        if !self.is_mapped() || !self.is_poster_mode() || !imp.lyrics_slot.is_visible() {
+            self.apply_lyrics_layout_mode(self.is_mapped());
+            return;
+        }
+
+        // Keep the lyrics allocated at their original position until the fade finishes.
+        let anim = imp.poster_anim.borrow_mut().take();
+        if let Some(anim) = anim {
+            // Preserve the current geometry and opacity when reversing the transition.
+            anim.pause();
+        }
+        imp.lyrics_slot.set_can_target(false);
+        let page_weak = self.downgrade();
+        let target = adw::CallbackAnimationTarget::new(move |opacity| {
+            if let Some(page) = page_weak.upgrade() {
+                page.imp().lyrics_slot.set_opacity(opacity);
+            }
+        });
+        let anim = adw::TimedAnimation::new(
+            &*imp.lyrics_slot,
+            from_opacity,
+            0.0,
+            LYRICS_TRANSITION_MS,
+            target,
+        );
+        anim.set_easing(adw::Easing::EaseInOutCubic);
+        self.play_poster_animation(anim, |page| page.apply_lyrics_layout_mode(true));
+    }
+
+    fn play_poster_animation(&self, anim: adw::TimedAnimation, on_done: impl Fn(&Self) + 'static) {
+        let page_weak = self.downgrade();
+        anim.connect_done(move |anim| {
+            let Some(page) = page_weak.upgrade() else {
+                return;
+            };
+            {
+                let mut current = page.imp().poster_anim.borrow_mut();
+                if !current.as_ref().is_some_and(|active| active == anim) {
+                    return;
+                }
+                current.take();
+            }
+            on_done(&page);
+        });
+        *self.imp().poster_anim.borrow_mut() = Some(anim.clone());
+        anim.play();
     }
 
     fn apply_meta_text_alignment(&self, centered: bool) {
@@ -1738,6 +1846,12 @@ impl HesperLyricsPage {
 
     fn apply_lyrics_layout_mode(&self, animate: bool) {
         let imp = self.imp();
+        let prev_lyrics_opacity = if imp.lyrics_slot.is_visible() {
+            imp.lyrics_slot.opacity()
+        } else {
+            0.0
+        };
+        let prev_title_alignment = imp.title_label.xalign();
         self.cancel_poster_animation();
 
         let narrow = imp.narrow.get();
@@ -1754,16 +1868,16 @@ impl HesperLyricsPage {
         };
 
         let body_w = f64::from(imp.body_box.width());
-        let clamp_w = f64::from(imp.left_clamp.width());
-        let from_x = if animate && self.is_mapped() && !narrow && body_w > 0.0 && clamp_w > 0.0 {
-            imp.left_clamp
+        let from_center_x = if animate && self.is_mapped() && !narrow && body_w > 0.0 {
+            imp.cover_frame
                 .compute_point(&*imp.body_box, &graphene::Point::new(0.0, 0.0))
-                .map(|pt| f64::from(pt.x()))
+                .map(|pt| f64::from(pt.x()) + f64::from(prev_cover_side) * 0.5)
         } else {
             None
         };
 
         imp.lyrics_slot.set_visible(!poster_mode);
+        imp.lyrics_slot.set_can_target(!poster_mode);
         if poster_mode {
             imp.body_box.add_css_class("is-poster-mode");
             imp.left_column.add_css_class("is-poster-mode");
@@ -1780,9 +1894,14 @@ impl HesperLyricsPage {
         imp.album_row
             .set_visible(!compact_header && !imp.album_label.label().is_empty());
         if compact_header {
+            self.apply_compact_header_inset(vw, vh);
+            imp.left_clamp.set_tightening_threshold(NARROW_LYRICS_WIDTH);
             imp.meta_header_box
                 .add_css_class("hesper-lyrics-compact-header");
         } else {
+            imp.meta_header_box.set_margin_start(0);
+            imp.meta_header_box.set_margin_end(0);
+            imp.left_clamp.set_tightening_threshold(280);
             imp.meta_header_box
                 .remove_css_class("hesper-lyrics-compact-header");
         }
@@ -1829,15 +1948,14 @@ impl HesperLyricsPage {
         } else {
             imp.last_left_col_w.set(0);
             imp.last_col_gap.set(0);
-            imp.last_seek_bar_w.set(0);
             imp.left_width_guide.set_content_width(0);
             imp.left_inner_box.set_size_request(-1, -1);
             imp.controls_reveal_box.add_css_class("is-narrow");
             imp.controls_reveal_box.set_size_request(-1, -1);
             imp.controls_reveal_box.set_halign(gtk::Align::Fill);
-            imp.seek_scale.set_size_request(-1, -1);
-            imp.foreground_box.set_margin_start(14);
-            imp.foreground_box.set_margin_end(14);
+            self.apply_narrow_seek_width(vw);
+            imp.foreground_box.set_margin_start(NARROW_LYRICS_MARGIN);
+            imp.foreground_box.set_margin_end(NARROW_LYRICS_MARGIN);
             imp.foreground_box.set_margin_top(10);
             imp.foreground_box.set_margin_bottom(12);
             imp.foreground_box.set_spacing(10);
@@ -1884,45 +2002,45 @@ impl HesperLyricsPage {
         }
 
         if animate && self.is_mapped() {
-            let animate_cover = prev_cover_side > 0
-                && (!narrow || poster_mode)
-                && (target_cover_side - prev_cover_side).abs() >= 4;
-            let (margin_is_end, delta, max_margin, fade_lyrics) = if !narrow
-                && let Some(from_x) = from_x
-            {
-                let target_cover_w = clamp_w.max(f64::from(target_cover_side));
-                let max_m = (body_w - target_cover_w).max(0.0);
-                if max_m > 1.0 {
-                    if poster_mode {
-                        let to_x = ((body_w - target_cover_w) * 0.5).max(0.0);
-                        (true, (to_x - from_x).max(0.0), max_m, false)
-                    } else {
-                        let to_x = ((f64::from(wide_left_col_w) - target_cover_w) * 0.5).max(0.0);
-                        (false, (from_x - to_x).max(0.0), max_m, true)
-                    }
-                } else {
-                    (false, 0.0, 0.0, false)
-                }
+            let start_side = if narrow && poster_mode {
+                prev_cover_side.max(COMPACT_COVER_SIDE)
             } else {
-                (false, 0.0, 0.0, false)
+                prev_cover_side.max(120)
             };
-
-            let animate_margin = delta > 1.0 && max_margin > 1.0;
-            if animate_cover || animate_margin {
-                if fade_lyrics && animate_margin {
-                    imp.lyrics_slot.set_opacity(0.0);
-                }
-                let start_side = if animate_cover {
-                    prev_cover_side
+            let animate_cover = !compact_header && (target_cover_side - start_side).abs() >= 4;
+            let margin_offset = from_center_x.map_or(0.0, |from_x| {
+                if poster_mode {
+                    // A centered child moves by half its end margin.
+                    2.0 * (body_w * 0.5 - from_x).max(0.0)
                 } else {
-                    target_cover_side
-                };
+                    (from_x - f64::from(wide_left_col_w) * 0.5).max(0.0)
+                }
+            });
+            let animate_margin = margin_offset > 1.0;
+            let fade_lyrics = !poster_mode && prev_lyrics_opacity < 1.0;
+            let title_alignment = imp.title_label.xalign();
+            if animate_cover
+                || animate_margin
+                || fade_lyrics
+                || prev_title_alignment != title_alignment
+            {
+                if fade_lyrics {
+                    imp.lyrics_slot.set_opacity(prev_lyrics_opacity);
+                }
+                imp.title_label.set_xalign(prev_title_alignment);
                 if animate_cover {
-                    imp.cover_frame.set_responsive_size(120, start_side);
+                    imp.cover_frame
+                        .set_responsive_size(120.min(start_side), start_side);
                     imp.left_clamp.set_maximum_size(start_side.max(220));
                     if !narrow {
                         imp.left_inner_box.set_size_request(start_side, -1);
                     }
+                }
+                let margin = margin_offset.round() as i32;
+                if poster_mode {
+                    imp.left_column.set_margin_end(margin);
+                } else {
+                    imp.left_column.set_margin_start(margin);
                 }
                 let last_anim_side = std::rc::Rc::new(Cell::new(start_side));
                 let page_weak = self.downgrade();
@@ -1931,16 +2049,19 @@ impl HesperLyricsPage {
                         return;
                     };
                     let imp = page.imp();
+                    imp.title_label.set_xalign(
+                        title_alignment + (prev_title_alignment - title_alignment) * val as f32,
+                    );
+                    if fade_lyrics {
+                        imp.lyrics_slot
+                            .set_opacity(1.0 - (1.0 - prev_lyrics_opacity) * val);
+                    }
                     if animate_margin {
-                        if margin_is_end {
-                            let m = (2.0 * delta * val).min(max_margin).round() as i32;
-                            imp.left_column.set_margin_end(m);
+                        let margin = (margin_offset * val).round() as i32;
+                        if poster_mode {
+                            imp.left_column.set_margin_end(margin);
                         } else {
-                            let m = (delta * val).min(max_margin).round() as i32;
-                            imp.left_column.set_margin_start(m);
-                            if fade_lyrics {
-                                imp.lyrics_slot.set_opacity((1.0 - val).clamp(0.0, 1.0));
-                            }
+                            imp.left_column.set_margin_start(margin);
                         }
                     }
                     if animate_cover {
@@ -1948,7 +2069,8 @@ impl HesperLyricsPage {
                             + f64::from(start_side - target_cover_side) * val)
                             .round() as i32;
                         if last_anim_side.replace(cur_side) != cur_side {
-                            imp.cover_frame.set_responsive_size(120, cur_side);
+                            imp.cover_frame
+                                .set_responsive_size(120.min(cur_side), cur_side);
                             imp.left_clamp.set_maximum_size(cur_side.max(220));
                             if !narrow {
                                 imp.left_inner_box.set_size_request(cur_side, -1);
@@ -1956,33 +2078,27 @@ impl HesperLyricsPage {
                         }
                     }
                 });
-                let anim = adw::TimedAnimation::new(&*imp.body_box, 1.0, 0.0, 340, target);
-                anim.set_easing(adw::Easing::EaseOutCubic);
-                let page_done = self.downgrade();
-                anim.connect_done(move |anim| {
-                    if let Some(page) = page_done.upgrade() {
-                        let imp = page.imp();
-                        {
-                            let mut current = imp.poster_anim.borrow_mut();
-                            if !current.as_ref().is_some_and(|active| active == anim) {
-                                return;
-                            }
-                            current.take();
-                        }
-                        imp.left_column.set_margin_start(0);
-                        imp.left_column.set_margin_end(0);
-                        imp.lyrics_slot.set_opacity(1.0);
-                        if !narrow || poster_mode {
-                            imp.cover_frame.set_responsive_size(120, target_cover_side);
-                            imp.left_clamp.set_maximum_size(target_cover_side.max(220));
-                            if !narrow {
-                                imp.left_inner_box.set_size_request(target_cover_side, -1);
-                            }
+                let anim = adw::TimedAnimation::new(
+                    &*imp.body_box,
+                    1.0,
+                    0.0,
+                    LYRICS_TRANSITION_MS,
+                    target,
+                );
+                anim.set_easing(adw::Easing::EaseInOutCubic);
+                self.play_poster_animation(anim, move |page| {
+                    let imp = page.imp();
+                    imp.left_column.set_margin_start(0);
+                    imp.left_column.set_margin_end(0);
+                    imp.lyrics_slot.set_opacity(1.0);
+                    if !narrow || poster_mode {
+                        imp.cover_frame.set_responsive_size(120, target_cover_side);
+                        imp.left_clamp.set_maximum_size(target_cover_side.max(220));
+                        if !narrow {
+                            imp.left_inner_box.set_size_request(target_cover_side, -1);
                         }
                     }
                 });
-                *imp.poster_anim.borrow_mut() = Some(anim.clone());
-                anim.play();
             }
         }
     }
@@ -2356,7 +2472,7 @@ mod tests {
     #[test]
     fn allocated_width_switches_between_stacked_lyrics_and_two_columns() {
         crate::run_gtk_test(|| {
-            crate::init_resources();
+            crate::load_base_stylesheet();
             let page = HesperLyricsPage::new();
             let imp = page.imp();
             let lyrics = LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
@@ -2370,7 +2486,13 @@ mod tests {
                 page.allocate(width, 800, -1, None);
             };
 
+            allocate(500);
+            let compact_seek_width = page.seek_scale().width();
+            assert!(compact_seek_width >= 260);
+            assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
+
             allocate(879);
+            assert!(page.seek_scale().width() > compact_seek_width);
             assert!(page.is_narrow());
             assert!(page.lyrics_slot().is_visible());
             assert_eq!(imp.body_box.orientation(), gtk::Orientation::Vertical);
@@ -2387,6 +2509,21 @@ mod tests {
                 (56, 56)
             );
             assert_eq!(lyrics.width(), imp.body_box.width());
+            let cover_origin = page
+                .cover_frame()
+                .compute_point(&lyrics, &graphene::Point::zero())
+                .unwrap();
+            assert_eq!(
+                cover_origin.x().round() as i32,
+                compact_lyrics_text_inset(lyrics.width(), lyrics.height())
+            );
+            let cover_below_top_bar = page
+                .cover_frame()
+                .compute_point(&*imp.top_bar, &graphene::Point::zero())
+                .unwrap()
+                .y()
+                - imp.top_bar.height() as f32;
+            assert!(cover_below_top_bar >= 24.0);
 
             page.set_has_lyrics(false);
             allocate(879);
@@ -2411,7 +2548,7 @@ mod tests {
     }
 
     #[test]
-    fn rapid_lyrics_visibility_toggles_interrupt_poster_animation() {
+    fn rapid_track_changes_and_lyrics_toggles_interrupt_animations() {
         crate::run_gtk_test(|| {
             crate::init_resources();
             let page = HesperLyricsPage::new();
@@ -2428,6 +2565,31 @@ mod tests {
             page.prepare_for_window_size(1280, 800);
             assert!(page.is_mapped());
 
+            let mut snapshot = PlaybackSnapshot {
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: "track-0".into(),
+                    title: "First track".into(),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    codec: "ALAC".into(),
+                    sample_rate_hz: 44_100,
+                    bit_depth: 16,
+                    channels: 2,
+                    duration_ms: 180_000,
+                }),
+                ..Default::default()
+            };
+            page.bind_snapshot(&snapshot);
+            let first_fade = page.imp().track_fade_anim.borrow().clone().unwrap();
+            snapshot.current_track.as_mut().unwrap().track_id = "track-1".into();
+            page.bind_snapshot(&snapshot);
+            let current_fade = page.imp().track_fade_anim.borrow().clone().unwrap();
+            first_fade.emit_by_name::<()>("done", &[]);
+            assert_eq!(
+                page.imp().track_fade_anim.borrow().as_ref(),
+                Some(&current_fade)
+            );
+
             let toggle = page.lyrics_visibility_toggle();
             toggle.set_active(false);
             let interrupted = page.imp().poster_anim.borrow().clone().unwrap();
@@ -2438,16 +2600,32 @@ mod tests {
             interrupted.emit_by_name::<()>("done", &[]);
             assert_eq!(page.imp().poster_anim.borrow().as_ref(), Some(&current));
 
-            for _ in 0..12 {
+            for track in 2..14 {
+                snapshot.current_track.as_mut().unwrap().track_id = format!("track-{track}");
+                page.bind_snapshot(&snapshot);
                 toggle.set_active(true);
                 assert!(page.lyrics_slot().is_visible());
                 toggle.set_active(false);
                 assert!(page.is_poster_mode());
             }
+            assert!(page.lyrics_slot().is_visible());
+            assert!(!page.lyrics_slot().can_target());
+            let fade_out = page.imp().poster_anim.borrow().clone().unwrap();
+            fade_out.skip();
+            assert!(!page.lyrics_slot().is_visible());
+            let move_poster = page.imp().poster_anim.borrow().clone().unwrap();
+            move_poster.skip();
+            assert_eq!(page.title_label().xalign(), 0.5);
+
             toggle.set_active(true);
             assert!(page.effective_lyrics_visible());
-            page.cancel_poster_animation();
+            assert!(page.lyrics_slot().is_visible());
+            assert!(page.lyrics_slot().can_target());
+            assert!(page.lyrics_slot().opacity() < 1.0);
+            let fade_in = page.imp().poster_anim.borrow().clone().unwrap();
+            fade_in.skip();
             assert!(page.imp().poster_anim.borrow().is_none());
+            assert!((page.lyrics_slot().opacity() - 1.0).abs() < f64::EPSILON);
             window.close();
             settings.set_gtk_enable_animations(animations_were_enabled);
         });

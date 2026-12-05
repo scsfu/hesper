@@ -631,6 +631,10 @@ togglebutton.hesper-drawer-toggle:checked {
   box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.24);
 }
 
+.hesper-lyrics-compact-header {
+  padding-top: 16px;
+}
+
 .hesper-lyrics-compact-header .hesper-lyrics-track-title {
   font-size: 18px;
 }
@@ -935,6 +939,12 @@ togglebutton.hesper-drawer-mode-pill:hover {
   border-radius: 6px;
   background-color: alpha(currentColor, 0.08);
   box-shadow: 0px 1px 4px rgba(0, 0, 0, 0.18);
+}
+
+.hesper-track-row-playback {
+  border-radius: 6px;
+  color: white;
+  background-color: rgba(0, 0, 0, 0.55);
 }
 
 /* 对话框/列表内保留的通用徽章药丸 */

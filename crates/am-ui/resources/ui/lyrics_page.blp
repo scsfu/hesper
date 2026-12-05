@@ -622,7 +622,7 @@ template $HesperLyricsPage: Gtk.Widget {
           styles ["flat", "circular", "hesper-lyrics-top-btn"]
         }
 
-        // 正中：上行官方对称 5 键（🔀 / ⏮ / ⏸ 正中 / ⏭ / 🔁）+ 下行紧密贴合 0:33 — 细进度条 — 4:35
+        // 五键居中。进度条使用下方独立一行，窄屏也无需与两侧按钮争抢宽度。
         [center]
         Gtk.Box center_controls_col {
           orientation: vertical;
@@ -684,45 +684,6 @@ template $HesperLyricsPage: Gtk.Widget {
               width-request: 32;
               height-request: 32;
               styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
-            }
-          }
-
-          Gtk.Box seek_section_box {
-            orientation: horizontal;
-            spacing: 10;
-            halign: center;
-            valign: center;
-
-            Gtk.Label position_label {
-              label: "0:00";
-              xalign: 1.0;
-              valign: center;
-              width-chars: 4;
-              styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
-            }
-
-            Gtk.Scale seek_scale {
-              orientation: horizontal;
-              width-request: 400;
-              hexpand: true;
-              draw-value: false;
-              valign: center;
-              styles ["hesper-seek-scale", "hesper-lyrics-seek-scale"]
-              adjustment: Gtk.Adjustment seek_adjustment {
-                lower: 0.0;
-                upper: 100.0;
-                step-increment: 1.0;
-                page-increment: 5.0;
-                value: 0.0;
-              };
-            }
-
-            Gtk.Label duration_label {
-              label: "0:00";
-              xalign: 0.0;
-              valign: center;
-              width-chars: 4;
-              styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
             }
           }
         }
@@ -802,6 +763,45 @@ template $HesperLyricsPage: Gtk.Widget {
             height-request: 36;
             styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-drawer-toggle"]
           }
+        }
+      }
+
+      Gtk.Box seek_section_box {
+        orientation: horizontal;
+        spacing: 10;
+        halign: center;
+        valign: center;
+
+        Gtk.Label position_label {
+          label: "0:00";
+          xalign: 1.0;
+          valign: center;
+          width-chars: 4;
+          styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
+        }
+
+        Gtk.Scale seek_scale {
+          orientation: horizontal;
+          width-request: 260;
+          hexpand: true;
+          draw-value: false;
+          valign: center;
+          styles ["hesper-seek-scale", "hesper-lyrics-seek-scale"]
+          adjustment: Gtk.Adjustment seek_adjustment {
+            lower: 0.0;
+            upper: 100.0;
+            step-increment: 1.0;
+            page-increment: 5.0;
+            value: 0.0;
+          };
+        }
+
+        Gtk.Label duration_label {
+          label: "0:00";
+          xalign: 0.0;
+          valign: center;
+          width-chars: 4;
+          styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
         }
       }
 

@@ -372,10 +372,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                 child: Adw.ToolbarView {
                   [top]
                   Adw.HeaderBar {
+                    show-back-button: false;
                     title-widget: Adw.WindowTitle header_title {
                       title: "Hesper";
                       subtitle: "Lossless Apple Music";
                     };
+
+                    [start]
+                    Gtk.Button content_back_button {
+                      icon-name: "go-previous-symbolic";
+                      tooltip-text: "Back to Sidebar";
+                      visible: false;
+                    }
 
                     [end]
                     Gtk.Button open_settings_button {

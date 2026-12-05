@@ -5,226 +5,217 @@ template $HesperAccountPage: Adw.NavigationPage {
   title: "Account & Wrapper v2";
   tag: "account";
 
-  child: Adw.ToolbarView {
-    [top]
-    Adw.HeaderBar {
-      show-start-title-buttons: false;
-      show-end-title-buttons: false;
-      styles ["flat"]
-    }
+  child: Gtk.ScrolledWindow {
+    hscrollbar-policy: never;
+    vexpand: true;
+    hexpand: true;
 
-    content: Gtk.ScrolledWindow {
-      hscrollbar-policy: never;
-      vexpand: true;
-      hexpand: true;
+    Adw.Clamp {
+      maximum-size: 620;
+      margin-top: 16;
+      margin-bottom: 24;
+      margin-start: 16;
+      margin-end: 16;
 
-      Adw.Clamp {
-        maximum-size: 620;
-        margin-top: 16;
-        margin-bottom: 24;
-        margin-start: 16;
-        margin-end: 16;
+      Gtk.Box {
+        orientation: vertical;
+        spacing: 18;
 
-        Gtk.Box {
-          orientation: vertical;
-          spacing: 18;
+        Adw.PreferencesGroup status_group {
+          title: "Apple Music Account";
 
-          Adw.PreferencesGroup status_group {
-            title: "Apple Music Account";
+          Adw.ActionRow account_status_row {
+            title: "Session Status";
+            subtitle: "Not signed in";
+            use-markup: false;
 
-            Adw.ActionRow account_status_row {
-              title: "Session Status";
-              subtitle: "Not signed in";
-              use-markup: false;
-
-              [suffix]
-              Gtk.Button refresh_account_btn {
-                label: "Refresh";
-                valign: center;
-              }
-            }
-
-            Adw.ActionRow preview_banner_row {
-              title: "Playback Mode";
-              subtitle: "Preview-only until Wrapper v2 (127.0.0.1) is connected";
-              use-markup: false;
+            [suffix]
+            Gtk.Button refresh_account_btn {
+              label: "Refresh";
+              valign: center;
             }
           }
 
-          Adw.PreferencesGroup import_group {
-            title: "Credentials Import (Stored via Secret Service)";
-            description: "Tokens and cookies are stored encrypted in the system keyring and are never logged.";
+          Adw.ActionRow preview_banner_row {
+            title: "Playback Mode";
+            subtitle: "Preview-only until Wrapper v2 (127.0.0.1) is connected";
+            use-markup: false;
+          }
+        }
 
-            Adw.ActionRow cookie_file_row {
-              title: "Netscape cookies.txt";
-              subtitle: "Import music.apple.com cookies exported from your browser";
+        Adw.PreferencesGroup import_group {
+          title: "Credentials Import (Stored via Secret Service)";
+          description: "Tokens and cookies are stored encrypted in the system keyring and are never logged.";
 
-              [suffix]
-              Gtk.Button choose_cookie_file_btn {
-                label: "Choose File…";
-                valign: center;
-              }
+          Adw.ActionRow cookie_file_row {
+            title: "Netscape cookies.txt";
+            subtitle: "Import music.apple.com cookies exported from your browser";
+
+            [suffix]
+            Gtk.Button choose_cookie_file_btn {
+              label: "Choose File…";
+              valign: center;
             }
+          }
 
-            Adw.ExpanderRow cookie_paste_expander {
-              title: "Paste Netscape Cookie Text";
-              subtitle: "Paste cookies.txt contents directly";
+          Adw.ExpanderRow cookie_paste_expander {
+            title: "Paste Netscape Cookie Text";
+            subtitle: "Paste cookies.txt contents directly";
 
-              Gtk.Box {
-                orientation: vertical;
-                spacing: 8;
-                margin-top: 8;
-                margin-bottom: 8;
-                margin-start: 12;
-                margin-end: 12;
+            Gtk.Box {
+              orientation: vertical;
+              spacing: 8;
+              margin-top: 8;
+              margin-bottom: 8;
+              margin-start: 12;
+              margin-end: 12;
 
-                Gtk.ScrolledWindow {
-                  height-request: 96;
-                  has-frame: true;
+              Gtk.ScrolledWindow {
+                height-request: 96;
+                has-frame: true;
 
-                  Gtk.TextView cookie_text_view {
-                    wrap-mode: word_char;
-                    monospace: true;
-                  }
-                }
-
-                Gtk.Button import_cookie_text_btn {
-                  label: "Import Cookie Text";
-                  halign: end;
-                  styles ["suggested-action"]
+                Gtk.TextView cookie_text_view {
+                  wrap-mode: word_char;
+                  monospace: true;
                 }
               }
-            }
 
-            Adw.PasswordEntryRow manual_token_entry {
-              title: "Manual media-user-token";
-
-              [suffix]
-              Gtk.Button import_token_btn {
-                label: "Save";
-                valign: center;
+              Gtk.Button import_cookie_text_btn {
+                label: "Import Cookie Text";
+                halign: end;
                 styles ["suggested-action"]
               }
             }
           }
 
-          Adw.PreferencesGroup wrapper_group {
-            title: "Wrapper v2 (Loopback FairPlay Bridge)";
-            description: "Only loopback hosts (127.0.0.1, ::1, localhost) are accepted.";
+          Adw.PasswordEntryRow manual_token_entry {
+            title: "Manual media-user-token";
 
-            Adw.EntryRow wrapper_url_entry {
-              title: "Wrapper v2 URL";
-              text: "http://127.0.0.1:8080";
+            [suffix]
+            Gtk.Button import_token_btn {
+              label: "Save";
+              valign: center;
+              styles ["suggested-action"]
+            }
+          }
+        }
 
-              [suffix]
-              Gtk.Button wrapper_check_btn {
-                label: "Save & Check";
-                valign: center;
+        Adw.PreferencesGroup wrapper_group {
+          title: "Wrapper v2 (Loopback FairPlay Bridge)";
+          description: "Only loopback hosts (127.0.0.1, ::1, localhost) are accepted.";
+
+          Adw.EntryRow wrapper_url_entry {
+            title: "Wrapper v2 URL";
+            text: "http://127.0.0.1:8080";
+
+            [suffix]
+            Gtk.Button wrapper_check_btn {
+              label: "Save & Check";
+              valign: center;
+              styles ["suggested-action"]
+            }
+          }
+
+          Adw.ActionRow wrapper_health_row {
+            title: "Health & Protocol";
+            subtitle: "Not checked";
+            use-markup: false;
+          }
+
+          Adw.EntryRow wrapper_apple_id_entry {
+            title: "Apple ID";
+            input-purpose: email;
+          }
+
+          Adw.PasswordEntryRow wrapper_password_entry {
+            title: "Password";
+          }
+
+          Adw.ActionRow wrapper_login_row {
+            title: "Wrapper v2 Session";
+            subtitle: "Sign in via loopback Wrapper v2 (credentials are never saved or logged)";
+            use-markup: false;
+
+            [suffix]
+            Gtk.Button wrapper_login_btn {
+              label: "Sign In";
+              valign: center;
+              styles ["suggested-action"]
+            }
+          }
+        }
+
+        Gtk.Label wrapper_validation_label {
+          visible: false;
+          wrap: true;
+          xalign: 0.0;
+          styles ["error", "caption"]
+        }
+
+        Adw.PreferencesGroup two_factor_group {
+          title: "Two-Factor Authentication";
+          description: "Enter the 6-digit Apple 2FA verification code requested by Wrapper v2, or cancel to release the worker lock.";
+          visible: false;
+
+          Adw.EntryRow two_factor_code_entry {
+            title: "6-Digit 2FA Code";
+            input-purpose: digits;
+          }
+
+          Adw.ActionRow {
+            title: "Challenge Actions";
+
+            [suffix]
+            Gtk.Box {
+              orientation: horizontal;
+              spacing: 8;
+              valign: center;
+
+              Gtk.Button cancel_2fa_btn {
+                label: "Cancel";
+                styles ["destructive-action"]
+              }
+
+              Gtk.Button submit_2fa_btn {
+                label: "Submit 2FA";
                 styles ["suggested-action"]
               }
             }
+          }
+        }
 
-            Adw.ActionRow wrapper_health_row {
-              title: "Health & Protocol";
-              subtitle: "Not checked";
-              use-markup: false;
-            }
+        Adw.PreferencesGroup guide_group {
+          title: "Preview-Only &amp; Wrapper v2 Setup Guide";
 
-            Adw.EntryRow wrapper_apple_id_entry {
-              title: "Apple ID";
-              input-purpose: email;
-            }
+          Adw.ExpanderRow wrapper_guide_expander {
+            title: "How to enable full Lossless & Hi-Res playback";
+            subtitle: "Run Wrapper v2 bound strictly to 127.0.0.1";
+            use-markup: false;
 
-            Adw.PasswordEntryRow wrapper_password_entry {
-              title: "Password";
-            }
+            Gtk.Box {
+              orientation: vertical;
+              spacing: 8;
+              margin-top: 8;
+              margin-bottom: 10;
+              margin-start: 12;
+              margin-end: 12;
 
-            Adw.ActionRow wrapper_login_row {
-              title: "Wrapper v2 Session";
-              subtitle: "Sign in via loopback Wrapper v2 (credentials are never saved or logged)";
-              use-markup: false;
-
-              [suffix]
-              Gtk.Button wrapper_login_btn {
-                label: "Sign In";
-                valign: center;
-                styles ["suggested-action"]
+              Gtk.Label wrapper_guide_label {
+                wrap: true;
+                selectable: true;
+                xalign: 0.0;
+                label: "docker run -d --name hesper-wrapper \\\n  -p 127.0.0.1:8080:8080 \\\n  -v wrapper_data:/app/data \\\n  wrapper-v2:1.0.1";
+                styles ["hesper-code-preview"]
               }
-            }
-          }
 
-          Gtk.Label wrapper_validation_label {
-            visible: false;
-            wrap: true;
-            xalign: 0.0;
-            styles ["error", "caption"]
-          }
-
-          Adw.PreferencesGroup two_factor_group {
-            title: "Two-Factor Authentication";
-            description: "Enter the 6-digit Apple 2FA verification code requested by Wrapper v2, or cancel to release the worker lock.";
-            visible: false;
-
-            Adw.EntryRow two_factor_code_entry {
-              title: "6-Digit 2FA Code";
-              input-purpose: digits;
-            }
-
-            Adw.ActionRow {
-              title: "Challenge Actions";
-
-              [suffix]
-              Gtk.Box {
-                orientation: horizontal;
-                spacing: 8;
-                valign: center;
-
-                Gtk.Button cancel_2fa_btn {
-                  label: "Cancel";
-                  styles ["destructive-action"]
-                }
-
-                Gtk.Button submit_2fa_btn {
-                  label: "Submit 2FA";
-                  styles ["suggested-action"]
-                }
-              }
-            }
-          }
-
-          Adw.PreferencesGroup guide_group {
-            title: "Preview-Only &amp; Wrapper v2 Setup Guide";
-
-            Adw.ExpanderRow wrapper_guide_expander {
-              title: "How to enable full Lossless & Hi-Res playback";
-              subtitle: "Run Wrapper v2 bound strictly to 127.0.0.1";
-              use-markup: false;
-
-              Gtk.Box {
-                orientation: vertical;
-                spacing: 8;
-                margin-top: 8;
-                margin-bottom: 10;
-                margin-start: 12;
-                margin-end: 12;
-
-                Gtk.Label wrapper_guide_label {
-                  wrap: true;
-                  selectable: true;
-                  xalign: 0.0;
-                  label: "docker run -d --name hesper-wrapper \\\n  -p 127.0.0.1:8080:8080 \\\n  -v wrapper_data:/app/data \\\n  wrapper-v2:1.0.1";
-                  styles ["hesper-code-preview"]
-                }
-
-                Gtk.Button copy_wrapper_cmd_btn {
-                  label: "Copy Docker Command";
-                  halign: end;
-                }
+              Gtk.Button copy_wrapper_cmd_btn {
+                label: "Copy Docker Command";
+                halign: end;
               }
             }
           }
         }
       }
-    };
+    }
   };
 }
