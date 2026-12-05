@@ -7,6 +7,7 @@ pub mod fallback;
 pub mod offset;
 pub mod playback;
 pub mod queue;
+pub mod session;
 pub mod theme;
 
 pub use cache::{CacheStats, XdgCacheStore, format_human_size};
@@ -15,7 +16,9 @@ pub use clock::{
     AtomicClockStore, AudioClockReader, AudioClockSnapshot, ClockReading,
     compute_extrapolated_position,
 };
-pub use config::{HesperConfig, HiresPipewireConfigGuide, normalize_persisted_page_key};
+pub use config::{
+    HesperConfig, HiresPipewireConfigGuide, normalize_last_page_key, normalize_persisted_page_key,
+};
 pub use fallback::{AudioFallbackEvent, AudioFallbackState, AudioRouteTarget, StreamMediaKind};
 pub use offset::{DeviceOffsetKey, LyricsOffsetStore, OutputRouteMode};
 pub use playback::{
@@ -27,4 +30,5 @@ pub use queue::{
     PlaybackControlState, PlaybackQueueEngine, QueueAdvance, QueueEntryOrigin, QueueSource,
     QueueTrackId, RemoveQueueOutcome, RepeatMode,
 };
+pub use session::{PlaybackSession, SessionTrack};
 pub use theme::{DynamicPalette, RgbaColor};

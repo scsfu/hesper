@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use am_core::OutputRouteMode;
 use regex::Regex;
@@ -43,6 +44,10 @@ pub struct PreviewAsset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogSong {
     pub id: String,
+    pub library_id: Option<String>,
+    pub artist_id: Option<String>,
+    pub album_id: Option<String>,
+    pub is_explicit: bool,
     pub name: String,
     pub artist_name: String,
     pub album_name: String,
@@ -107,10 +112,21 @@ pub struct ArtistDetail {
     pub name: String,
     pub genre: String,
     pub artwork_url: Option<String>,
+    pub biography: Option<String>,
     pub library_albums: Vec<CatalogCollectionSummary>,
     pub top_songs: Vec<CatalogSong>,
     pub catalog_albums: Vec<CatalogCollectionSummary>,
     pub singles: Vec<CatalogCollectionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumDetail {
+    pub artist_id: Option<String>,
+    pub catalog_id: Option<String>,
+    pub genre: Option<String>,
+    pub year: Option<String>,
+    pub artwork_color: Option<String>,
+    pub in_library: bool,
 }
 
 /// 专辑或歌单完整详情（含曲目列表）。
@@ -122,6 +138,7 @@ pub struct CatalogCollection {
     pub subtitle: String,
     pub description: Option<String>,
     pub artwork_url: Option<String>,
+    pub album: Option<AlbumDetail>,
     pub tracks: Vec<CatalogSong>,
 }
 
@@ -479,6 +496,46 @@ pub struct AmpClient<S: SecretStorage> {
     http: Client,
     auth: Arc<AuthSessionManager<S>>,
     base_url: String,
+    library_catalog_index: LibraryCatalogIndex,
+}
+
+#[derive(Default)]
+struct LibraryCatalogIndex {
+    generation: AtomicU64,
+    songs: tokio::sync::Mutex<Option<CatalogIndexEntry>>,
+    albums: tokio::sync::Mutex<Option<CatalogIndexEntry>>,
+    artists: tokio::sync::Mutex<Option<CatalogIndexEntry>>,
+}
+
+struct CatalogIndexEntry {
+    generation: u64,
+    catalog_to_library: HashMap<String, String>,
+    fetched_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum LibraryResource {
+    Songs,
+    Albums,
+    Artists,
+}
+
+impl LibraryResource {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Songs => "songs",
+            Self::Albums => "albums",
+            Self::Artists => "artists",
+        }
+    }
+
+    fn index(self, index: &LibraryCatalogIndex) -> &tokio::sync::Mutex<Option<CatalogIndexEntry>> {
+        match self {
+            Self::Songs => &index.songs,
+            Self::Albums => &index.albums,
+            Self::Artists => &index.artists,
+        }
+    }
 }
 
 impl<S: SecretStorage> AmpClient<S> {
@@ -495,6 +552,7 @@ impl<S: SecretStorage> AmpClient<S> {
             http,
             auth,
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            library_catalog_index: LibraryCatalogIndex::default(),
         }
     }
 
@@ -522,7 +580,7 @@ impl<S: SecretStorage> AmpClient<S> {
             storefront.trim()
         };
         let url = format!(
-            "{}/v1/catalog/{sf}/songs/{song_id}?extend=extendedAssetUrls",
+            "{}/v1/catalog/{sf}/songs/{song_id}?extend=extendedAssetUrls&include=artists,albums",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, false).await?;
@@ -911,12 +969,57 @@ impl<S: SecretStorage> AmpClient<S> {
             CatalogCollectionKind::Album => "albums",
             CatalogCollectionKind::Playlist => "playlists",
         };
+        let include = match kind {
+            CatalogCollectionKind::Album => "tracks,artists",
+            CatalogCollectionKind::Playlist => "tracks",
+        };
         let url = format!(
-            "{}/v1/catalog/{sf}/{resource}/{collection_id}?include=tracks&extend=extendedAssetUrls",
+            "{}/v1/catalog/{sf}/{resource}/{collection_id}?include={include}&include[songs]=artists,albums&extend=extendedAssetUrls",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, false).await?;
-        parse_catalog_collection_json(&json, kind, collection_id)
+        let mut collection = parse_catalog_collection_json(&json, kind, collection_id)?;
+        let mut next = collection_tracks_next(&json).map(ToOwned::to_owned);
+        let mut visited = HashSet::new();
+        while let Some(path) = next.filter(|p| p.starts_with("/v1/")) {
+            if !visited.insert(path.clone()) {
+                break;
+            }
+            let page = self
+                .get_json_with_auth(&format!("{}{path}", self.base_url), false)
+                .await?;
+            if let Some(items) = page.get("data").and_then(Value::as_array) {
+                collection.tracks.extend(
+                    items
+                        .iter()
+                        .filter_map(|item| parse_song_node(resolve_map_node(&page, item)).ok()),
+                );
+            }
+            next = non_empty_str(page.get("next")).map(ToOwned::to_owned);
+        }
+        if let Some(album) = collection.album.as_mut() {
+            for track in &mut collection.tracks {
+                track.album_id.get_or_insert_with(|| collection.id.clone());
+                if track.artist_id.is_none() && track.artist_name == collection.subtitle {
+                    track.artist_id.clone_from(&album.artist_id);
+                }
+            }
+            if self
+                .auth
+                .media_user_token()
+                .await
+                .is_ok_and(|token| token.is_some())
+                && let Ok(membership) = self
+                    .fetch_library_catalog_mapping(
+                        LibraryResource::Albums,
+                        std::slice::from_ref(&collection.id),
+                    )
+                    .await
+            {
+                album.in_library = membership.contains_key(&collection.id);
+            }
+        }
+        Ok(collection)
     }
 
     /// 分页获取用户个人资料库歌曲（含可选 catalog 关系与 `reportingId` 目录封面补全）。
@@ -928,7 +1031,7 @@ impl<S: SecretStorage> AmpClient<S> {
     ) -> Result<LibraryPage<CatalogSong>, AmpError> {
         let clamped_limit = limit.clamp(1, 100);
         let url = format!(
-            "{}/v1/me/library/songs?limit={clamped_limit}&offset={offset}&include=catalog&extend=extendedAssetUrls",
+            "{}/v1/me/library/songs?limit={clamped_limit}&offset={offset}&include=catalog&include[songs]=artists,albums&extend=extendedAssetUrls",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, true).await?;
@@ -1081,11 +1184,27 @@ impl<S: SecretStorage> AmpClient<S> {
     ) -> Result<ArtistDetail, AmpError> {
         let sf = normalize_storefront(storefront);
         let lang = amp_locale_tag();
-        let lib_id = library_artist_id.map(str::trim).filter(|s| !s.is_empty());
+        let library_artist_id = library_artist_id.map(str::trim).filter(|s| !s.is_empty());
         let mut cat_id = catalog_artist_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let mapped_library_id = if library_artist_id.is_none()
+            && let Some(cid) = cat_id.as_ref()
+            && self
+                .auth
+                .media_user_token()
+                .await
+                .is_ok_and(|token| token.is_some())
+        {
+            self.fetch_library_catalog_mapping(LibraryResource::Artists, std::slice::from_ref(cid))
+                .await
+                .ok()
+                .and_then(|mut mapping| mapping.remove(cid))
+        } else {
+            None
+        };
+        let lib_id = library_artist_id.or(mapped_library_id.as_deref());
 
         let mut library_albums = Vec::new();
         let mut fallback_name = None;
@@ -1117,12 +1236,12 @@ impl<S: SecretStorage> AmpClient<S> {
 
         if let Some(cid) = cat_id {
             let cat_url = format!(
-                "{}/v1/catalog/{sf}/artists/{cid}?views=top-songs,full-albums,singles&limit[views]=12&extend=extendedAssetUrls&l={lang}",
+                "{}/v1/catalog/{sf}/artists/{cid}?views=top-songs,full-albums,singles&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,artistBio&l={lang}",
                 self.base_url
             );
             let cat_json = self.get_json_with_auth(&cat_url, false).await?;
             let mut detail = parse_catalog_artist_detail_json(&cat_json, &cid, library_albums)?;
-            if let Some(lid) = lib_id {
+            if let Some(lid) = library_artist_id {
                 detail.id = lid.to_string();
                 detail.catalog_id = Some(cid);
             }
@@ -1143,6 +1262,7 @@ impl<S: SecretStorage> AmpClient<S> {
             name: fallback_name.unwrap_or_else(|| "Library Artist".to_string()),
             genre: String::new(),
             artwork_url: library_albums.first().and_then(|a| a.artwork_url.clone()),
+            biography: None,
             library_albums,
             top_songs: Vec::new(),
             catalog_albums: Vec::new(),
@@ -1190,7 +1310,7 @@ impl<S: SecretStorage> AmpClient<S> {
             CatalogCollectionKind::Playlist => "playlists",
         };
         let url = format!(
-            "{}/v1/me/library/{resource}/{collection_id}?include=tracks,catalog&include[library-songs]=catalog&extend=extendedAssetUrls",
+            "{}/v1/me/library/{resource}/{collection_id}?include=tracks,catalog&include[albums]=artists&include[library-songs]=catalog&include[songs]=artists,albums&extend=extendedAssetUrls",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, true).await?;
@@ -1203,6 +1323,28 @@ impl<S: SecretStorage> AmpClient<S> {
             .await;
         if col.artwork_url.is_none() {
             col.artwork_url = col.tracks.iter().find_map(|t| t.artwork_url.clone());
+        }
+        let mut next = collection_tracks_next(&json).map(ToOwned::to_owned);
+        let mut visited = HashSet::new();
+        while let Some(path) = next.filter(|path| path.starts_with("/v1/")) {
+            if !visited.insert(path.clone()) {
+                break;
+            }
+            let page = self
+                .get_json_with_auth(&format!("{}{path}", self.base_url), true)
+                .await?;
+            if let Some(items) = page.get("data").and_then(Value::as_array) {
+                let mut tracks: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| {
+                        parse_library_song_node(&page, resolve_map_node(&page, item)).ok()
+                    })
+                    .collect();
+                self.backfill_library_songs_artwork(storefront, Some(items), &mut tracks)
+                    .await;
+                col.tracks.extend(tracks);
+            }
+            next = non_empty_str(page.get("next")).map(ToOwned::to_owned);
         }
         Ok(col)
     }
@@ -1638,6 +1780,62 @@ impl<S: SecretStorage> AmpClient<S> {
         ))
     }
 
+    pub async fn fetch_favorite_song_ids(
+        &self,
+        song_ids: &[String],
+    ) -> Result<HashSet<String>, AmpError> {
+        let mut favorites = HashSet::new();
+        for resource in ["songs", "library-songs"] {
+            let ids: Vec<&str> = song_ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| {
+                    if resource == "songs" {
+                        !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+                    } else {
+                        id.starts_with("i.")
+                    }
+                })
+                .collect();
+            for batch in ids.chunks(50) {
+                let mut url =
+                    url::Url::parse(&format!("{}/v1/me/ratings/{resource}", self.base_url))
+                        .map_err(|e| AmpError::Parse(e.to_string()))?;
+                url.query_pairs_mut().append_pair("ids", &batch.join(","));
+                let response = self
+                    .request_optional_json_with_auth(
+                        reqwest::Method::GET,
+                        url.as_str(),
+                        None,
+                        true,
+                        true,
+                    )
+                    .await;
+                match response {
+                    Ok(Some(json)) => {
+                        for item in json
+                            .get("data")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if item.pointer("/attributes/value").and_then(Value::as_i64) == Some(1)
+                                && let Some(id) = item.get("id").and_then(Value::as_str)
+                            {
+                                favorites.insert(id.to_owned());
+                            }
+                        }
+                    }
+                    Ok(None)
+                    | Err(AmpError::NotFound(_))
+                    | Err(AmpError::ApiStatus { status: 404, .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(favorites)
+    }
+
     /// 设置曲目个人评分（按 ID 类型分流 `songs` / `library-songs`）：`SongRating::Love` (`value = 1`) 或 `SongRating::Dislike` (`value = -1`)。
     pub async fn set_song_rating(&self, song_id: &str, rating: SongRating) -> Result<(), AmpError> {
         let (resource, resolved_id) = self.resolve_rating_target(song_id).await?;
@@ -1687,12 +1885,138 @@ impl<S: SecretStorage> AmpClient<S> {
     /// 将目录曲目添加到用户个人资料库（`POST /v1/me/library?ids[songs]={catalog_id}`，返回 `202 Accepted`）。
     pub async fn add_song_to_library(&self, song_id: &str) -> Result<(), AmpError> {
         let catalog_id = self.resolve_catalog_song_id(song_id).await?;
+        self.add_catalog_resource_to_library(LibraryResource::Songs, &catalog_id)
+            .await
+    }
+
+    pub async fn add_album_to_library(&self, album_id: &str) -> Result<(), AmpError> {
+        self.add_catalog_resource_to_library(LibraryResource::Albums, album_id)
+            .await
+    }
+
+    async fn add_catalog_resource_to_library(
+        &self,
+        resource: LibraryResource,
+        id: &str,
+    ) -> Result<(), AmpError> {
         let mut url = url::Url::parse(&format!("{}/v1/me/library", self.base_url))
             .map_err(|e| AmpError::Parse(e.to_string()))?;
-        url.query_pairs_mut().append_pair("ids[songs]", &catalog_id);
+        url.query_pairs_mut()
+            .append_pair(&format!("ids[{}]", resource.path()), id);
         let _ = self
             .request_optional_json_with_auth(reqwest::Method::POST, url.as_str(), None, true, true)
             .await?;
+        self.invalidate_library_catalog_index();
+        Ok(())
+    }
+
+    pub async fn fetch_library_song_ids(
+        &self,
+        song_ids: &[String],
+    ) -> Result<HashMap<String, String>, AmpError> {
+        self.fetch_library_catalog_mapping(LibraryResource::Songs, song_ids)
+            .await
+    }
+
+    async fn fetch_library_catalog_mapping(
+        &self,
+        resource: LibraryResource,
+        ids: &[String],
+    ) -> Result<HashMap<String, String>, AmpError> {
+        let ids: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+            .collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut index = resource.index(&self.library_catalog_index).lock().await;
+        let generation = self
+            .library_catalog_index
+            .generation
+            .load(Ordering::Acquire);
+        if let Some(cached) = index.as_ref()
+            && cached.generation == generation
+            && cached.fetched_at.elapsed() < Duration::from_secs(60)
+        {
+            return Ok(cached
+                .catalog_to_library
+                .iter()
+                .filter(|(id, _)| ids.contains(id.as_str()))
+                .map(|(id, library_id)| (id.clone(), library_id.clone()))
+                .collect());
+        }
+
+        // Library IDs are opaque, and AMP's library listings expose the catalog
+        // identifier as a relationship on each resource.
+        let mut mapping = HashMap::new();
+        let mut next = Some(format!(
+            "/v1/me/library/{}?limit=100&include=catalog",
+            resource.path()
+        ));
+        let mut visited = HashSet::new();
+        while let Some(path) = next.filter(|path| path.starts_with("/v1/me/library/")) {
+            if !visited.insert(path.clone()) {
+                break;
+            }
+            let mut request_url = url::Url::parse(&format!("{}{path}", self.base_url))
+                .map_err(|err| AmpError::Parse(err.to_string()))?;
+            let has_catalog = request_url.query_pairs().any(|(key, _)| key == "include");
+            let has_limit = request_url.query_pairs().any(|(key, _)| key == "limit");
+            if !has_catalog {
+                request_url
+                    .query_pairs_mut()
+                    .append_pair("include", "catalog");
+            }
+            if !has_limit {
+                request_url.query_pairs_mut().append_pair("limit", "100");
+            }
+            let json = self.get_json_with_auth(request_url.as_str(), true).await?;
+            for item in json
+                .get("data")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let item = resolve_map_node(&json, item);
+                if let Some(catalog_id) = catalog_relationship_id(item)
+                    .or_else(|| non_empty_str(item.pointer("/attributes/playParams/catalogId")))
+                    && let Some(library_id) = non_empty_str(item.get("id"))
+                {
+                    mapping.insert(catalog_id.to_owned(), library_id.to_owned());
+                }
+            }
+            next = non_empty_str(json.get("next")).map(ToOwned::to_owned);
+        }
+        let result = mapping
+            .iter()
+            .filter(|(id, _)| ids.contains(id.as_str()))
+            .map(|(id, library_id)| (id.clone(), library_id.clone()))
+            .collect();
+        *index = Some(CatalogIndexEntry {
+            generation,
+            catalog_to_library: mapping,
+            fetched_at: Instant::now(),
+        });
+        Ok(result)
+    }
+
+    pub fn invalidate_library_catalog_index(&self) {
+        self.library_catalog_index
+            .generation
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub async fn remove_song_from_library(&self, library_id: &str) -> Result<(), AmpError> {
+        if !library_id.starts_with("i.") || library_id.contains(['/', '?', '#']) {
+            return Err(AmpError::NotFound(library_id.to_owned()));
+        }
+        let url = format!("{}/v1/me/library/songs/{library_id}", self.base_url);
+        let _ = self
+            .request_optional_json_with_auth(reqwest::Method::DELETE, &url, None, true, true)
+            .await?;
+        self.invalidate_library_catalog_index();
         Ok(())
     }
 
@@ -2218,6 +2542,7 @@ pub fn parse_catalog_collection_json(
 ) -> Result<CatalogCollection, AmpError> {
     let item = v
         .pointer("/data/0")
+        .map(|item| resolve_map_node(v, item))
         .ok_or_else(|| AmpError::NotFound(fallback_id.to_string()))?;
     let id = item
         .get("id")
@@ -2261,7 +2586,7 @@ pub fn parse_catalog_collection_json(
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|node| parse_song_node(node).ok())
+                .filter_map(|node| parse_song_node(resolve_map_node(v, node)).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -2273,8 +2598,55 @@ pub fn parse_catalog_collection_json(
         subtitle,
         description,
         artwork_url,
+        album: (kind == CatalogCollectionKind::Album).then(|| parse_album_detail(v, item, false)),
         tracks,
     })
+}
+
+fn catalog_relationship_id(item: &Value) -> Option<&str> {
+    non_empty_str(item.pointer("/relationships/catalog/data/0/id"))
+}
+
+fn collection_tracks_next(root: &Value) -> Option<&str> {
+    let item = resolve_map_node(root, root.pointer("/data/0")?);
+    non_empty_str(item.pointer("/relationships/tracks/next"))
+}
+
+fn relationship_id(item: &Value, relationship: &str) -> Option<String> {
+    non_empty_str(
+        item.get("relationships")?
+            .get(relationship)?
+            .pointer("/data/0/id"),
+    )
+    .map(ToOwned::to_owned)
+}
+
+fn parse_album_detail(root: &Value, item: &Value, in_library: bool) -> AlbumDetail {
+    let catalog = item
+        .pointer("/relationships/catalog/data/0")
+        .map(|node| resolve_map_node(root, node));
+    let attrs = item.get("attributes");
+    let attribute = |path| {
+        catalog
+            .and_then(|node| node.get("attributes"))
+            .and_then(|attrs| attrs.pointer(path))
+            .or_else(|| attrs.and_then(|attrs| attrs.pointer(path)))
+    };
+    AlbumDetail {
+        artist_id: catalog
+            .and_then(|node| relationship_id(node, "artists"))
+            .or_else(|| relationship_id(item, "artists")),
+        catalog_id: catalog_relationship_id(item).map(ToOwned::to_owned),
+        genre: non_empty_str(attribute("/genreNames/0")).map(ToOwned::to_owned),
+        year: non_empty_str(attribute("/releaseDate"))
+            .and_then(|date| date.get(..4))
+            .filter(|year| year.bytes().all(|byte| byte.is_ascii_digit()))
+            .map(ToOwned::to_owned),
+        artwork_color: non_empty_str(attribute("/artwork/bgColor"))
+            .filter(|color| color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .map(ToOwned::to_owned),
+        in_library,
+    }
 }
 
 fn parse_search_songs_json(v: &Value) -> Result<Vec<CatalogSong>, AmpError> {
@@ -2354,6 +2726,10 @@ fn parse_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
 
     Ok(CatalogSong {
         id,
+        library_id: None,
+        artist_id: relationship_id(item, "artists"),
+        album_id: relationship_id(item, "albums"),
+        is_explicit: attrs.get("contentRating").and_then(Value::as_str) == Some("explicit"),
         name,
         artist_name,
         album_name,
@@ -2459,6 +2835,20 @@ fn parse_library_song_node(root: &Value, item: &Value) -> Result<CatalogSong, Am
 
     Ok(CatalogSong {
         id: playable_id,
+        library_id: non_empty_str(item.get("id"))
+            .filter(|id| id.starts_with("i."))
+            .map(ToOwned::to_owned),
+        artist_id: catalog_node
+            .and_then(|node| relationship_id(node, "artists"))
+            .or_else(|| relationship_id(item, "artists")),
+        album_id: catalog_node
+            .and_then(|node| relationship_id(node, "albums"))
+            .or_else(|| relationship_id(item, "albums")),
+        is_explicit: catalog_attrs
+            .and_then(|a| a.get("contentRating"))
+            .or_else(|| attrs.get("contentRating"))
+            .and_then(Value::as_str)
+            == Some("explicit"),
         name,
         artist_name,
         album_name,
@@ -2738,9 +3128,21 @@ pub fn parse_catalog_artist_detail_json(
         .unwrap_or("")
         .to_string();
     let artwork_url = attrs
-        .and_then(|a| a.pointer("/artwork/url"))
-        .and_then(Value::as_str)
-        .and_then(|u| format_artwork_url(u, 600));
+        .and_then(|a| {
+            non_empty_str(a.pointer("/editorialArtwork/staticDetailHero/url"))
+                .or_else(|| non_empty_str(a.pointer("/editorialArtwork/subscriptionHero/url")))
+                .or_else(|| non_empty_str(a.pointer("/editorialArtwork/storeFlowcase/url")))
+                .or_else(|| non_empty_str(a.pointer("/artwork/url")))
+        })
+        .and_then(|url| format_artwork_url_wh(url, 1440, 720));
+    let biography = attrs
+        .and_then(|attrs| {
+            non_empty_str(attrs.get("artistBio"))
+                .or_else(|| non_empty_str(attrs.pointer("/artistBio/standard")))
+                .or_else(|| non_empty_str(attrs.pointer("/editorialNotes/standard")))
+                .or_else(|| non_empty_str(attrs.pointer("/editorialNotes/short")))
+        })
+        .map(ToOwned::to_owned);
 
     let top_songs = node
         .pointer("/views/top-songs/data")
@@ -2786,6 +3188,7 @@ pub fn parse_catalog_artist_detail_json(
         name,
         genre,
         artwork_url,
+        biography,
         library_albums,
         top_songs,
         catalog_albums,
@@ -3902,6 +4305,7 @@ pub fn parse_library_collection_json(
 ) -> Result<CatalogCollection, AmpError> {
     let item = v
         .pointer("/data/0")
+        .map(|item| resolve_map_node(v, item))
         .ok_or_else(|| AmpError::NotFound(fallback_id.to_string()))?;
     let id = item
         .get("id")
@@ -3951,6 +4355,7 @@ pub fn parse_library_collection_json(
         subtitle,
         description,
         artwork_url,
+        album: (kind == CatalogCollectionKind::Album).then(|| parse_album_detail(v, item, true)),
         tracks,
     })
 }
@@ -4601,6 +5006,55 @@ track_gr128.m3u8
         .unwrap();
         assert!(parse_lyrics_ttml_json(&ttml_json).is_some());
         assert_eq!(parse_lyrics_ttml_json(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn library_album_preserves_its_catalog_link_and_track_relationships() {
+        let payload = serde_json::json!({
+            "data": [{
+                "id": "l.saved",
+                "attributes": {"name": "Saved Album", "artistName": "Artist"},
+                "relationships": {
+                    "catalog": {"data": [{
+                        "id": "202",
+                        "attributes": {
+                            "genreNames": ["Electronic"],
+                            "releaseDate": "2024-02-01",
+                            "artwork": {"bgColor": "1050a0"}
+                        },
+                        "relationships": {"artists": {"data": [{"id": "303"}]}}
+                    }]},
+                    "tracks": {"data": [{
+                        "id": "i.saved",
+                        "attributes": {"name": "Saved Song", "playParams": {"catalogId": "101"}},
+                        "relationships": {"catalog": {"data": [{
+                            "id": "101",
+                            "attributes": {"contentRating": "explicit"},
+                            "relationships": {
+                                "artists": {"data": [{"id": "303"}]},
+                                "albums": {"data": [{"id": "202"}]}
+                            }
+                        }]}}
+                    }]}
+                }
+            }]
+        });
+        let collection =
+            parse_library_collection_json(&payload, CatalogCollectionKind::Album, "l.saved")
+                .unwrap();
+        let album = collection.album.unwrap();
+        assert!(album.in_library);
+        assert_eq!(album.catalog_id.as_deref(), Some("202"));
+        assert_eq!(album.artist_id.as_deref(), Some("303"));
+        assert_eq!(album.genre.as_deref(), Some("Electronic"));
+        assert_eq!(album.year.as_deref(), Some("2024"));
+        assert_eq!(album.artwork_color.as_deref(), Some("1050a0"));
+        let track = &collection.tracks[0];
+        assert_eq!(track.id, "101");
+        assert_eq!(track.library_id.as_deref(), Some("i.saved"));
+        assert_eq!(track.artist_id.as_deref(), Some("303"));
+        assert_eq!(track.album_id.as_deref(), Some("202"));
+        assert!(track.is_explicit);
     }
 
     #[test]

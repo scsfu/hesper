@@ -879,8 +879,9 @@ mod imp {
         pub last_quality_text: RefCell<String>,
         pub last_nonzero_volume: Cell<f32>,
         pub narrow: Cell<bool>,
-        pub user_lyrics_visible: Cell<bool>,
+        pub user_wants_lyrics: Cell<bool>,
         pub has_lyrics: Cell<bool>,
+        pub track_inactive: Cell<bool>,
         pub hidden_cursor: OnceCell<Option<gdk::Cursor>>,
         pub cursor_hidden: Cell<bool>,
         pub poster_anim: RefCell<Option<adw::SpringAnimation>>,
@@ -989,8 +990,9 @@ mod imp {
                 last_quality_text: RefCell::new("Idle".to_string()),
                 last_nonzero_volume: Cell::new(1.0),
                 narrow: Cell::new(false),
-                user_lyrics_visible: Cell::new(true),
-                has_lyrics: Cell::new(true),
+                user_wants_lyrics: Cell::new(true),
+                has_lyrics: Cell::new(false),
+                track_inactive: Cell::new(true),
                 hidden_cursor: OnceCell::new(),
                 cursor_hidden: Cell::new(false),
                 poster_anim: RefCell::new(None),
@@ -1054,6 +1056,7 @@ mod imp {
             self.cover_frame.add_css_class("is-paused");
             self.obj().apply_menu_capabilities();
             self.obj().sync_track_rating_visuals();
+            self.obj().apply_lyrics_layout_mode();
             self.obj().wire_signals();
         }
 
@@ -1211,7 +1214,9 @@ impl HesperLyricsPage {
 
     fn apply_narrow_seek_width(&self, viewport_width: i32) {
         let imp = self.imp();
-        let width = (viewport_width / 2).clamp(260, 400);
+        // Leave room for both timestamps and the larger right corner group
+        // without letting the seek row shift away from the window center.
+        let width = (viewport_width / 2 - 80).clamp(170, 360);
         if imp.last_seek_bar_w.replace(width) != width {
             imp.seek_scale.set_size_request(width, -1);
         }
@@ -1294,7 +1299,11 @@ impl HesperLyricsPage {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
             {
-                page.set_user_lyrics_visible(btn.is_active());
+                if btn.is_sensitive() {
+                    page.set_user_lyrics_visible(btn.is_active());
+                } else {
+                    page.sync_lyrics_visibility_toggle();
+                }
             }
         });
 
@@ -1926,19 +1935,26 @@ impl HesperLyricsPage {
         self.imp().menu_capabilities.get()
     }
 
-    /// 切歌时预设当前曲目 ID 并立即清空评分图标，避免后续到达的 `PlaybackSnapshot` 擦除异步查询结果。
-    pub fn set_active_track_id(&self, track_id: Option<&str>) {
+    /// 重置曲目专属状态，保留用户选择的歌词显示偏好。
+    fn reset_for_track(&self, track_id: Option<String>) -> bool {
         let imp = self.imp();
-        let next = track_id.map(str::to_string);
-        if *imp.current_track_id.borrow() != next {
-            *imp.current_track_id.borrow_mut() = next;
-            imp.seek_controller.reset();
-            imp.clock_sampler.borrow_mut().reset();
-            imp.has_valid_clock_sample.set(false);
-            imp.track_favorite.set(false);
-            imp.track_disliked.set(false);
-            self.sync_track_rating_visuals();
+        if *imp.current_track_id.borrow() == track_id {
+            return false;
         }
+        *imp.current_track_id.borrow_mut() = track_id;
+        imp.seek_controller.reset();
+        imp.clock_sampler.borrow_mut().reset();
+        imp.has_valid_clock_sample.set(false);
+        imp.track_favorite.set(false);
+        imp.track_disliked.set(false);
+        self.sync_track_rating_visuals();
+        self.set_has_lyrics(false);
+        true
+    }
+
+    /// 切歌时预设曲目 ID，避免后续快照重置已到达的歌词或评分。
+    pub fn set_active_track_id(&self, track_id: Option<&str>) {
+        self.reset_for_track(track_id.map(str::to_owned));
     }
 
     /// 同步当前曲目的喜爱态（与第 4 行 ⭐ 按钮及 `⋮` 菜单项双向联动）。
@@ -2038,8 +2054,12 @@ impl HesperLyricsPage {
     }
 
     pub fn effective_lyrics_visible(&self) -> bool {
+        self.imp().user_wants_lyrics.get() && self.lyrics_available()
+    }
+
+    fn lyrics_available(&self) -> bool {
         let imp = self.imp();
-        imp.user_lyrics_visible.get() && imp.has_lyrics.get()
+        imp.has_lyrics.get() && !imp.track_inactive.get()
     }
 
     pub fn is_poster_mode(&self) -> bool {
@@ -2049,13 +2069,31 @@ impl HesperLyricsPage {
     pub fn set_user_lyrics_visible(&self, visible: bool) {
         let imp = self.imp();
         let prev_effective = self.effective_lyrics_visible();
-        imp.user_lyrics_visible.set(visible);
+        imp.user_wants_lyrics.set(visible);
+        self.sync_lyrics_visibility(prev_effective);
+    }
+
+    fn sync_lyrics_visibility_toggle(&self) {
+        let imp = self.imp();
+        let available = self.lyrics_available();
+        let visible = self.effective_lyrics_visible();
+        imp.lyrics_visibility_toggle.set_sensitive(available);
         if imp.lyrics_visibility_toggle.is_active() != visible {
             let prev = imp.suppress_signals.replace(true);
             imp.lyrics_visibility_toggle.set_active(visible);
             imp.suppress_signals.set(prev);
         }
-        if self.effective_lyrics_visible() != prev_effective {
+        imp.lyrics_visibility_toggle
+            .set_tooltip_text(Some(if available {
+                "Show / Hide Lyrics"
+            } else {
+                "No lyrics available for this track"
+            }));
+    }
+
+    fn sync_lyrics_visibility(&self, was_visible: bool) {
+        self.sync_lyrics_visibility_toggle();
+        if self.effective_lyrics_visible() != was_visible {
             self.transition_lyrics_visibility();
         }
     }
@@ -2063,17 +2101,10 @@ impl HesperLyricsPage {
     pub fn set_has_lyrics(&self, has_lyrics: bool) {
         let imp = self.imp();
         let prev_effective = self.effective_lyrics_visible();
-        imp.has_lyrics.set(has_lyrics);
-        imp.lyrics_visibility_toggle.set_sensitive(has_lyrics);
-        imp.lyrics_visibility_toggle
-            .set_tooltip_text(Some(if has_lyrics {
-                "Show / Hide Lyrics"
-            } else {
-                "No lyrics available for this track"
-            }));
-        if self.effective_lyrics_visible() != prev_effective {
-            self.transition_lyrics_visibility();
+        if imp.has_lyrics.replace(has_lyrics) == has_lyrics {
+            return;
         }
+        self.sync_lyrics_visibility(prev_effective);
     }
 
     fn transition_lyrics_visibility(&self) {
@@ -2308,17 +2339,14 @@ impl HesperLyricsPage {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
 
-        let incoming_track_id = snap.current_track.as_ref().map(|t| t.track_id.clone());
-        let track_changed = *imp.current_track_id.borrow() != incoming_track_id;
-        if track_changed {
-            *imp.current_track_id.borrow_mut() = incoming_track_id;
-            imp.seek_controller.reset();
-            imp.clock_sampler.borrow_mut().reset();
-            imp.has_valid_clock_sample.set(false);
-            imp.track_favorite.set(false);
-            imp.track_disliked.set(false);
-            self.sync_track_rating_visuals();
+        if self.reset_for_track(snap.current_track.as_ref().map(|t| t.track_id.clone())) {
             self.trigger_track_fade_animation();
+        }
+        let prev_lyrics_visible = self.effective_lyrics_visible();
+        let track_inactive =
+            snap.current_track.is_none() || matches!(snap.state, PlaybackState::Idle);
+        if imp.track_inactive.replace(track_inactive) != track_inactive {
+            self.sync_lyrics_visibility(prev_lyrics_visible);
         }
 
         if let Some(track) = &snap.current_track {
@@ -2691,6 +2719,81 @@ mod tests {
         0
     }
 
+    fn playing_snapshot(track_id: &str) -> PlaybackSnapshot {
+        PlaybackSnapshot {
+            state: PlaybackState::Playing,
+            current_track: Some(am_core::TrackMetadata {
+                track_id: track_id.into(),
+                title: "Track".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                codec: "ALAC".into(),
+                sample_rate_hz: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                duration_ms: 180_000,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn missing_lyrics_force_poster_without_overwriting_the_user_preference() {
+        crate::run_gtk_test(|| {
+            let page = HesperLyricsPage::new();
+            let toggle = page.lyrics_visibility_toggle();
+            let assert_poster = |available| {
+                assert!(page.is_poster_mode());
+                assert!(!page.lyrics_slot().is_visible());
+                assert!(!toggle.is_active());
+                assert_eq!(toggle.is_sensitive(), available);
+                assert_eq!(page.imp().left_column.halign(), gtk::Align::Center);
+            };
+            let assert_lyrics = || {
+                assert!(page.effective_lyrics_visible());
+                assert!(toggle.is_active());
+                assert!(toggle.is_sensitive());
+            };
+
+            assert_poster(false);
+            let mut first = playing_snapshot("first-with-lyrics");
+            page.set_active_track_id(Some("first-with-lyrics"));
+            page.set_has_lyrics(true);
+            assert_poster(false);
+            page.bind_snapshot(&first);
+            assert_lyrics();
+            first.state = PlaybackState::Paused;
+            page.bind_snapshot(&first);
+            assert_lyrics();
+            first.state = PlaybackState::Idle;
+            page.bind_snapshot(&first);
+            assert_poster(false);
+
+            for track_id in ["instrumental-1", "instrumental-2"] {
+                page.set_active_track_id(Some(track_id));
+                page.bind_snapshot(&playing_snapshot(track_id));
+                page.set_has_lyrics(false);
+                assert_poster(false);
+            }
+
+            page.bind_snapshot(&playing_snapshot("second-with-lyrics"));
+            page.set_has_lyrics(true);
+            assert_lyrics();
+            toggle.set_active(false);
+            assert_poster(true);
+            page.bind_snapshot(&playing_snapshot("instrumental-3"));
+            toggle.set_active(true);
+            assert_poster(false);
+            page.bind_snapshot(&playing_snapshot("third-with-lyrics"));
+            page.set_has_lyrics(true);
+            assert_poster(true);
+            toggle.set_active(true);
+            assert_lyrics();
+            page.bind_snapshot(&PlaybackSnapshot::default());
+            assert_poster(false);
+        });
+    }
+
     #[test]
     fn allocated_width_switches_between_stacked_lyrics_and_two_columns() {
         crate::run_gtk_test(|| {
@@ -2699,6 +2802,8 @@ mod tests {
             let imp = page.imp();
             let lyrics = LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
             page.mount_lyrics_view(&lyrics);
+            page.bind_snapshot(&playing_snapshot("layout"));
+            page.set_has_lyrics(true);
             let context = glib::MainContext::default();
             let allocate = |width| {
                 page.allocate(width, 800, -1, None);
@@ -2736,7 +2841,7 @@ mod tests {
 
             allocate(500);
             let compact_seek_width = page.seek_scale().width();
-            assert!(compact_seek_width >= 260);
+            assert!(compact_seek_width >= 170);
             assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
             assert_narrow_insets(500);
 
@@ -2850,9 +2955,21 @@ mod tests {
                 let play = imp.play_pause_button.compute_bounds(&page).unwrap();
                 assert!((play.x() + play.width() / 2.0 - width as f32 / 2.0).abs() <= 0.5);
                 let seek = page.seek_scale().compute_bounds(&page).unwrap();
-                assert!(play.y() + play.height() <= seek.y());
                 assert!((seek.center().x() - width as f32 / 2.0).abs() <= 0.5);
-                assert!(seek.width() >= 260.0);
+                assert!(seek.width() >= if width == 500 { 170.0 } else { 260.0 });
+                let position = imp.position_label.compute_bounds(&page).unwrap();
+                let duration = imp.duration_label.compute_bounds(&page).unwrap();
+                assert!(
+                    position.x() + position.width() <= seek.x()
+                        && seek.x() + seek.width() <= duration.x()
+                );
+                assert!((position.center().y() - seek.center().y()).abs() <= 0.5);
+                assert!((duration.center().y() - seek.center().y()).abs() <= 0.5);
+                let seek_row = imp.position_label.parent().unwrap().parent().unwrap();
+                let seek_row = seek_row.compute_bounds(&page).unwrap();
+                assert!((4.0..=6.0).contains(&(seek_row.y() - play.y() - play.height())));
+                assert_eq!(seek_row.height(), 36.0);
+                assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
             }
         });
     }
@@ -2871,6 +2988,8 @@ mod tests {
                 .unwrap(),
             )));
             page.mount_lyrics_view(&lyrics);
+            page.bind_snapshot(&playing_snapshot("narrow-artwork"));
+            page.set_has_lyrics(true);
             let artwork = gdk::MemoryTexture::new(
                 2,
                 2,
@@ -2909,9 +3028,10 @@ mod tests {
                 let text_x = pixels
                     .chunks_exact(stride)
                     .filter_map(|row| {
-                        row.chunks_exact(4).position(|pixel| {
-                            u32::from_ne_bytes(pixel.try_into().unwrap()) >> 24 > 32
-                        })
+                        row.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .position(|pixel| u32::from_ne_bytes(*pixel) >> 24 > 32)
                     })
                     .min()
                     .unwrap();
@@ -2940,6 +3060,9 @@ mod tests {
                 .unwrap(),
             )));
             page.mount_lyrics_view(&lyrics);
+            let mut snapshot = playing_snapshot("track-initial");
+            page.bind_snapshot(&snapshot);
+            page.set_has_lyrics(true);
             let artwork = gdk::MemoryTexture::new(
                 2,
                 2,
@@ -2990,8 +3113,8 @@ mod tests {
                 let pixels = surface.data().unwrap();
                 let (mut x0, mut y0, mut x1, mut y1) = (width, 800, 0, 0);
                 for (y, row) in pixels.chunks_exact(stride).enumerate() {
-                    for (x, pixel) in row.chunks_exact(4).enumerate() {
-                        if u32::from_ne_bytes(pixel.try_into().unwrap()) == 0xff00ff00 {
+                    for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                        if u32::from_ne_bytes(*pixel) == 0xff00ff00 {
                             x0 = x0.min(x as i32);
                             y0 = y0.min(y as i32);
                             x1 = x1.max(x as i32 + 1);
@@ -3010,24 +3133,12 @@ mod tests {
             assert_eq!(initial.placement.side, COMPACT_COVER_SIDE as f32);
             assert_rendered_cover(800, initial.placement);
 
-            let mut snapshot = PlaybackSnapshot {
-                current_track: Some(am_core::TrackMetadata {
-                    track_id: "track-0".into(),
-                    title: "First track".into(),
-                    artist: "Artist".into(),
-                    album: "Album".into(),
-                    codec: "ALAC".into(),
-                    sample_rate_hz: 44_100,
-                    bit_depth: 16,
-                    channels: 2,
-                    duration_ms: 180_000,
-                }),
-                ..Default::default()
-            };
+            snapshot.current_track.as_mut().unwrap().track_id = "track-0".into();
             page.bind_snapshot(&snapshot);
             let first_fade = page.imp().track_fade_anim.borrow().clone().unwrap();
             snapshot.current_track.as_mut().unwrap().track_id = "track-1".into();
             page.bind_snapshot(&snapshot);
+            page.set_has_lyrics(true);
             let current_fade = page.imp().track_fade_anim.borrow().clone().unwrap();
             first_fade.emit_by_name::<()>("done", &[]);
             assert_eq!(
@@ -3035,6 +3146,9 @@ mod tests {
                 Some(&current_fade)
             );
             current_fade.skip();
+            let restored_lyrics = imp.poster_anim.borrow().clone().unwrap();
+            restored_lyrics.skip();
+            draw(800);
 
             let toggle = page.lyrics_visibility_toggle();
             toggle.set_active(false);
@@ -3095,6 +3209,7 @@ mod tests {
             for track in 2..14 {
                 snapshot.current_track.as_mut().unwrap().track_id = format!("track-{track}");
                 page.bind_snapshot(&snapshot);
+                page.set_has_lyrics(true);
                 toggle.set_active(true);
                 assert!(page.lyrics_slot().is_visible());
                 toggle.set_active(false);

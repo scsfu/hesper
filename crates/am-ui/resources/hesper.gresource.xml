@@ -10,6 +10,7 @@
     <file>icons/scalable/actions/hesper-autoplay-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-star-outline-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-star-filled-badge-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-track-playing-symbolic.svg</file>
     <file>style.css</file>
   </gresource>
 </gresources>

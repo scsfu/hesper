@@ -141,6 +141,52 @@ button.hesper-cover-card:focus-visible {
   box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.22);
 }
 
+.hesper-album-title {
+  font-size: 30px;
+  font-weight: 800;
+}
+
+button.hesper-album-artist {
+  color: @accent_color;
+  padding: 2px 0;
+  min-height: 22px;
+  min-width: 0;
+}
+
+.hesper-artist-artwork {
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.32);
+}
+
+.hesper-artist-scroll-shade {
+  background-color: #000;
+}
+
+.hesper-artist-hero-gradient {
+  background-image: linear-gradient(to bottom, transparent 25%, alpha(#000, 0.70) 81%, @window_bg_color 100%);
+}
+
+.hesper-artist-hero-controls {
+  color: #fff;
+}
+
+.hesper-artist-title {
+  color: #fff;
+  text-shadow: 0 2px 12px alpha(#000, 0.72);
+  font-size: 44px;
+  font-weight: 800;
+}
+
+.hesper-artist-play {
+  min-width: 38px;
+  min-height: 38px;
+}
+
+.hesper-artist-sticky-bar {
+  padding: 6px 18px;
+  background-color: @window_bg_color;
+  border-bottom: 1px solid alpha(currentColor, 0.10);
+}
+
 searchentry.hesper-search-entry,
 entry.hesper-search-entry {
   min-height: 40px;
@@ -640,10 +686,10 @@ togglebutton.hesper-drawer-toggle:checked {
   font-size: 16px;
 }
 
-/* 全屏歌词页纤细素雅进度条：清空水平内缩，严格与封面/歌名/时间戳齐平 */
+/* 全屏进度条与两侧时间同排，清空水平内缩。 */
 scale.hesper-lyrics-seek-scale {
-  padding-top: 3px;
-  padding-bottom: 3px;
+  padding-top: 2px;
+  padding-bottom: 2px;
   padding-left: 0px;
   padding-right: 0px;
   margin-left: 0px;
@@ -959,6 +1005,75 @@ togglebutton.hesper-drawer-mode-pill:hover {
   border-radius: 6px;
   color: white;
   background-color: rgba(0, 0, 0, 0.55);
+}
+
+.hesper-track-table {
+  background-color: transparent;
+}
+
+.hesper-track-table > row.hesper-track-table-row,
+.hesper-track-table > row.hesper-track-table-header {
+  border-bottom: 1px solid alpha(white, 0.08);
+  border-radius: 0;
+  padding: 4px 8px;
+}
+
+.hesper-light .hesper-track-table > row.hesper-track-table-row,
+.hesper-light .hesper-track-table > row.hesper-track-table-header {
+  border-bottom-color: alpha(black, 0.08);
+}
+
+.hesper-track-table > row.hesper-track-table-row:hover {
+  background-color: alpha(currentColor, 0.045);
+}
+
+.hesper-track-table-header {
+  color: alpha(currentColor, 0.66);
+  font-size: 0.86em;
+  font-weight: 600;
+}
+
+.hesper-track-metadata-column,
+.hesper-track-duration,
+.hesper-track-number {
+  color: alpha(currentColor, 0.70);
+}
+
+.hesper-track-duration,
+.hesper-track-number {
+  font-feature-settings: "tnum";
+}
+
+.hesper-track-star,
+.hesper-track-number-indicator {
+  color: var(--accent-color);
+}
+
+label.hesper-track-explicit {
+  min-width: 13px;
+  min-height: 13px;
+  border-radius: 3px;
+  background-color: alpha(currentColor, 0.12);
+  font-size: 0.72em;
+  font-weight: 700;
+}
+
+button.hesper-track-column-link {
+  padding: 0;
+  min-height: 0;
+  min-width: 0;
+  background-color: transparent;
+}
+
+button.hesper-track-column-link:hover label {
+  text-decoration-line: underline;
+}
+
+menubutton.hesper-track-menu > button {
+  padding: 0;
+  min-width: 32px;
+  min-height: 32px;
+  font-size: 1.15em;
 }
 
 /* 对话框/列表内保留的通用徽章药丸 */

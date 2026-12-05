@@ -244,6 +244,10 @@ where
         &self.queue
     }
 
+    pub fn shuffle_order(&self) -> &[usize] {
+        &self.shuffle_order
+    }
+
     pub fn history(&self) -> &[T] {
         &self.history
     }
@@ -329,6 +333,32 @@ where
         }
     }
 
+    /// Restore queue contents, entry origins and the previous shuffled playback order.
+    pub fn restore_queue(
+        &mut self,
+        entries: Vec<(T, QueueEntryOrigin)>,
+        current_index: Option<usize>,
+        source: QueueSource,
+        shuffle_order: Vec<usize>,
+    ) {
+        let (tracks, origins) = entries.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+        self.replace_queue_with_source(tracks, current_index, source);
+        self.origins = origins;
+        if !self.controls.shuffle || shuffle_order.len() != self.queue.len() {
+            return;
+        }
+        let mut seen = vec![false; self.queue.len()];
+        if shuffle_order.iter().all(|&index| {
+            seen.get_mut(index)
+                .is_some_and(|entry| !std::mem::replace(entry, true))
+        }) {
+            self.shuffle_cursor = self
+                .current_index
+                .and_then(|current| shuffle_order.iter().position(|&index| index == current));
+            self.shuffle_order = shuffle_order;
+        }
+    }
+
     /// 替换队列并保留原有无标签来源（兼容旧调用）。
     pub fn replace_queue(&mut self, tracks: Vec<T>, start_index: Option<usize>) {
         self.replace_queue_with_source(tracks, start_index, QueueSource::None);
@@ -347,6 +377,23 @@ where
         if self.controls.shuffle {
             self.insert_into_shuffle(new_idx);
         }
+    }
+
+    /// Place a manual track first in Up Next, keeping the current track unchanged.
+    pub fn push_next(&mut self, track: T) {
+        let queue_index = self.current_index.map_or(0, |index| index + 1);
+        if self.controls.shuffle {
+            self.ensure_shuffle_valid();
+            for index in &mut self.shuffle_order {
+                if *index >= queue_index {
+                    *index += 1;
+                }
+            }
+            let next = self.shuffle_cursor.map_or(0, |index| index + 1);
+            self.shuffle_order.insert(next, queue_index);
+        }
+        self.queue.insert(queue_index, track);
+        self.origins.insert(queue_index, QueueEntryOrigin::Manual);
     }
 
     /// 批量追加多首手动曲目（返回实际新增数量）。
@@ -900,6 +947,27 @@ mod tests {
     }
 
     #[test]
+    fn play_next_preserves_the_current_track_in_both_queue_orders() {
+        for shuffle in [false, true] {
+            let mut queue = PlaybackQueueEngine::new(PlaybackControlState {
+                shuffle,
+                ..Default::default()
+            });
+            queue.replace_queue(tracks(&["a", "b", "c"]), Some(1));
+            queue.push_next(DummyTrack("inserted".into()));
+            assert_eq!(queue.current_track().unwrap().track_id(), "b");
+            assert_eq!(queue.step_next(), QueueAdvance::PlayIndex(2));
+            assert_eq!(queue.current_track().unwrap().track_id(), "inserted");
+            assert_eq!(queue.origin_at(2), QueueEntryOrigin::Manual);
+
+            queue.replace_queue(tracks(&["a", "b"]), None);
+            queue.push_next(DummyTrack("first".into()));
+            assert_eq!(queue.step_next(), QueueAdvance::PlayIndex(0));
+            assert_eq!(queue.current_track().unwrap().track_id(), "first");
+        }
+    }
+
+    #[test]
     fn sequential_repeat_all_repeat_one_and_autoplay_advance_correctly() {
         let mut eng = PlaybackQueueEngine::new(PlaybackControlState::default());
         eng.replace_queue_with_source(
@@ -986,6 +1054,36 @@ mod tests {
         let trimmed = eng.set_autoplay(false);
         assert_eq!(trimmed, 2);
         assert_eq!(eng.len(), 4);
+    }
+
+    #[test]
+    fn restore_preserves_current_entry_and_shuffled_up_next() {
+        let mut queue = PlaybackQueueEngine::new(PlaybackControlState {
+            shuffle: true,
+            repeat: RepeatMode::Off,
+            autoplay: true,
+        });
+        let entries = vec![
+            (DummyTrack("a".into()), QueueEntryOrigin::Manual),
+            (DummyTrack("b".into()), QueueEntryOrigin::Autoplay),
+            (DummyTrack("c".into()), QueueEntryOrigin::Manual),
+        ];
+        queue.restore_queue(
+            entries.clone(),
+            Some(2),
+            QueueSource::Album("Album".into()),
+            vec![0, 2, 1],
+        );
+        assert_eq!(queue.current_track().unwrap().track_id(), "c");
+        assert_eq!(queue.origin_at(1), QueueEntryOrigin::Autoplay);
+        assert_eq!(queue.ordered_display_indices(), vec![2, 1]);
+        assert_eq!(queue.step_next(), QueueAdvance::PlayIndex(1));
+
+        queue.restore_queue(entries, Some(2), QueueSource::None, vec![0, 0, 2]);
+        let mut order = queue.shuffle_order().to_vec();
+        order.sort_unstable();
+        assert_eq!(order, vec![0, 1, 2]);
+        assert_eq!(queue.current_index(), Some(2));
     }
 
     #[test]

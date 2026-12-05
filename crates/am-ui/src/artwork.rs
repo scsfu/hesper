@@ -23,6 +23,7 @@ mod imp {
         pub target_height_px: Cell<i32>,
         pub fill_allocation: Cell<bool>,
         pub aspect_ratio_wh: Cell<Option<f64>>,
+        pub vertical_offset_px: Cell<i32>,
     }
 
     impl Default for HesperArtworkFrame {
@@ -37,6 +38,7 @@ mod imp {
                 target_height_px: Cell::new(52),
                 fill_allocation: Cell::new(false),
                 aspect_ratio_wh: Cell::new(None),
+                vertical_offset_px: Cell::new(0),
             }
         }
     }
@@ -127,8 +129,16 @@ mod imp {
             if let Some(stack) = self.stack.get() {
                 if self.fill_allocation.get() {
                     let alloc_w = width.max(1);
-                    let alloc_h = height.max(1);
-                    stack.size_allocate(&gtk::Allocation::new(0, 0, alloc_w, alloc_h), baseline);
+                    let offset = self.vertical_offset_px.get();
+                    stack.allocate(
+                        alloc_w,
+                        height.max(1),
+                        baseline,
+                        (offset != 0).then(|| {
+                            gtk::gsk::Transform::new()
+                                .translate(&gtk::graphene::Point::new(0.0, offset as f32))
+                        }),
+                    );
                     return;
                 }
                 let is_square = self.min_width_px.get() == self.min_height_px.get()
@@ -166,6 +176,13 @@ impl Default for HesperArtworkFrame {
 impl HesperArtworkFrame {
     pub fn new() -> Self {
         glib::Object::new()
+    }
+
+    pub(crate) fn set_vertical_offset(&self, offset: i32) {
+        let offset = offset.max(0);
+        if self.imp().vertical_offset_px.replace(offset) != offset {
+            self.queue_allocate();
+        }
     }
 
     /// 严格锁定正方固定边长（底栏缩略图与窄屏紧凑封面专用）。

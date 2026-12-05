@@ -28,8 +28,8 @@ template $HesperLyricsPage: Gtk.Widget {
         [start]
         Gtk.ToggleButton lyrics_visibility_toggle {
           icon-name: "media-view-subtitles-symbolic";
-          active: true;
-          tooltip-text: "Show / Hide Lyrics";
+          sensitive: false;
+          tooltip-text: "No lyrics available for this track";
           focus-on-click: false;
           valign: center;
           styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn", "hesper-lyrics-corner-btn"]
@@ -576,7 +576,7 @@ template $HesperLyricsPage: Gtk.Widget {
     [overlay]
     Gtk.Box controls_reveal_box {
       orientation: vertical;
-      spacing: 0;
+      spacing: 5;
       hexpand: true;
       halign: fill;
       valign: end;
@@ -657,13 +657,21 @@ template $HesperLyricsPage: Gtk.Widget {
 
         [center]
         Gtk.Box seek_section_box {
-          orientation: vertical;
+          orientation: horizontal;
+          spacing: 8;
           halign: center;
           valign: center;
 
+          Gtk.Label position_label {
+            label: "0:00";
+            width-chars: 7;
+            xalign: 1.0;
+            styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
+          }
+
           Gtk.Scale seek_scale {
             orientation: horizontal;
-            width-request: 260;
+            width-request: 170;
             hexpand: true;
             draw-value: false;
             valign: center;
@@ -677,20 +685,11 @@ template $HesperLyricsPage: Gtk.Widget {
             };
           }
 
-          Gtk.CenterBox {
-            [start]
-            Gtk.Label position_label {
-              label: "0:00";
-              xalign: 0.0;
-              styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
-            }
-
-            [end]
-            Gtk.Label duration_label {
-              label: "0:00";
-              xalign: 1.0;
-              styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
-            }
+          Gtk.Label duration_label {
+            label: "0:00";
+            width-chars: 7;
+            xalign: 0.0;
+            styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
           }
         }
 

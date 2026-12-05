@@ -48,6 +48,18 @@ pub fn normalize_persisted_page_key(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// 详情歌单（包括旧配置中的喜爱歌曲）统一返回歌单总览。
+pub fn normalize_last_page_key(raw: &str) -> Option<&'static str> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("playlist_detail") {
+        return Some("playlists_all");
+    }
+    match normalize_persisted_page_key(raw) {
+        Some("playlists_favorites") => Some("playlists_all"),
+        page => page,
+    }
+}
+
 /// 持久化在 `$XDG_CONFIG_HOME/hesper/config.toml` 的应用配置。
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -132,7 +144,7 @@ impl HesperConfig {
     pub fn resolve_startup_page_key(&self, signed_in: bool) -> &'static str {
         self.last_page
             .as_deref()
-            .and_then(normalize_persisted_page_key)
+            .and_then(normalize_last_page_key)
             .unwrap_or(if signed_in { "home" } else { "new" })
     }
 
@@ -185,22 +197,8 @@ impl HesperConfig {
 
     /// 以 `0600` 权限持久化配置至指定路径（先写临时文件再原子重命名）。
     pub fn save_at(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
         let body = toml::to_string_pretty(self)?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.toml");
-        let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-        if let Err(err) =
-            write_private_file(&tmp, body.as_bytes()).and_then(|_| fs::rename(&tmp, path))
-        {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
+        save_private_atomically(path, body.as_bytes())?;
         Ok(())
     }
 
@@ -231,6 +229,23 @@ pub fn generate_random_device_id() -> String {
     let mut bytes = [0u8; 8];
     rand::rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
+}
+
+pub(crate) fn save_private_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("hesper");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = write_private_file(&tmp, data).and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -266,6 +281,32 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_page_remembers_playlist_overview_and_exact_top_level_pages() {
+        let mut config = HesperConfig::default();
+        for detail in ["playlist_detail", " PLAYLISTS_FAVORITES "] {
+            assert_eq!(normalize_last_page_key(detail), Some("playlists_all"));
+            config.last_page = Some(detail.into());
+            assert_eq!(config.resolve_startup_page_key(true), "playlists_all");
+            assert_eq!(config.resolve_startup_page_key(false), "playlists_all");
+        }
+        for page in [
+            "search",
+            "home",
+            "new",
+            "radio",
+            "library_recently_added",
+            "library_artists",
+            "library_albums",
+            "library_songs",
+            "library_made_for_you",
+            "playlists_all",
+            "settings",
+        ] {
+            assert_eq!(normalize_last_page_key(page), Some(page));
+        }
+    }
 
     #[test]
     fn first_launch_creates_0600_config_with_persistent_random_device_id() {
