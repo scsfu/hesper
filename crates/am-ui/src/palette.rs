@@ -46,9 +46,9 @@ pub struct DecodedRgbaImage {
     pub pixels: Vec<u8>,
 }
 
-/// 在后台线程将封面字节解码并按比例缩放为 RGBA8 缩略图（兼顾正方封面与竖版 Hero 海报；严禁在 GTK 主线程同步解码）。
+/// 在后台线程将封面字节解码并按比例缩放为 RGBA8 缩略图（兼顾正方封面、宽版 Hero 与高清小图；严禁在 GTK 主线程同步解码）。
 pub fn decode_thumbnail_rgba(bytes: &[u8], target_px: u32) -> Option<DecodedRgbaImage> {
-    let size = target_px.clamp(16, 640);
+    let size = target_px.clamp(16, 800);
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -56,7 +56,11 @@ pub fn decode_thumbnail_rgba(bytes: &[u8], target_px: u32) -> Option<DecodedRgba
     if decoded.width() == 0 || decoded.height() == 0 {
         return None;
     }
-    let resized = decoded.resize(size, size, image::imageops::FilterType::Triangle);
+    let resized = if decoded.width() <= size && decoded.height() <= size {
+        decoded
+    } else {
+        decoded.resize(size, size, image::imageops::FilterType::CatmullRom)
+    };
     let rgba = resized.to_rgba8();
     Some(DecodedRgbaImage {
         width: rgba.width(),

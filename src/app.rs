@@ -175,9 +175,6 @@ enum BackendAction {
     PlayNewChartSongs {
         start_index: usize,
     },
-    PlaySearchTrendingSongs {
-        start_index: usize,
-    },
     PlayDrilldownSongs {
         start_index: usize,
     },
@@ -239,6 +236,7 @@ enum BackendAction {
     SetLyricsShowTranslations(bool),
     RequestArtworkThumbnail {
         url: String,
+        target_px: u32,
     },
     SetTrackFavorite {
         track_id: String,
@@ -360,6 +358,7 @@ enum UiUpdate {
     },
     ThumbnailDecoded {
         url: String,
+        target_px: u32,
         width: i32,
         height: i32,
         pixels: Vec<u8>,
@@ -715,10 +714,6 @@ fn wire_glib_event_loops(
                 UiAction::PlayNewChartSongs { start_index } => {
                     let _ = backend_act.try_send(BackendAction::PlayNewChartSongs { start_index });
                 }
-                UiAction::PlaySearchTrendingSongs { start_index } => {
-                    let _ = backend_act
-                        .try_send(BackendAction::PlaySearchTrendingSongs { start_index });
-                }
                 UiAction::PlayDrilldownSongs { start_index } => {
                     let _ = backend_act.try_send(BackendAction::PlayDrilldownSongs { start_index });
                 }
@@ -913,8 +908,9 @@ fn wire_glib_event_loops(
                     win.set_lyrics_show_translations(show);
                     let _ = backend_act.try_send(BackendAction::SetLyricsShowTranslations(show));
                 }
-                UiAction::RequestArtworkThumbnail { url } => {
-                    let _ = backend_act.try_send(BackendAction::RequestArtworkThumbnail { url });
+                UiAction::RequestArtworkThumbnail { url, target_px } => {
+                    let _ = backend_act
+                        .try_send(BackendAction::RequestArtworkThumbnail { url, target_px });
                 }
                 UiAction::SetTrackFavorite { track_id, favorite } => {
                     let (rating_op_seq, prev_favorite, prev_disliked) = {
@@ -1212,6 +1208,7 @@ fn wire_glib_event_loops(
                 }
                 UiUpdate::ThumbnailDecoded {
                     url,
+                    target_px,
                     width,
                     height,
                     pixels,
@@ -1225,7 +1222,7 @@ fn wire_glib_event_loops(
                         (width as usize) * 4,
                     )
                     .upcast();
-                    win.set_artwork_thumbnail(&url, &tex);
+                    win.set_artwork_thumbnail(&url, target_px, &tex);
                 }
                 UiUpdate::AuthStatus(status) => {
                     win.set_auth_status(&status);
@@ -2938,12 +2935,7 @@ async fn run_backend_coordinator(
                         lib_cache.discovery.search_landing_in_flight = false;
                         match sl_outcome.result {
                             Ok(data) => {
-                                let (vm, queue_tracks) = search_landing_to_ui(
-                                    &data,
-                                    queue_engine.current_track().map(|t| t.id.as_str()),
-                                    &mut search_song_cache,
-                                );
-                                lib_cache.discovery.search_trending_songs = queue_tracks;
+                                let vm = search_landing_to_ui(&data);
                                 lib_cache.discovery.search_landing_cache = Some(CachedEntry {
                                     value: vm.clone(),
                                     fetched_at: Instant::now(),
@@ -4295,6 +4287,7 @@ async fn run_backend_coordinator(
                                                         id: format!("curator-{cid}"),
                                                         title: "Curated Playlists".to_string(),
                                                         is_hero: false,
+                                                        is_wide_hero: false,
                                                         items,
                                                     }]
                                                 };
@@ -4326,6 +4319,7 @@ async fn run_backend_coordinator(
                                                     id: "chart-albums".to_string(),
                                                     title: "Top Albums".to_string(),
                                                     is_hero: false,
+                                                    is_wide_hero: false,
                                                     items: charts
                                                         .albums
                                                         .into_iter()
@@ -4347,6 +4341,7 @@ async fn run_backend_coordinator(
                                                     id: "chart-playlists".to_string(),
                                                     title: "Top Playlists".to_string(),
                                                     is_hero: false,
+                                                    is_wide_hero: false,
                                                     items: charts
                                                         .playlists
                                                         .into_iter()
@@ -4383,7 +4378,6 @@ async fn run_backend_coordinator(
                         let _ = (title, target);
                     }
                     BackendAction::PlayNewChartSongs { start_index }
-                    | BackendAction::PlaySearchTrendingSongs { start_index }
                     | BackendAction::PlayDrilldownSongs { start_index } => {
                         #[cfg(feature = "online")]
                         {
@@ -4391,10 +4385,6 @@ async fn run_backend_coordinator(
                                 BackendAction::PlayNewChartSongs { .. } => (
                                     lib_cache.discovery.new_top_songs.clone(),
                                     "Top Songs Chart".to_string(),
-                                ),
-                                BackendAction::PlaySearchTrendingSongs { .. } => (
-                                    lib_cache.discovery.search_trending_songs.clone(),
-                                    "Trending Songs".to_string(),
                                 ),
                                 BackendAction::PlayDrilldownSongs { .. } => (
                                     lib_cache.discovery.drilldown_top_songs.clone(),
@@ -5813,20 +5803,21 @@ async fn run_backend_coordinator(
                         persist_config_async(&config, &config_path);
                         let _ = ui_tx.send(UiUpdate::LyricsShowTranslations(show)).await;
                     }
-                    BackendAction::RequestArtworkThumbnail { url } => {
+                    BackendAction::RequestArtworkThumbnail { url, target_px } => {
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref() {
                             spawn_artwork_thumbnail_task(
                                 Arc::clone(amp),
                                 cache_store.clone(),
                                 url,
+                                target_px,
                                 Arc::clone(&thumb_in_flight),
                                 Arc::clone(&thumb_sem),
                                 ui_tx.clone(),
                             );
                         }
                         #[cfg(not(feature = "online"))]
-                        let _ = url;
+                        let _ = (url, target_px);
                     }
                     BackendAction::SetLyricsOffset {
                         sink_node_name,
@@ -6538,7 +6529,6 @@ struct DiscoveryCache {
     search_landing_seq: u64,
     drilldown_seq: u64,
     new_top_songs: Vec<QueueTrack>,
-    search_trending_songs: Vec<QueueTrack>,
     drilldown_top_songs: Vec<QueueTrack>,
     drilldown_title: String,
     pending_auth_refresh: bool,
@@ -7316,6 +7306,7 @@ fn discovery_shelf_to_ui(
         id: shelf.id.clone(),
         title: shelf.title.clone(),
         is_hero: shelf.is_hero,
+        is_wide_hero: shelf.is_wide_hero,
         items: shelf
             .items
             .iter()
@@ -7434,21 +7425,14 @@ fn radio_data_to_ui(
     search_kinds: &mut HashMap<String, SearchResultKind>,
     lib_kinds: &mut HashMap<String, SearchResultKind>,
 ) -> RadioPageViewModel {
-    let recent_stations: Vec<DiscoveryCardItem> = data
-        .recent_stations
-        .iter()
-        .map(|it| discovery_item_to_ui(it, song_cache, search_kinds, lib_kinds))
-        .collect();
     let shelves: Vec<DiscoveryShelfViewModel> = data
         .shelves
         .iter()
         .map(|s| discovery_shelf_to_ui(s, preview_mode, song_cache, search_kinds, lib_kinds))
         .collect();
-    let station_count: usize =
-        recent_stations.len() + shelves.iter().map(|s| s.items.len()).sum::<usize>();
+    let station_count: usize = shelves.iter().map(|s| s.items.len()).sum();
     RadioPageViewModel {
         signed_in,
-        recent_stations,
         shelves,
         status_message: format!("On-Demand Radio ({station_count} stations)"),
     }
@@ -7467,37 +7451,22 @@ fn browse_category_to_ui(cat: &BrowseCategory) -> BrowseCategoryViewModel {
         id: cat.id.clone(),
         name: cat.name.clone(),
         artwork_url: cat.artwork_url.clone(),
+        bg_color: cat.bg_color.clone(),
         target,
     }
 }
 
 #[cfg(feature = "online")]
-fn search_landing_to_ui(
-    data: &SearchLandingData,
-    current_track_id: Option<&str>,
-    song_cache: &mut HashMap<String, QueueTrack>,
-) -> (SearchLandingViewModel, Vec<QueueTrack>) {
+fn search_landing_to_ui(data: &SearchLandingData) -> SearchLandingViewModel {
     let categories = data
         .categories
         .iter()
         .map(browse_category_to_ui)
         .collect::<Vec<_>>();
-    let mut queue_tracks = Vec::with_capacity(data.trending_songs.len());
-    let mut trending_songs = Vec::with_capacity(data.trending_songs.len());
-    for (idx, s) in data.trending_songs.iter().enumerate() {
-        let qt = QueueTrack::from_catalog_song(s);
-        song_cache.insert(qt.id.clone(), qt.clone());
-        queue_tracks.push(qt);
-        trending_songs.push(catalog_song_to_track_list_item(idx, s, current_track_id));
+    SearchLandingViewModel {
+        categories,
+        status_message: "Browse Categories".to_string(),
     }
-    (
-        SearchLandingViewModel {
-            categories,
-            trending_songs,
-            status_message: "Browse categories & trending songs".to_string(),
-        },
-        queue_tracks,
-    )
 }
 
 #[cfg(feature = "online")]
@@ -7525,6 +7494,7 @@ fn spawn_artwork_thumbnail_task(
     amp: Arc<AmpClient<KeyringStore>>,
     cache_store: Option<Arc<XdgCacheStore>>,
     url: String,
+    target_px: u32,
     in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
     sem: Arc<tokio::sync::Semaphore>,
     ui_tx: async_channel::Sender<UiUpdate>,
@@ -7533,10 +7503,12 @@ fn spawn_artwork_thumbnail_task(
     if trimmed.is_empty() {
         return;
     }
+    let decoded_target_px = target_px.clamp(160, 800);
+    let cache_key = format!("v2:{decoded_target_px}:{trimmed}");
     if !in_flight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(trimmed.clone())
+        .insert(cache_key.clone())
     {
         return;
     }
@@ -7544,8 +7516,8 @@ fn spawn_artwork_thumbnail_task(
         let _permit = sem.acquire_owned().await;
         let cached = if let Some(store) = cache_store.as_ref() {
             let st = Arc::clone(store);
-            let u = trimmed.clone();
-            tokio::task::spawn_blocking(move || st.read_artwork(&u).map(|(b, _)| b))
+            let ck = cache_key.clone();
+            tokio::task::spawn_blocking(move || st.read_artwork(&ck).map(|(b, _)| b))
                 .await
                 .ok()
                 .flatten()
@@ -7560,9 +7532,10 @@ fn spawn_artwork_thumbnail_task(
                 Ok(bytes) => {
                     if let Some(store) = cache_store.as_ref() {
                         let st = Arc::clone(store);
-                        let u = trimmed.clone();
+                        let ck = cache_key.clone();
                         let b = bytes.clone();
-                        let _ = tokio::task::spawn_blocking(move || st.write_artwork(&u, &b)).await;
+                        let _ =
+                            tokio::task::spawn_blocking(move || st.write_artwork(&ck, &b)).await;
                     }
                     Some(bytes)
                 }
@@ -7578,18 +7551,16 @@ fn spawn_artwork_thumbnail_task(
 
         if let Some(bytes) = bytes_opt {
             let byte_len = bytes.len();
-            let target_px = if trimmed.contains("480x640") || trimmed.contains("600x") {
-                600
-            } else {
-                480
-            };
-            match tokio::task::spawn_blocking(move || decode_thumbnail_rgba(&bytes, target_px))
-                .await
+            match tokio::task::spawn_blocking(move || {
+                decode_thumbnail_rgba(&bytes, decoded_target_px)
+            })
+            .await
             {
                 Ok(Some(decoded)) => {
                     let _ = ui_tx
                         .send(UiUpdate::ThumbnailDecoded {
                             url: trimmed.clone(),
+                            target_px,
                             width: decoded.width as i32,
                             height: decoded.height as i32,
                             pixels: decoded.pixels,
@@ -7607,7 +7578,7 @@ fn spawn_artwork_thumbnail_task(
         in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&trimmed);
+            .remove(&cache_key);
     });
 }
 

@@ -448,25 +448,8 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                   Gtk.Label search_landing_status_label {
                                     xalign: 0.0;
-                                    label: "Loading browse categories and trending songs...";
+                                    label: "Loading browse categories...";
                                     styles ["caption", "dim-label"]
-                                  }
-
-                                  Gtk.Box search_trending_section {
-                                    orientation: vertical;
-                                    spacing: 10;
-                                    visible: false;
-
-                                    Gtk.Label {
-                                      label: "Trending Songs";
-                                      xalign: 0.0;
-                                      styles ["hesper-shelf-title"]
-                                    }
-
-                                    Gtk.ListBox search_trending_list {
-                                      selection-mode: none;
-                                      styles ["boxed-list"]
-                                    }
                                   }
 
                                   Gtk.Box search_categories_section {
@@ -483,10 +466,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     Gtk.FlowBox search_categories_grid {
                                       selection-mode: none;
                                       homogeneous: true;
-                                      row-spacing: 22;
-                                      column-spacing: 18;
+                                      row-spacing: 14;
+                                      column-spacing: 14;
                                       min-children-per-line: 1;
-                                      max-children-per-line: 10;
+                                      max-children-per-line: 5;
                                       valign: start;
                                     }
                                   }
@@ -541,7 +524,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 halign: center;
 
                                 Gtk.Button home_sign_in_btn {
-                                  label: "Account &amp; Wrapper";
+                                  label: "Account & Wrapper";
                                   focus-on-click: false;
                                   styles ["suggested-action", "pill"]
                                 }
@@ -612,9 +595,17 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   orientation: horizontal;
                                   spacing: 12;
 
+                                  Gtk.Label {
+                                    label: "Home";
+                                    xalign: 0.0;
+                                    valign: baseline;
+                                    styles ["title-2"]
+                                  }
+
                                   Gtk.Label home_status_label {
                                     hexpand: true;
                                     xalign: 0.0;
+                                    valign: baseline;
                                     label: "Loading Home recommendations...";
                                     styles ["caption", "dim-label"]
                                   }
@@ -622,6 +613,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   Gtk.Button home_content_refresh_btn {
                                     icon-name: "view-refresh-symbolic";
                                     tooltip-text: "Refresh Home";
+                                    valign: center;
                                     focus-on-click: false;
                                     styles ["flat", "circular"]
                                   }
@@ -688,16 +680,25 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   orientation: horizontal;
                                   spacing: 12;
 
+                                  Gtk.Label {
+                                    label: "New";
+                                    xalign: 0.0;
+                                    valign: baseline;
+                                    styles ["title-2"]
+                                  }
+
                                   Gtk.Label new_status_label {
                                     hexpand: true;
                                     xalign: 0.0;
-                                    label: "Loading New music &amp; charts...";
+                                    valign: baseline;
+                                    label: "Loading New music & charts...";
                                     styles ["caption", "dim-label"]
                                   }
 
                                   Gtk.Button new_content_refresh_btn {
                                     icon-name: "view-refresh-symbolic";
                                     tooltip-text: "Refresh New";
+                                    valign: center;
                                     focus-on-click: false;
                                     styles ["flat", "circular"]
                                   }
@@ -709,14 +710,13 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   visible: false;
 
                                   Gtk.ScrolledWindow {
-                                    hscrollbar-policy: automatic;
+                                    hscrollbar-policy: external;
                                     vscrollbar-policy: never;
                                     propagate-natural-height: true;
 
                                     Gtk.Box new_genres_box {
                                       orientation: horizontal;
                                       spacing: 8;
-                                      margin-bottom: 14;
                                     }
                                   }
                                 }
@@ -748,21 +748,43 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   spacing: 10;
                                   visible: false;
 
-                                  Gtk.Label {
-                                    label: "Top Albums";
-                                    xalign: 0.0;
-                                    styles ["hesper-shelf-title"]
+                                  Gtk.Box {
+                                    orientation: horizontal;
+                                    spacing: 8;
+
+                                    Gtk.Label {
+                                      label: "Top Albums";
+                                      hexpand: true;
+                                      xalign: 0.0;
+                                      valign: center;
+                                      styles ["hesper-shelf-title"]
+                                    }
+
+                                    Gtk.Button new_top_albums_prev_btn {
+                                      icon-name: "go-previous-symbolic";
+                                      tooltip-text: "Previous";
+                                      valign: center;
+                                      focus-on-click: false;
+                                      styles ["flat", "circular", "hesper-shelf-pager-btn"]
+                                    }
+
+                                    Gtk.Button new_top_albums_next_btn {
+                                      icon-name: "go-next-symbolic";
+                                      tooltip-text: "Next";
+                                      valign: center;
+                                      focus-on-click: false;
+                                      styles ["flat", "circular", "hesper-shelf-pager-btn"]
+                                    }
                                   }
 
-                                  Gtk.ScrolledWindow {
-                                    hscrollbar-policy: automatic;
+                                  Gtk.ScrolledWindow new_top_albums_scroll {
+                                    hscrollbar-policy: external;
                                     vscrollbar-policy: never;
                                     propagate-natural-height: true;
 
                                     Gtk.Box new_top_albums_box {
                                       orientation: horizontal;
                                       spacing: 14;
-                                      margin-bottom: 14;
                                     }
                                   }
                                 }
@@ -772,21 +794,43 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   spacing: 10;
                                   visible: false;
 
-                                  Gtk.Label {
-                                    label: "Top Playlists";
-                                    xalign: 0.0;
-                                    styles ["hesper-shelf-title"]
+                                  Gtk.Box {
+                                    orientation: horizontal;
+                                    spacing: 8;
+
+                                    Gtk.Label {
+                                      label: "Top Playlists";
+                                      hexpand: true;
+                                      xalign: 0.0;
+                                      valign: center;
+                                      styles ["hesper-shelf-title"]
+                                    }
+
+                                    Gtk.Button new_top_playlists_prev_btn {
+                                      icon-name: "go-previous-symbolic";
+                                      tooltip-text: "Previous";
+                                      valign: center;
+                                      focus-on-click: false;
+                                      styles ["flat", "circular", "hesper-shelf-pager-btn"]
+                                    }
+
+                                    Gtk.Button new_top_playlists_next_btn {
+                                      icon-name: "go-next-symbolic";
+                                      tooltip-text: "Next";
+                                      valign: center;
+                                      focus-on-click: false;
+                                      styles ["flat", "circular", "hesper-shelf-pager-btn"]
+                                    }
                                   }
 
-                                  Gtk.ScrolledWindow {
-                                    hscrollbar-policy: automatic;
+                                  Gtk.ScrolledWindow new_top_playlists_scroll {
+                                    hscrollbar-policy: external;
                                     vscrollbar-policy: never;
                                     propagate-natural-height: true;
 
                                     Gtk.Box new_top_playlists_box {
                                       orientation: horizontal;
                                       spacing: 14;
-                                      margin-bottom: 14;
                                     }
                                   }
                                 }
@@ -847,9 +891,17 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   orientation: horizontal;
                                   spacing: 12;
 
+                                  Gtk.Label {
+                                    label: "Radio";
+                                    xalign: 0.0;
+                                    valign: baseline;
+                                    styles ["title-2"]
+                                  }
+
                                   Gtk.Label radio_status_label {
                                     hexpand: true;
                                     xalign: 0.0;
+                                    valign: baseline;
                                     label: "Loading on-demand stations...";
                                     styles ["caption", "dim-label"]
                                   }
@@ -857,6 +909,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   Gtk.Button radio_content_refresh_btn {
                                     icon-name: "view-refresh-symbolic";
                                     tooltip-text: "Refresh Radio";
+                                    valign: center;
                                     focus-on-click: false;
                                     styles ["flat", "circular"]
                                   }
@@ -872,39 +925,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     hexpand: true;
                                     wrap: true;
                                     xalign: 0.0;
-                                    label: "Browse public on-demand stations below. Sign in via Account &amp; Wrapper to stream radio tracks and personal stations.";
+                                    label: "Browse public on-demand stations below. Sign in via Account & Wrapper to stream radio tracks.";
                                     styles ["caption"]
                                   }
 
                                   Gtk.Button radio_sign_in_btn {
-                                    label: "Account &amp; Wrapper";
+                                    label: "Account & Wrapper";
                                     valign: center;
                                     focus-on-click: false;
                                     styles ["suggested-action", "pill"]
-                                  }
-                                }
-
-                                Gtk.Box radio_recent_section {
-                                  orientation: vertical;
-                                  spacing: 10;
-                                  visible: false;
-
-                                  Gtk.Label {
-                                    label: "Personal &amp; Recent Stations";
-                                    xalign: 0.0;
-                                    styles ["hesper-shelf-title"]
-                                  }
-
-                                  Gtk.ScrolledWindow {
-                                    hscrollbar-policy: automatic;
-                                    vscrollbar-policy: never;
-                                    propagate-natural-height: true;
-
-                                    Gtk.Box radio_recent_box {
-                                      orientation: horizontal;
-                                      spacing: 14;
-                                      margin-bottom: 14;
-                                    }
                                   }
                                 }
 
@@ -931,6 +960,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                             Gtk.Label library_heading_label {
                               label: "Songs";
                               xalign: 0.0;
+                              valign: baseline;
                               ellipsize: end;
                               styles ["title-2"]
                             }
@@ -939,6 +969,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                               label: "Personal Library";
                               hexpand: true;
                               xalign: 0.0;
+                              valign: baseline;
                               ellipsize: end;
                               styles ["caption", "dim-label"]
                             }
@@ -972,7 +1003,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   halign: center;
 
                                   Gtk.Button library_sign_in_btn {
-                                    label: "Account &amp; Wrapper";
+                                    label: "Account & Wrapper";
                                     focus-on-click: false;
                                     styles ["suggested-action", "pill"]
                                   }
@@ -1314,7 +1345,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   halign: center;
 
                                   Gtk.Button collection_sign_in_btn {
-                                    label: "Account &amp; Wrapper";
+                                    label: "Account & Wrapper";
                                     focus-on-click: false;
                                     styles ["suggested-action", "pill"]
                                   }
@@ -1632,7 +1663,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       visible: false;
 
                                       Gtk.Label {
-                                        label: "Singles &amp; EPs";
+                                        label: "Singles & EPs";
                                         xalign: 0.0;
                                         styles ["title-4"]
                                       }

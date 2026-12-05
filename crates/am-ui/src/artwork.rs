@@ -21,6 +21,7 @@ mod imp {
         pub target_width_px: Cell<i32>,
         pub min_height_px: Cell<i32>,
         pub target_height_px: Cell<i32>,
+        pub fill_allocation: Cell<bool>,
     }
 
     impl Default for HesperArtworkFrame {
@@ -33,6 +34,7 @@ mod imp {
                 target_width_px: Cell::new(52),
                 min_height_px: Cell::new(52),
                 target_height_px: Cell::new(52),
+                fill_allocation: Cell::new(false),
             }
         }
     }
@@ -106,6 +108,12 @@ mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             if let Some(stack) = self.stack.get() {
+                if self.fill_allocation.get() {
+                    let alloc_w = width.max(1);
+                    let alloc_h = height.max(1);
+                    stack.size_allocate(&gtk::Allocation::new(0, 0, alloc_w, alloc_h), baseline);
+                    return;
+                }
                 let is_square = self.min_width_px.get() == self.min_height_px.get()
                     && self.target_width_px.get() == self.target_height_px.get();
                 let (alloc_w, alloc_h) = if is_square {
@@ -148,11 +156,12 @@ impl HesperArtworkFrame {
         self.set_fixed_dimensions(px, px);
     }
 
-    /// 严格锁定自定义矩形固定尺寸（如 `176×176` 方卡、`224×320` Hero 竖版海报与分类横卡）。
+    /// 严格锁定自定义矩形固定尺寸（如 `176×176` 方卡、`224×298` Hero 竖版海报与 `340×192` 宽幅精选）。
     pub fn set_fixed_dimensions(&self, width_px: i32, height_px: i32) {
         let clamped_w = width_px.max(16);
         let clamped_h = height_px.max(16);
         let imp = self.imp();
+        imp.fill_allocation.set(false);
         imp.min_width_px.set(clamped_w);
         imp.target_width_px.set(clamped_w);
         imp.min_height_px.set(clamped_h);
@@ -164,11 +173,31 @@ impl HesperArtworkFrame {
         self.queue_resize();
     }
 
+    /// 设定可随容器均匀伸展的 `16:9` 弹性矩形尺寸（用于 Search 空态 5 列类别浏览彩色网格）。
+    pub fn set_responsive_dimensions(&self, min_w: i32, nat_w: i32, min_h: i32, nat_h: i32) {
+        let mw = min_w.max(32);
+        let nw = nat_w.max(mw);
+        let mh = min_h.max(24);
+        let nh = nat_h.max(mh);
+        let imp = self.imp();
+        imp.fill_allocation.set(true);
+        imp.min_width_px.set(mw);
+        imp.target_width_px.set(nw);
+        imp.min_height_px.set(mh);
+        imp.target_height_px.set(nh);
+        if let Some(img) = imp.fallback_image.get() {
+            img.set_pixel_size((mh * 34 / 100).clamp(18, 56));
+        }
+        self.set_size_request(mw, mh);
+        self.queue_resize();
+    }
+
     /// 设定弹性正方形尺寸区间（供全屏沉浸歌词页大封面使用）。
     pub fn set_responsive_size(&self, min_px: i32, target_px: i32) {
         let min = min_px.max(32);
         let nat = target_px.max(min);
         let imp = self.imp();
+        imp.fill_allocation.set(false);
         imp.min_width_px.set(min);
         imp.target_width_px.set(nat);
         imp.min_height_px.set(min);

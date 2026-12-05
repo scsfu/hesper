@@ -285,6 +285,7 @@ pub struct DiscoveryShelfViewModel {
     pub id: String,
     pub title: String,
     pub is_hero: bool,
+    pub is_wide_hero: bool,
     pub items: Vec<DiscoveryCardItem>,
 }
 
@@ -302,6 +303,7 @@ pub struct BrowseCategoryViewModel {
     pub id: String,
     pub name: String,
     pub artwork_url: Option<String>,
+    pub bg_color: Option<String>,
     pub target: BrowseCategoryTargetUi,
 }
 
@@ -336,7 +338,6 @@ pub struct NewPageViewModel {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RadioPageViewModel {
     pub signed_in: bool,
-    pub recent_stations: Vec<DiscoveryCardItem>,
     pub shelves: Vec<DiscoveryShelfViewModel>,
     pub status_message: String,
 }
@@ -345,7 +346,6 @@ pub struct RadioPageViewModel {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchLandingViewModel {
     pub categories: Vec<BrowseCategoryViewModel>,
-    pub trending_songs: Vec<TrackListItem>,
     pub status_message: String,
 }
 
@@ -418,9 +418,6 @@ pub enum UiAction {
         target: BrowseCategoryTargetUi,
     },
     PlayNewChartSongs {
-        start_index: usize,
-    },
-    PlaySearchTrendingSongs {
         start_index: usize,
     },
     PlayDrilldownSongs {
@@ -500,6 +497,7 @@ pub enum UiAction {
     SetLyricsShowTranslations(bool),
     RequestArtworkThumbnail {
         url: String,
+        target_px: u32,
     },
     SetTrackFavorite {
         track_id: String,
@@ -595,10 +593,6 @@ impl fmt::Debug for UiAction {
                 .finish(),
             Self::PlayNewChartSongs { start_index } => f
                 .debug_struct("PlayNewChartSongs")
-                .field("start_index", start_index)
-                .finish(),
-            Self::PlaySearchTrendingSongs { start_index } => f
-                .debug_struct("PlaySearchTrendingSongs")
                 .field("start_index", start_index)
                 .finish(),
             Self::PlayDrilldownSongs { start_index } => f
@@ -714,9 +708,10 @@ impl fmt::Debug for UiAction {
             Self::SetLyricsShowTranslations(v) => {
                 f.debug_tuple("SetLyricsShowTranslations").field(v).finish()
             }
-            Self::RequestArtworkThumbnail { url } => f
+            Self::RequestArtworkThumbnail { url, target_px } => f
                 .debug_struct("RequestArtworkThumbnail")
                 .field("url", url)
+                .field("target_px", target_px)
                 .finish(),
             Self::SetTrackFavorite { track_id, favorite } => f
                 .debug_struct("SetTrackFavorite")
@@ -841,10 +836,6 @@ mod imp {
         #[template_child]
         pub search_landing_status_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub search_trending_section: TemplateChild<gtk::Box>,
-        #[template_child]
-        pub search_trending_list: TemplateChild<gtk::ListBox>,
-        #[template_child]
         pub search_categories_section: TemplateChild<gtk::Box>,
         #[template_child]
         pub search_categories_grid: TemplateChild<gtk::FlowBox>,
@@ -893,9 +884,21 @@ mod imp {
         #[template_child]
         pub new_top_albums_section: TemplateChild<gtk::Box>,
         #[template_child]
+        pub new_top_albums_prev_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub new_top_albums_next_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub new_top_albums_scroll: TemplateChild<gtk::ScrolledWindow>,
+        #[template_child]
         pub new_top_albums_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub new_top_playlists_section: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub new_top_playlists_prev_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub new_top_playlists_next_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub new_top_playlists_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
         pub new_top_playlists_box: TemplateChild<gtk::Box>,
         #[template_child]
@@ -912,10 +915,6 @@ mod imp {
         pub radio_guest_banner: TemplateChild<gtk::Box>,
         #[template_child]
         pub radio_sign_in_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub radio_recent_section: TemplateChild<gtk::Box>,
-        #[template_child]
-        pub radio_recent_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub radio_shelves_box: TemplateChild<gtk::Box>,
         #[template_child]
@@ -1161,8 +1160,6 @@ mod imp {
                 search_submit_button: Default::default(),
                 search_results_stack: Default::default(),
                 search_landing_status_label: Default::default(),
-                search_trending_section: Default::default(),
-                search_trending_list: Default::default(),
                 search_categories_section: Default::default(),
                 search_categories_grid: Default::default(),
                 search_results_list: Default::default(),
@@ -1187,8 +1184,14 @@ mod imp {
                 new_top_songs_section: Default::default(),
                 new_top_songs_list: Default::default(),
                 new_top_albums_section: Default::default(),
+                new_top_albums_prev_btn: Default::default(),
+                new_top_albums_next_btn: Default::default(),
+                new_top_albums_scroll: Default::default(),
                 new_top_albums_box: Default::default(),
                 new_top_playlists_section: Default::default(),
+                new_top_playlists_prev_btn: Default::default(),
+                new_top_playlists_next_btn: Default::default(),
+                new_top_playlists_scroll: Default::default(),
                 new_top_playlists_box: Default::default(),
                 radio_stack: Default::default(),
                 radio_refresh_btn: Default::default(),
@@ -1197,8 +1200,6 @@ mod imp {
                 radio_content_refresh_btn: Default::default(),
                 radio_guest_banner: Default::default(),
                 radio_sign_in_btn: Default::default(),
-                radio_recent_section: Default::default(),
-                radio_recent_box: Default::default(),
                 radio_shelves_box: Default::default(),
                 library_heading_label: Default::default(),
                 library_summary_label: Default::default(),
@@ -1643,6 +1644,17 @@ impl HesperWindow {
                 win.navigate_back();
             }
         });
+
+        bind_shelf_pager_buttons(
+            &imp.new_top_albums_scroll,
+            &imp.new_top_albums_prev_btn,
+            &imp.new_top_albums_next_btn,
+        );
+        bind_shelf_pager_buttons(
+            &imp.new_top_playlists_scroll,
+            &imp.new_top_playlists_prev_btn,
+            &imp.new_top_playlists_next_btn,
+        );
 
         let wire_jump_btn = |btn: &gtk::Button, target: SidebarPage| {
             let win_weak = self.downgrade();
@@ -2442,7 +2454,12 @@ impl HesperWindow {
         imp.new_top_albums_section
             .set_visible(!vm.top_albums.is_empty());
         if !vm.top_albums.is_empty() {
-            self.append_horizontal_discovery_cards(&imp.new_top_albums_box, &vm.top_albums, false);
+            self.append_horizontal_discovery_cards(
+                &imp.new_top_albums_box,
+                &vm.top_albums,
+                false,
+                false,
+            );
         }
 
         clear_box_children(&imp.new_top_playlists_box);
@@ -2452,6 +2469,7 @@ impl HesperWindow {
             self.append_horizontal_discovery_cards(
                 &imp.new_top_playlists_box,
                 &vm.top_playlists,
+                false,
                 false,
             );
         }
@@ -2464,7 +2482,7 @@ impl HesperWindow {
             .set_visible_child_name(if is_empty { "empty" } else { "content" });
     }
 
-    /// 绑定并渲染「广播（Radio — 仅点播）」最近电台与个人/热门/风格点播电台货架。
+    /// 绑定并渲染「广播（Radio — 仅点播）」热门电台与风格电台货架。
     pub fn set_radio_data(&self, vm: &RadioPageViewModel) {
         let imp = self.imp();
         self.prune_dead_thumb_slots();
@@ -2472,70 +2490,33 @@ impl HesperWindow {
         imp.radio_guest_banner
             .set_visible(!vm.signed_in && !imp.signed_in.get());
 
-        clear_box_children(&imp.radio_recent_box);
-        imp.radio_recent_section
-            .set_visible(!vm.recent_stations.is_empty());
-        if !vm.recent_stations.is_empty() {
-            self.append_horizontal_discovery_cards(
-                &imp.radio_recent_box,
-                &vm.recent_stations,
-                false,
-            );
-        }
-
         clear_box_children(&imp.radio_shelves_box);
         self.populate_discovery_shelves(&imp.radio_shelves_box, &vm.shelves);
 
-        let is_empty = vm.recent_stations.is_empty() && vm.shelves.is_empty();
+        let is_empty = vm.shelves.is_empty();
         imp.radio_stack
             .set_visible_child_name(if is_empty { "empty" } else { "content" });
     }
 
-    /// 绑定并渲染「搜索空态」类别浏览卡片与热门趋势单曲。
+    /// 绑定并渲染「搜索空态」5 列彩色「类别浏览」网格。
     pub fn set_search_landing(&self, vm: &SearchLandingViewModel) {
         let imp = self.imp();
         self.prune_dead_thumb_slots();
         imp.search_landing_status_label
             .set_label(&vm.status_message);
         imp.search_landing_status_label
-            .set_visible(vm.categories.is_empty() && vm.trending_songs.is_empty());
-
-        clear_list_box(&imp.search_trending_list);
-        imp.search_trending_section
-            .set_visible(!vm.trending_songs.is_empty());
-        for (idx, track) in vm.trending_songs.iter().enumerate() {
-            let thumb = track.artwork_url.is_some().then(|| {
-                self.create_bound_thumb(track.artwork_url.as_deref(), 40, "hesper-drawer-thumb")
-            });
-            let row = build_track_list_row(
-                track,
-                imp.action_tx.clone(),
-                thumb,
-                UiAction::PlaySearchTrendingSongs { start_index: idx },
-            );
-            imp.search_trending_list.append(&row);
-        }
+            .set_visible(vm.categories.is_empty());
 
         clear_flow_box(&imp.search_categories_grid);
         imp.search_categories_section
             .set_visible(!vm.categories.is_empty());
         for cat in &vm.categories {
-            let cat_clone = cat.clone();
-            let btn = self.build_cover_card_button(
-                cat.artwork_url.as_deref(),
-                &cat.name,
-                "",
-                CardGeometry::Category,
-                move || UiAction::OpenBrowseCategory {
-                    title: cat_clone.name.clone(),
-                    target: cat_clone.target.clone(),
-                },
-            );
+            let btn = self.build_category_card_button(cat);
             imp.search_categories_grid.insert(&btn, -1);
             if let Some(fb_child) = btn.parent().and_downcast::<gtk::FlowBoxChild>() {
                 fb_child.set_focusable(false);
-                fb_child.set_halign(gtk::Align::Start);
-                fb_child.set_hexpand(false);
+                fb_child.set_halign(gtk::Align::Fill);
+                fb_child.set_hexpand(true);
             }
         }
 
@@ -2883,14 +2864,15 @@ impl HesperWindow {
         self.sync_drawer_subtitle();
     }
 
-    /// 将后台线程解码好的封面缩略图注入内存缓存并刷新所有绑定该 URL 的槽位封面。
-    pub fn set_artwork_thumbnail(&self, url: &str, texture: &gdk::Texture) {
+    /// 将后台线程解码好的封面缩略图按目标分辨率桶注入内存缓存并刷新对应 URL 槽位封面。
+    pub fn set_artwork_thumbnail(&self, url: &str, target_px: u32, texture: &gdk::Texture) {
         let imp = self.imp();
-        imp.pending_thumbs.borrow_mut().remove(url);
+        let cache_key = thumb_cache_key(url, target_px);
+        imp.pending_thumbs.borrow_mut().remove(&cache_key);
         {
             let mut cache = imp.thumbnail_cache.borrow_mut();
             let mut order = imp.thumbnail_order.borrow_mut();
-            if !cache.contains_key(url) {
+            if !cache.contains_key(&cache_key) {
                 while cache.len() >= 256 {
                     if let Some(oldest) = order.pop_front() {
                         cache.remove(&oldest);
@@ -2898,12 +2880,12 @@ impl HesperWindow {
                         break;
                     }
                 }
-                order.push_back(url.to_string());
+                order.push_back(cache_key.clone());
             }
-            cache.insert(url.to_string(), texture.clone());
+            cache.insert(cache_key.clone(), texture.clone());
         }
 
-        if let Some(slots) = imp.thumb_slots.borrow_mut().get_mut(url) {
+        if let Some(slots) = imp.thumb_slots.borrow_mut().get_mut(&cache_key) {
             slots.retain(|weak| {
                 if let Some(frame) = weak.upgrade() {
                     frame.set_texture(Some(texture));
@@ -2923,19 +2905,21 @@ impl HesperWindow {
         imp.pending_thumbs.borrow_mut().clear();
     }
 
-    fn bind_frame_to_url(&self, frame: &HesperArtworkFrame, url: &str) {
+    fn bind_frame_to_url(&self, frame: &HesperArtworkFrame, url: &str, target_px: u32) {
         let imp = self.imp();
-        if let Some(tex) = imp.thumbnail_cache.borrow().get(url).cloned() {
+        let cache_key = thumb_cache_key(url, target_px);
+        if let Some(tex) = imp.thumbnail_cache.borrow().get(&cache_key).cloned() {
             frame.set_texture(Some(&tex));
         } else {
             imp.thumb_slots
                 .borrow_mut()
-                .entry(url.to_string())
+                .entry(cache_key.clone())
                 .or_default()
                 .push(frame.downgrade());
-            if imp.pending_thumbs.borrow_mut().insert(url.to_string()) {
+            if imp.pending_thumbs.borrow_mut().insert(cache_key) {
                 self.emit_action(UiAction::RequestArtworkThumbnail {
                     url: url.to_string(),
+                    target_px,
                 });
             }
         }
@@ -2962,8 +2946,9 @@ impl HesperWindow {
         frame.add_css_class(css_class);
         frame.set_valign(gtk::Align::Center);
 
+        let target_px = thumbnail_bucket_px(width_px, height_px);
         if let Some(url) = artwork_url.map(str::trim).filter(|s| !s.is_empty()) {
-            self.bind_frame_to_url(&frame, url);
+            self.bind_frame_to_url(&frame, url, target_px);
         }
         frame
     }
@@ -2976,7 +2961,7 @@ impl HesperWindow {
             !list.is_empty()
         });
         if let Some(url) = artwork_url.map(str::trim).filter(|s| !s.is_empty()) {
-            self.bind_frame_to_url(frame, url);
+            self.bind_frame_to_url(frame, url, 600);
         }
     }
 
@@ -3468,7 +3453,138 @@ enum CardGeometry {
     Square,
     HeroPoster,
     HeroSquareComposite,
-    Category,
+    WideHero,
+}
+
+fn thumbnail_bucket_px(width_px: i32, height_px: i32) -> u32 {
+    let max_side = width_px.max(height_px);
+    if max_side <= 64 {
+        160
+    } else if max_side <= 300 {
+        600
+    } else {
+        800
+    }
+}
+
+fn thumb_cache_key(url: &str, target_px: u32) -> String {
+    format!("{target_px}:{url}")
+}
+
+fn category_color_class(cat: &BrowseCategoryViewModel) -> &'static str {
+    if let Some(hex) = cat.bg_color.as_deref()
+        && hex.len() >= 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        )
+    {
+        if r >= g && r >= b {
+            return if b > g + 24 {
+                "hesper-cat-bg-0"
+            } else if g > b + 30 {
+                "hesper-cat-bg-3"
+            } else {
+                "hesper-cat-bg-5"
+            };
+        } else if b >= r && b >= g {
+            return if r > g + 24 {
+                "hesper-cat-bg-4"
+            } else if g > r + 24 {
+                "hesper-cat-bg-6"
+            } else {
+                "hesper-cat-bg-1"
+            };
+        } else {
+            return "hesper-cat-bg-2";
+        }
+    }
+    let hash = cat
+        .id
+        .bytes()
+        .fold(0usize, |acc, byte| acc.wrapping_add(byte as usize));
+    match hash % 8 {
+        0 => "hesper-cat-bg-0",
+        1 => "hesper-cat-bg-1",
+        2 => "hesper-cat-bg-2",
+        3 => "hesper-cat-bg-3",
+        4 => "hesper-cat-bg-4",
+        5 => "hesper-cat-bg-5",
+        6 => "hesper-cat-bg-6",
+        _ => "hesper-cat-bg-7",
+    }
+}
+
+fn bind_shelf_pager_buttons(
+    scroll: &gtk::ScrolledWindow,
+    prev_btn: &gtk::Button,
+    next_btn: &gtk::Button,
+) {
+    let hadj = scroll.hadjustment();
+    let sync_state = |adj: &gtk::Adjustment, prev: &gtk::Button, next: &gtk::Button| {
+        let max_val = (adj.upper() - adj.page_size()).max(adj.lower());
+        let can_scroll = max_val > adj.lower() + 2.0;
+        prev.set_visible(can_scroll);
+        next.set_visible(can_scroll);
+        prev.set_sensitive(can_scroll && adj.value() > adj.lower() + 1.0);
+        next.set_sensitive(can_scroll && adj.value() < max_val - 1.0);
+    };
+    sync_state(&hadj, prev_btn, next_btn);
+
+    let prev_c = prev_btn.clone();
+    let next_c = next_btn.clone();
+    hadj.connect_changed(move |adj| sync_state(adj, &prev_c, &next_c));
+    let prev_v = prev_btn.clone();
+    let next_v = next_btn.clone();
+    hadj.connect_value_changed(move |adj| sync_state(adj, &prev_v, &next_v));
+
+    let anim_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let wire_step = |btn: &gtk::Button, direction: f64| {
+        let scroll_w = scroll.downgrade();
+        let adj_c = hadj.clone();
+        let gen_c = std::rc::Rc::clone(&anim_gen);
+        btn.connect_clicked(move |_| {
+            let Some(sc) = scroll_w.upgrade() else {
+                return;
+            };
+            let start = adj_c.value();
+            let step = (adj_c.page_size() * 0.78).max(260.0);
+            let max_val = (adj_c.upper() - adj_c.page_size()).max(adj_c.lower());
+            let target = (start + direction * step).clamp(adj_c.lower(), max_val);
+            if (target - start).abs() < 0.5 {
+                return;
+            }
+            let my_gen = gen_c.get().wrapping_add(1);
+            gen_c.set(my_gen);
+            let start_time: std::cell::Cell<Option<i64>> = std::cell::Cell::new(None);
+            let adj_anim = adj_c.clone();
+            let gen_anim = std::rc::Rc::clone(&gen_c);
+            sc.add_tick_callback(move |_, clock| {
+                if gen_anim.get() != my_gen {
+                    return glib::ControlFlow::Break;
+                }
+                let now = clock.frame_time();
+                let t0 = match start_time.get() {
+                    Some(v) => v,
+                    None => {
+                        start_time.set(Some(now));
+                        now
+                    }
+                };
+                let progress = ((now - t0) as f64 / 220_000.0).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - progress).powi(3);
+                adj_anim.set_value(start + (target - start) * eased);
+                if progress >= 1.0 {
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+        });
+    };
+    wire_step(prev_btn, -1.0);
+    wire_step(next_btn, 1.0);
 }
 
 fn build_sidebar_user_playlist_row(item: &SidebarPlaylistItem) -> gtk::ListBoxRow {
@@ -3590,7 +3706,7 @@ impl HesperWindow {
             CardGeometry::Square => (176, 176, "hesper-cover-card-art", 18),
             CardGeometry::HeroPoster => (224, 298, "hesper-hero-card-art", 22),
             CardGeometry::HeroSquareComposite => (224, 224, "hesper-hero-composite-art", 20),
-            CardGeometry::Category => (176, 112, "hesper-cover-card-art", 18),
+            CardGeometry::WideHero => (340, 192, "hesper-wide-hero-art", 32),
         };
 
         let is_composite = geometry == CardGeometry::HeroSquareComposite;
@@ -3664,14 +3780,76 @@ impl HesperWindow {
         btn
     }
 
+    fn build_category_card_button(&self, cat: &BrowseCategoryViewModel) -> gtk::Button {
+        let frame = HesperArtworkFrame::new();
+        frame.set_responsive_dimensions(132, 224, 74, 126);
+        frame.add_css_class("hesper-category-card-frame");
+        frame.set_hexpand(true);
+        frame.set_halign(gtk::Align::Fill);
+        frame.set_valign(gtk::Align::Fill);
+        if let Some(url) = cat
+            .artwork_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.bind_frame_to_url(&frame, url, 640);
+        }
+
+        let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        scrim.set_valign(gtk::Align::End);
+        scrim.set_hexpand(true);
+        scrim.add_css_class("hesper-category-card-scrim");
+
+        let title_lbl = gtk::Label::new(Some(&cat.name));
+        title_lbl.set_xalign(0.0);
+        title_lbl.set_halign(gtk::Align::Fill);
+        title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title_lbl.set_single_line_mode(true);
+        title_lbl.set_width_chars(1);
+        title_lbl.add_css_class("hesper-category-card-title");
+        scrim.append(&title_lbl);
+
+        let overlay = gtk::Overlay::new();
+        overlay.set_overflow(gtk::Overflow::Hidden);
+        overlay.set_hexpand(true);
+        overlay.set_child(Some(&frame));
+        overlay.add_overlay(&scrim);
+
+        let btn = gtk::Button::builder()
+            .child(&overlay)
+            .focus_on_click(false)
+            .halign(gtk::Align::Fill)
+            .valign(gtk::Align::Start)
+            .hexpand(true)
+            .build();
+        btn.add_css_class("flat");
+        btn.add_css_class("hesper-category-card");
+        btn.add_css_class(category_color_class(cat));
+
+        let tx_btn = self.imp().action_tx.clone();
+        let title = cat.name.clone();
+        let target = cat.target.clone();
+        btn.connect_clicked(move |_| {
+            let _ = tx_btn.try_send(UiAction::OpenBrowseCategory {
+                title: title.clone(),
+                target: target.clone(),
+            });
+        });
+        btn
+    }
+
     fn append_horizontal_discovery_cards(
         &self,
         container: &gtk::Box,
         items: &[DiscoveryCardItem],
         is_hero: bool,
+        is_wide_hero: bool,
     ) {
         for item in items {
-            let geom = if is_hero {
+            let geom = if is_wide_hero {
+                CardGeometry::WideHero
+            } else if is_hero {
                 if item.has_portrait_artwork {
                     CardGeometry::HeroPoster
                 } else {
@@ -3702,22 +3880,54 @@ impl HesperWindow {
                 continue;
             }
             let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
+            let header_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let title_lbl = gtk::Label::new(Some(&shelf.title));
+            title_lbl.set_hexpand(true);
             title_lbl.set_xalign(0.0);
+            title_lbl.set_valign(gtk::Align::Center);
             title_lbl.set_wrap(true);
             title_lbl.add_css_class("hesper-shelf-title");
-            section.append(&title_lbl);
+            header_box.append(&title_lbl);
+
+            let prev_btn = gtk::Button::builder()
+                .icon_name("go-previous-symbolic")
+                .tooltip_text("Previous")
+                .valign(gtk::Align::Center)
+                .focus_on_click(false)
+                .build();
+            prev_btn.add_css_class("flat");
+            prev_btn.add_css_class("circular");
+            prev_btn.add_css_class("hesper-shelf-pager-btn");
+
+            let next_btn = gtk::Button::builder()
+                .icon_name("go-next-symbolic")
+                .tooltip_text("Next")
+                .valign(gtk::Align::Center)
+                .focus_on_click(false)
+                .build();
+            next_btn.add_css_class("flat");
+            next_btn.add_css_class("circular");
+            next_btn.add_css_class("hesper-shelf-pager-btn");
+
+            header_box.append(&prev_btn);
+            header_box.append(&next_btn);
+            section.append(&header_box);
 
             let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-            row_box.set_margin_bottom(14);
-            self.append_horizontal_discovery_cards(&row_box, &shelf.items, shelf.is_hero);
+            self.append_horizontal_discovery_cards(
+                &row_box,
+                &shelf.items,
+                shelf.is_hero,
+                shelf.is_wide_hero,
+            );
 
             let scroll = gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Automatic)
+                .hscrollbar_policy(gtk::PolicyType::External)
                 .vscrollbar_policy(gtk::PolicyType::Never)
                 .propagate_natural_height(true)
                 .child(&row_box)
                 .build();
+            bind_shelf_pager_buttons(&scroll, &prev_btn, &next_btn);
             section.append(&scroll);
             container.append(&section);
         }
@@ -5337,7 +5547,33 @@ mod tests {
                     .expect("first history row")
                     .has_css_class("hesper-drawer-row")
             );
-            win.set_artwork_thumbnail("https://example.com/art1.jpg", &big_tex);
+            let small_bytes = glib::Bytes::from_owned(vec![128u8; 40 * 40 * 4]);
+            let small_tex: gdk::Texture = gdk::MemoryTexture::new(
+                40,
+                40,
+                gdk::MemoryFormat::R8g8b8a8,
+                &small_bytes,
+                40 * 4,
+            )
+            .upcast();
+            win.set_artwork_thumbnail("https://example.com/art1.jpg", 160, &small_tex);
+            win.set_artwork_thumbnail("https://example.com/art1.jpg", 600, &big_tex);
+            assert_eq!(
+                win.imp()
+                    .thumbnail_cache
+                    .borrow()
+                    .get("160:https://example.com/art1.jpg")
+                    .map(|t| t.width()),
+                Some(40)
+            );
+            assert_eq!(
+                win.imp()
+                    .thumbnail_cache
+                    .borrow()
+                    .get("600:https://example.com/art1.jpg")
+                    .map(|t| t.width()),
+                Some(600)
+            );
 
             // 验证双态启动大页恢复（已登录 Home / 历史 LibrarySongs）不额外触发 PersistLastPage 循环
             while win.action_receiver().try_recv().is_ok() {}
@@ -5433,6 +5669,7 @@ mod tests {
                         id: "hero".to_string(),
                         title: "Top Picks for You".to_string(),
                         is_hero: true,
+                        is_wide_hero: false,
                         items: vec![
                             DiscoveryCardItem {
                                 id: "pl.hero1".to_string(),
@@ -5458,6 +5695,7 @@ mod tests {
                         id: "recent".to_string(),
                         title: "Recently Played".to_string(),
                         is_hero: false,
+                        is_wide_hero: false,
                         items: vec![DiscoveryCardItem {
                             id: "ra.u-1".to_string(),
                             kind: DiscoveryCardKind::Station,
@@ -5485,6 +5723,12 @@ mod tests {
                 .last_child()
                 .and_downcast::<gtk::ScrolledWindow>()
                 .expect("hero ScrolledWindow");
+            assert_eq!(hero_scroll.hscrollbar_policy(), gtk::PolicyType::External);
+            let hero_header = hero_section
+                .first_child()
+                .and_downcast::<gtk::Box>()
+                .expect("hero header box with pagers");
+            assert!(hero_header.last_child().and_downcast::<gtk::Button>().is_some());
             let hero_row = hero_scroll
                 .child()
                 .and_downcast::<gtk::Viewport>()
@@ -5492,7 +5736,15 @@ mod tests {
                 .or_else(|| hero_scroll.child())
                 .and_downcast::<gtk::Box>()
                 .expect("hero horizontal GtkBox");
-            assert_eq!(hero_row.margin_bottom(), 14);
+            assert_eq!(hero_row.margin_bottom(), 0);
+            assert_eq!(
+                win.imp().library_heading_label.valign(),
+                gtk::Align::BaselineFill
+            );
+            assert_eq!(
+                win.imp().library_summary_label.valign(),
+                gtk::Align::BaselineFill
+            );
             let first_hero_btn = hero_row
                 .first_child()
                 .and_downcast::<gtk::Button>()
@@ -5556,13 +5808,14 @@ mod tests {
                 }],
                 shelves: vec![DiscoveryShelfViewModel {
                     id: "ed-1".to_string(),
-                    title: "New Releases".to_string(),
-                    is_hero: false,
+                    title: "Featured".to_string(),
+                    is_hero: true,
+                    is_wide_hero: true,
                     items: vec![DiscoveryCardItem {
                         id: "999".to_string(),
                         kind: DiscoveryCardKind::Album,
                         title: "Fresh Album".to_string(),
-                        subtitle: "Artist X".to_string(),
+                        subtitle: "正在巡演中".to_string(),
                         artwork_url: None,
                         is_library: false,
                         has_portrait_artwork: false,
@@ -5587,11 +5840,11 @@ mod tests {
             win.set_signed_in(false);
             win.set_radio_data(&RadioPageViewModel {
                 signed_in: false,
-                recent_stations: vec![],
                 shelves: vec![DiscoveryShelfViewModel {
                     id: "r1".to_string(),
                     title: "Popular Stations".to_string(),
                     is_hero: false,
+                    is_wide_hero: false,
                     items: vec![DiscoveryCardItem {
                         id: "ra.686227433".to_string(),
                         kind: DiscoveryCardKind::Station,
@@ -5606,18 +5859,28 @@ mod tests {
             });
             assert!(win.imp().radio_guest_banner.property::<bool>("visible"));
 
-            // Search 空态 -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
+            // Search 空态（5 列彩色类别浏览网格，无 Trending Songs） -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
             win.imp().search_entry.set_text("");
+            assert_eq!(win.imp().search_categories_grid.max_children_per_line(), 5);
             win.set_search_landing(&SearchLandingViewModel {
                 categories: vec![BrowseCategoryViewModel {
                     id: "cat1".to_string(),
                     name: "Pop & Hits".to_string(),
                     artwork_url: None,
+                    bg_color: Some("e46689".to_string()),
                     target: BrowseCategoryTargetUi::Grouping("100".to_string()),
                 }],
-                trending_songs: vec![top_song],
                 status_message: "Ready".to_string(),
             });
+            let _ = top_song;
+            assert!(
+                win.imp()
+                    .search_categories_grid
+                    .first_child()
+                    .and_downcast::<gtk::FlowBoxChild>()
+                    .and_then(|c| c.child())
+                    .is_some_and(|w| w.has_css_class("hesper-category-card"))
+            );
             assert_eq!(
                 win.imp().search_results_stack.visible_child_name().as_deref(),
                 Some("landing")
