@@ -3569,6 +3569,11 @@ fn attach_horizontal_edge_pagers(
         std::rc::Rc::new(std::cell::Cell::new(None));
     let prev_pressed = std::rc::Rc::new(std::cell::Cell::new(false));
     let next_pressed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let prev_target_alpha = std::rc::Rc::new(std::cell::Cell::new(0.0f64));
+    let prev_current_alpha = std::rc::Rc::new(std::cell::Cell::new(0.0f64));
+    let next_target_alpha = std::rc::Rc::new(std::cell::Cell::new(0.0f64));
+    let next_current_alpha = std::rc::Rc::new(std::cell::Cell::new(0.0f64));
+    let fade_tick_active = std::rc::Rc::new(std::cell::Cell::new(false));
 
     let button_center = |btn: &gtk::Button, ov: &gtk::Overlay| -> Option<(f64, f64)> {
         let bounds = btn.compute_bounds(ov)?;
@@ -3586,6 +3591,11 @@ fn attach_horizontal_edge_pagers(
         let pointer_c = std::rc::Rc::clone(&pointer_pos);
         let prev_pressed_c = std::rc::Rc::clone(&prev_pressed);
         let next_pressed_c = std::rc::Rc::clone(&next_pressed);
+        let prev_target_c = std::rc::Rc::clone(&prev_target_alpha);
+        let prev_curr_c = std::rc::Rc::clone(&prev_current_alpha);
+        let next_target_c = std::rc::Rc::clone(&next_target_alpha);
+        let next_curr_c = std::rc::Rc::clone(&next_current_alpha);
+        let fade_active_c = std::rc::Rc::clone(&fade_tick_active);
         let adj_c = hadj.clone();
         let prev_c = prev_btn.clone();
         let next_c = next_btn.clone();
@@ -3595,8 +3605,9 @@ fn attach_horizontal_edge_pagers(
             let can_left = scrollable && adj_c.value() > adj_c.lower() + 1.0;
             let can_right = scrollable && adj_c.value() + adj_c.page_size() < adj_c.upper() - 1.0;
 
-            let (left_center, right_center) = if let Some(ov) = overlay_w.upgrade() {
-                (button_center(&prev_c, &ov), button_center(&next_c, &ov))
+            let ov_opt = overlay_w.upgrade();
+            let (left_center, right_center) = if let Some(ref ov) = ov_opt {
+                (button_center(&prev_c, ov), button_center(&next_c, ov))
             } else {
                 (None, None)
             };
@@ -3612,10 +3623,77 @@ fn attach_horizontal_edge_pagers(
             } else {
                 radial_pager_alpha(ptr, right_center, can_right)
             };
-            prev_c.set_opacity(left_alpha);
+
+            prev_target_c.set(left_alpha);
+            next_target_c.set(right_alpha);
             prev_c.set_can_target(left_alpha > 0.05);
-            next_c.set_opacity(right_alpha);
             next_c.set_can_target(right_alpha > 0.05);
+
+            if (prev_curr_c.get() - left_alpha).abs() <= 0.005
+                && (next_curr_c.get() - right_alpha).abs() <= 0.005
+            {
+                prev_curr_c.set(left_alpha);
+                next_curr_c.set(right_alpha);
+                prev_c.set_opacity(left_alpha);
+                next_c.set_opacity(right_alpha);
+                return;
+            }
+
+            if !fade_active_c.get()
+                && let Some(ov) = ov_opt
+            {
+                fade_active_c.set(true);
+                let prev_w = prev_c.downgrade();
+                let next_w = next_c.downgrade();
+                let pt_c = std::rc::Rc::clone(&prev_target_c);
+                let pc_c = std::rc::Rc::clone(&prev_curr_c);
+                let nt_c = std::rc::Rc::clone(&next_target_c);
+                let nc_c = std::rc::Rc::clone(&next_curr_c);
+                let active_c = std::rc::Rc::clone(&fade_active_c);
+                let last_time: std::cell::Cell<Option<i64>> = std::cell::Cell::new(None);
+                ov.add_tick_callback(move |_, clock| {
+                    let (Some(pb), Some(nb)) = (prev_w.upgrade(), next_w.upgrade()) else {
+                        active_c.set(false);
+                        return glib::ControlFlow::Break;
+                    };
+                    let now = clock.frame_time();
+                    let prev_t = match last_time.get() {
+                        Some(t) => t,
+                        None => {
+                            last_time.set(Some(now));
+                            return glib::ControlFlow::Continue;
+                        }
+                    };
+                    last_time.set(Some(now));
+                    let dt_sec = ((now - prev_t) as f64 / 1_000_000.0).clamp(0.0, 0.05);
+                    if dt_sec <= 0.0 {
+                        return glib::ControlFlow::Continue;
+                    }
+                    let k = 1.0 - (-dt_sec / 0.045).exp();
+                    let step_alpha =
+                        |curr_cell: &std::cell::Cell<f64>, target: f64| -> (f64, bool) {
+                            let cur = curr_cell.get();
+                            let next_val = cur + (target - cur) * k;
+                            if (target - next_val).abs() <= 0.005 {
+                                curr_cell.set(target);
+                                (target, true)
+                            } else {
+                                curr_cell.set(next_val);
+                                (next_val, false)
+                            }
+                        };
+                    let (p_val, p_done) = step_alpha(&pc_c, pt_c.get());
+                    let (n_val, n_done) = step_alpha(&nc_c, nt_c.get());
+                    pb.set_opacity(p_val);
+                    nb.set_opacity(n_val);
+                    if p_done && n_done {
+                        active_c.set(false);
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                });
+            }
         }
     };
     sync_buttons();
