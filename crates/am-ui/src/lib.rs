@@ -30,7 +30,7 @@ pub use lyrics_page::{
     CONTROLS_IDLE_HIDE_DELAY_MS, ControlsRevealState, FullscreenLayoutMetrics, HesperLyricsPage,
     RevealTimerAction, STAR_FILLED_BADGE_ICON, STAR_OUTLINE_ICON, TrackMenuAction,
     TrackMenuCapabilities, compute_fullscreen_layout_metrics, compute_lyrics_cover_side,
-    format_lyrics_badge_label,
+    compute_poster_cover_side, format_lyrics_badge_label,
 };
 pub use palette::{
     DecodedRgbaImage, DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK,
@@ -237,6 +237,8 @@ mod tests {
         assert!(lyrics_ui.contains("id=\"menu_sleep_timer_btn\""));
         assert!(lyrics_ui.contains("id=\"menu_favorite_btn\""));
         assert!(lyrics_ui.contains("id=\"menu_suggest_less_btn\""));
+        assert!(lyrics_ui.contains("id=\"lyrics_visibility_toggle\""));
+        assert!(lyrics_ui.contains("id=\"volume_menu_button\""));
         assert!(!lyrics_ui.contains("GtkScrolledWindow"));
         assert!(lyrics_ui.contains("HesperArtworkFrame"));
 
@@ -249,6 +251,7 @@ mod tests {
         assert!(player_ui.contains("id=\"track_meta_box\""));
         assert!(player_ui.contains("id=\"shuffle_button\""));
         assert!(player_ui.contains("id=\"repeat_button\""));
+        assert!(!player_ui.contains("id=\"lyrics_toggle_button\""));
         assert!(!player_ui.contains("id=\"mode_cycle_button\""));
         assert!(!player_ui.contains("max-width-chars"));
 

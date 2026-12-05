@@ -158,8 +158,6 @@ mod imp {
         pub volume_percent_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub queue_drawer_button: TemplateChild<gtk::ToggleButton>,
-        #[template_child]
-        pub lyrics_toggle_button: TemplateChild<gtk::Button>,
 
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub suppress_signals: Cell<bool>,
@@ -212,7 +210,6 @@ mod imp {
                 volume_adjustment: Default::default(),
                 volume_percent_label: Default::default(),
                 queue_drawer_button: Default::default(),
-                lyrics_toggle_button: Default::default(),
                 action_tx: RefCell::new(None),
                 suppress_signals: Cell::new(false),
                 seek_controller: SeekScaleController::new(),
@@ -475,13 +472,6 @@ impl HesperPlayerBar {
                 bar.imp().last_nonzero_volume.get().clamp(0.1, 1.0)
             };
             bar.imp().volume_adjustment.set_value(f64::from(next));
-        });
-
-        let bar_weak = self.downgrade();
-        imp.lyrics_toggle_button.connect_clicked(move |_| {
-            if let Some(bar) = bar_weak.upgrade() {
-                bar.emit_action(UiAction::ToggleLyricsPage);
-            }
         });
 
         let wire_volume_scroll = |widget: &gtk::Widget| {
@@ -760,7 +750,6 @@ impl HesperPlayerBar {
         imp.volume_menu_button.set_visible(!compact);
         imp.time_display_box.set_visible(!compact);
         imp.quality_menu_button.set_visible(!compact);
-        imp.lyrics_toggle_button.set_visible(!compact);
         imp.shuffle_button.set_visible(!compact);
         imp.repeat_button.set_visible(!compact);
 

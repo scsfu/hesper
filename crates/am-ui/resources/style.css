@@ -168,14 +168,13 @@ button.hesper-search-btn {
   padding: 0px 20px;
 }
 
-/* 底部停靠 M3 Tonal 播放栏：AdwToolbarView 实体占位，顶部全宽超细进度条，零内部 backdrop-filter */
+/* 底部停靠 M3 Tonal 播放栏：AdwToolbarView 实体占位，顶部全宽超细进度条贴合上边界，零内部 backdrop-filter */
 .hesper-floating-bar,
 .hesper-player-bar {
   background-color: var(--hesper-surface-container);
   border-radius: 0px;
   padding: 0px;
   border: none;
-  border-top: 1px solid alpha(currentColor, 0.06);
   backdrop-filter: none;
 }
 
@@ -342,29 +341,34 @@ scale.hesper-volume-scale:active trough slider {
   opacity: 1;
 }
 
-/* 底栏顶部全宽超细进度条：常态 3px，悬停/拖拽加粗至 5px 并浮现 12px 圆点 */
+/* 底栏顶部全宽极细叠边进度条：常态 2px 贴顶（隐藏滑块圆点），悬停/拖拽加粗至 4px 并显现精致小圆点 */
 scale.hesper-top-seek-scale {
-  padding-top: 0px;
-  padding-bottom: 2px;
-  padding-left: 0px;
-  padding-right: 0px;
+  min-height: 0px;
+  padding: 0px;
+  margin: 0px;
+}
+
+scale.hesper-top-seek-scale > contents {
+  min-height: 0px;
+  padding: 0px;
   margin: 0px;
 }
 
 scale.hesper-top-seek-scale trough {
-  min-height: 3px;
+  min-height: 2px;
   border-radius: 0px;
-  background-color: alpha(currentColor, 0.12);
-  transition: min-height 140ms ease;
+  background-color: alpha(currentColor, 0.10);
+  transition: min-height 140ms ease, background-color 140ms ease;
 }
 
 scale.hesper-top-seek-scale:hover trough,
 scale.hesper-top-seek-scale:active trough {
-  min-height: 5px;
+  min-height: 4px;
+  background-color: alpha(currentColor, 0.16);
 }
 
 scale.hesper-top-seek-scale trough highlight {
-  min-height: 3px;
+  min-height: 2px;
   border-radius: 0px 9999px 9999px 0px;
   background-color: var(--accent-bg-color);
   transition: min-height 140ms ease;
@@ -372,19 +376,23 @@ scale.hesper-top-seek-scale trough highlight {
 
 scale.hesper-top-seek-scale:hover trough highlight,
 scale.hesper-top-seek-scale:active trough highlight {
-  min-height: 5px;
+  min-height: 4px;
 }
 
 scale.hesper-top-seek-scale trough slider {
-  min-width: 12px;
-  min-height: 12px;
-  margin: -3.5px;
+  min-width: 0px;
+  min-height: 0px;
+  margin: 0px;
+  padding: 0px;
   opacity: 0;
-  transition: opacity 140ms ease;
+  transition: opacity 140ms ease, min-width 140ms ease, min-height 140ms ease, margin 140ms ease;
 }
 
 scale.hesper-top-seek-scale:hover trough slider,
 scale.hesper-top-seek-scale:active trough slider {
+  min-width: 10px;
+  min-height: 10px;
+  margin: -3px;
   opacity: 1;
 }
 
@@ -516,7 +524,6 @@ button.hesper-track-trigger-btn:focus:not(:focus-visible),
 .hesper-lyrics-page togglebutton:focus:not(:focus-visible),
 .hesper-lyrics-page menubutton > button:focus:not(:focus-visible),
 button.hesper-lyrics-quality-badge:focus:not(:focus-visible),
-button.hesper-lyrics-volume-btn:focus:not(:focus-visible),
 button.favorite-btn:focus:not(:focus-visible) {
   outline-width: 0px;
   outline-color: transparent;
@@ -641,9 +648,8 @@ togglebutton.hesper-drawer-toggle:checked {
   transform: scale(0.94);
 }
 
-/* 全屏歌词页纤细素雅进度条与弱化音量条：清空水平内缩，严格与封面/歌名/时间戳四线齐平 */
-scale.hesper-lyrics-seek-scale,
-scale.hesper-lyrics-volume-scale {
+/* 全屏歌词页纤细素雅进度条：清空水平内缩，严格与封面/歌名/时间戳齐平 */
+scale.hesper-lyrics-seek-scale {
   padding-top: 3px;
   padding-bottom: 3px;
   padding-left: 0px;
@@ -652,57 +658,23 @@ scale.hesper-lyrics-volume-scale {
   margin-right: 0px;
 }
 
-scale.hesper-lyrics-seek-scale > contents,
-scale.hesper-lyrics-volume-scale > contents {
+scale.hesper-lyrics-seek-scale > contents {
   padding-left: 0px;
   padding-right: 0px;
   margin-left: 0px;
   margin-right: 0px;
-}
-
-scale.hesper-lyrics-seek-scale trough,
-scale.hesper-lyrics-volume-scale trough {
-  margin-left: 0px;
-  margin-right: 0px;
-  padding-left: 0px;
-  padding-right: 0px;
 }
 
 scale.hesper-lyrics-seek-scale trough {
+  margin-left: 0px;
+  margin-right: 0px;
+  padding-left: 0px;
+  padding-right: 0px;
   background-color: rgba(255, 255, 255, 0.18);
 }
 
 scale.hesper-lyrics-seek-scale trough highlight {
   background-color: rgba(255, 255, 255, 0.88);
-}
-
-.hesper-lyrics-volume-box {
-  opacity: 0.72;
-  transition: opacity 150ms ease;
-}
-
-.hesper-lyrics-volume-box:hover {
-  opacity: 1.0;
-}
-
-button.hesper-lyrics-volume-btn {
-  min-width: 20px;
-  min-height: 20px;
-  padding: 0px;
-  margin: 0px;
-  border-radius: 9999px;
-}
-
-button.hesper-lyrics-volume-btn:hover {
-  background-color: alpha(currentColor, 0.12);
-}
-
-scale.hesper-lyrics-volume-scale trough {
-  background-color: rgba(255, 255, 255, 0.14);
-}
-
-scale.hesper-lyrics-volume-scale trough highlight {
-  background-color: rgba(255, 255, 255, 0.62);
 }
 
 button.hesper-lyrics-top-btn,

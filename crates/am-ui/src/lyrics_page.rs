@@ -175,6 +175,18 @@ pub fn compute_lyrics_cover_side(width: i32, height: i32) -> i32 {
     by_h.min(by_w).clamp(280, 480)
 }
 
+/// 计算单栏居中海报模式封面边长（关闭歌词或无歌词时按可用空间优雅放大）。
+pub fn compute_poster_cover_side(width: i32, height: i32) -> i32 {
+    let w = f64::from(width.max(320));
+    let h = f64::from(height.max(320));
+    if width <= 760 {
+        (w * 0.56).min(h * 0.44).clamp(180.0, 340.0).round() as i32
+    } else {
+        ((w * 0.56).min(h * 0.48).clamp(260.0, 480.0).round() as i32)
+            .max(compute_lyrics_cover_side(width, height))
+    }
+}
+
 /// 宽屏全屏歌词页分栏几何尺寸（左栏约 `38%–42%`，中缝 `40–56px`）与居中细进度条宽度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FullscreenLayoutMetrics {
@@ -445,6 +457,8 @@ mod imp {
         #[template_child]
         pub quality_label_b: TemplateChild<gtk::Label>,
         #[template_child]
+        pub artist_row: TemplateChild<gtk::Box>,
+        #[template_child]
         pub subtitle_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub album_row: TemplateChild<gtk::Box>,
@@ -473,13 +487,19 @@ mod imp {
         #[template_child]
         pub favorite_icon: TemplateChild<gtk::Image>,
         #[template_child]
-        pub volume_row: TemplateChild<gtk::Box>,
+        pub volume_menu_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub volume_popover: TemplateChild<gtk::Popover>,
+        #[template_child]
+        pub volume_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub mute_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub volume_scale: TemplateChild<gtk::Scale>,
         #[template_child]
         pub volume_adjustment: TemplateChild<gtk::Adjustment>,
+        #[template_child]
+        pub volume_percent_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub track_more_button: TemplateChild<gtk::MenuButton>,
         #[template_child]
@@ -536,7 +556,9 @@ mod imp {
         pub last_left_col_w: Cell<i32>,
         pub last_col_gap: Cell<i32>,
         pub last_seek_bar_w: Cell<i32>,
-        pub pending_cover_resize: Cell<bool>,
+        pub last_alloc_size: Cell<(i32, i32)>,
+        pub known_size: Cell<(i32, i32)>,
+        pub pending_layout_sync: Cell<bool>,
         pub reveal_state: RefCell<ControlsRevealState>,
         pub idle_hide_source: RefCell<Option<glib::SourceId>>,
         pub last_pointer_xy: Cell<Option<(f64, f64)>>,
@@ -582,6 +604,7 @@ mod imp {
                 quality_label_stack: Default::default(),
                 quality_label_a: Default::default(),
                 quality_label_b: Default::default(),
+                artist_row: Default::default(),
                 subtitle_label: Default::default(),
                 album_row: Default::default(),
                 album_label: Default::default(),
@@ -596,10 +619,13 @@ mod imp {
                 repeat_button: Default::default(),
                 favorite_button: Default::default(),
                 favorite_icon: Default::default(),
-                volume_row: Default::default(),
+                volume_menu_button: Default::default(),
+                volume_popover: Default::default(),
+                volume_box: Default::default(),
                 mute_button: Default::default(),
                 volume_scale: Default::default(),
                 volume_adjustment: Default::default(),
+                volume_percent_label: Default::default(),
                 track_more_button: Default::default(),
                 track_more_popover: Default::default(),
                 menu_add_to_library_btn: Default::default(),
@@ -639,7 +665,9 @@ mod imp {
                 last_left_col_w: Cell::new(0),
                 last_col_gap: Cell::new(0),
                 last_seek_bar_w: Cell::new(0),
-                pending_cover_resize: Cell::new(false),
+                last_alloc_size: Cell::new((0, 0)),
+                known_size: Cell::new((0, 0)),
+                pending_layout_sync: Cell::new(false),
                 reveal_state: RefCell::new(ControlsRevealState::default()),
                 idle_hide_source: RefCell::new(None),
                 last_pointer_xy: Cell::new(None),
@@ -730,22 +758,20 @@ mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
-            if !self.narrow.get() && width >= 760 && height >= 480 {
-                let target = compute_fullscreen_layout_metrics(width, height);
-                if ((target.cover_side - self.last_cover_side.get()).abs() >= 12
-                    || (target.left_column_width - self.last_left_col_w.get()).abs() >= 16
-                    || (target.column_gap - self.last_col_gap.get()).abs() >= 4
-                    || (target.seek_bar_width - self.last_seek_bar_w.get()).abs() >= 12)
-                    && !self.pending_cover_resize.replace(true)
-                {
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            if self.last_alloc_size.get() != (width, height) {
+                self.last_alloc_size.set((width, height));
+                self.known_size.set((width, height));
+                if !self.pending_layout_sync.replace(true) {
                     let page_weak = self.obj().downgrade();
                     glib::idle_add_local_once(move || {
                         if let Some(page) = page_weak.upgrade() {
                             let imp = page.imp();
-                            imp.pending_cover_resize.set(false);
-                            if !imp.narrow.get() {
-                                page.apply_wide_metrics(target);
-                            }
+                            imp.pending_layout_sync.set(false);
+                            let (w, h) = imp.last_alloc_size.get();
+                            page.sync_layout_for_size(w, h);
                         }
                     });
                 }
@@ -779,46 +805,64 @@ impl HesperLyricsPage {
         if let Some(bg) = imp.fluid_bg.get() {
             let _ = bg.ensure_texture_clone();
         }
-        if !imp.narrow.get() && width >= 760 && height >= 480 {
+        if width > 0 && height > 0 {
+            self.sync_layout_for_size(width, height);
+        }
+    }
+
+    fn effective_viewport_size(&self) -> (i32, i32) {
+        let w = self.width();
+        let h = self.height();
+        if w > 0 && h > 0 {
+            return (w, h);
+        }
+        let (kw, kh) = self.imp().known_size.get();
+        if kw > 0 && kh > 0 {
+            return (kw, kh);
+        }
+        (1280, 800)
+    }
+
+    /// 实时响应窗口尺寸变化（Hyprland 宽屏 ↔ 半屏切换）并刷新双栏/单栏及居中海报布局。
+    pub fn sync_layout_for_size(&self, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let imp = self.imp();
+        imp.known_size.set((width, height));
+        let should_narrow = width <= 760;
+        if imp.narrow.get() != should_narrow {
+            imp.narrow.set(should_narrow);
+            self.apply_lyrics_layout_mode(false);
+        } else if !should_narrow {
             let metrics = compute_fullscreen_layout_metrics(width, height);
-            if imp.last_cover_side.get() != metrics.cover_side
+            let cover_side = if self.is_poster_mode() {
+                compute_poster_cover_side(width, height)
+            } else {
+                metrics.cover_side
+            };
+            if imp.last_cover_side.get() != cover_side
                 || imp.last_left_col_w.get() != metrics.left_column_width
                 || imp.last_col_gap.get() != metrics.column_gap
                 || imp.last_seek_bar_w.get() != metrics.seek_bar_width
             {
-                imp.pending_cover_resize.set(false);
-                self.apply_wide_metrics(metrics);
+                imp.pending_layout_sync.set(false);
+                self.apply_wide_metrics_with_cover(metrics, cover_side);
+            }
+        } else if self.is_poster_mode() {
+            let poster_side = compute_poster_cover_side(width, height);
+            if poster_side != imp.last_cover_side.get() {
+                imp.last_cover_side.set(poster_side);
+                imp.left_clamp.set_maximum_size(poster_side.max(220));
+                imp.cover_frame.set_responsive_size(120, poster_side);
             }
         }
     }
 
-    fn current_wide_metrics(&self) -> FullscreenLayoutMetrics {
-        let imp = self.imp();
-        let cover_side = imp.last_cover_side.get();
-        let left_column_width = imp.last_left_col_w.get();
-        let column_gap = imp.last_col_gap.get();
-        let seek_bar_width = imp.last_seek_bar_w.get();
-        if cover_side > 0 && left_column_width > 0 && seek_bar_width > 0 {
-            return FullscreenLayoutMetrics {
-                cover_side,
-                left_column_width,
-                column_gap,
-                seek_bar_width,
-            };
-        }
-        let w = self.width();
-        let h = self.height();
-        if w >= 760 && h >= 480 {
-            compute_fullscreen_layout_metrics(w, h)
-        } else {
-            compute_fullscreen_layout_metrics(1280, 800)
-        }
-    }
-
-    fn apply_wide_metrics(&self, metrics: FullscreenLayoutMetrics) {
+    fn apply_wide_metrics_with_cover(&self, metrics: FullscreenLayoutMetrics, cover_side: i32) {
         let imp = self.imp();
         let poster_mode = self.is_poster_mode();
-        imp.last_cover_side.set(metrics.cover_side);
+        imp.last_cover_side.set(cover_side);
         imp.last_left_col_w.set(metrics.left_column_width);
         imp.last_col_gap.set(metrics.column_gap);
         imp.last_seek_bar_w.set(metrics.seek_bar_width);
@@ -830,9 +874,9 @@ impl HesperLyricsPage {
             imp.left_width_guide
                 .set_content_width(metrics.left_column_width);
         }
-        imp.left_clamp.set_maximum_size(metrics.cover_side);
-        imp.cover_frame.set_responsive_size(120, metrics.cover_side);
-        imp.left_inner_box.set_size_request(metrics.cover_side, -1);
+        imp.left_clamp.set_maximum_size(cover_side);
+        imp.cover_frame.set_responsive_size(120, cover_side);
+        imp.left_inner_box.set_size_request(cover_side, -1);
         imp.controls_reveal_box.remove_css_class("is-narrow");
         imp.controls_reveal_box.set_halign(gtk::Align::Fill);
         imp.controls_reveal_box.set_size_request(-1, -1);
@@ -1021,6 +1065,27 @@ impl HesperLyricsPage {
             page.imp().volume_adjustment.set_value(f64::from(next));
         });
 
+        let wire_volume_scroll = |widget: &gtk::Widget| {
+            let scroll_ctrl =
+                gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+            let page_weak = self.downgrade();
+            scroll_ctrl.connect_scroll(move |_, _dx, dy| {
+                let Some(page) = page_weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if !page.imp().volume_scale.is_sensitive() {
+                    return glib::Propagation::Stop;
+                }
+                let current = page.imp().volume_adjustment.value();
+                let next = (current - dy * 0.05).clamp(0.0, 1.0);
+                page.imp().volume_adjustment.set_value(next);
+                glib::Propagation::Stop
+            });
+            widget.add_controller(scroll_ctrl);
+        };
+        wire_volume_scroll(imp.volume_box.upcast_ref());
+        wire_volume_scroll(imp.volume_menu_button.upcast_ref());
+
         // 第 5 行右端 `⋮` 更多菜单项事件绑定
         let wire_track_menu_btn = |btn: &gtk::Button, build_action: fn(String) -> UiAction| {
             let page_weak = self.downgrade();
@@ -1123,11 +1188,7 @@ impl HesperLyricsPage {
         let page_weak_pop = self.downgrade();
         imp.track_more_popover.connect_visible_notify(move |_| {
             if let Some(page) = page_weak_pop.upgrade() {
-                let imp = page.imp();
-                let open =
-                    imp.track_more_popover.is_visible() || imp.lyrics_settings_popover.is_visible();
-                let action = imp.reveal_state.borrow_mut().set_popover_open(open);
-                page.apply_reveal_timer_action(action);
+                page.sync_any_popover_open();
             }
         });
 
@@ -1135,13 +1196,16 @@ impl HesperLyricsPage {
         imp.lyrics_settings_popover
             .connect_visible_notify(move |_| {
                 if let Some(page) = page_weak_settings_pop.upgrade() {
-                    let imp = page.imp();
-                    let open = imp.track_more_popover.is_visible()
-                        || imp.lyrics_settings_popover.is_visible();
-                    let action = imp.reveal_state.borrow_mut().set_popover_open(open);
-                    page.apply_reveal_timer_action(action);
+                    page.sync_any_popover_open();
                 }
             });
+
+        let page_weak_vol_pop = self.downgrade();
+        imp.volume_popover.connect_visible_notify(move |_| {
+            if let Some(page) = page_weak_vol_pop.upgrade() {
+                page.sync_any_popover_open();
+            }
+        });
 
         let motion_ctrl = gtk::EventControllerMotion::new();
         motion_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1187,6 +1251,15 @@ impl HesperLyricsPage {
             }
         });
         imp.root_overlay.add_controller(motion_ctrl);
+    }
+
+    fn sync_any_popover_open(&self) {
+        let imp = self.imp();
+        let open = imp.track_more_popover.is_visible()
+            || imp.lyrics_settings_popover.is_visible()
+            || imp.volume_popover.is_visible();
+        let action = imp.reveal_state.borrow_mut().set_popover_open(open);
+        self.apply_reveal_timer_action(action);
     }
 
     fn widget_contains_overlay_point(
@@ -1353,15 +1426,25 @@ impl HesperLyricsPage {
 
     fn update_volume_visuals(&self, volume: f32, locked: bool) {
         let imp = self.imp();
+        let pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+        imp.volume_percent_label.set_label(&format!("{pct}%"));
         if locked {
             imp.mute_button.set_icon_name("audio-volume-high-symbolic");
+            imp.volume_menu_button
+                .set_icon_name("audio-volume-high-symbolic");
             imp.mute_button
                 .set_tooltip_text(Some("Volume locked at 100% (Strict Bit-Perfect)"));
+            imp.volume_menu_button
+                .set_tooltip_text(Some("Volume locked at 100% (Strict Bit-Perfect)"));
         } else {
-            imp.mute_button.set_icon_name(volume_icon_name(volume));
-            let pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+            let icon = volume_icon_name(volume);
+            imp.mute_button.set_icon_name(icon);
+            imp.volume_menu_button.set_icon_name(icon);
             imp.mute_button
                 .set_tooltip_text(Some(&format!("Volume {pct}% (click to mute)")));
+            imp.volume_menu_button.set_tooltip_text(Some(&format!(
+                "Volume {pct}% (click for slider, scroll to adjust)"
+            )));
         }
     }
 
@@ -1454,8 +1537,6 @@ impl HesperLyricsPage {
         if !any_enabled {
             imp.track_more_popover.popdown();
         }
-
-        imp.volume_row.set_visible(!imp.narrow.get());
     }
 
     fn update_quality_badge_text_smooth(&self, next_text: &str) {
@@ -1615,16 +1696,47 @@ impl HesperLyricsPage {
         }
     }
 
+    fn apply_meta_text_alignment(&self, centered: bool) {
+        let imp = self.imp();
+        if centered {
+            imp.title_label.set_xalign(0.5);
+            imp.quality_badge_button.set_halign(gtk::Align::Center);
+            imp.artist_row.set_hexpand(false);
+            imp.artist_row.set_halign(gtk::Align::Center);
+            imp.subtitle_label.set_hexpand(false);
+            imp.subtitle_label.set_xalign(0.5);
+            imp.album_row.set_hexpand(false);
+            imp.album_row.set_halign(gtk::Align::Center);
+            imp.album_label.set_hexpand(false);
+            imp.album_label.set_xalign(0.5);
+        } else {
+            imp.title_label.set_xalign(0.0);
+            imp.quality_badge_button.set_halign(gtk::Align::Start);
+            imp.artist_row.set_hexpand(true);
+            imp.artist_row.set_halign(gtk::Align::Fill);
+            imp.subtitle_label.set_hexpand(true);
+            imp.subtitle_label.set_xalign(0.0);
+            imp.album_row.set_hexpand(true);
+            imp.album_row.set_halign(gtk::Align::Fill);
+            imp.album_label.set_hexpand(true);
+            imp.album_label.set_xalign(0.0);
+        }
+    }
+
     fn apply_lyrics_layout_mode(&self, animate: bool) {
         let imp = self.imp();
         self.cancel_poster_animation();
 
         let narrow = imp.narrow.get();
         let poster_mode = self.is_poster_mode();
-        let metrics = if narrow {
-            None
-        } else {
-            Some(self.current_wide_metrics())
+        let (vw, vh) = self.effective_viewport_size();
+        let prev_cover_side = {
+            let allocated = imp.cover_frame.width();
+            if allocated > 0 {
+                allocated
+            } else {
+                imp.last_cover_side.get()
+            }
         };
 
         let body_w = f64::from(imp.body_box.width());
@@ -1645,8 +1757,19 @@ impl HesperLyricsPage {
             imp.body_box.remove_css_class("is-poster-mode");
             imp.left_column.remove_css_class("is-poster-mode");
         }
+        self.apply_meta_text_alignment(poster_mode);
 
-        if let Some(metrics) = metrics {
+        let mut target_cover_side = 84;
+        let mut wide_left_col_w = 0;
+
+        if !narrow {
+            let metrics = compute_fullscreen_layout_metrics(vw, vh);
+            wide_left_col_w = metrics.left_column_width;
+            target_cover_side = if poster_mode {
+                compute_poster_cover_side(vw, vh)
+            } else {
+                metrics.cover_side
+            };
             imp.foreground_box.set_margin_start(24);
             imp.foreground_box.set_margin_end(24);
             imp.foreground_box.set_margin_top(16);
@@ -1667,7 +1790,7 @@ impl HesperLyricsPage {
                 imp.left_column.set_halign(gtk::Align::Fill);
             }
             imp.left_clamp.set_halign(gtk::Align::Center);
-            self.apply_wide_metrics(metrics);
+            self.apply_wide_metrics_with_cover(metrics, target_cover_side);
             imp.meta_header_box
                 .set_orientation(gtk::Orientation::Vertical);
             imp.meta_header_box.set_halign(gtk::Align::Fill);
@@ -1675,81 +1798,7 @@ impl HesperLyricsPage {
             imp.cover_frame
                 .remove_css_class("hesper-lyrics-artwork-compact");
             imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
-            imp.mute_button.set_visible(true);
-            imp.volume_scale.set_visible(true);
-            imp.volume_row.set_halign(gtk::Align::End);
-            imp.volume_row.set_visible(true);
-
-            if let Some(from_x) = from_x {
-                let target_cover_w = clamp_w.max(f64::from(metrics.cover_side));
-                let max_margin = (body_w - target_cover_w).max(0.0);
-                if max_margin > 1.0 {
-                    let page_weak = self.downgrade();
-                    let anim = if poster_mode {
-                        let to_x = ((body_w - target_cover_w) * 0.5).max(0.0);
-                        let delta = (to_x - from_x).max(0.0);
-                        if delta > 1.0 {
-                            let target = adw::CallbackAnimationTarget::new(move |val| {
-                                if let Some(page) = page_weak.upgrade() {
-                                    let m = (2.0 * delta * val).min(max_margin).round() as i32;
-                                    page.imp().left_column.set_margin_end(m);
-                                }
-                            });
-                            Some(adw::TimedAnimation::new(
-                                &*imp.body_box,
-                                1.0,
-                                0.0,
-                                340,
-                                target,
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        let to_x = ((f64::from(metrics.left_column_width) - target_cover_w) * 0.5)
-                            .max(0.0);
-                        let delta = (from_x - to_x).max(0.0);
-                        if delta > 1.0 {
-                            imp.lyrics_slot.set_opacity(0.0);
-                            let target = adw::CallbackAnimationTarget::new(move |val| {
-                                if let Some(page) = page_weak.upgrade() {
-                                    let imp = page.imp();
-                                    let m = (delta * val).min(max_margin).round() as i32;
-                                    imp.left_column.set_margin_start(m);
-                                    imp.lyrics_slot.set_opacity((1.0 - val).clamp(0.0, 1.0));
-                                }
-                            });
-                            Some(adw::TimedAnimation::new(
-                                &*imp.body_box,
-                                1.0,
-                                0.0,
-                                340,
-                                target,
-                            ))
-                        } else {
-                            None
-                        }
-                    };
-
-                    if let Some(anim) = anim {
-                        anim.set_easing(adw::Easing::EaseOutCubic);
-                        let page_done = self.downgrade();
-                        anim.connect_done(move |_| {
-                            if let Some(page) = page_done.upgrade() {
-                                let imp = page.imp();
-                                imp.left_column.set_margin_start(0);
-                                imp.left_column.set_margin_end(0);
-                                imp.lyrics_slot.set_opacity(1.0);
-                                let _ = imp.poster_anim.borrow_mut().take();
-                            }
-                        });
-                        *imp.poster_anim.borrow_mut() = Some(anim.clone());
-                        anim.play();
-                    }
-                }
-            }
         } else {
-            imp.last_cover_side.set(0);
             imp.last_left_col_w.set(0);
             imp.last_col_gap.set(0);
             imp.last_seek_bar_w.set(0);
@@ -1768,22 +1817,25 @@ impl HesperLyricsPage {
             imp.body_box.set_margin_start(0);
             imp.body_box.set_margin_end(0);
             if poster_mode {
+                target_cover_side = compute_poster_cover_side(vw, vh);
+                imp.last_cover_side.set(target_cover_side);
                 imp.body_box.set_spacing(0);
                 imp.left_column.set_hexpand(true);
                 imp.left_column.set_vexpand(true);
                 imp.left_column.set_halign(gtk::Align::Center);
                 imp.left_column.set_valign(gtk::Align::Center);
-                imp.left_clamp.set_maximum_size(280);
+                imp.left_clamp.set_maximum_size(target_cover_side.max(220));
                 imp.left_clamp.set_halign(gtk::Align::Center);
                 imp.meta_header_box
                     .set_orientation(gtk::Orientation::Vertical);
                 imp.meta_header_box.set_halign(gtk::Align::Fill);
                 imp.meta_header_box.set_spacing(16);
-                imp.cover_frame.set_responsive_size(120, 260);
+                imp.cover_frame.set_responsive_size(120, target_cover_side);
                 imp.cover_frame
                     .remove_css_class("hesper-lyrics-artwork-compact");
                 imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
             } else {
+                imp.last_cover_side.set(84);
                 imp.body_box.set_spacing(12);
                 imp.left_column.set_hexpand(false);
                 imp.left_column.set_vexpand(false);
@@ -1801,10 +1853,103 @@ impl HesperLyricsPage {
                 imp.cover_frame
                     .add_css_class("hesper-lyrics-artwork-compact");
             }
-            imp.mute_button.set_visible(false);
-            imp.volume_scale.set_visible(false);
-            imp.volume_row.set_halign(gtk::Align::End);
-            imp.volume_row.set_visible(false);
+        }
+
+        if animate && self.is_mapped() {
+            let animate_cover = prev_cover_side > 0
+                && (!narrow || poster_mode)
+                && (target_cover_side - prev_cover_side).abs() >= 4;
+            let (margin_is_end, delta, max_margin, fade_lyrics) = if !narrow
+                && let Some(from_x) = from_x
+            {
+                let target_cover_w = clamp_w.max(f64::from(target_cover_side));
+                let max_m = (body_w - target_cover_w).max(0.0);
+                if max_m > 1.0 {
+                    if poster_mode {
+                        let to_x = ((body_w - target_cover_w) * 0.5).max(0.0);
+                        (true, (to_x - from_x).max(0.0), max_m, false)
+                    } else {
+                        let to_x = ((f64::from(wide_left_col_w) - target_cover_w) * 0.5).max(0.0);
+                        (false, (from_x - to_x).max(0.0), max_m, true)
+                    }
+                } else {
+                    (false, 0.0, 0.0, false)
+                }
+            } else {
+                (false, 0.0, 0.0, false)
+            };
+
+            let animate_margin = delta > 1.0 && max_margin > 1.0;
+            if animate_cover || animate_margin {
+                if fade_lyrics && animate_margin {
+                    imp.lyrics_slot.set_opacity(0.0);
+                }
+                let start_side = if animate_cover {
+                    prev_cover_side
+                } else {
+                    target_cover_side
+                };
+                if animate_cover {
+                    imp.cover_frame.set_responsive_size(120, start_side);
+                    imp.left_clamp.set_maximum_size(start_side.max(220));
+                    if !narrow {
+                        imp.left_inner_box.set_size_request(start_side, -1);
+                    }
+                }
+                let last_anim_side = std::rc::Rc::new(Cell::new(start_side));
+                let page_weak = self.downgrade();
+                let target = adw::CallbackAnimationTarget::new(move |val| {
+                    let Some(page) = page_weak.upgrade() else {
+                        return;
+                    };
+                    let imp = page.imp();
+                    if animate_margin {
+                        if margin_is_end {
+                            let m = (2.0 * delta * val).min(max_margin).round() as i32;
+                            imp.left_column.set_margin_end(m);
+                        } else {
+                            let m = (delta * val).min(max_margin).round() as i32;
+                            imp.left_column.set_margin_start(m);
+                            if fade_lyrics {
+                                imp.lyrics_slot.set_opacity((1.0 - val).clamp(0.0, 1.0));
+                            }
+                        }
+                    }
+                    if animate_cover {
+                        let cur_side = (f64::from(target_cover_side)
+                            + f64::from(start_side - target_cover_side) * val)
+                            .round() as i32;
+                        if last_anim_side.replace(cur_side) != cur_side {
+                            imp.cover_frame.set_responsive_size(120, cur_side);
+                            imp.left_clamp.set_maximum_size(cur_side.max(220));
+                            if !narrow {
+                                imp.left_inner_box.set_size_request(cur_side, -1);
+                            }
+                        }
+                    }
+                });
+                let anim = adw::TimedAnimation::new(&*imp.body_box, 1.0, 0.0, 340, target);
+                anim.set_easing(adw::Easing::EaseOutCubic);
+                let page_done = self.downgrade();
+                anim.connect_done(move |_| {
+                    if let Some(page) = page_done.upgrade() {
+                        let imp = page.imp();
+                        imp.left_column.set_margin_start(0);
+                        imp.left_column.set_margin_end(0);
+                        imp.lyrics_slot.set_opacity(1.0);
+                        if !narrow || poster_mode {
+                            imp.cover_frame.set_responsive_size(120, target_cover_side);
+                            imp.left_clamp.set_maximum_size(target_cover_side.max(220));
+                            if !narrow {
+                                imp.left_inner_box.set_size_request(target_cover_side, -1);
+                            }
+                        }
+                        let _ = imp.poster_anim.borrow_mut().take();
+                    }
+                });
+                *imp.poster_anim.borrow_mut() = Some(anim.clone());
+                anim.play();
+            }
         }
     }
 
@@ -2053,6 +2198,22 @@ impl HesperLyricsPage {
         &self.imp().lyrics_slot
     }
 
+    pub fn volume_menu_button(&self) -> &gtk::MenuButton {
+        &self.imp().volume_menu_button
+    }
+
+    pub fn volume_popover(&self) -> &gtk::Popover {
+        &self.imp().volume_popover
+    }
+
+    pub fn artist_row(&self) -> &gtk::Box {
+        &self.imp().artist_row
+    }
+
+    pub fn album_row(&self) -> &gtk::Box {
+        &self.imp().album_row
+    }
+
     pub fn is_cursor_hidden(&self) -> bool {
         self.imp().cursor_hidden.get()
     }
@@ -2243,6 +2404,11 @@ mod tests {
         assert!((280..=480).contains(&compute_lyrics_cover_side(1280, 800)));
         assert_eq!(compute_lyrics_cover_side(800, 500), 280);
         assert_eq!(compute_lyrics_cover_side(2560, 1440), 480);
+
+        assert!(compute_poster_cover_side(960, 1040) > compute_lyrics_cover_side(960, 1040));
+        assert!(compute_poster_cover_side(1280, 800) >= 400);
+        assert_eq!(compute_poster_cover_side(2560, 1440), 480);
+        assert!((180..=340).contains(&compute_poster_cover_side(640, 900)));
 
         let m = compute_fullscreen_layout_metrics(1280, 800);
         assert!((480..=540).contains(&m.left_column_width));

@@ -5328,6 +5328,11 @@ mod tests {
                 .cover_frame()
                 .measure(gtk::Orientation::Horizontal, -1);
             assert_eq!((narrow_cov_min, narrow_cov_nat), (84, 84));
+            let (narrow_two_col_min, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                narrow_two_col_min <= 500,
+                "narrow two-column min_width {narrow_two_col_min} > 500"
+            );
             win.lyrics_page().set_narrow(false);
             assert!(!win.lyrics_page().is_narrow());
             win.set_lyrics_open(false);
@@ -5491,7 +5496,16 @@ mod tests {
                 Some(UiAction::SetLyricsOpen(false))
             );
 
-            // 歌词显隐开关默认开启 + 纯音乐自动进入居中海报模式 + 窄屏下保持 <= 500px
+            // 歌词显隐开关已移至顶栏左上角，右下角改为 Popover 音量按钮；窄屏与海报模式下均保持绝对居中且 <= 500px
+            assert_eq!(
+                win.lyrics_page().lyrics_visibility_toggle().parent().as_ref(),
+                Some(win.lyrics_page().top_bar().upcast_ref::<gtk::Widget>())
+            );
+            assert!(
+                win.lyrics_page()
+                    .volume_menu_button()
+                    .property::<bool>("visible")
+            );
             assert!(win.lyrics_page().lyrics_visibility_toggle().is_active());
             assert!(win.lyrics_page().lyrics_visibility_toggle().is_sensitive());
             assert!(!win.lyrics_page().is_poster_mode());
@@ -5501,6 +5515,7 @@ mod tests {
                     .property::<bool>("visible")
             );
 
+            win.lyrics_page().prepare_for_window_size(960, 1040);
             win.lyrics_page().lyrics_visibility_toggle().set_active(false);
             assert!(win.lyrics_page().is_poster_mode());
             assert!(
@@ -5513,14 +5528,45 @@ mod tests {
                 gtk::Align::Center
             );
             assert_eq!(win.lyrics_page().imp().left_width_guide.content_width(), 0);
+            assert_eq!(
+                win.lyrics_page().imp().left_inner_box.width_request(),
+                crate::compute_poster_cover_side(960, 1040)
+            );
+            assert!(
+                crate::compute_poster_cover_side(960, 1040)
+                    > crate::compute_lyrics_cover_side(960, 1040)
+            );
+            assert!((win.lyrics_page().title_label().xalign() - 0.5).abs() < 1e-4);
+            assert_eq!(
+                win.lyrics_page().quality_badge_button().halign(),
+                gtk::Align::Center
+            );
+            assert_eq!(
+                win.lyrics_page().artist_row().halign(),
+                gtk::Align::Center
+            );
+            assert!((win.lyrics_page().subtitle_label().xalign() - 0.5).abs() < 1e-4);
+            assert_eq!(
+                win.lyrics_page().album_row().halign(),
+                gtk::Align::Center
+            );
+            assert!((win.lyrics_page().album_label().xalign() - 0.5).abs() < 1e-4);
 
-            win.lyrics_page().set_narrow(true);
+            // 窗口尺寸实时重算：切至 640×800 窄屏保持 Popover 音量可用与 <= 500px，回到 1280×800 恢复宽屏
+            win.lyrics_page().sync_layout_for_size(640, 800);
+            assert!(win.lyrics_page().is_narrow());
+            assert!(
+                win.lyrics_page()
+                    .volume_menu_button()
+                    .property::<bool>("visible")
+            );
             let (narrow_poster_min, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
             assert!(
                 narrow_poster_min <= 500,
                 "narrow poster min_width {narrow_poster_min} > 500"
             );
-            win.lyrics_page().set_narrow(false);
+            win.lyrics_page().sync_layout_for_size(1280, 800);
+            assert!(!win.lyrics_page().is_narrow());
 
             win.lyrics_page().lyrics_visibility_toggle().set_active(true);
             assert!(!win.lyrics_page().is_poster_mode());
@@ -5529,6 +5575,15 @@ mod tests {
                     .lyrics_slot()
                     .property::<bool>("visible")
             );
+            assert!((win.lyrics_page().title_label().xalign() - 0.0).abs() < 1e-4);
+            assert_eq!(
+                win.lyrics_page().quality_badge_button().halign(),
+                gtk::Align::Start
+            );
+            assert_eq!(win.lyrics_page().artist_row().halign(), gtk::Align::Fill);
+            assert!((win.lyrics_page().subtitle_label().xalign() - 0.0).abs() < 1e-4);
+            assert_eq!(win.lyrics_page().album_row().halign(), gtk::Align::Fill);
+            assert!((win.lyrics_page().album_label().xalign() - 0.0).abs() < 1e-4);
 
             win.set_has_lyrics(false);
             assert!(win.lyrics_page().is_poster_mode());
@@ -5538,6 +5593,7 @@ mod tests {
                     .property::<bool>("visible")
             );
             assert!(!win.lyrics_page().lyrics_visibility_toggle().is_sensitive());
+            assert!((win.lyrics_page().title_label().xalign() - 0.5).abs() < 1e-4);
             win.set_has_lyrics(true);
             assert!(!win.lyrics_page().is_poster_mode());
             assert!(
@@ -5546,6 +5602,7 @@ mod tests {
                     .property::<bool>("visible")
             );
             assert!(win.lyrics_page().lyrics_visibility_toggle().is_sensitive());
+            assert!((win.lyrics_page().title_label().xalign() - 0.0).abs() < 1e-4);
 
             // 暂停态封面 .is-paused 类与沉浸静止隐藏光标校验
             let mut pause_snap = playing_snap.clone();

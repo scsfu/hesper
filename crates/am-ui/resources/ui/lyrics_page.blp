@@ -29,6 +29,18 @@ template $HesperLyricsPage: Gtk.Box {
         hexpand: true;
         styles ["hesper-lyrics-controls-wrap"]
 
+        [start]
+        Gtk.ToggleButton lyrics_visibility_toggle {
+          icon-name: "media-view-subtitles-symbolic";
+          active: true;
+          tooltip-text: "Show / Hide Lyrics";
+          focus-on-click: false;
+          valign: center;
+          width-request: 36;
+          height-request: 36;
+          styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
+        }
+
         [center]
         Gtk.Button top_collapse_handle_btn {
           tooltip-text: "Close Fullscreen Lyrics";
@@ -710,55 +722,70 @@ template $HesperLyricsPage: Gtk.Box {
           }
         }
 
-        // 右下角：音量控件 + 队列抽屉开关（⋮ 更多曲目菜单保留在右上角）
+        // 右下角：音量弹窗按钮（支持滚轮直调）+ 队列抽屉开关，与左下角收起键保持左右轻量对称使中栏绝对居中
         [end]
         Gtk.Box {
           orientation: horizontal;
           spacing: 8;
           valign: center;
 
-          Gtk.Box volume_row {
-            orientation: horizontal;
-            spacing: 8;
-            valign: center;
-            styles ["hesper-lyrics-volume-box"]
-
-            Gtk.Button mute_button {
-              icon-name: "audio-volume-high-symbolic";
-              focus-on-click: false;
-              tooltip-text: "Mute / Unmute";
-              valign: center;
-              width-request: 22;
-              height-request: 22;
-              styles ["flat", "circular", "hesper-lyrics-volume-btn"]
-            }
-
-            Gtk.Scale volume_scale {
-              orientation: horizontal;
-              width-request: 96;
-              hexpand: false;
-              draw-value: false;
-              valign: center;
-              styles ["hesper-volume-scale", "hesper-lyrics-volume-scale"]
-              adjustment: Gtk.Adjustment volume_adjustment {
-                lower: 0.0;
-                upper: 1.0;
-                step-increment: 0.02;
-                page-increment: 0.1;
-                value: 1.0;
-              };
-            }
-          }
-
-          Gtk.ToggleButton lyrics_visibility_toggle {
-            icon-name: "media-view-subtitles-symbolic";
-            active: true;
-            tooltip-text: "Show / Hide Lyrics";
+          Gtk.MenuButton volume_menu_button {
+            icon-name: "audio-volume-high-symbolic";
+            tooltip-text: "Volume 100% (click for slider, scroll to adjust)";
             focus-on-click: false;
             valign: center;
             width-request: 36;
             height-request: 36;
-            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
+            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-volume-trigger"]
+
+            popover: Gtk.Popover volume_popover {
+              has-arrow: true;
+              position: top;
+
+              child: Gtk.Box volume_box {
+                orientation: horizontal;
+                spacing: 10;
+                valign: center;
+                margin-top: 8;
+                margin-bottom: 8;
+                margin-start: 10;
+                margin-end: 12;
+
+                Gtk.Button mute_button {
+                  icon-name: "audio-volume-high-symbolic";
+                  tooltip-text: "Mute / Unmute";
+                  focus-on-click: false;
+                  valign: center;
+                  width-request: 28;
+                  height-request: 28;
+                  styles ["flat", "circular", "hesper-icon-button"]
+                }
+
+                Gtk.Scale volume_scale {
+                  orientation: horizontal;
+                  width-request: 120;
+                  draw-value: false;
+                  valign: center;
+                  tooltip-text: "Software Volume (scroll to adjust; locked to 100% in Strict Bit-Perfect mode)";
+                  styles ["hesper-volume-scale"]
+                  adjustment: Gtk.Adjustment volume_adjustment {
+                    lower: 0.0;
+                    upper: 1.0;
+                    step-increment: 0.02;
+                    page-increment: 0.1;
+                    value: 1.0;
+                  };
+                }
+
+                Gtk.Label volume_percent_label {
+                  label: "100%";
+                  width-chars: 4;
+                  xalign: 1.0;
+                  valign: center;
+                  styles ["caption", "numeric", "dim-label"]
+                }
+              };
+            };
           }
 
           Gtk.ToggleButton drawer_toggle_button {

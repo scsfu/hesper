@@ -30,7 +30,7 @@ template $HesperPlayerBar: Gtk.Box {
     valign: center;
     margin-start: 16;
     margin-end: 16;
-    margin-top: 6;
+    margin-top: 8;
     margin-bottom: 8;
 
     // 左栏：52×52 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
@@ -151,7 +151,7 @@ template $HesperPlayerBar: Gtk.Box {
       }
     }
 
-    // 右栏：合并时间 (0:33 / 4:35) + Audio 胶囊 + 音量弹窗按钮 + 队列 + 全屏歌词入口
+    // 右栏：合并时间 (0:33 / 4:35) + Audio 胶囊 + 音量弹窗按钮 + 队列
     [end]
     Gtk.Box controls_right_box {
       orientation: horizontal;
@@ -343,16 +343,6 @@ template $HesperPlayerBar: Gtk.Box {
         width-request: 32;
         height-request: 32;
         styles ["flat", "circular", "hesper-icon-button", "hesper-drawer-toggle"]
-      }
-
-      Gtk.Button lyrics_toggle_button {
-        icon-name: "media-view-subtitles-symbolic";
-        tooltip-text: "Open Fullscreen Lyrics";
-        focus-on-click: false;
-        valign: center;
-        width-request: 32;
-        height-request: 32;
-        styles ["flat", "circular", "hesper-icon-button"]
       }
     }
   }
