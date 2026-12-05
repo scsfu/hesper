@@ -20,6 +20,8 @@ use crate::word_anim::{
 };
 
 pub const ALIGN_POSITION: f64 = 0.35;
+const NARROW_FULLSCREEN_ALIGN_POSITION: f64 = 0.25;
+pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 46;
 pub const OVERSCAN_PX: f64 = 300.0;
 pub const UNSYNCED_TOP_PAD_PX: f64 = 32.0;
 pub const UNSYNCED_BOTTOM_PAD_PX: f64 = 48.0;
@@ -167,6 +169,7 @@ pub struct RenderInstruction {
 /// AMLL 前缀和排版计算器（`lyric-player/base/layout.ts`）。
 #[derive(Debug, Default)]
 pub struct LayoutCalculator {
+    narrow_fullscreen_layout: bool,
     heights: Vec<f64>,
     prefix_sums: Vec<f64>,
     total_height: f64,
@@ -175,6 +178,14 @@ pub struct LayoutCalculator {
 }
 
 impl LayoutCalculator {
+    fn align_position(&self) -> f64 {
+        if self.narrow_fullscreen_layout {
+            NARROW_FULLSCREEN_ALIGN_POSITION
+        } else {
+            ALIGN_POSITION
+        }
+    }
+
     pub fn set_heights(&mut self, heights: &[f64]) {
         self.heights.clear();
         self.heights.extend_from_slice(heights);
@@ -266,7 +277,7 @@ impl LayoutCalculator {
 
         let anchor_offset = target_h * 0.5;
         let min_offset = (-focal_top_y).min(0.0);
-        let base_pos = -focal_top_y + container_height * ALIGN_POSITION - anchor_offset;
+        let base_pos = -focal_top_y + container_height * self.align_position() - anchor_offset;
         let mut total_content = self.total_height;
         if inter_anchor.is_some() {
             total_content += inter_h;
@@ -306,7 +317,7 @@ impl LayoutCalculator {
         }
 
         let viewport_start_y =
-            container_height * ALIGN_POSITION - anchor_offset - scroll_offset - focal_top_y;
+            container_height * self.align_position() - anchor_offset - scroll_offset - focal_top_y;
         let motion_buffer = container_height * 0.4;
         let top_bound = -OVERSCAN_PX - motion_buffer;
         let bot_bound = container_height + OVERSCAN_PX + motion_buffer;
@@ -405,7 +416,8 @@ impl LyricsLayoutEngine {
     }
 
     pub fn invalidate_layout(&mut self) {
-        self.cached_lines.clear();
+        // A frame tick may run before the pending allocation. Keep the old
+        // line measurements and their animations valid until they are rebuilt.
         self.dirty = true;
     }
 
@@ -414,6 +426,15 @@ impl LyricsLayoutEngine {
             return false;
         }
         self.narrow_font_cap = enabled;
+        self.invalidate_layout();
+        true
+    }
+
+    pub(crate) fn set_narrow_fullscreen_layout(&mut self, enabled: bool) -> bool {
+        if self.calculator.narrow_fullscreen_layout == enabled {
+            return false;
+        }
+        self.calculator.narrow_fullscreen_layout = enabled;
         self.invalidate_layout();
         true
     }
@@ -482,7 +503,7 @@ impl LyricsLayoutEngine {
         let h_f = (height.max(1)) as f32;
 
         self.main_font_px = if immersive_style {
-            if self.narrow_font_cap {
+            if self.narrow_font_cap || self.calculator.narrow_fullscreen_layout {
                 (w_f * 0.072).clamp(22.0, 34.0)
             } else if w_f <= 768.0 {
                 (w_f * 0.072).clamp(22.0, 42.0)
@@ -494,7 +515,9 @@ impl LyricsLayoutEngine {
         };
         self.bg_font_px = (self.main_font_px * 0.7).max(10.0);
         self.sub_font_px = (self.main_font_px * 0.5).max(10.0);
-        self.horizontal_padding = if width <= 500 {
+        self.horizontal_padding = if self.calculator.narrow_fullscreen_layout {
+            NARROW_FULLSCREEN_LYRICS_INSET_PX as f32
+        } else if width <= 500 {
             20.0
         } else {
             self.main_font_px.clamp(24.0, 48.0)
@@ -1092,5 +1115,77 @@ mod tests {
         let iy = inter_y.expect("interlude y");
         assert!((inst[0].y + 60.0 - iy).abs() < 1e-6);
         assert!((inst[1].y - (iy + 50.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn narrow_fullscreen_aligns_intro_and_first_line_higher() {
+        let mut engine = LyricsLayoutEngine::default();
+        engine.calculator.set_heights(&[60.0; 10]);
+
+        for (narrow, focus_y, max_scroll) in [
+            (false, 280.0, 505.0),
+            (true, 200.0, 425.0),
+            (false, 280.0, 505.0),
+        ] {
+            engine.set_narrow_fullscreen_layout(narrow);
+            let calc = &mut engine.calculator;
+            let intro = Some((-1, 50.0));
+            let (_, max, top, anchor_offset) = calc.scroll_bounds(
+                800.0,
+                FocalTarget::Interlude { anchor_index: -1 },
+                intro,
+                false,
+            );
+            let (lines, intro_y) = calc.commit(800.0, 0.0, top, anchor_offset, intro, false);
+            assert!((max - max_scroll).abs() < 1e-6);
+            assert!((intro_y.unwrap() + 25.0 - focus_y).abs() < 1e-6);
+            assert!((lines[0].y - (focus_y + 25.0)).abs() < 1e-6);
+
+            let (_, _, top, anchor_offset) =
+                calc.scroll_bounds(800.0, FocalTarget::Line(0), None, false);
+            let (lines, _) = calc.commit(800.0, 0.0, top, anchor_offset, None, false);
+            assert!((lines[0].y + 30.0 - focus_y).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn narrow_fullscreen_uses_same_inset_at_each_width() {
+        let mut engine = LyricsLayoutEngine::default();
+        let context = pango::Context::new();
+        let inset = NARROW_FULLSCREEN_LYRICS_INSET_PX as f32;
+        engine.set_narrow_fullscreen_layout(true);
+        for width in [500, 768, 879] {
+            assert!(engine.ensure_measured(&context, width, 600, None, true, true));
+            assert!((engine.main_font_px - 34.0).abs() < f32::EPSILON);
+            assert!((engine.horizontal_padding - inset).abs() < f32::EPSILON);
+            assert!((engine.content_width - (width as f32 - inset * 2.0)).abs() < f32::EPSILON);
+        }
+        engine.set_narrow_fullscreen_layout(false);
+        assert!(engine.ensure_measured(&context, 879, 600, None, true, true));
+        assert!((engine.horizontal_padding - 30.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn narrow_layout_change_keeps_previous_line_measurements_until_allocation() {
+        use gtk4::prelude::WidgetExt;
+
+        if gtk4::init().is_err() {
+            eprintln!("Skipping layout test: no graphical display available");
+            return;
+        }
+        let mut engine = LyricsLayoutEngine::default();
+        let context = gtk4::Label::new(None).pango_context();
+        let lyrics = Arc::new(
+            crate::parse_ttml(
+                "<tt><body><div><p begin='8s' end='12s'>First line</p></div></body></tt>",
+            )
+            .unwrap(),
+        );
+        assert!(engine.ensure_measured(&context, 600, 600, Some(&lyrics), true, true));
+        assert_eq!(engine.anims.len(), 1);
+        engine.set_narrow_fullscreen_layout(true);
+        assert_eq!(engine.cached_lines.len(), engine.anims.len());
+        assert!(engine.ensure_measured(&context, 800, 600, Some(&lyrics), true, true));
+        assert_eq!(engine.cached_lines.len(), engine.anims.len());
     }
 }

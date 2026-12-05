@@ -455,7 +455,7 @@ template $HesperLyricsPage: Gtk.Widget {
                   halign: fill;
                   valign: center;
 
-                  // 第 1 行：歌名（22px Bold，单行省略，与封面左缘齐平）
+                  // 歌名单行省略。
                   Gtk.Box title_badge_row {
                     orientation: horizontal;
                     spacing: 10;
@@ -547,20 +547,12 @@ template $HesperLyricsPage: Gtk.Widget {
                     }
                   }
 
-                  // 第 4 行：专辑 + 唱片符号图标
+                  // 专辑
                   Gtk.Box album_row {
                     orientation: horizontal;
-                    spacing: 6;
                     hexpand: true;
                     valign: center;
                     visible: false;
-
-                    Gtk.Image {
-                      icon-name: "media-optical-symbolic";
-                      pixel-size: 13;
-                      valign: center;
-                      styles ["hesper-lyrics-meta-icon"]
-                    }
 
                     Gtk.Label album_label {
                       label: "";

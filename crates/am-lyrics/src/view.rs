@@ -761,6 +761,20 @@ impl LyricsView {
         }
     }
 
+    /// Use the stacked fullscreen layout's compact font, symmetric inset and higher focus.
+    pub fn set_narrow_fullscreen_layout(&self, enabled: bool) {
+        let imp = self.imp();
+        let changed = imp
+            .engine
+            .borrow_mut()
+            .set_narrow_fullscreen_layout(enabled);
+        if changed {
+            imp.needs_resume_snap.set(true);
+            self.queue_resize();
+            self.queue_draw();
+        }
+    }
+
     pub fn connect_seek_requested<F: Fn(u64) + 'static>(&self, f: F) {
         self.imp().seek_callbacks.borrow_mut().push(Box::new(f));
     }

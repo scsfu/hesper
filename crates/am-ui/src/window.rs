@@ -5488,7 +5488,7 @@ mod tests {
                 .lyrics_page()
                 .cover_frame()
                 .measure(gtk::Orientation::Horizontal, -1);
-            assert_eq!((narrow_cov_min, narrow_cov_nat), (80, 80));
+            assert_eq!((narrow_cov_min, narrow_cov_nat), (92, 92));
             let (narrow_lyrics_min, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
             assert!(
                 narrow_lyrics_min <= 500,

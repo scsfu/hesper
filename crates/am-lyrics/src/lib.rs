@@ -15,6 +15,7 @@ pub mod word_anim;
 pub use fluid::{FLUID_REGEN_INTERVAL_US, FLUID_TEXTURE_SIZE, FluidBackground};
 pub use fluid_view::FluidBackgroundView;
 pub use interlude::{InterludeDotsSnapshot, InterludeDotsState};
+pub use layout_engine::NARROW_FULLSCREEN_LYRICS_INSET_PX;
 pub use metrics::{
     BLUR_DOWNGRADE_THRESHOLD_MS, ClockSample, ClockTracker, FrameLatencyStats, FrameLatencyTracker,
     MAX_FRAME_DT_SECS, RESUME_SNAP_GAP_SECS, TARGET_FRAME_BUDGET_MS, TARGET_RENDER_MS,

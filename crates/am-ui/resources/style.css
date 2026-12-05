@@ -567,7 +567,7 @@ togglebutton.hesper-drawer-toggle:checked {
   background-color: alpha(currentColor, 0.08);
   box-shadow: 0px 18px 42px rgba(0, 0, 0, 0.42), 0px 4px 12px rgba(0, 0, 0, 0.22);
   transform: scale(1.0);
-  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 420ms ease;
+  transition: box-shadow 420ms ease;
 }
 
 .hesper-lyrics-controls-wrap {
@@ -602,14 +602,6 @@ togglebutton.hesper-drawer-toggle:checked {
   letter-spacing: -0.01em;
 }
 
-.hesper-lyrics-meta-icon {
-  color: alpha(white, 0.56);
-}
-
-.hesper-light .hesper-lyrics-meta-icon {
-  color: alpha(#141822, 0.56);
-}
-
 .hesper-lyrics-track-subtitle {
   font-size: 14px;
   font-weight: 400;
@@ -635,8 +627,12 @@ togglebutton.hesper-drawer-toggle:checked {
   padding-top: 16px;
 }
 
+.hesper-lyrics-compact-header .hesper-lyrics-track-title {
+  font-size: 24px;
+}
+
 .hesper-lyrics-compact-header .hesper-lyrics-track-subtitle {
-  font-size: 15px;
+  font-size: 16px;
 }
 
 /* 全屏歌词页纤细素雅进度条：清空水平内缩，严格与封面/歌名/时间戳齐平 */

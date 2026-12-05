@@ -8,7 +8,7 @@ use am_core::{
     AudioClockReader, BitPerfectBadge, DynamicPalette, NonBitPerfectReason, PlaybackControlState,
     PlaybackError, PlaybackSnapshot, PlaybackState, RepeatMode,
 };
-use am_lyrics::{FluidBackgroundView, LyricsView};
+use am_lyrics::{FluidBackgroundView, LyricsView, NARROW_FULLSCREEN_LYRICS_INSET_PX};
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
 use gtk4::{CompositeTemplate, gdk, glib, graphene, gsk, prelude::*};
@@ -28,24 +28,8 @@ use crate::window::UiAction;
 pub const CONTROLS_IDLE_HIDE_DELAY_MS: u64 = 2_500;
 
 const NARROW_LYRICS_WIDTH: i32 = 880;
-const COMPACT_COVER_SIDE: i32 = 80;
+const COMPACT_COVER_SIDE: i32 = 92;
 const NARROW_CHROME_MARGIN: i32 = 14;
-const LYRICS_SLIDE_PX: f32 = 18.0;
-
-fn narrow_body_margin(viewport_width: i32) -> i32 {
-    // LyricsView uses a 20px text inset at its smallest widths. Keep a similar
-    // page inset to the font-based padding used above that size.
-    if viewport_width <= 500 { 12 } else { 0 }
-}
-
-// Match the immersive LyricsView text inset within its allocated content area.
-fn compact_lyrics_text_inset(width: i32) -> i32 {
-    if width <= 500 {
-        20
-    } else {
-        (width as f32 * 0.072).clamp(24.0, 34.0).round() as i32
-    }
-}
 
 /// 未喜爱空心圆角五角星内置符号图标名称（registered via `/io/github/hesper/Hesper/icons`）。
 pub const STAR_OUTLINE_ICON: &str = "hesper-star-outline-symbolic";
@@ -431,28 +415,28 @@ impl CoverPlacement {
 }
 
 #[derive(Clone)]
-struct PosterLayer {
+struct MetadataLayer {
     node: gsk::RenderNode,
-    placement: CoverPlacement,
+    anchor: graphene::Point,
 }
 
-impl PosterLayer {
-    fn snapshot_at(&self, snapshot: &gtk::Snapshot, placement: CoverPlacement) {
-        if self.placement == placement {
-            snapshot.append_node(&self.node);
-        } else {
-            snapshot.save();
-            self.placement.transform(snapshot, placement);
-            snapshot.append_node(&self.node);
-            snapshot.restore();
-        }
+impl MetadataLayer {
+    fn snapshot_at(&self, snapshot: &gtk::Snapshot, anchor: graphene::Point) {
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(
+            anchor.x() - self.anchor.x(),
+            anchor.y() - self.anchor.y(),
+        ));
+        snapshot.append_node(&self.node);
+        snapshot.restore();
     }
 }
 
 #[derive(Clone)]
 struct LyricsBodyFrame {
-    poster: Option<PosterLayer>,
-    lyrics_header: Option<PosterLayer>,
+    poster_meta: Option<MetadataLayer>,
+    lyrics_meta: Option<MetadataLayer>,
+    meta_anchor: graphene::Point,
     placement: CoverPlacement,
     lyrics: Option<gsk::RenderNode>,
     lyrics_opacity: f64,
@@ -464,8 +448,10 @@ mod body_imp {
     #[derive(Default)]
     pub struct HesperLyricsBody {
         pub(super) cover: glib::WeakRef<HesperArtworkFrame>,
+        pub(super) metadata: glib::WeakRef<gtk::Box>,
         pub(super) last_frame: RefCell<Option<LyricsBodyFrame>>,
         pub(super) from_frame: RefCell<Option<LyricsBodyFrame>>,
+        pub(super) pending_animation: RefCell<Option<adw::SpringAnimation>>,
         pub(super) progress: Cell<f64>,
     }
 
@@ -479,88 +465,137 @@ mod body_imp {
     impl ObjectImpl for HesperLyricsBody {}
     impl BoxImpl for HesperLyricsBody {}
 
+    impl HesperLyricsBody {
+        // GTK caches each child node. Capture it through its immediate parent and
+        // place it in body coordinates without including its siblings.
+        fn capture(&self, child: &impl IsA<gtk::Widget>) -> Option<gsk::RenderNode> {
+            let body = self.obj();
+            let parent = child.parent()?;
+            let snapshot = gtk::Snapshot::new();
+            parent.snapshot_child(child, &snapshot);
+            let node = snapshot.to_node()?;
+            if parent == *body.upcast_ref::<gtk::Widget>() {
+                return Some(node);
+            }
+            let offset = parent.compute_point(&*body, &graphene::Point::zero())?;
+            let transform = gsk::Transform::new().translate(&offset);
+            Some(gsk::TransformNode::new(node, Some(&transform)).upcast())
+        }
+    }
+
     impl WidgetImpl for HesperLyricsBody {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let body = self.obj();
-            let (Some(left), Some(lyrics), Some(bounds)) = (
+            let (Some(cover), Some(metadata), Some(left_column), Some(lyrics_slot)) = (
+                self.cover.upgrade(),
+                self.metadata.upgrade(),
                 body.first_child(),
                 body.last_child(),
-                self.cover
-                    .upgrade()
-                    .and_then(|cover| cover.compute_bounds(&*body)),
             ) else {
                 self.parent_snapshot(snapshot);
                 return;
             };
-            let side = bounds.width();
-            if side <= 0.0 {
+            let (Some(cover_bounds), Some(meta_bounds)) = (
+                cover.compute_bounds(&*body),
+                metadata.compute_bounds(&*body),
+            ) else {
+                self.parent_snapshot(snapshot);
+                return;
+            };
+            if cover_bounds.width() <= 0.0 {
                 self.parent_snapshot(snapshot);
                 return;
             }
+            // Snapshot the regular hierarchy to keep GTK's ancestor caches
+            // current, including when a label or the artwork changes on its own.
+            let left = self.capture(&left_column);
             let placement = CoverPlacement {
-                center: bounds.center(),
-                side,
+                center: cover_bounds.center(),
+                side: cover_bounds.width(),
             };
-            let capture = |child: &gtk::Widget| {
-                let layer = gtk::Snapshot::new();
-                body.snapshot_child(child, &layer);
-                layer.to_node()
-            };
-            let Some(node) = capture(&left) else {
-                return;
-            };
-            let lyrics_visible = lyrics.is_visible();
-            let layer = PosterLayer { node, placement };
+            let lyrics_visible = lyrics_slot.is_visible();
+            let meta_anchor = graphene::Point::new(
+                if lyrics_visible {
+                    meta_bounds.x()
+                } else {
+                    meta_bounds.center().x()
+                },
+                meta_bounds.y(),
+            );
+            let meta = self.capture(&metadata).map(|node| MetadataLayer {
+                node,
+                anchor: meta_anchor,
+            });
             let mut frame = LyricsBodyFrame {
-                poster: (!lyrics_visible).then(|| layer.clone()),
-                lyrics_header: lyrics_visible.then_some(layer),
+                poster_meta: if lyrics_visible { None } else { meta.clone() },
+                lyrics_meta: if lyrics_visible { meta } else { None },
+                meta_anchor,
                 placement,
-                lyrics: lyrics_visible.then(|| capture(&lyrics)).flatten(),
+                lyrics: lyrics_visible.then(|| self.capture(&lyrics_slot)).flatten(),
                 lyrics_opacity: f64::from(lyrics_visible),
             };
-            if let Some(from) = self.from_frame.borrow().as_ref() {
+            let from_frame = self.from_frame.borrow();
+            if let Some(from) = from_frame.as_ref() {
                 let progress = self.progress.get().clamp(0.0, 1.0);
                 frame.placement = from.placement.interpolate(placement, progress as f32);
-                // Retain one node per layout, even across repeated reversals.
+                frame.meta_anchor = from.meta_anchor.interpolate(&meta_anchor, progress);
+                // Keep one untransformed node per metadata layout on reversals.
                 if lyrics_visible {
-                    frame.poster.clone_from(&from.poster);
+                    frame.poster_meta.clone_from(&from.poster_meta);
                 } else {
-                    frame.lyrics_header.clone_from(&from.lyrics_header);
+                    frame.lyrics_meta.clone_from(&from.lyrics_meta);
                     frame.lyrics.clone_from(&from.lyrics);
                 }
                 frame.lyrics_opacity =
                     from.lyrics_opacity + (frame.lyrics_opacity - from.lyrics_opacity) * progress;
             }
             if let Some(lyrics) = &frame.lyrics {
-                if frame.lyrics_opacity >= 1.0 {
-                    snapshot.append_node(lyrics);
-                } else {
+                // The node can include a sample of the shared fluid background.
+                // Fade it in place so the sampled background stays aligned.
+                snapshot.push_opacity(frame.lyrics_opacity);
+                snapshot.append_node(lyrics);
+                snapshot.pop();
+            }
+            if from_frame.is_some() {
+                if let Some(artwork) = self.capture(&cover) {
                     snapshot.save();
-                    snapshot.translate(&graphene::Point::new(
-                        0.0,
-                        LYRICS_SLIDE_PX * (1.0 - frame.lyrics_opacity as f32),
-                    ));
-                    snapshot.push_opacity(frame.lyrics_opacity);
-                    snapshot.append_node(lyrics);
-                    snapshot.pop();
+                    placement.transform(snapshot, frame.placement);
+                    snapshot.append_node(&artwork);
                     snapshot.restore();
                 }
-            }
-            // The cover anchor is shared by both metadata layouts during the crossfade.
-            match (&frame.poster, &frame.lyrics_header) {
-                (Some(poster), Some(header)) => {
-                    snapshot.push_cross_fade(frame.lyrics_opacity);
-                    poster.snapshot_at(snapshot, frame.placement);
-                    snapshot.pop();
-                    header.snapshot_at(snapshot, frame.placement);
-                    snapshot.pop();
+                match (&frame.poster_meta, &frame.lyrics_meta) {
+                    (Some(poster), Some(header)) => {
+                        snapshot.push_cross_fade(frame.lyrics_opacity);
+                        poster.snapshot_at(snapshot, frame.meta_anchor);
+                        snapshot.pop();
+                        header.snapshot_at(snapshot, frame.meta_anchor);
+                        snapshot.pop();
+                    }
+                    (Some(layer), None) | (None, Some(layer)) => {
+                        layer.snapshot_at(snapshot, frame.meta_anchor);
+                    }
+                    (None, None) => {}
                 }
-                (Some(layer), None) | (None, Some(layer)) => {
-                    layer.snapshot_at(snapshot, frame.placement);
-                }
-                (None, None) => {}
+            } else if let Some(left) = left {
+                snapshot.append_node(left);
             }
+            drop(from_frame);
             self.last_frame.replace(Some(frame));
+
+            // Start the clock after GTK has allocated and drawn the target layout.
+            // Release the borrow before play(), which can finish synchronously.
+            let pending = self.pending_animation.borrow_mut().take();
+            if let Some(animation) = pending {
+                let body = body.downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(body) = body.upgrade()
+                        && body.is_mapped()
+                        && animation.state() == adw::AnimationState::Idle
+                    {
+                        animation.play();
+                    }
+                });
+            }
         }
     }
 }
@@ -888,6 +923,7 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             self.body_box.imp().cover.set(Some(&*self.cover_frame));
+            self.body_box.imp().metadata.set(Some(&*self.meta_text_box));
             let fluid_bg = FluidBackgroundView::new();
             self.root_overlay.set_child(Some(&fluid_bg));
             let _ = self.fluid_bg.set(fluid_bg);
@@ -1043,10 +1079,9 @@ impl HesperLyricsPage {
             }
         } else {
             self.apply_narrow_seek_width(width);
-            self.apply_narrow_body_margin(width);
-            if !self.is_poster_mode() {
-                self.apply_compact_header_inset(width);
-            } else if compute_poster_cover_side(width, height) != imp.last_cover_side.get() {
+            if self.is_poster_mode()
+                && compute_poster_cover_side(width, height) != imp.last_cover_side.get()
+            {
                 self.apply_lyrics_layout_mode();
             }
         }
@@ -1058,23 +1093,6 @@ impl HesperLyricsPage {
         if imp.last_seek_bar_w.replace(width) != width {
             imp.seek_scale.set_size_request(width, -1);
         }
-    }
-
-    fn apply_narrow_body_margin(&self, viewport_width: i32) {
-        let imp = self.imp();
-        let margin = narrow_body_margin(viewport_width);
-        imp.foreground_box.set_margin_start(margin);
-        imp.foreground_box.set_margin_end(margin);
-        imp.top_bar.set_margin_start(NARROW_CHROME_MARGIN - margin);
-        imp.top_bar.set_margin_end(NARROW_CHROME_MARGIN - margin);
-    }
-
-    fn apply_compact_header_inset(&self, viewport_width: i32) {
-        let imp = self.imp();
-        let inset =
-            compact_lyrics_text_inset(viewport_width - 2 * narrow_body_margin(viewport_width));
-        imp.meta_header_box.set_margin_start(inset);
-        imp.meta_header_box.set_margin_end(inset);
     }
 
     fn apply_wide_metrics_with_cover(&self, metrics: FullscreenLayoutMetrics, cover_side: i32) {
@@ -1117,7 +1135,7 @@ impl HesperLyricsPage {
             lv.set_render_background(false);
         }
         lv.set_immersive_style(true);
-        lv.set_narrow_font_cap(self.is_narrow());
+        lv.set_narrow_fullscreen_layout(self.is_narrow());
         self.imp().lyrics_slot.append(lv);
     }
 
@@ -1835,6 +1853,7 @@ impl HesperLyricsPage {
     fn cancel_poster_animation(&self) {
         let imp = self.imp();
         // `skip()` emits `done` synchronously.
+        imp.body_box.imp().pending_animation.take();
         let anim = imp.poster_anim.borrow_mut().take();
         if let Some(anim) = anim {
             anim.skip();
@@ -1929,7 +1948,7 @@ impl HesperLyricsPage {
     fn transition_lyrics_visibility(&self) {
         let imp = self.imp();
         let body = imp.body_box.imp();
-        let from = if self.is_mapped() {
+        let from = if self.is_mapped() && self.settings().is_gtk_enable_animations() {
             body.last_frame.borrow().clone()
         } else {
             None
@@ -1971,11 +1990,12 @@ impl HesperLyricsPage {
                 }
                 current.take();
             }
+            imp.body_box.imp().pending_animation.take();
             imp.body_box.imp().from_frame.take();
             imp.body_box.queue_draw();
         });
         *imp.poster_anim.borrow_mut() = Some(anim.clone());
-        anim.play();
+        body.pending_animation.replace(Some(anim));
     }
 
     fn apply_meta_text_alignment(&self, centered: bool) {
@@ -2014,7 +2034,7 @@ impl HesperLyricsPage {
         let compact_header = narrow && !poster_mode;
         let (vw, vh) = self.effective_viewport_size();
         if let Some(lyrics) = imp.lyrics_slot.first_child().and_downcast::<LyricsView>() {
-            lyrics.set_narrow_font_cap(narrow);
+            lyrics.set_narrow_fullscreen_layout(narrow);
         }
         imp.lyrics_slot.set_visible(!poster_mode);
         imp.lyrics_slot.set_can_target(!poster_mode);
@@ -2033,7 +2053,10 @@ impl HesperLyricsPage {
             compact_header.then_some(&*imp.artist_row),
         );
         if compact_header {
-            self.apply_compact_header_inset(vw);
+            imp.meta_header_box
+                .set_margin_start(NARROW_FULLSCREEN_LYRICS_INSET_PX);
+            imp.meta_header_box
+                .set_margin_end(NARROW_FULLSCREEN_LYRICS_INSET_PX);
             imp.left_clamp.set_tightening_threshold(NARROW_LYRICS_WIDTH);
             imp.meta_header_box
                 .add_css_class("hesper-lyrics-compact-header");
@@ -2091,7 +2114,10 @@ impl HesperLyricsPage {
             imp.controls_reveal_box.set_size_request(-1, -1);
             imp.controls_reveal_box.set_halign(gtk::Align::Fill);
             self.apply_narrow_seek_width(vw);
-            self.apply_narrow_body_margin(vw);
+            imp.foreground_box.set_margin_start(0);
+            imp.foreground_box.set_margin_end(0);
+            imp.top_bar.set_margin_start(NARROW_CHROME_MARGIN);
+            imp.top_bar.set_margin_end(NARROW_CHROME_MARGIN);
             imp.foreground_box.set_margin_top(10);
             imp.foreground_box.set_margin_bottom(12);
             imp.foreground_box.set_spacing(10);
@@ -2520,11 +2546,38 @@ mod tests {
                 }
                 page.allocate(width, 800, -1, None);
             };
+            let assert_narrow_insets = |width| {
+                assert_eq!(lyrics.width(), width);
+                let origin = graphene::Point::zero();
+                let cover_x = page
+                    .cover_frame()
+                    .compute_point(&lyrics, &origin)
+                    .unwrap()
+                    .x();
+                assert_eq!(cover_x, NARROW_FULLSCREEN_LYRICS_INSET_PX as f32);
+                let cover_page_x = page
+                    .cover_frame()
+                    .compute_point(&page, &origin)
+                    .unwrap()
+                    .x();
+                assert_eq!(cover_page_x, cover_x);
+                let header_right = graphene::Point::new(imp.meta_header_box.width() as f32, 0.0);
+                let right_x = imp
+                    .meta_header_box
+                    .compute_point(&lyrics, &header_right)
+                    .unwrap()
+                    .x();
+                assert_eq!(
+                    width as f32 - right_x,
+                    NARROW_FULLSCREEN_LYRICS_INSET_PX as f32
+                );
+            };
 
             allocate(500);
             let compact_seek_width = page.seek_scale().width();
             assert!(compact_seek_width >= 260);
             assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
+            assert_narrow_insets(500);
 
             allocate(879);
             assert!(page.seek_scale().width() > compact_seek_width);
@@ -2549,23 +2602,9 @@ mod tests {
             );
             assert_eq!(
                 (page.cover_frame().width(), page.cover_frame().height()),
-                (80, 80)
+                (COMPACT_COVER_SIDE, COMPACT_COVER_SIDE)
             );
-            assert_eq!(lyrics.width(), imp.body_box.width());
-            let cover_origin = page
-                .cover_frame()
-                .compute_point(&lyrics, &graphene::Point::zero())
-                .unwrap();
-            assert_eq!(
-                cover_origin.x().round() as i32,
-                compact_lyrics_text_inset(lyrics.width())
-            );
-            let page_inset = page
-                .cover_frame()
-                .compute_point(&page, &graphene::Point::zero())
-                .unwrap()
-                .x();
-            assert!((30.0..=34.0).contains(&page_inset));
+            assert_narrow_insets(879);
             let cover_below_top_bar = page
                 .cover_frame()
                 .compute_point(&*imp.top_bar, &graphene::Point::zero())
@@ -2579,11 +2618,11 @@ mod tests {
             assert!(page.is_poster_mode());
             assert!(!page.lyrics_slot().is_visible());
             assert_eq!(imp.left_column.halign(), gtk::Align::Center);
-            assert!(page.cover_frame().width() > 80);
+            assert!(page.cover_frame().width() > COMPACT_COVER_SIDE);
             page.set_has_lyrics(true);
             allocate(879);
             assert!(page.lyrics_slot().is_visible());
-            assert_eq!(page.cover_frame().width(), 80);
+            assert_eq!(page.cover_frame().width(), COMPACT_COVER_SIDE);
 
             allocate(880);
             assert!(!page.is_narrow());
@@ -2595,6 +2634,10 @@ mod tests {
             assert_eq!(
                 imp.quality_badge_button.next_sibling().as_ref(),
                 Some(imp.artist_row.upcast_ref())
+            );
+            assert_eq!(
+                imp.album_row.first_child().as_ref(),
+                Some(imp.album_label.upcast_ref())
             );
             assert_ne!(lyrics.width(), imp.body_box.width());
         });
@@ -2609,6 +2652,21 @@ mod tests {
             let body = imp.body_box.imp();
             let lyrics = LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
             page.mount_lyrics_view(&lyrics);
+            let artwork = gdk::MemoryTexture::new(
+                2,
+                2,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from_owned([0, 255, 0, 255].repeat(4)),
+                8,
+            );
+            imp.cover_frame
+                .picture()
+                .unwrap()
+                .parent()
+                .and_downcast::<gtk::Stack>()
+                .unwrap()
+                .set_transition_duration(0);
+            page.set_artwork_texture(Some(artwork.upcast_ref()));
             let window = gtk::Window::builder()
                 .child(&page)
                 .default_width(800)
@@ -2630,8 +2688,39 @@ mod tests {
                 assert!(snapshot.to_node().is_some());
                 body.last_frame.borrow().clone().unwrap()
             };
+            let assert_rendered_cover = |width, placement: CoverPlacement| {
+                // Inspect the composed body, including any accidentally retained cover.
+                let snapshot = gtk::Snapshot::new();
+                body.snapshot(&snapshot);
+                let mut surface =
+                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, width, 800)
+                        .unwrap();
+                let cr = gtk::cairo::Context::new(&surface).unwrap();
+                snapshot.to_node().unwrap().draw(&cr);
+                drop(cr);
+                let stride = surface.stride() as usize;
+                let pixels = surface.data().unwrap();
+                let (mut x0, mut y0, mut x1, mut y1) = (width, 800, 0, 0);
+                for (y, row) in pixels.chunks_exact(stride).enumerate() {
+                    for (x, pixel) in row.chunks_exact(4).enumerate() {
+                        if u32::from_ne_bytes(pixel.try_into().unwrap()) == 0xff00ff00 {
+                            x0 = x0.min(x as i32);
+                            y0 = y0.min(y as i32);
+                            x1 = x1.max(x as i32 + 1);
+                            y1 = y1.max(y as i32 + 1);
+                        }
+                    }
+                }
+                assert!((x1 - x0) as f32 >= placement.side - 3.0);
+                assert!((x1 - x0) as f32 <= placement.side + 1.0);
+                assert!((y1 - y0) as f32 >= placement.side - 3.0);
+                assert!((y1 - y0) as f32 <= placement.side + 1.0);
+                assert!(((x1 + x0) as f32 / 2.0 - placement.center.x()).abs() < 1.0);
+                assert!(((y1 + y0) as f32 / 2.0 - placement.center.y()).abs() < 1.0);
+            };
             let initial = draw(800);
-            assert_eq!(initial.placement.side, 80.0);
+            assert_eq!(initial.placement.side, COMPACT_COVER_SIDE as f32);
+            assert_rendered_cover(800, initial.placement);
 
             let mut snapshot = PlaybackSnapshot {
                 current_track: Some(am_core::TrackMetadata {
@@ -2669,6 +2758,7 @@ mod tests {
             assert!(!page.lyrics_slot().can_target());
             assert_eq!(initial.placement.center, start.placement.center);
             assert_eq!(initial.placement.side, start.placement.side);
+            assert_rendered_cover(800, start.placement);
 
             body.progress.set(0.4);
             imp.body_box.queue_draw();
@@ -2676,6 +2766,11 @@ mod tests {
             assert!(mid.placement.side > start.placement.side);
             assert!(mid.placement.center.y() > start.placement.center.y());
             assert!((mid.lyrics_opacity - 0.6).abs() < f64::EPSILON);
+            assert_rendered_cover(800, mid.placement);
+            assert_eq!(
+                mid.lyrics.as_ref().unwrap().bounds(),
+                start.lyrics.as_ref().unwrap().bounds()
+            );
             assert_eq!(imp.cover_frame.width_request(), size_request);
             assert_eq!(imp.left_inner_box.width_request(), column_request);
             assert_eq!(imp.left_column.margin_start(), column_margin);
@@ -2685,6 +2780,7 @@ mod tests {
             assert_eq!(reversed.placement.center, mid.placement.center);
             assert_eq!(reversed.placement.side, mid.placement.side);
             assert!((reversed.lyrics_opacity - mid.lyrics_opacity).abs() < f64::EPSILON);
+            assert_rendered_cover(800, reversed.placement);
             toggle.set_active(false);
             let current = imp.poster_anim.borrow().clone().unwrap();
             assert_ne!(interrupted, current);
@@ -2722,7 +2818,13 @@ mod tests {
             assert_eq!(draw(1280).placement.center, wide_start.placement.center);
             body.progress.set(0.4);
             imp.body_box.queue_draw();
-            assert!(draw(1280).placement.center.x() > wide_start.placement.center.x());
+            let wide_mid = draw(1280);
+            assert!(wide_mid.placement.center.x() > wide_start.placement.center.x());
+            assert!(
+                (wide_mid.placement.center.x() - wide_mid.placement.center.x().round()).abs()
+                    > 0.01
+            );
+            assert_rendered_cover(1280, wide_mid.placement);
             window.close();
             settings.set_gtk_enable_animations(animations_were_enabled);
         });
