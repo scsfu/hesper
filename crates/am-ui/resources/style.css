@@ -243,37 +243,55 @@ togglebutton.hesper-icon-button {
   border-radius: 9999px;
 }
 
-/* 纤细统一的进度条与内联音量滑块：常态 3px，悬停 4px 并浮现 10px 圆点 */
+/* 纤细统一的进度条与内联音量滑块：统一 4px 圆角细条，悬停浮现 10px 圆点 */
 scale.hesper-seek-scale,
 scale.hesper-volume-scale {
   padding-top: 5px;
   padding-bottom: 5px;
+  padding-left: 0px;
+  padding-right: 0px;
+  margin-left: 0px;
+  margin-right: 0px;
+}
+
+scale.hesper-seek-scale > contents,
+scale.hesper-volume-scale > contents {
+  padding-left: 0px;
+  padding-right: 0px;
+  margin-left: 0px;
+  margin-right: 0px;
 }
 
 scale.hesper-seek-scale trough,
 scale.hesper-volume-scale trough {
-  min-height: 3px;
+  min-height: 4px;
   border-radius: 9999px;
+  border: none;
+  padding-left: 0px;
+  padding-right: 0px;
+  margin-left: 0px;
+  margin-right: 0px;
   background-color: alpha(currentColor, 0.16);
-  transition: min-height 120ms ease;
 }
 
-scale.hesper-seek-scale:hover trough,
-scale.hesper-volume-scale:hover trough {
+scale.hesper-seek-scale trough highlight {
   min-height: 4px;
-}
-
-scale.hesper-seek-scale trough highlight,
-scale.hesper-volume-scale trough highlight {
-  min-height: 3px;
   border-radius: 9999px;
-  background-color: var(--accent-bg-color);
-  transition: min-height 120ms ease;
+  border: none;
+  background-color: alpha(var(--accent-bg-color), 0.88);
 }
 
-scale.hesper-seek-scale:hover trough highlight,
-scale.hesper-volume-scale:hover trough highlight {
+scale.hesper-volume-scale trough highlight {
   min-height: 4px;
+  border-radius: 9999px;
+  border: none;
+  background-color: alpha(var(--hesper-on-surface), 0.72);
+  transition: background-color 120ms ease;
+}
+
+scale.hesper-volume-scale:hover trough highlight,
+scale.hesper-volume-scale:active trough highlight {
+  background-color: alpha(var(--hesper-on-surface), 0.92);
 }
 
 scale.hesper-seek-scale trough slider,
@@ -284,7 +302,7 @@ scale.hesper-volume-scale trough slider {
   background-color: var(--hesper-on-surface);
   border: none;
   box-shadow: 0px 1px 4px rgba(0, 0, 0, 0.35);
-  margin: -3.5px;
+  margin: -3px;
   opacity: 0;
   transition: opacity 120ms ease;
 }

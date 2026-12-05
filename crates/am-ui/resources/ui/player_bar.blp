@@ -32,6 +32,8 @@ template $HesperPlayerBar: Gtk.Box {
         valign: center;
 
         $HesperArtworkFrame artwork_frame {
+          width-request: 52;
+          height-request: 52;
           valign: center;
           styles ["hesper-artwork-frame"]
         }
@@ -68,119 +70,126 @@ template $HesperPlayerBar: Gtk.Box {
 
     [center]
     Adw.Clamp {
-      maximum-size: 460;
-      tightening-threshold: 300;
+      maximum-size: 540;
+      tightening-threshold: 460;
       hexpand: true;
       halign: fill;
       valign: center;
 
-      child: Gtk.Box center_column_box {
+      child: Gtk.Box center_width_box {
         orientation: vertical;
         hexpand: true;
         halign: fill;
         valign: center;
-        spacing: 5;
 
-        // 中区官方 5 键对称播控（🔀 — ⏮ — ⏸ — ⏭ — 🔁）+ 进度条
-        Gtk.Box transport_buttons_box {
-          orientation: horizontal;
-          halign: center;
-          valign: center;
-          spacing: 8;
-
-          Gtk.ToggleButton shuffle_button {
-            icon-name: "media-playlist-shuffle-symbolic";
-            tooltip-text: "Shuffle: Off";
-            focus-on-click: false;
-            halign: center;
-            valign: center;
-            width-request: 28;
-            height-request: 28;
-            styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
-          }
-
-          Gtk.Button prev_button {
-            icon-name: "media-skip-backward-symbolic";
-            tooltip-text: "Previous Track";
-            focus-on-click: false;
-            halign: center;
-            valign: center;
-            width-request: 32;
-            height-request: 32;
-            styles ["flat", "circular", "hesper-transport-btn"]
-          }
-
-          Gtk.Button play_pause_button {
-            icon-name: "media-playback-start-symbolic";
-            tooltip-text: "Play / Pause";
-            focus-on-click: false;
-            halign: center;
-            valign: center;
-            width-request: 38;
-            height-request: 38;
-            styles ["circular", "hesper-play-button", "hesper-play-paused"]
-          }
-
-          Gtk.Button next_button {
-            icon-name: "media-skip-forward-symbolic";
-            tooltip-text: "Next Track";
-            focus-on-click: false;
-            halign: center;
-            valign: center;
-            width-request: 32;
-            height-request: 32;
-            styles ["flat", "circular", "hesper-transport-btn"]
-          }
-
-          Gtk.Button repeat_button {
-            icon-name: "media-playlist-repeat-symbolic";
-            tooltip-text: "Repeat: Off (click for Repeat All)";
-            focus-on-click: false;
-            halign: center;
-            valign: center;
-            width-request: 28;
-            height-request: 28;
-            styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
-          }
-        }
-
-        Gtk.Box seek_strip_box {
-          orientation: horizontal;
-          spacing: 6;
+        Gtk.Box center_column_box {
+          orientation: vertical;
           hexpand: true;
           halign: fill;
           valign: center;
+          spacing: 6;
 
-          Gtk.Label position_label {
-            label: "0:00";
-            width-chars: 4;
-            xalign: 1.0;
-            valign: center;
-            styles ["caption", "numeric", "dim-label"]
-          }
-
-          Gtk.Scale seek_scale {
+          // 中区官方 5 键对称播控（🔀 — ⏮ — ⏸ — ⏭ — 🔁）+ 进度条
+          Gtk.Box transport_buttons_box {
             orientation: horizontal;
-            hexpand: true;
-            width-request: 72;
-            draw-value: false;
+            halign: center;
             valign: center;
-            styles ["hesper-seek-scale"]
-            adjustment: Gtk.Adjustment seek_adjustment {
-              lower: 0.0;
-              upper: 100.0;
-              step-increment: 1.0;
-              page-increment: 5.0;
-              value: 0.0;
-            };
+            spacing: 8;
+
+            Gtk.ToggleButton shuffle_button {
+              icon-name: "media-playlist-shuffle-symbolic";
+              tooltip-text: "Shuffle: Off";
+              focus-on-click: false;
+              halign: center;
+              valign: center;
+              width-request: 28;
+              height-request: 28;
+              styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
+            }
+
+            Gtk.Button prev_button {
+              icon-name: "media-skip-backward-symbolic";
+              tooltip-text: "Previous Track";
+              focus-on-click: false;
+              halign: center;
+              valign: center;
+              width-request: 32;
+              height-request: 32;
+              styles ["flat", "circular", "hesper-transport-btn"]
+            }
+
+            Gtk.Button play_pause_button {
+              icon-name: "media-playback-start-symbolic";
+              tooltip-text: "Play / Pause";
+              focus-on-click: false;
+              halign: center;
+              valign: center;
+              width-request: 38;
+              height-request: 38;
+              styles ["circular", "hesper-play-button", "hesper-play-paused"]
+            }
+
+            Gtk.Button next_button {
+              icon-name: "media-skip-forward-symbolic";
+              tooltip-text: "Next Track";
+              focus-on-click: false;
+              halign: center;
+              valign: center;
+              width-request: 32;
+              height-request: 32;
+              styles ["flat", "circular", "hesper-transport-btn"]
+            }
+
+            Gtk.Button repeat_button {
+              icon-name: "media-playlist-repeat-symbolic";
+              tooltip-text: "Repeat: Off (click for Repeat All)";
+              focus-on-click: false;
+              halign: center;
+              valign: center;
+              width-request: 28;
+              height-request: 28;
+              styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
+            }
           }
 
-          Gtk.Label duration_label {
-            label: "0:00";
-            width-chars: 4;
-            xalign: 0.0;
+          Gtk.Box seek_strip_box {
+            orientation: horizontal;
+            spacing: 8;
+            hexpand: true;
+            halign: fill;
             valign: center;
-            styles ["caption", "numeric", "dim-label"]
+
+            Gtk.Label position_label {
+              label: "0:00";
+              width-chars: 4;
+              xalign: 1.0;
+              valign: center;
+              styles ["caption", "numeric", "dim-label"]
+            }
+
+            Gtk.Scale seek_scale {
+              orientation: horizontal;
+              hexpand: true;
+              width-request: 72;
+              draw-value: false;
+              valign: center;
+              styles ["hesper-seek-scale"]
+              adjustment: Gtk.Adjustment seek_adjustment {
+                lower: 0.0;
+                upper: 100.0;
+                step-increment: 1.0;
+                page-increment: 5.0;
+                value: 0.0;
+              };
+            }
+
+            Gtk.Label duration_label {
+              label: "0:00";
+              width-chars: 4;
+              xalign: 0.0;
+              valign: center;
+              styles ["caption", "numeric", "dim-label"]
+            }
           }
         }
       };
@@ -191,7 +200,7 @@ template $HesperPlayerBar: Gtk.Box {
       orientation: horizontal;
       halign: end;
       valign: center;
-      spacing: 4;
+      spacing: 10;
 
       Gtk.MenuButton quality_menu_button {
         tooltip-text: "Audio Quality & Bit-Perfect Controls";
@@ -297,7 +306,7 @@ template $HesperPlayerBar: Gtk.Box {
 
       Gtk.Box volume_box {
         orientation: horizontal;
-        spacing: 2;
+        spacing: 10;
         valign: center;
 
         Gtk.Button mute_button {
@@ -312,7 +321,7 @@ template $HesperPlayerBar: Gtk.Box {
 
         Gtk.Scale volume_scale {
           orientation: horizontal;
-          width-request: 108;
+          width-request: 104;
           draw-value: false;
           valign: center;
           tooltip-text: "Software Volume (scroll to adjust; locked to 100% in Strict Bit-Perfect mode)";

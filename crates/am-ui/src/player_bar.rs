@@ -84,6 +84,61 @@ pub(crate) fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
     }
 }
 
+mod center_width_layout {
+    use gtk4 as gtk;
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use gtk4::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct CenterWidthLayout;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for CenterWidthLayout {
+        const NAME: &'static str = "HesperCenterWidthLayout";
+        type Type = super::CenterWidthLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for CenterWidthLayout {}
+
+    impl LayoutManagerImpl for CenterWidthLayout {
+        fn measure(
+            &self,
+            widget: &gtk::Widget,
+            orientation: gtk::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let Some(child) = widget.first_child() else {
+                return (0, 0, -1, -1);
+            };
+            let (min, nat, min_b, nat_b) = child.measure(orientation, for_size);
+            if orientation == gtk::Orientation::Horizontal {
+                (min, nat.max(520), min_b, nat_b)
+            } else {
+                (min, nat, min_b, nat_b)
+            }
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, baseline: i32) {
+            if let Some(child) = widget.first_child() {
+                child.allocate(width, height, baseline, None);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct CenterWidthLayout(ObjectSubclass<center_width_layout::CenterWidthLayout>)
+        @extends gtk::LayoutManager;
+}
+
+impl CenterWidthLayout {
+    fn new() -> Self {
+        glib::Object::new()
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -92,6 +147,8 @@ mod imp {
     pub struct HesperPlayerBar {
         #[template_child]
         pub main_row_box: TemplateChild<gtk::CenterBox>,
+        #[template_child]
+        pub center_width_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub controls_right_box: TemplateChild<gtk::Box>,
         #[template_child]
@@ -169,6 +226,7 @@ mod imp {
         fn default() -> Self {
             Self {
                 main_row_box: Default::default(),
+                center_width_box: Default::default(),
                 controls_right_box: Default::default(),
                 open_lyrics_button: Default::default(),
                 artwork_frame: Default::default(),
@@ -234,6 +292,8 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             self.artwork_frame.set_fixed_size(52);
+            self.center_width_box
+                .set_layout_manager(Some(CenterWidthLayout::new()));
             self.obj().wire_signals();
         }
 
@@ -723,7 +783,7 @@ impl HesperPlayerBar {
         imp.transport_buttons_box
             .set_spacing(if compact { 4 } else { 8 });
         imp.controls_right_box
-            .set_spacing(if compact { 2 } else { 4 });
+            .set_spacing(if compact { 4 } else { 10 });
     }
 
     pub fn badge_button(&self) -> &gtk::Button {
