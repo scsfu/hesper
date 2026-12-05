@@ -964,7 +964,23 @@ label.hesper-preview-badge {
 button.hesper-category-card {
   padding: 0px;
   border-radius: 12px;
-  border: 1px solid alpha(currentColor, 0.08);
+  background-color: alpha(currentColor, 0.06);
+  border: 1px solid alpha(white, 0.14);
+  box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.16);
+  transition: border-color 140ms ease, transform 120ms ease;
+}
+
+button.hesper-category-card:hover {
+  border-color: alpha(white, 0.28);
+}
+
+button.hesper-category-card:active {
+  transform: scale(0.98);
+}
+
+button.hesper-category-card:focus:not(:focus-visible) {
+  outline-width: 0px;
+  outline-color: transparent;
   box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.16);
 }
 
@@ -988,85 +1004,16 @@ button.hesper-category-card {
   text-shadow: 0px 1px 4px rgba(0, 0, 0, 0.45);
 }
 
-.hesper-cat-bg-0 {
-  background-color: #d94c7a;
-}
-
-.hesper-cat-bg-1 {
-  background-color: #4b74d9;
-}
-
-.hesper-cat-bg-2 {
-  background-color: #2f8f7b;
-}
-
-.hesper-cat-bg-3 {
-  background-color: #b85d38;
-}
-
-.hesper-cat-bg-4 {
-  background-color: #7c52b8;
-}
-
-.hesper-cat-bg-5 {
-  background-color: #b84242;
-}
-
-.hesper-cat-bg-6 {
-  background-color: #2c7aa8;
-}
-
-.hesper-cat-bg-7 {
-  background-color: #8a732a;
-}
-
-.hesper-hscroll-edge {
-  min-width: 84px;
-  backdrop-filter: none;
-}
-
-.hesper-hscroll-edge-start {
-  background-image: linear-gradient(to right, rgba(18, 18, 24, 0.96) 30%, transparent 100%);
-}
-
-.hesper-hscroll-edge-end {
-  background-image: linear-gradient(to left, rgba(18, 18, 24, 0.96) 30%, transparent 100%);
-}
-
-.hesper-opaque.hesper-dark .hesper-hscroll-edge-start {
-  background-image: linear-gradient(to right, rgb(20, 20, 24) 30%, transparent 100%);
-}
-
-.hesper-opaque.hesper-dark .hesper-hscroll-edge-end {
-  background-image: linear-gradient(to left, rgb(20, 20, 24) 30%, transparent 100%);
-}
-
-.hesper-light .hesper-hscroll-edge-start {
-  background-image: linear-gradient(to right, rgba(246, 245, 250, 0.96) 30%, transparent 100%);
-}
-
-.hesper-light .hesper-hscroll-edge-end {
-  background-image: linear-gradient(to left, rgba(246, 245, 250, 0.96) 30%, transparent 100%);
-}
-
-.hesper-opaque.hesper-light .hesper-hscroll-edge-start {
-  background-image: linear-gradient(to right, rgb(246, 245, 250) 30%, transparent 100%);
-}
-
-.hesper-opaque.hesper-light .hesper-hscroll-edge-end {
-  background-image: linear-gradient(to left, rgb(246, 245, 250) 30%, transparent 100%);
-}
-
 button.hesper-shelf-pager-btn {
   min-width: 34px;
   min-height: 34px;
   padding: 0px;
   border-radius: 9999px;
-  background-color: alpha(var(--hesper-surface-container-high), 0.86);
-  border: 1px solid alpha(currentColor, 0.12);
-  box-shadow: 0px 2px 8px rgba(0, 0, 0, 0.24);
-  color: var(--hesper-on-surface);
-  transition: background-color 140ms ease, transform 120ms ease;
+  background-color: alpha(#181a20, 0.72);
+  border: 1px solid alpha(white, 0.14);
+  box-shadow: 0px 2px 10px rgba(0, 0, 0, 0.28);
+  color: rgba(255, 255, 255, 0.92);
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
 }
 
 button.hesper-shelf-pager-btn.hesper-shelf-pager-btn-compact {
@@ -1075,7 +1022,8 @@ button.hesper-shelf-pager-btn.hesper-shelf-pager-btn-compact {
 }
 
 button.hesper-shelf-pager-btn:hover {
-  background-color: var(--hesper-surface-container-high);
+  background-color: alpha(#181a20, 0.88);
+  border-color: alpha(white, 0.24);
 }
 
 button.hesper-shelf-pager-btn:active,
@@ -1086,7 +1034,7 @@ button.hesper-shelf-pager-btn.is-pressed {
 button.hesper-shelf-pager-btn:focus:not(:focus-visible) {
   outline-width: 0px;
   outline-color: transparent;
-  box-shadow: 0px 2px 8px rgba(0, 0, 0, 0.24);
+  box-shadow: 0px 2px 10px rgba(0, 0, 0, 0.28);
 }
 
 button.hesper-genre-chip {

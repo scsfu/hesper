@@ -3473,91 +3473,26 @@ fn thumb_cache_key(url: &str, target_px: u32) -> String {
     format!("{target_px}:{url}")
 }
 
-fn category_color_class(cat: &BrowseCategoryViewModel) -> &'static str {
-    if let Some(hex) = cat.bg_color.as_deref()
-        && hex.len() >= 6
-        && let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&hex[0..2], 16),
-            u8::from_str_radix(&hex[2..4], 16),
-            u8::from_str_radix(&hex[4..6], 16),
-        )
-    {
-        if r >= g && r >= b {
-            return if b > g + 24 {
-                "hesper-cat-bg-0"
-            } else if g > b + 30 {
-                "hesper-cat-bg-3"
-            } else {
-                "hesper-cat-bg-5"
-            };
-        } else if b >= r && b >= g {
-            return if r > g + 24 {
-                "hesper-cat-bg-4"
-            } else if g > r + 24 {
-                "hesper-cat-bg-6"
-            } else {
-                "hesper-cat-bg-1"
-            };
-        } else {
-            return "hesper-cat-bg-2";
-        }
-    }
-    let hash = cat
-        .id
-        .bytes()
-        .fold(0usize, |acc, byte| acc.wrapping_add(byte as usize));
-    match hash % 8 {
-        0 => "hesper-cat-bg-0",
-        1 => "hesper-cat-bg-1",
-        2 => "hesper-cat-bg-2",
-        3 => "hesper-cat-bg-3",
-        4 => "hesper-cat-bg-4",
-        5 => "hesper-cat-bg-5",
-        6 => "hesper-cat-bg-6",
-        _ => "hesper-cat-bg-7",
-    }
-}
-
 fn shelf_click_step_px(page_size: f64) -> f64 {
     (page_size * 0.45).clamp(240.0, 440.0)
 }
 
-fn edge_pager_alphas(
-    pointer_x: Option<f64>,
-    width: f64,
-    value: f64,
-    lower: f64,
-    upper: f64,
-    page_size: f64,
-) -> (f64, f64) {
-    let Some(x) = pointer_x else {
-        return (0.0, 0.0);
-    };
-    if width <= 1.0 {
-        return (0.0, 0.0);
+fn radial_pager_alpha(
+    pointer: Option<(f64, f64)>,
+    center: Option<(f64, f64)>,
+    can_scroll_dir: bool,
+) -> f64 {
+    if !can_scroll_dir {
+        return 0.0;
     }
-    let max_val = (upper - page_size).max(lower);
-    if max_val <= lower + 2.0 {
-        return (0.0, 0.0);
-    }
-    let can_left = value > lower + 1.0;
-    let can_right = value + page_size < upper - 1.0;
-    let zone = (width * 0.24).clamp(140.0, 220.0);
-    let smoothstep = |dist: f64| -> f64 {
-        let t = ((zone - dist) / zone).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+    let (Some((mx, my)), Some((bx, by))) = (pointer, center) else {
+        return 0.0;
     };
-    let left_alpha = if can_left {
-        smoothstep(x.max(0.0))
-    } else {
-        0.0
-    };
-    let right_alpha = if can_right {
-        smoothstep((width - x).max(0.0))
-    } else {
-        0.0
-    };
-    (left_alpha, right_alpha)
+    const R_OUT: f64 = 140.0;
+    const R_IN: f64 = 36.0;
+    let d = ((mx - bx).powi(2) + (my - by).powi(2)).sqrt();
+    let t = ((R_OUT - d) / (R_OUT - R_IN)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn attach_horizontal_edge_pagers(
@@ -3565,27 +3500,7 @@ fn attach_horizontal_edge_pagers(
     scroll: &gtk::ScrolledWindow,
     compact: bool,
 ) {
-    let build_edge = |is_start: bool| -> (gtk::Box, gtk::Button) {
-        let edge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        edge.set_halign(if is_start {
-            gtk::Align::Start
-        } else {
-            gtk::Align::End
-        });
-        edge.set_valign(gtk::Align::Fill);
-        edge.set_vexpand(true);
-        edge.set_opacity(0.0);
-        edge.set_can_target(false);
-        edge.add_css_class("hesper-hscroll-edge");
-        edge.add_css_class(if is_start {
-            "hesper-hscroll-edge-start"
-        } else {
-            "hesper-hscroll-edge-end"
-        });
-        if compact {
-            edge.add_css_class("hesper-hscroll-edge-compact");
-        }
-
+    let build_btn = |is_start: bool| -> gtk::Button {
         let btn = gtk::Button::builder()
             .icon_name(if is_start {
                 "go-previous-symbolic"
@@ -3599,7 +3514,8 @@ fn attach_horizontal_edge_pagers(
                 gtk::Align::End
             })
             .valign(gtk::Align::Center)
-            .hexpand(true)
+            .opacity(0.0)
+            .can_target(false)
             .focus_on_click(false)
             .focusable(false)
             .build();
@@ -3616,78 +3532,96 @@ fn attach_horizontal_edge_pagers(
         btn.add_css_class("flat");
         btn.add_css_class("circular");
         btn.add_css_class("hesper-shelf-pager-btn");
+        btn.add_css_class(if is_start {
+            "hesper-shelf-pager-start"
+        } else {
+            "hesper-shelf-pager-end"
+        });
         if compact {
             btn.add_css_class("hesper-shelf-pager-btn-compact");
         }
-        edge.append(&btn);
-        (edge, btn)
+        btn
     };
 
-    let (left_edge, prev_btn) = build_edge(true);
-    let (right_edge, next_btn) = build_edge(false);
-    overlay.add_overlay(&left_edge);
-    overlay.add_overlay(&right_edge);
+    let prev_btn = build_btn(true);
+    let next_btn = build_btn(false);
+    overlay.add_overlay(&prev_btn);
+    overlay.add_overlay(&next_btn);
 
     let hadj = scroll.hadjustment();
-    let pointer_x: std::rc::Rc<std::cell::Cell<Option<f64>>> =
+    let pointer_pos: std::rc::Rc<std::cell::Cell<Option<(f64, f64)>>> =
         std::rc::Rc::new(std::cell::Cell::new(None));
-    let sync_edges = {
-        let overlay_w = overlay.downgrade();
-        let pointer_c = std::rc::Rc::clone(&pointer_x);
-        let adj_c = hadj.clone();
-        let left_c = left_edge.clone();
-        let right_c = right_edge.clone();
-        move || {
-            let width = overlay_w
-                .upgrade()
-                .map(|ov| ov.width() as f64)
-                .unwrap_or(0.0);
-            let (left_alpha, right_alpha) = edge_pager_alphas(
-                pointer_c.get(),
-                width,
-                adj_c.value(),
-                adj_c.lower(),
-                adj_c.upper(),
-                adj_c.page_size(),
-            );
-            left_c.set_opacity(left_alpha);
-            left_c.set_can_target(left_alpha > 0.05);
-            right_c.set_opacity(right_alpha);
-            right_c.set_can_target(right_alpha > 0.05);
+
+    let button_center = |btn: &gtk::Button, ov: &gtk::Overlay| -> Option<(f64, f64)> {
+        let bounds = btn.compute_bounds(ov)?;
+        let w = bounds.width() as f64;
+        let h = bounds.height() as f64;
+        if w > 0.0 && h > 0.0 {
+            Some((bounds.x() as f64 + w * 0.5, bounds.y() as f64 + h * 0.5))
+        } else {
+            None
         }
     };
-    sync_edges();
+
+    let sync_buttons = {
+        let overlay_w = overlay.downgrade();
+        let pointer_c = std::rc::Rc::clone(&pointer_pos);
+        let adj_c = hadj.clone();
+        let prev_c = prev_btn.clone();
+        let next_c = next_btn.clone();
+        move || {
+            let max_val = (adj_c.upper() - adj_c.page_size()).max(adj_c.lower());
+            let scrollable = max_val > adj_c.lower() + 2.0;
+            let can_left = scrollable && adj_c.value() > adj_c.lower() + 1.0;
+            let can_right = scrollable && adj_c.value() + adj_c.page_size() < adj_c.upper() - 1.0;
+
+            let (left_center, right_center) = if let Some(ov) = overlay_w.upgrade() {
+                (button_center(&prev_c, &ov), button_center(&next_c, &ov))
+            } else {
+                (None, None)
+            };
+
+            let ptr = pointer_c.get();
+            let left_alpha = radial_pager_alpha(ptr, left_center, can_left);
+            let right_alpha = radial_pager_alpha(ptr, right_center, can_right);
+            prev_c.set_opacity(left_alpha);
+            prev_c.set_can_target(left_alpha > 0.05);
+            next_c.set_opacity(right_alpha);
+            next_c.set_can_target(right_alpha > 0.05);
+        }
+    };
+    sync_buttons();
 
     {
-        let sync_c = sync_edges.clone();
+        let sync_c = sync_buttons.clone();
         hadj.connect_changed(move |_| sync_c());
     }
     {
-        let sync_c = sync_edges.clone();
+        let sync_c = sync_buttons.clone();
         hadj.connect_value_changed(move |_| sync_c());
     }
 
     let motion = gtk::EventControllerMotion::new();
     motion.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
-        let pointer_c = std::rc::Rc::clone(&pointer_x);
-        let sync_c = sync_edges.clone();
-        motion.connect_enter(move |_, x, _y| {
-            pointer_c.set(Some(x));
+        let pointer_c = std::rc::Rc::clone(&pointer_pos);
+        let sync_c = sync_buttons.clone();
+        motion.connect_enter(move |_, x, y| {
+            pointer_c.set(Some((x, y)));
             sync_c();
         });
     }
     {
-        let pointer_c = std::rc::Rc::clone(&pointer_x);
-        let sync_c = sync_edges.clone();
-        motion.connect_motion(move |_, x, _y| {
-            pointer_c.set(Some(x));
+        let pointer_c = std::rc::Rc::clone(&pointer_pos);
+        let sync_c = sync_buttons.clone();
+        motion.connect_motion(move |_, x, y| {
+            pointer_c.set(Some((x, y)));
             sync_c();
         });
     }
     {
-        let pointer_c = std::rc::Rc::clone(&pointer_x);
-        let sync_c = sync_edges;
+        let pointer_c = std::rc::Rc::clone(&pointer_pos);
+        let sync_c = sync_buttons;
         motion.connect_leave(move |_| {
             pointer_c.set(None);
             sync_c();
@@ -3696,7 +3630,7 @@ fn attach_horizontal_edge_pagers(
     overlay.add_controller(motion);
 
     let anim_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
-    let wire_step = |btn: &gtk::Button, edge: &gtk::Box, direction: f64| {
+    let wire_step = |btn: &gtk::Button, direction: f64| {
         let press_active = std::rc::Rc::new(std::cell::Cell::new(false));
         let is_holding = std::rc::Rc::new(std::cell::Cell::new(false));
         let hold_timer: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>> =
@@ -3733,7 +3667,6 @@ fn attach_horizontal_edge_pagers(
             let press_c = std::rc::Rc::clone(&press_active);
             let hold_c = std::rc::Rc::clone(&is_holding);
             let timer_c = std::rc::Rc::clone(&hold_timer);
-            let edge_w = edge.downgrade();
             let btn_w = btn.downgrade();
             gesture.connect_pressed(move |g, _, _, _| {
                 g.set_state(gtk::EventSequenceState::Claimed);
@@ -3752,18 +3685,17 @@ fn attach_horizontal_edge_pagers(
                 let press2 = std::rc::Rc::clone(&press_c);
                 let hold2 = std::rc::Rc::clone(&hold_c);
                 let timer2 = std::rc::Rc::clone(&timer_c);
-                let edge_w2 = edge_w.clone();
                 let btn_w2 = btn_w.clone();
 
                 let sid = glib::timeout_add_local_once(
                     std::time::Duration::from_millis(220),
                     move || {
                         *timer2.borrow_mut() = None;
-                        let (Some(sc), Some(e)) = (scroll_w2.upgrade(), edge_w2.upgrade()) else {
+                        let (Some(sc), Some(b)) = (scroll_w2.upgrade(), btn_w2.upgrade()) else {
                             press2.set(false);
                             return;
                         };
-                        if !press2.get() || !e.can_target() {
+                        if !press2.get() || !b.can_target() {
                             return;
                         }
                         hold2.set(true);
@@ -3878,8 +3810,8 @@ fn attach_horizontal_edge_pagers(
         }
         btn.add_controller(gesture);
     };
-    wire_step(&prev_btn, &left_edge, -1.0);
-    wire_step(&next_btn, &right_edge, 1.0);
+    wire_step(&prev_btn, -1.0);
+    wire_step(&next_btn, 1.0);
 }
 
 fn build_horizontal_edge_pager_overlay(
@@ -4129,7 +4061,7 @@ impl HesperWindow {
             .build();
         btn.add_css_class("flat");
         btn.add_css_class("hesper-category-card");
-        btn.add_css_class(category_color_class(cat));
+        btn.set_overflow(gtk::Overflow::Hidden);
 
         let tx_btn = self.imp().action_tx.clone();
         let title = cat.name.clone();
@@ -6108,35 +6040,29 @@ mod tests {
                 .and_downcast::<gtk::ScrolledWindow>()
                 .expect("hero ScrolledWindow inside GtkOverlay");
             assert_eq!(hero_scroll.hscrollbar_policy(), gtk::PolicyType::External);
-            let mut left_edge_opt = None;
-            let mut right_edge_opt = None;
+            let mut left_btn_opt = None;
+            let mut right_btn_opt = None;
             let mut sibling = hero_overlay.first_child();
             while let Some(child) = sibling {
                 sibling = child.next_sibling();
-                if let Ok(edge) = child.downcast::<gtk::Box>() {
-                    if edge.has_css_class("hesper-hscroll-edge-start") {
-                        left_edge_opt = Some(edge);
-                    } else if edge.has_css_class("hesper-hscroll-edge-end") {
-                        right_edge_opt = Some(edge);
+                assert!(
+                    !child.has_css_class("hesper-hscroll-edge"),
+                    "horizontal shelves must not mount gradient edge masks"
+                );
+                if let Ok(btn) = child.downcast::<gtk::Button>() {
+                    if btn.has_css_class("hesper-shelf-pager-start") {
+                        left_btn_opt = Some(btn);
+                    } else if btn.has_css_class("hesper-shelf-pager-end") {
+                        right_btn_opt = Some(btn);
                     }
                 }
             }
-            let left_edge = left_edge_opt.expect("left edge-fade overlay");
-            let right_edge = right_edge_opt.expect("right edge-fade overlay");
-            assert_eq!(left_edge.margin_start(), 0);
-            assert_eq!(right_edge.margin_end(), 0);
-            assert_eq!(left_edge.opacity(), 0.0);
-            assert_eq!(right_edge.opacity(), 0.0);
-            assert!(!left_edge.can_target());
-            assert!(!right_edge.can_target());
-            let left_pager_btn = left_edge
-                .first_child()
-                .and_downcast::<gtk::Button>()
-                .expect("left edge pager button");
-            let right_pager_btn = right_edge
-                .first_child()
-                .and_downcast::<gtk::Button>()
-                .expect("right edge pager button");
+            let left_pager_btn = left_btn_opt.expect("left floating pager button");
+            let right_pager_btn = right_btn_opt.expect("right floating pager button");
+            assert_eq!(left_pager_btn.opacity(), 0.0);
+            assert_eq!(right_pager_btn.opacity(), 0.0);
+            assert!(!left_pager_btn.can_target());
+            assert!(!right_pager_btn.can_target());
             assert_eq!(left_pager_btn.margin_start(), 12);
             assert_eq!(left_pager_btn.margin_bottom(), 36);
             assert_eq!(right_pager_btn.margin_end(), 12);
@@ -6153,32 +6079,30 @@ mod tests {
                 "edge pager button must register GestureClick in Capture phase for hold-to-scroll"
             );
             assert_eq!(
-                edge_pager_alphas(None, 1000.0, 200.0, 0.0, 1200.0, 400.0),
-                (0.0, 0.0)
+                radial_pager_alpha(None, Some((970.0, 120.0)), true),
+                0.0
             );
             assert_eq!(
-                edge_pager_alphas(Some(10.0), 1000.0, 0.0, 0.0, 400.0, 400.0),
-                (0.0, 0.0)
+                radial_pager_alpha(Some((970.0, 120.0)), Some((970.0, 120.0)), false),
+                0.0
             );
             assert_eq!(
-                edge_pager_alphas(Some(500.0), 1000.0, 200.0, 0.0, 1200.0, 400.0),
-                (0.0, 0.0)
+                radial_pager_alpha(Some((990.0, 120.0)), Some((970.0, 120.0)), true),
+                1.0
+            );
+            let alpha_h_mid =
+                radial_pager_alpha(Some((882.0, 120.0)), Some((970.0, 120.0)), true);
+            assert!((alpha_h_mid - 0.5).abs() < 1e-6);
+            let alpha_v_mid =
+                radial_pager_alpha(Some((970.0, 32.0)), Some((970.0, 120.0)), true);
+            assert!((alpha_v_mid - 0.5).abs() < 1e-6);
+            assert_eq!(
+                radial_pager_alpha(Some((830.0, 120.0)), Some((970.0, 120.0)), true),
+                0.0
             );
             assert_eq!(
-                edge_pager_alphas(Some(0.0), 1000.0, 200.0, 0.0, 1200.0, 400.0),
-                (1.0, 0.0)
-            );
-            let (half_left, half_right) =
-                edge_pager_alphas(Some(110.0), 1000.0, 200.0, 0.0, 1200.0, 400.0);
-            assert!((half_left - 0.5).abs() < 1e-6);
-            assert_eq!(half_right, 0.0);
-            assert_eq!(
-                edge_pager_alphas(Some(1000.0), 1000.0, 200.0, 0.0, 1200.0, 400.0),
-                (0.0, 1.0)
-            );
-            assert_eq!(
-                edge_pager_alphas(Some(990.0), 1000.0, 800.0, 0.0, 1200.0, 400.0),
-                (0.0, 0.0)
+                radial_pager_alpha(Some((970.0, 260.0)), Some((970.0, 120.0)), true),
+                0.0
             );
             assert_eq!(win.imp().home_content_refresh_btn.margin_end(), 16);
             assert_eq!(win.imp().new_content_refresh_btn.margin_end(), 16);
@@ -6299,20 +6223,18 @@ mod tests {
             );
             assert_eq!(win.imp().new_genres_section.margin_top(), 10);
             assert_eq!(win.imp().new_genres_section.margin_bottom(), 18);
-            let mut compact_edges = 0;
+            let mut compact_btns = 0;
             let mut g_sib = win.imp().new_genres_overlay.first_child();
             while let Some(child) = g_sib {
                 g_sib = child.next_sibling();
-                if child.has_css_class("hesper-hscroll-edge-compact") {
-                    compact_edges += 1;
-                    let compact_btn = child
-                        .first_child()
-                        .and_downcast::<gtk::Button>()
-                        .expect("compact edge pager button");
+                if let Ok(compact_btn) = child.downcast::<gtk::Button>()
+                    && compact_btn.has_css_class("hesper-shelf-pager-btn-compact")
+                {
+                    compact_btns += 1;
                     assert_eq!(compact_btn.margin_bottom(), 0);
                 }
             }
-            assert_eq!(compact_edges, 2);
+            assert_eq!(compact_btns, 2);
             let new_hero_row = win
                 .imp()
                 .new_shelves_box
@@ -6397,6 +6319,9 @@ mod tests {
                 .and_downcast::<gtk::Button>()
                 .expect("category card button");
             assert!(cat_btn.has_css_class("hesper-category-card"));
+            for idx in 0..8 {
+                assert!(!cat_btn.has_css_class(&format!("hesper-cat-bg-{idx}")));
+            }
             let cat_frame = cat_btn
                 .child()
                 .and_downcast::<gtk::Overlay>()
