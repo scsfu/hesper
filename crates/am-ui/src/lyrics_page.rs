@@ -454,21 +454,35 @@ struct LyricsLayer {
     foreground: Option<(LyricsRenderLayer, graphene::Point)>,
 }
 
+#[derive(Clone, Copy)]
+enum LyricsFade {
+    Defocus,
+    Foreground,
+}
+
 impl LyricsLayer {
-    fn snapshot(&self, snapshot: &gtk::Snapshot, opacity: f64) {
+    fn snapshot(&self, snapshot: &gtk::Snapshot, opacity: f64, fade: LyricsFade) {
         if opacity <= 0.0 {
             return;
         }
 
-        let radius = MAX_LYRICS_DEFOCUS_RADIUS * (1.0 - opacity);
-        if radius > 0.0
+        if opacity < 1.0
             && let Some((layer, origin)) = &self.foreground
         {
             snapshot.save();
-            // Keep the shared backdrop registered to the page while defocusing
-            // only the foreground.
             snapshot.translate(origin);
-            layer.snapshot(snapshot, opacity, radius);
+            match fade {
+                LyricsFade::Defocus => {
+                    let radius = MAX_LYRICS_DEFOCUS_RADIUS * (1.0 - opacity);
+                    layer.snapshot(snapshot, opacity, radius);
+                }
+                LyricsFade::Foreground => {
+                    // A slight scale softens the fade without another filter pass.
+                    let scale = 1.0 + 0.01 * (1.0 - opacity) as f32;
+                    snapshot.scale(scale, scale);
+                    layer.snapshot_foreground_fade(snapshot, opacity);
+                }
+            }
             snapshot.restore();
         } else {
             snapshot.push_opacity(opacity);
@@ -497,6 +511,7 @@ mod body_imp {
         pub(super) last_frame: RefCell<Option<LyricsBodyFrame>>,
         pub(super) from_frame: RefCell<Option<LyricsBodyFrame>>,
         pub(super) pending_animation: RefCell<Option<adw::SpringAnimation>>,
+        pub(super) vulkan_fade: Cell<bool>,
         pub(super) progress: Cell<f64>,
     }
 
@@ -645,7 +660,12 @@ mod body_imp {
                     from.lyrics_opacity + (frame.lyrics_opacity - from.lyrics_opacity) * progress;
             }
             if let Some(lyrics) = &frame.lyrics {
-                lyrics.snapshot(snapshot, frame.lyrics_opacity);
+                let fade = if self.vulkan_fade.get() {
+                    LyricsFade::Foreground
+                } else {
+                    LyricsFade::Defocus
+                };
+                lyrics.snapshot(snapshot, frame.lyrics_opacity, fade);
             }
             if from_frame.is_some() {
                 if let Some(artwork) = self.capture(&cover) {
@@ -2069,6 +2089,16 @@ impl HesperLyricsPage {
             return;
         };
         self.set_lyrics_visibility_transition(true);
+        // Wide Vulkan transitions miss vblank when the animated line blur feeds
+        // the screen/multiply pass. Keep the normal depth and fade directly
+        // over the shared backdrop until the transition has settled.
+        body.vulkan_fade.set(
+            !self.is_narrow()
+                && self
+                    .native()
+                    .and_then(|native| native.renderer())
+                    .is_some_and(|renderer| renderer.type_().name() == "GskVulkanRenderer"),
+        );
         body.from_frame.replace(Some(from));
         body.progress.set(0.0);
         imp.body_box.queue_draw();
@@ -2782,6 +2812,8 @@ mod tests {
             let imp = page.imp();
             let settings = imp.lyrics_settings_button.first_child().unwrap();
             let volume = imp.volume_menu_button.first_child().unwrap();
+            let pill = imp.top_collapse_handle_btn.child().unwrap();
+            page.set_position_ms(3_723_000, 7_200_000);
             let controls = [
                 ("lyrics", imp.lyrics_visibility_toggle.upcast_ref()),
                 ("settings", &settings),
@@ -2813,9 +2845,14 @@ mod tests {
                     );
                 }
 
+                let pill = pill.compute_bounds(&page).unwrap();
+                assert_eq!(pill.center().y(), 38.0);
                 let play = imp.play_pause_button.compute_bounds(&page).unwrap();
                 assert!((play.x() + play.width() / 2.0 - width as f32 / 2.0).abs() <= 0.5);
-                assert!(page.seek_scale().width() >= 260);
+                let seek = page.seek_scale().compute_bounds(&page).unwrap();
+                assert!(play.y() + play.height() <= seek.y());
+                assert!((seek.center().x() - width as f32 / 2.0).abs() <= 0.5);
+                assert!(seek.width() >= 260.0);
             }
         });
     }
@@ -3022,7 +3059,7 @@ mod tests {
             let assert_rendered_defocus = |frame: &LyricsBodyFrame, expect_blur| {
                 let layer = frame.lyrics.as_ref().unwrap();
                 let snapshot = gtk::Snapshot::new();
-                layer.snapshot(&snapshot, frame.lyrics_opacity);
+                layer.snapshot(&snapshot, frame.lyrics_opacity, LyricsFade::Defocus);
                 let node = snapshot.to_node().unwrap();
                 let count = assert_line_blurs(node, 0);
                 let normal_count = assert_line_blurs(layer.node.clone(), 0);
@@ -3154,6 +3191,15 @@ mod tests {
                     > 0.01
             );
             assert_rendered_cover(1280, wide_mid.placement);
+            let layer = wide_mid.lyrics.as_ref().unwrap();
+            let snapshot = gtk::Snapshot::new();
+            layer.snapshot(&snapshot, wide_mid.lyrics_opacity, LyricsFade::Foreground);
+            let fade_node = snapshot.to_node().unwrap();
+            let normal_blurs = assert_line_blurs(layer.node.clone(), 0);
+            assert!(normal_blurs > 0);
+            assert_eq!(assert_line_blurs(fade_node.clone(), 0), normal_blurs);
+            let serialized = fade_node.serialize();
+            assert!(!String::from_utf8_lossy(serialized.as_ref()).contains("blend {"));
             let wide_exit = imp.poster_anim.borrow().clone().unwrap();
             wide_exit.skip();
             let poster_anchors = anchors(&draw(1280));

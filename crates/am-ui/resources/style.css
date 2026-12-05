@@ -695,8 +695,10 @@ menubutton.hesper-lyrics-top-btn > button:hover {
 
 button.hesper-lyrics-collapse-handle {
   min-width: 72px;
-  min-height: 28px;
-  padding: 8px 12px;
+  min-height: 36px;
+  margin: 0;
+  padding: 0 12px;
+  border: none;
   border-radius: 9999px;
   background-color: transparent;
   box-shadow: none;
@@ -711,6 +713,7 @@ button.hesper-lyrics-collapse-handle:active {
 .hesper-lyrics-collapse-pill {
   background-color: rgba(255, 255, 255, 0.34);
   border-radius: 9999px;
+  margin: 0;
   transition: background-color 180ms ease, transform 180ms ease;
 }
 

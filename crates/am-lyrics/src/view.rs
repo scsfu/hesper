@@ -59,6 +59,27 @@ struct LyricsBlendBackdrop {
 
 impl LyricsRenderLayer {
     pub fn snapshot(&self, snapshot: &gtk::Snapshot, opacity: f64, fade_blur_px: f64) {
+        self.snapshot_layers(
+            snapshot,
+            opacity,
+            fade_blur_px as f32,
+            self.backdrop.as_ref(),
+        );
+    }
+
+    /// Fade the foreground over the page's own backdrop. This retains the line
+    /// depth and feather without compositing a second copy of the background.
+    pub fn snapshot_foreground_fade(&self, snapshot: &gtk::Snapshot, opacity: f64) {
+        self.snapshot_layers(snapshot, opacity, 0.0, None);
+    }
+
+    fn snapshot_layers(
+        &self,
+        snapshot: &gtk::Snapshot,
+        opacity: f64,
+        fade_blur_px: f32,
+        backdrop: Option<&LyricsBlendBackdrop>,
+    ) {
         let clip = if opacity < 1.0 {
             let Some(clip) = self
                 .foreground
@@ -72,7 +93,7 @@ impl LyricsRenderLayer {
             self.viewport
         };
         snapshot.push_clip(&clip);
-        if let Some(backdrop) = &self.backdrop {
+        if let Some(backdrop) = backdrop {
             snapshot.push_blend(backdrop.mode);
             // A retained foreground can outlive the live widget on fade-out.
             // Keep its blend sample in sync with the fluid background below.
@@ -91,9 +112,8 @@ impl LyricsRenderLayer {
             );
             snapshot.pop();
         }
-        self.foreground
-            .snapshot(snapshot, opacity, fade_blur_px as f32);
-        if self.backdrop.is_some() {
+        self.foreground.snapshot(snapshot, opacity, fade_blur_px);
+        if backdrop.is_some() {
             snapshot.pop();
         }
         snapshot.pop();
