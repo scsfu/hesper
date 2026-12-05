@@ -4922,14 +4922,31 @@ mod tests {
             for width in [500, 639, 640, 800, 899, 900] {
                 let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
                 let player_bar = win.player_bar();
-                player_bar
-                    .track_title_label()
-                    .set_label(&"Long Track Name ".repeat(12));
-
+                let track_button = player_bar.open_lyrics_button();
+                player_bar.track_title_label().set_label("Short Track");
+                player_bar.track_subtitle_label().set_label("Artist");
                 win.imp().player_bar_bin.allocate(width, 84, -1, None);
                 // The breakpoint bin defers allocating its updated child until the next frame.
                 player_bar.allocate(width, 84, -1, None);
 
+                let short_width = track_button.width();
+                let short_bounds = track_button.compute_bounds(player_bar).unwrap();
+                let (_, short_natural, _, _) =
+                    track_button.measure(gtk::Orientation::Horizontal, -1);
+                assert_eq!(short_bounds.width(), short_natural as f32);
+                assert!(short_width < track_button.parent().unwrap().width());
+
+                player_bar
+                    .track_title_label()
+                    .set_label(&"Long Track Name ".repeat(12));
+
+                player_bar.allocate(width, 84, -1, None);
+
+                let (_, long_natural, _, _) =
+                    track_button.measure(gtk::Orientation::Horizontal, -1);
+                let long_bounds = track_button.compute_bounds(player_bar).unwrap();
+                assert!(track_button.width() > short_width);
+                assert!(long_bounds.width() < long_natural as f32);
                 assert_eq!(
                     player_bar.position_label().parent().unwrap().get_visible(),
                     width >= 900

@@ -30,7 +30,6 @@ pub const CONTROLS_IDLE_HIDE_DELAY_MS: u64 = 2_500;
 
 const NARROW_LYRICS_WIDTH: i32 = 880;
 const COMPACT_COVER_SIDE: i32 = 92;
-const NARROW_CHROME_MARGIN: i32 = 14;
 // GTK blur radius (about twice the CSS sigma).
 const MAX_LYRICS_DEFOCUS_RADIUS: f64 = 12.0;
 
@@ -1216,9 +1215,6 @@ impl HesperLyricsPage {
         imp.left_clamp.set_maximum_size(cover_side);
         imp.cover_frame.set_responsive_size(120, cover_side);
         imp.left_inner_box.set_size_request(cover_side, -1);
-        imp.controls_reveal_box.remove_css_class("is-narrow");
-        imp.controls_reveal_box.set_halign(gtk::Align::Fill);
-        imp.controls_reveal_box.set_size_request(-1, -1);
         imp.seek_scale.set_size_request(metrics.seek_bar_width, -1);
     }
 
@@ -2192,16 +2188,11 @@ impl HesperLyricsPage {
             } else {
                 metrics.cover_side
             };
-            imp.foreground_box.set_margin_start(24);
-            imp.foreground_box.set_margin_end(24);
-            imp.top_bar.set_margin_start(0);
-            imp.top_bar.set_margin_end(0);
-            imp.foreground_box.set_margin_top(16);
             imp.foreground_box.set_margin_bottom(20);
             imp.foreground_box.set_spacing(12);
             imp.body_box.set_orientation(gtk::Orientation::Horizontal);
-            imp.body_box.set_margin_start(0);
-            imp.body_box.set_margin_end(0);
+            imp.body_box.set_margin_start(24);
+            imp.body_box.set_margin_end(24);
             imp.left_column.set_vexpand(false);
             imp.left_column.set_valign(gtk::Align::Center);
             if poster_mode {
@@ -2227,15 +2218,7 @@ impl HesperLyricsPage {
             imp.last_col_gap.set(0);
             imp.left_width_guide.set_content_width(0);
             imp.left_inner_box.set_size_request(-1, -1);
-            imp.controls_reveal_box.add_css_class("is-narrow");
-            imp.controls_reveal_box.set_size_request(-1, -1);
-            imp.controls_reveal_box.set_halign(gtk::Align::Fill);
             self.apply_narrow_seek_width(vw);
-            imp.foreground_box.set_margin_start(0);
-            imp.foreground_box.set_margin_end(0);
-            imp.top_bar.set_margin_start(NARROW_CHROME_MARGIN);
-            imp.top_bar.set_margin_end(NARROW_CHROME_MARGIN);
-            imp.foreground_box.set_margin_top(10);
             imp.foreground_box.set_margin_bottom(12);
             imp.foreground_box.set_spacing(10);
             imp.body_box.set_orientation(gtk::Orientation::Vertical);
@@ -2788,6 +2771,52 @@ mod tests {
                 Some(imp.album_label.upcast_ref())
             );
             assert_ne!(lyrics.width(), imp.body_box.width());
+        });
+    }
+
+    #[test]
+    fn fullscreen_controls_use_equal_corner_insets() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let page = HesperLyricsPage::new();
+            let imp = page.imp();
+            let settings = imp.lyrics_settings_button.first_child().unwrap();
+            let volume = imp.volume_menu_button.first_child().unwrap();
+            let controls = [
+                ("lyrics", imp.lyrics_visibility_toggle.upcast_ref()),
+                ("settings", &settings),
+                ("collapse", imp.collapse_button.upcast_ref()),
+                ("volume", &volume),
+                ("queue", imp.drawer_toggle_button.upcast_ref()),
+            ];
+
+            let height = 800;
+            for width in [500, 879, 880, 1280] {
+                page.prepare_for_window_size(width, height);
+                page.allocate(width, height, -1, None);
+                let right_x = width as f32 - 20.0 - 36.0;
+                let bottom_y = height as f32 - 20.0 - 36.0;
+                let positions = [
+                    (20.0, 20.0),
+                    (right_x, 20.0),
+                    (20.0, bottom_y),
+                    (right_x - 36.0 - 8.0, bottom_y),
+                    (right_x, bottom_y),
+                ];
+
+                for ((name, button), (x, y)) in controls.into_iter().zip(positions) {
+                    let bounds = button.compute_bounds(&page).unwrap();
+                    assert_eq!(
+                        bounds,
+                        graphene::Rect::new(x, y, 36.0, 36.0),
+                        "{name} at {width}px"
+                    );
+                }
+
+                let play = imp.play_pause_button.compute_bounds(&page).unwrap();
+                assert!((play.x() + play.width() / 2.0 - width as f32 / 2.0).abs() <= 0.5);
+                assert!(page.seek_scale().width() >= 260);
+            }
         });
     }
 

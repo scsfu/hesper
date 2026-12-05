@@ -19,56 +19,61 @@ template $HesperPlayerBar: Gtk.Box {
 
       // 左栏：52×52 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
       [start]
-      Gtk.Button open_lyrics_button {
-        tooltip-text: "Open / Close Fullscreen Lyrics";
-        focus-on-click: false;
+      Gtk.Box track_trigger_slot {
         hexpand: true;
-        halign: fill;
         valign: center;
-        styles ["flat", "hesper-track-trigger-btn"]
 
-        child: Gtk.Box track_info_box {
-          orientation: horizontal;
-          spacing: 12;
-          hexpand: true;
-          halign: fill;
+        Gtk.Button open_lyrics_button {
+          tooltip-text: "Open / Close Fullscreen Lyrics";
+          focus-on-click: false;
+          hexpand: false;
+          halign: start;
           valign: center;
+          styles ["flat", "hesper-track-trigger-btn"]
 
-          $HesperArtworkFrame artwork_frame {
-            width-request: 52;
-            height-request: 52;
-            valign: center;
-            styles ["hesper-artwork-frame"]
-          }
-
-          Gtk.Box track_meta_box {
-            orientation: vertical;
+          child: Gtk.Box track_info_box {
+            orientation: horizontal;
+            spacing: 12;
             hexpand: true;
             halign: fill;
             valign: center;
-            spacing: 3;
 
-            Gtk.Label track_title_label {
-              label: "Not Playing";
-              hexpand: true;
-              xalign: 0.0;
-              width-chars: 6;
-              ellipsize: end;
-              single-line-mode: true;
-              styles ["hesper-bar-title"]
+            $HesperArtworkFrame artwork_frame {
+              width-request: 52;
+              height-request: 52;
+              valign: center;
+              styles ["hesper-artwork-frame"]
             }
 
-            Gtk.Label track_subtitle_label {
-              label: "Select a track or import cookies";
+            Gtk.Box track_meta_box {
+              orientation: vertical;
               hexpand: true;
-              xalign: 0.0;
-              width-chars: 6;
-              ellipsize: end;
-              single-line-mode: true;
-              styles ["hesper-bar-subtitle", "dim-label"]
+              halign: fill;
+              valign: center;
+              spacing: 3;
+
+              Gtk.Label track_title_label {
+                label: "Not Playing";
+                hexpand: true;
+                xalign: 0.0;
+                width-chars: 6;
+                ellipsize: end;
+                single-line-mode: true;
+                styles ["hesper-bar-title"]
+              }
+
+              Gtk.Label track_subtitle_label {
+                label: "Select a track or import cookies";
+                hexpand: true;
+                xalign: 0.0;
+                width-chars: 6;
+                ellipsize: end;
+                single-line-mode: true;
+                styles ["hesper-bar-subtitle", "dim-label"]
+              }
             }
-          }
-        };
+          };
+        }
       }
 
       // 中栏：绝对水平居中的 5 键对称播控（🔀 — ⏮ — ▶ — ⏭ — 🔁）

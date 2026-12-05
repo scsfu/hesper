@@ -18,15 +18,12 @@ template $HesperLyricsPage: Gtk.Widget {
       spacing: 12;
       hexpand: true;
       vexpand: true;
-      margin-top: 16;
       margin-bottom: 20;
-      margin-start: 24;
-      margin-end: 24;
       styles ["hesper-lyrics-page-fg"]
 
       Gtk.CenterBox top_bar {
         hexpand: true;
-        styles ["hesper-lyrics-controls-wrap"]
+        styles ["hesper-lyrics-controls-wrap", "hesper-lyrics-top-bar"]
 
         [start]
         Gtk.ToggleButton lyrics_visibility_toggle {
@@ -34,10 +31,8 @@ template $HesperLyricsPage: Gtk.Widget {
           active: true;
           tooltip-text: "Show / Hide Lyrics";
           focus-on-click: false;
-          valign: center;
-          width-request: 36;
-          height-request: 36;
-          styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
+          valign: start;
+          styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn", "hesper-lyrics-corner-btn"]
         }
 
         [center]
@@ -61,7 +56,7 @@ template $HesperLyricsPage: Gtk.Widget {
         Gtk.Box top_right_controls {
           orientation: horizontal;
           spacing: 6;
-          valign: center;
+          valign: start;
 
           // 右上角保留单一歌词设置二级菜单（其余曲目/队列/收起入口均收拢至底部悬浮栏），并随静止 2.5s 一同淡出
           Gtk.MenuButton lyrics_settings_button {
@@ -69,9 +64,7 @@ template $HesperLyricsPage: Gtk.Widget {
             tooltip-text: "Lyrics Settings &amp; Offset Calibration";
             focus-on-click: false;
             valign: center;
-            width-request: 36;
-            height-request: 36;
-            styles ["flat", "circular", "hesper-lyrics-top-btn"]
+            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn"]
 
             popover: Gtk.Popover lyrics_settings_popover {
               has-arrow: true;
@@ -587,8 +580,46 @@ template $HesperLyricsPage: Gtk.Widget {
       hexpand: true;
       halign: fill;
       valign: end;
-      margin-bottom: 0;
       styles ["hesper-lyrics-controls-wrap", "hesper-lyrics-floating-bar"]
+
+      Gtk.Box seek_section_box {
+        orientation: horizontal;
+        spacing: 10;
+        halign: center;
+        valign: center;
+
+        Gtk.Label position_label {
+          label: "0:00";
+          xalign: 1.0;
+          valign: center;
+          width-chars: 4;
+          styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
+        }
+
+        Gtk.Scale seek_scale {
+          orientation: horizontal;
+          width-request: 260;
+          hexpand: true;
+          draw-value: false;
+          valign: center;
+          styles ["hesper-seek-scale", "hesper-lyrics-seek-scale"]
+          adjustment: Gtk.Adjustment seek_adjustment {
+            lower: 0.0;
+            upper: 100.0;
+            step-increment: 1.0;
+            page-increment: 5.0;
+            value: 0.0;
+          };
+        }
+
+        Gtk.Label duration_label {
+          label: "0:00";
+          xalign: 0.0;
+          valign: center;
+          width-chars: 4;
+          styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
+        }
+      }
 
       Gtk.CenterBox transport_row {
         hexpand: true;
@@ -601,13 +632,11 @@ template $HesperLyricsPage: Gtk.Widget {
           icon-name: "go-down-symbolic";
           tooltip-text: "Exit Fullscreen Lyrics (Esc)";
           focus-on-click: false;
-          valign: center;
-          width-request: 36;
-          height-request: 36;
-          styles ["flat", "circular", "hesper-lyrics-top-btn"]
+          valign: end;
+          styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn"]
         }
 
-        // 五键居中。进度条使用下方独立一行，窄屏也无需与两侧按钮争抢宽度。
+        // 五键居中。进度条独占上方一行，窄屏仍有足够宽度。
         [center]
         Gtk.Box center_controls_col {
           orientation: vertical;
@@ -678,16 +707,14 @@ template $HesperLyricsPage: Gtk.Widget {
         Gtk.Box {
           orientation: horizontal;
           spacing: 8;
-          valign: center;
+          valign: end;
 
           Gtk.MenuButton volume_menu_button {
             icon-name: "audio-volume-high-symbolic";
             tooltip-text: "Volume 100% (click for slider, scroll to adjust)";
             focus-on-click: false;
-            valign: center;
-            width-request: 36;
-            height-request: 36;
-            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-volume-trigger"]
+            valign: end;
+            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-volume-trigger", "hesper-lyrics-corner-btn"]
 
             popover: Gtk.Popover volume_popover {
               has-arrow: true;
@@ -743,50 +770,9 @@ template $HesperLyricsPage: Gtk.Widget {
             icon-name: "view-list-symbolic";
             tooltip-text: "Up Next &amp; Playback History";
             focus-on-click: false;
-            valign: center;
-            width-request: 36;
-            height-request: 36;
-            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-drawer-toggle"]
+            valign: end;
+            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-drawer-toggle", "hesper-lyrics-corner-btn"]
           }
-        }
-      }
-
-      Gtk.Box seek_section_box {
-        orientation: horizontal;
-        spacing: 10;
-        halign: center;
-        valign: center;
-
-        Gtk.Label position_label {
-          label: "0:00";
-          xalign: 1.0;
-          valign: center;
-          width-chars: 4;
-          styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
-        }
-
-        Gtk.Scale seek_scale {
-          orientation: horizontal;
-          width-request: 260;
-          hexpand: true;
-          draw-value: false;
-          valign: center;
-          styles ["hesper-seek-scale", "hesper-lyrics-seek-scale"]
-          adjustment: Gtk.Adjustment seek_adjustment {
-            lower: 0.0;
-            upper: 100.0;
-            step-increment: 1.0;
-            page-increment: 5.0;
-            value: 0.0;
-          };
-        }
-
-        Gtk.Label duration_label {
-          label: "0:00";
-          xalign: 0.0;
-          valign: center;
-          width-chars: 4;
-          styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
         }
       }
 

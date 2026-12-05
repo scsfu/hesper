@@ -111,9 +111,9 @@ mod track_trigger_layout_imp {
             };
             let (minimum, natural, min_baseline, nat_baseline) =
                 child.measure(orientation, for_size);
-            // GtkCenterBox can shift its center to fit the start child's preferred
-            // width. Request the ellipsized minimum here, then let hexpand fill
-            // the space up to the centered transport controls.
+            // Keep the start slot's natural width at the ellipsized minimum
+            // so long track names cannot displace the center. The slot expands
+            // up to the transport controls and its button takes the width it needs.
             let natural = if orientation == gtk::Orientation::Horizontal {
                 minimum
             } else {
@@ -145,6 +145,8 @@ mod imp {
         pub main_row_box: TemplateChild<gtk::CenterBox>,
         #[template_child]
         pub controls_right_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub track_trigger_slot: TemplateChild<gtk::Box>,
         #[template_child]
         pub open_lyrics_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -229,6 +231,7 @@ mod imp {
             Self {
                 main_row_box: Default::default(),
                 controls_right_box: Default::default(),
+                track_trigger_slot: Default::default(),
                 open_lyrics_button: Default::default(),
                 track_info_box: Default::default(),
                 artwork_frame: Default::default(),
@@ -297,7 +300,7 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             self.artwork_frame.set_fixed_size(52);
-            self.open_lyrics_button
+            self.track_trigger_slot
                 .set_layout_manager(Some(glib::Object::new::<TrackTriggerLayout>()));
             self.obj().wire_signals();
         }

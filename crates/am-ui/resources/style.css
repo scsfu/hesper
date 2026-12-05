@@ -579,16 +579,21 @@ togglebutton.hesper-drawer-toggle:checked {
   opacity: 0.0;
 }
 
+.hesper-lyrics-top-bar,
 .hesper-lyrics-floating-bar {
   background-color: transparent;
   border: none;
   border-radius: 0px;
   box-shadow: none;
-  padding: 0px 28px 10px 28px;
+  padding: 0 20px;
 }
 
-.hesper-lyrics-floating-bar.is-narrow {
-  padding: 0px 14px 8px 14px;
+.hesper-lyrics-top-bar {
+  padding-top: 20px;
+}
+
+.hesper-lyrics-floating-bar {
+  padding-bottom: 20px;
 }
 
 .hesper-floating-time-label {
@@ -670,6 +675,16 @@ menubutton.hesper-lyrics-top-btn > button {
   min-width: 32px;
   min-height: 32px;
   border-radius: 9999px;
+}
+
+button.hesper-lyrics-corner-btn,
+togglebutton.hesper-lyrics-corner-btn,
+menubutton.hesper-lyrics-corner-btn > button {
+  min-width: 36px;
+  min-height: 36px;
+  margin: 0;
+  padding: 0;
+  border: none;
 }
 
 button.hesper-lyrics-top-btn:hover,
