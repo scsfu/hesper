@@ -15,10 +15,6 @@ template $HesperWindow: Adw.ApplicationWindow {
     }
   }
 
-  Adw.Breakpoint compact_breakpoint {
-    condition ("max-width: 680sp")
-  }
-
   content: Adw.ToastOverlay toast_overlay {
     child: Adw.OverlaySplitView queue_drawer_split {
       sidebar-position: end;
@@ -1841,7 +1837,20 @@ template $HesperWindow: Adw.ApplicationWindow {
             };
 
             [bottom]
-            $HesperPlayerBar player_bar {}
+            Adw.BreakpointBin player_bar_bin {
+              width-request: 320;
+              height-request: 84;
+
+              Adw.Breakpoint {
+                condition ("max-width: 899px")
+              }
+
+              Adw.Breakpoint compact_player_bar_breakpoint {
+                condition ("max-width: 639px")
+              }
+
+              child: $HesperPlayerBar player_bar {};
+            }
           };
         }
 

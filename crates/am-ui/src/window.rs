@@ -771,7 +771,9 @@ mod imp {
         #[template_child]
         pub narrow_breakpoint: TemplateChild<adw::Breakpoint>,
         #[template_child]
-        pub compact_breakpoint: TemplateChild<adw::Breakpoint>,
+        pub player_bar_bin: TemplateChild<adw::BreakpointBin>,
+        #[template_child]
+        pub compact_player_bar_breakpoint: TemplateChild<adw::Breakpoint>,
         #[template_child]
         pub toast_overlay: TemplateChild<adw::ToastOverlay>,
         #[template_child]
@@ -1128,7 +1130,8 @@ mod imp {
             let (action_tx, action_rx) = async_channel::unbounded();
             Self {
                 narrow_breakpoint: Default::default(),
-                compact_breakpoint: Default::default(),
+                player_bar_bin: Default::default(),
+                compact_player_bar_breakpoint: Default::default(),
                 toast_overlay: Default::default(),
                 queue_drawer_split: Default::default(),
                 root_view_stack: Default::default(),
@@ -1482,19 +1485,16 @@ impl HesperWindow {
             }
         });
 
-        // 窄屏断点同步控制栏紧凑态（隐藏内联音量滑块以防 1/2 屏平铺右侧裁切）
         let win_weak = self.downgrade();
-        imp.compact_breakpoint.connect_apply(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.imp().player_bar.set_compact(true);
-            }
-        });
-        let win_weak = self.downgrade();
-        imp.compact_breakpoint.connect_unapply(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.imp().player_bar.set_compact(false);
-            }
-        });
+        imp.player_bar_bin
+            .connect_current_breakpoint_notify(move |bin| {
+                if let Some(win) = win_weak.upgrade() {
+                    let imp = win.imp();
+                    let breakpoint = bin.current_breakpoint();
+                    let compact = breakpoint.as_ref() == Some(&*imp.compact_player_bar_breakpoint);
+                    imp.player_bar.set_layout(compact, breakpoint.is_none());
+                }
+            });
 
         // Esc 快捷键：先关闭右侧抽屉，否则退出全屏沉浸歌词页
         let key_ctrl = gtk::EventControllerKey::new();
@@ -4909,6 +4909,46 @@ mod tests {
         crate::run_gtk_test(check_window_and_dialogs_mount_contract_and_bindings);
     }
 
+    #[test]
+    fn player_bar_centers_transport_at_responsive_breakpoints() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.hesper.HesperPlayerBarTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+
+            for width in [500, 639, 640, 800, 899, 900] {
+                let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+                let player_bar = win.player_bar();
+                player_bar
+                    .track_title_label()
+                    .set_label(&"Long Track Name ".repeat(12));
+
+                win.imp().player_bar_bin.allocate(width, 84, -1, None);
+                // The breakpoint bin defers allocating its updated child until the next frame.
+                player_bar.allocate(width, 84, -1, None);
+
+                assert_eq!(
+                    player_bar.position_label().parent().unwrap().get_visible(),
+                    width >= 900
+                );
+                assert_eq!(player_bar.shuffle_button().get_visible(), width >= 640);
+                assert_eq!(player_bar.repeat_button().get_visible(), width >= 640);
+                let bounds = player_bar
+                    .play_pause_button()
+                    .compute_bounds(player_bar)
+                    .unwrap();
+                let center = bounds.x() + bounds.width() / 2.0;
+                assert!(
+                    (center - width as f32 / 2.0).abs() <= 0.5,
+                    "play button is centered at {center}px on a {width}px bar"
+                );
+            }
+        });
+    }
+
     fn check_window_and_dialogs_mount_contract_and_bindings() {
         crate::init_resources();
         let app = adw::Application::builder()
@@ -5448,11 +5488,11 @@ mod tests {
                 .lyrics_page()
                 .cover_frame()
                 .measure(gtk::Orientation::Horizontal, -1);
-            assert_eq!((narrow_cov_min, narrow_cov_nat), (56, 56));
-            let (narrow_two_col_min, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
+            assert_eq!((narrow_cov_min, narrow_cov_nat), (80, 80));
+            let (narrow_lyrics_min, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
             assert!(
-                narrow_two_col_min <= 500,
-                "narrow two-column min_width {narrow_two_col_min} > 500"
+                narrow_lyrics_min <= 500,
+                "narrow lyrics min_width {narrow_lyrics_min} > 500"
             );
             win.lyrics_page().set_narrow(false);
             assert!(!win.lyrics_page().is_narrow());

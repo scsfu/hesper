@@ -357,6 +357,7 @@ pub struct LyricsLayoutEngine {
     pub interlude_margin: f32,
     pub interlude_total_height: f32,
     pub interlude_dots_width: f32,
+    narrow_font_cap: bool,
     last_width: i32,
     last_height: i32,
     last_immersive: bool,
@@ -383,6 +384,7 @@ impl Default for LyricsLayoutEngine {
             interlude_margin: 14.0,
             interlude_total_height: 52.0,
             interlude_dots_width: 48.0,
+            narrow_font_cap: false,
             last_width: 0,
             last_height: 0,
             last_immersive: true,
@@ -405,6 +407,15 @@ impl LyricsLayoutEngine {
     pub fn invalidate_layout(&mut self) {
         self.cached_lines.clear();
         self.dirty = true;
+    }
+
+    pub(crate) fn set_narrow_font_cap(&mut self, enabled: bool) -> bool {
+        if self.narrow_font_cap == enabled {
+            return false;
+        }
+        self.narrow_font_cap = enabled;
+        self.invalidate_layout();
+        true
     }
 
     #[must_use]
@@ -471,7 +482,9 @@ impl LyricsLayoutEngine {
         let h_f = (height.max(1)) as f32;
 
         self.main_font_px = if immersive_style {
-            if w_f <= 768.0 {
+            if self.narrow_font_cap {
+                (w_f * 0.072).clamp(22.0, 34.0)
+            } else if w_f <= 768.0 {
                 (w_f * 0.072).clamp(22.0, 42.0)
             } else {
                 (h_f * 0.05).max(w_f * 0.025).clamp(26.0, 50.0)

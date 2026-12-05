@@ -399,7 +399,7 @@ template $HesperLyricsPage: Gtk.Widget {
         }
       }
 
-      Gtk.Box body_box {
+      $HesperLyricsBody body_box {
         orientation: horizontal;
         spacing: 44;
         hexpand: true;
@@ -447,7 +447,7 @@ template $HesperLyricsPage: Gtk.Widget {
                   styles ["hesper-lyrics-artwork-frame"]
                 }
 
-                // 封面下方信息块：第 1 行（歌名）、第 2 行（无框低饱和音质标）、第 3–4 行（分两行的歌手/专辑 + 小图标）
+                // 曲目信息：歌名、歌手、音质与专辑。
                 Gtk.Box meta_text_box {
                   orientation: vertical;
                   spacing: 6;
@@ -478,7 +478,25 @@ template $HesperLyricsPage: Gtk.Widget {
                     orientation: vertical;
                     spacing: 6;
 
-                    // 第 2 行：无框低饱和半透明音质胶囊（左对齐，保留点击详情交互）
+                    // 歌手
+                    Gtk.Box artist_row {
+                      orientation: horizontal;
+                      spacing: 6;
+                      hexpand: true;
+                      valign: center;
+
+                      Gtk.Label subtitle_label {
+                        label: "Select a track to play";
+                        hexpand: true;
+                        xalign: 0.0;
+                        width-chars: 6;
+                        ellipsize: end;
+                        single-line-mode: true;
+                        styles ["hesper-lyrics-track-subtitle"]
+                      }
+                    }
+
+                    // 音质胶囊，点击展开详情。
                     Gtk.Button quality_badge_button {
                       hexpand: false;
                       halign: start;
@@ -526,31 +544,6 @@ template $HesperLyricsPage: Gtk.Widget {
                           }
                         }
                       };
-                    }
-
-                    // 第 3 行：歌手 + 麦克风符号图标
-                    Gtk.Box artist_row {
-                      orientation: horizontal;
-                      spacing: 6;
-                      hexpand: true;
-                      valign: center;
-
-                      Gtk.Image {
-                        icon-name: "audio-input-microphone-symbolic";
-                        pixel-size: 13;
-                        valign: center;
-                        styles ["hesper-lyrics-meta-icon"]
-                      }
-
-                      Gtk.Label subtitle_label {
-                        label: "Select a track to play";
-                        hexpand: true;
-                        xalign: 0.0;
-                        width-chars: 6;
-                        ellipsize: end;
-                        single-line-mode: true;
-                        styles ["hesper-lyrics-track-subtitle"]
-                      }
                     }
                   }
 

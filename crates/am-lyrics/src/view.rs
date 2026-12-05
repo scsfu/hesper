@@ -750,6 +750,17 @@ impl LyricsView {
         }
     }
 
+    /// Cap immersive lyrics at 34px when the host uses a narrow fullscreen layout.
+    pub fn set_narrow_font_cap(&self, enabled: bool) {
+        let imp = self.imp();
+        let changed = imp.engine.borrow_mut().set_narrow_font_cap(enabled);
+        if changed {
+            imp.needs_resume_snap.set(true);
+            self.queue_resize();
+            self.queue_draw();
+        }
+    }
+
     pub fn connect_seek_requested<F: Fn(u64) + 'static>(&self, f: F) {
         self.imp().seek_callbacks.borrow_mut().push(Box::new(f));
     }

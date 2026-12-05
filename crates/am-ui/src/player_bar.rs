@@ -84,6 +84,57 @@ pub(crate) fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
     }
 }
 
+mod track_trigger_layout_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct TrackTriggerLayout;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for TrackTriggerLayout {
+        const NAME: &'static str = "HesperTrackTriggerLayout";
+        type Type = super::TrackTriggerLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for TrackTriggerLayout {}
+
+    impl LayoutManagerImpl for TrackTriggerLayout {
+        fn measure(
+            &self,
+            widget: &gtk::Widget,
+            orientation: gtk::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
+                return (0, 0, -1, -1);
+            };
+            let (minimum, natural, min_baseline, nat_baseline) =
+                child.measure(orientation, for_size);
+            // GtkCenterBox can shift its center to fit the start child's preferred
+            // width. Request the ellipsized minimum here, then let hexpand fill
+            // the space up to the centered transport controls.
+            let natural = if orientation == gtk::Orientation::Horizontal {
+                minimum
+            } else {
+                natural
+            };
+            (minimum, natural, min_baseline, nat_baseline)
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, baseline: i32) {
+            if let Some(child) = widget.first_child().filter(WidgetExt::should_layout) {
+                child.allocate(width, height, baseline, None);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct TrackTriggerLayout(ObjectSubclass<track_trigger_layout_imp::TrackTriggerLayout>)
+        @extends gtk::LayoutManager;
+}
+
 mod imp {
     use super::*;
 
@@ -246,6 +297,8 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             self.artwork_frame.set_fixed_size(52);
+            self.open_lyrics_button
+                .set_layout_manager(Some(glib::Object::new::<TrackTriggerLayout>()));
             self.obj().wire_signals();
         }
 
@@ -740,6 +793,10 @@ impl HesperPlayerBar {
 
     /// 窄屏（半屏平铺）紧凑模式切换：收起次级右栏控件与外侧模式键，保持封面+歌名宽裕且居中播放键不偏心。
     pub fn set_compact(&self, compact: bool) {
+        self.set_layout(compact, !compact);
+    }
+
+    pub(crate) fn set_layout(&self, compact: bool, show_time: bool) {
         let imp = self.imp();
         if compact {
             self.add_css_class("is-compact");
@@ -748,7 +805,7 @@ impl HesperPlayerBar {
         }
         imp.volume_scale.set_visible(!compact);
         imp.volume_menu_button.set_visible(!compact);
-        imp.time_display_box.set_visible(!compact);
+        imp.time_display_box.set_visible(show_time);
         imp.quality_menu_button.set_visible(!compact);
         imp.shuffle_button.set_visible(!compact);
         imp.repeat_button.set_visible(!compact);
