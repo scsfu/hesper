@@ -3522,23 +3522,42 @@ fn shelf_click_step_px(page_size: f64) -> f64 {
     (page_size * 0.45).clamp(240.0, 440.0)
 }
 
-fn edge_pager_visibility(
-    hovered: bool,
+fn edge_pager_alphas(
+    pointer_x: Option<f64>,
+    width: f64,
     value: f64,
     lower: f64,
     upper: f64,
     page_size: f64,
-) -> (bool, bool) {
-    if !hovered {
-        return (false, false);
+) -> (f64, f64) {
+    let Some(x) = pointer_x else {
+        return (0.0, 0.0);
+    };
+    if width <= 1.0 {
+        return (0.0, 0.0);
     }
     let max_val = (upper - page_size).max(lower);
     if max_val <= lower + 2.0 {
-        return (false, false);
+        return (0.0, 0.0);
     }
-    let show_left = value > lower + 1.0;
-    let show_right = value + page_size < upper - 1.0;
-    (show_left, show_right)
+    let can_left = value > lower + 1.0;
+    let can_right = value + page_size < upper - 1.0;
+    let zone = (width * 0.24).clamp(140.0, 220.0);
+    let smoothstep = |dist: f64| -> f64 {
+        let t = ((zone - dist) / zone).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let left_alpha = if can_left {
+        smoothstep(x.max(0.0))
+    } else {
+        0.0
+    };
+    let right_alpha = if can_right {
+        smoothstep((width - x).max(0.0))
+    } else {
+        0.0
+    };
+    (left_alpha, right_alpha)
 }
 
 fn attach_horizontal_edge_pagers(
@@ -3555,11 +3574,8 @@ fn attach_horizontal_edge_pagers(
         });
         edge.set_valign(gtk::Align::Fill);
         edge.set_vexpand(true);
+        edge.set_opacity(0.0);
         edge.set_can_target(false);
-        if !is_start {
-            // 右侧避让主页面纵向滚动条
-            edge.set_margin_end(12);
-        }
         edge.add_css_class("hesper-hscroll-edge");
         edge.add_css_class(if is_start {
             "hesper-hscroll-edge-start"
@@ -3577,12 +3593,26 @@ fn attach_horizontal_edge_pagers(
                 "go-next-symbolic"
             })
             .tooltip_text(if is_start { "Previous" } else { "Next" })
-            .halign(gtk::Align::Center)
+            .halign(if is_start {
+                gtk::Align::Start
+            } else {
+                gtk::Align::End
+            })
             .valign(gtk::Align::Center)
             .hexpand(true)
             .focus_on_click(false)
             .focusable(false)
             .build();
+        if is_start {
+            btn.set_margin_start(12);
+        } else {
+            // 右侧避让主页面纵向滚动条
+            btn.set_margin_end(12);
+        }
+        if !compact {
+            // 卡片货架按钮垂直对齐封面视觉中心
+            btn.set_margin_bottom(36);
+        }
         btn.add_css_class("flat");
         btn.add_css_class("circular");
         btn.add_css_class("hesper-shelf-pager-btn");
@@ -3599,30 +3629,31 @@ fn attach_horizontal_edge_pagers(
     overlay.add_overlay(&right_edge);
 
     let hadj = scroll.hadjustment();
-    let hovered = std::rc::Rc::new(std::cell::Cell::new(false));
+    let pointer_x: std::rc::Rc<std::cell::Cell<Option<f64>>> =
+        std::rc::Rc::new(std::cell::Cell::new(None));
     let sync_edges = {
-        let hovered_c = std::rc::Rc::clone(&hovered);
+        let overlay_w = overlay.downgrade();
+        let pointer_c = std::rc::Rc::clone(&pointer_x);
         let adj_c = hadj.clone();
         let left_c = left_edge.clone();
         let right_c = right_edge.clone();
         move || {
-            let (show_left, show_right) = edge_pager_visibility(
-                hovered_c.get(),
+            let width = overlay_w
+                .upgrade()
+                .map(|ov| ov.width() as f64)
+                .unwrap_or(0.0);
+            let (left_alpha, right_alpha) = edge_pager_alphas(
+                pointer_c.get(),
+                width,
                 adj_c.value(),
                 adj_c.lower(),
                 adj_c.upper(),
                 adj_c.page_size(),
             );
-            let update_edge = |edge: &gtk::Box, show: bool| {
-                if show {
-                    edge.add_css_class("is-visible");
-                } else {
-                    edge.remove_css_class("is-visible");
-                }
-                edge.set_can_target(show);
-            };
-            update_edge(&left_c, show_left);
-            update_edge(&right_c, show_right);
+            left_c.set_opacity(left_alpha);
+            left_c.set_can_target(left_alpha > 0.05);
+            right_c.set_opacity(right_alpha);
+            right_c.set_can_target(right_alpha > 0.05);
         }
     };
     sync_edges();
@@ -3639,28 +3670,26 @@ fn attach_horizontal_edge_pagers(
     let motion = gtk::EventControllerMotion::new();
     motion.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
-        let hovered_c = std::rc::Rc::clone(&hovered);
+        let pointer_c = std::rc::Rc::clone(&pointer_x);
         let sync_c = sync_edges.clone();
-        motion.connect_enter(move |_, _, _| {
-            hovered_c.set(true);
+        motion.connect_enter(move |_, x, _y| {
+            pointer_c.set(Some(x));
             sync_c();
         });
     }
     {
-        let hovered_c = std::rc::Rc::clone(&hovered);
+        let pointer_c = std::rc::Rc::clone(&pointer_x);
         let sync_c = sync_edges.clone();
-        motion.connect_motion(move |_, _, _| {
-            if !hovered_c.get() {
-                hovered_c.set(true);
-                sync_c();
-            }
+        motion.connect_motion(move |_, x, _y| {
+            pointer_c.set(Some(x));
+            sync_c();
         });
     }
     {
-        let hovered_c = std::rc::Rc::clone(&hovered);
+        let pointer_c = std::rc::Rc::clone(&pointer_x);
         let sync_c = sync_edges;
         motion.connect_leave(move |_| {
-            hovered_c.set(false);
+            pointer_c.set(None);
             sync_c();
         });
     }
@@ -3668,8 +3697,8 @@ fn attach_horizontal_edge_pagers(
 
     let anim_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let wire_step = |btn: &gtk::Button, edge: &gtk::Box, direction: f64| {
-        let hold_active = std::rc::Rc::new(std::cell::Cell::new(false));
-        let did_hold_scroll = std::rc::Rc::new(std::cell::Cell::new(false));
+        let press_active = std::rc::Rc::new(std::cell::Cell::new(false));
+        let is_holding = std::rc::Rc::new(std::cell::Cell::new(false));
         let hold_timer: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>> =
             std::rc::Rc::new(std::cell::RefCell::new(None));
 
@@ -3677,17 +3706,42 @@ fn attach_horizontal_edge_pagers(
         gesture.set_button(1);
         gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
 
+        let make_stop_hold = || {
+            let press_c = std::rc::Rc::clone(&press_active);
+            let hold_c = std::rc::Rc::clone(&is_holding);
+            let timer_c = std::rc::Rc::clone(&hold_timer);
+            let gen_c = std::rc::Rc::clone(&anim_gen);
+            let btn_w = btn.downgrade();
+            move || {
+                press_c.set(false);
+                if let Some(b) = btn_w.upgrade() {
+                    b.remove_css_class("is-pressed");
+                }
+                if let Some(id) = timer_c.borrow_mut().take() {
+                    id.remove();
+                }
+                if hold_c.replace(false) {
+                    gen_c.set(gen_c.get().wrapping_add(1));
+                }
+            }
+        };
+
         {
             let scroll_w = scroll.downgrade();
             let adj_c = hadj.clone();
             let gen_c = std::rc::Rc::clone(&anim_gen);
-            let hold_c = std::rc::Rc::clone(&hold_active);
-            let did_hold_c = std::rc::Rc::clone(&did_hold_scroll);
+            let press_c = std::rc::Rc::clone(&press_active);
+            let hold_c = std::rc::Rc::clone(&is_holding);
             let timer_c = std::rc::Rc::clone(&hold_timer);
             let edge_w = edge.downgrade();
-            gesture.connect_pressed(move |_, _, _, _| {
-                hold_c.set(true);
-                did_hold_c.set(false);
+            let btn_w = btn.downgrade();
+            gesture.connect_pressed(move |g, _, _, _| {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                press_c.set(true);
+                hold_c.set(false);
+                if let Some(b) = btn_w.upgrade() {
+                    b.add_css_class("is-pressed");
+                }
                 if let Some(id) = timer_c.borrow_mut().take() {
                     id.remove();
                 }
@@ -3695,28 +3749,30 @@ fn attach_horizontal_edge_pagers(
                 let scroll_w2 = scroll_w.clone();
                 let adj2 = adj_c.clone();
                 let gen2 = std::rc::Rc::clone(&gen_c);
+                let press2 = std::rc::Rc::clone(&press_c);
                 let hold2 = std::rc::Rc::clone(&hold_c);
-                let did_hold2 = std::rc::Rc::clone(&did_hold_c);
                 let timer2 = std::rc::Rc::clone(&timer_c);
                 let edge_w2 = edge_w.clone();
+                let btn_w2 = btn_w.clone();
 
                 let sid = glib::timeout_add_local_once(
                     std::time::Duration::from_millis(220),
                     move || {
                         *timer2.borrow_mut() = None;
                         let (Some(sc), Some(e)) = (scroll_w2.upgrade(), edge_w2.upgrade()) else {
-                            hold2.set(false);
+                            press2.set(false);
                             return;
                         };
-                        if !hold2.get() || !e.can_target() {
+                        if !press2.get() || !e.can_target() {
                             return;
                         }
-                        did_hold2.set(true);
+                        hold2.set(true);
                         let my_gen = gen2.get().wrapping_add(1);
                         gen2.set(my_gen);
                         let last_time: std::cell::Cell<Option<i64>> = std::cell::Cell::new(None);
+                        let btn_tick_w = btn_w2.clone();
                         sc.add_tick_callback(move |_, clock| {
-                            if !hold2.get() || gen2.get() != my_gen {
+                            if !press2.get() || !hold2.get() || gen2.get() != my_gen {
                                 return glib::ControlFlow::Break;
                             }
                             let now = clock.frame_time();
@@ -3735,7 +3791,11 @@ fn attach_horizontal_edge_pagers(
                                 (cur + direction * 720.0 * dt_sec).clamp(adj2.lower(), max_val);
                             adj2.set_value(next);
                             if (next - cur).abs() < 0.05 && dt_sec > 0.0 {
+                                press2.set(false);
                                 hold2.set(false);
+                                if let Some(b) = btn_tick_w.upgrade() {
+                                    b.remove_css_class("is-pressed");
+                                }
                                 glib::ControlFlow::Break
                             } else {
                                 glib::ControlFlow::Continue
@@ -3747,24 +3807,62 @@ fn attach_horizontal_edge_pagers(
             });
         }
 
-        let make_stop_hold = || {
-            let hold_c = std::rc::Rc::clone(&hold_active);
-            let did_hold_c = std::rc::Rc::clone(&did_hold_scroll);
-            let timer_c = std::rc::Rc::clone(&hold_timer);
-            let gen_c = std::rc::Rc::clone(&anim_gen);
-            move || {
-                hold_c.set(false);
-                if let Some(id) = timer_c.borrow_mut().take() {
-                    id.remove();
-                }
-                if did_hold_c.get() {
-                    gen_c.set(gen_c.get().wrapping_add(1));
-                }
-            }
-        };
         {
             let stop = make_stop_hold();
-            gesture.connect_released(move |_, _, _, _| stop());
+            let hold_c = std::rc::Rc::clone(&is_holding);
+            let scroll_w = scroll.downgrade();
+            let adj_c = hadj.clone();
+            let gen_c = std::rc::Rc::clone(&anim_gen);
+            let btn_w = btn.downgrade();
+            gesture.connect_released(move |_, _, x, y| {
+                let was_holding = hold_c.get();
+                stop();
+                if was_holding {
+                    return;
+                }
+                let Some(b) = btn_w.upgrade() else {
+                    return;
+                };
+                if x < 0.0 || y < 0.0 || x > b.width() as f64 || y > b.height() as f64 {
+                    return;
+                }
+                let Some(sc) = scroll_w.upgrade() else {
+                    return;
+                };
+                let start = adj_c.value();
+                let step = shelf_click_step_px(adj_c.page_size());
+                let max_val = (adj_c.upper() - adj_c.page_size()).max(adj_c.lower());
+                let target = (start + direction * step).clamp(adj_c.lower(), max_val);
+                if (target - start).abs() < 0.5 {
+                    return;
+                }
+                let my_gen = gen_c.get().wrapping_add(1);
+                gen_c.set(my_gen);
+                let start_time: std::cell::Cell<Option<i64>> = std::cell::Cell::new(None);
+                let adj_anim = adj_c.clone();
+                let gen_anim = std::rc::Rc::clone(&gen_c);
+                sc.add_tick_callback(move |_, clock| {
+                    if gen_anim.get() != my_gen {
+                        return glib::ControlFlow::Break;
+                    }
+                    let now = clock.frame_time();
+                    let t0 = match start_time.get() {
+                        Some(v) => v,
+                        None => {
+                            start_time.set(Some(now));
+                            now
+                        }
+                    };
+                    let progress = ((now - t0) as f64 / 220_000.0).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - progress).powi(3);
+                    adj_anim.set_value(start + (target - start) * eased);
+                    if progress >= 1.0 {
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                });
+            });
         }
         {
             let stop = make_stop_hold();
@@ -3779,52 +3877,6 @@ fn attach_horizontal_edge_pagers(
             gesture.connect_cancel(move |_, _| stop());
         }
         btn.add_controller(gesture);
-
-        let scroll_w = scroll.downgrade();
-        let adj_c = hadj.clone();
-        let gen_c = std::rc::Rc::clone(&anim_gen);
-        let did_hold_c = std::rc::Rc::clone(&did_hold_scroll);
-        btn.connect_clicked(move |_| {
-            if did_hold_c.replace(false) {
-                return;
-            }
-            let Some(sc) = scroll_w.upgrade() else {
-                return;
-            };
-            let start = adj_c.value();
-            let step = shelf_click_step_px(adj_c.page_size());
-            let max_val = (adj_c.upper() - adj_c.page_size()).max(adj_c.lower());
-            let target = (start + direction * step).clamp(adj_c.lower(), max_val);
-            if (target - start).abs() < 0.5 {
-                return;
-            }
-            let my_gen = gen_c.get().wrapping_add(1);
-            gen_c.set(my_gen);
-            let start_time: std::cell::Cell<Option<i64>> = std::cell::Cell::new(None);
-            let adj_anim = adj_c.clone();
-            let gen_anim = std::rc::Rc::clone(&gen_c);
-            sc.add_tick_callback(move |_, clock| {
-                if gen_anim.get() != my_gen {
-                    return glib::ControlFlow::Break;
-                }
-                let now = clock.frame_time();
-                let t0 = match start_time.get() {
-                    Some(v) => v,
-                    None => {
-                        start_time.set(Some(now));
-                        now
-                    }
-                };
-                let progress = ((now - t0) as f64 / 220_000.0).clamp(0.0, 1.0);
-                let eased = 1.0 - (1.0 - progress).powi(3);
-                adj_anim.set_value(start + (target - start) * eased);
-                if progress >= 1.0 {
-                    glib::ControlFlow::Break
-                } else {
-                    glib::ControlFlow::Continue
-                }
-            });
-        });
     };
     wire_step(&prev_btn, &left_edge, -1.0);
     wire_step(&next_btn, &right_edge, 1.0);
@@ -6071,15 +6123,24 @@ mod tests {
             }
             let left_edge = left_edge_opt.expect("left edge-fade overlay");
             let right_edge = right_edge_opt.expect("right edge-fade overlay");
+            assert_eq!(left_edge.margin_start(), 0);
+            assert_eq!(right_edge.margin_end(), 0);
+            assert_eq!(left_edge.opacity(), 0.0);
+            assert_eq!(right_edge.opacity(), 0.0);
             assert!(!left_edge.can_target());
             assert!(!right_edge.can_target());
-            assert!(!left_edge.has_css_class("is-visible"));
-            assert!(!right_edge.has_css_class("is-visible"));
-            assert_eq!(right_edge.margin_end(), 12);
+            let left_pager_btn = left_edge
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .expect("left edge pager button");
             let right_pager_btn = right_edge
                 .first_child()
                 .and_downcast::<gtk::Button>()
                 .expect("right edge pager button");
+            assert_eq!(left_pager_btn.margin_start(), 12);
+            assert_eq!(left_pager_btn.margin_bottom(), 36);
+            assert_eq!(right_pager_btn.margin_end(), 12);
+            assert_eq!(right_pager_btn.margin_bottom(), 36);
             let ctrls = right_pager_btn.observe_controllers();
             let has_capture_click = (0..ctrls.n_items()).any(|idx| {
                 ctrls
@@ -6092,24 +6153,32 @@ mod tests {
                 "edge pager button must register GestureClick in Capture phase for hold-to-scroll"
             );
             assert_eq!(
-                edge_pager_visibility(false, 200.0, 0.0, 1200.0, 400.0),
-                (false, false)
+                edge_pager_alphas(None, 1000.0, 200.0, 0.0, 1200.0, 400.0),
+                (0.0, 0.0)
             );
             assert_eq!(
-                edge_pager_visibility(true, 0.0, 0.0, 400.0, 400.0),
-                (false, false)
+                edge_pager_alphas(Some(10.0), 1000.0, 0.0, 0.0, 400.0, 400.0),
+                (0.0, 0.0)
             );
             assert_eq!(
-                edge_pager_visibility(true, 0.0, 0.0, 1200.0, 400.0),
-                (false, true)
+                edge_pager_alphas(Some(500.0), 1000.0, 200.0, 0.0, 1200.0, 400.0),
+                (0.0, 0.0)
             );
             assert_eq!(
-                edge_pager_visibility(true, 200.0, 0.0, 1200.0, 400.0),
-                (true, true)
+                edge_pager_alphas(Some(0.0), 1000.0, 200.0, 0.0, 1200.0, 400.0),
+                (1.0, 0.0)
+            );
+            let (half_left, half_right) =
+                edge_pager_alphas(Some(110.0), 1000.0, 200.0, 0.0, 1200.0, 400.0);
+            assert!((half_left - 0.5).abs() < 1e-6);
+            assert_eq!(half_right, 0.0);
+            assert_eq!(
+                edge_pager_alphas(Some(1000.0), 1000.0, 200.0, 0.0, 1200.0, 400.0),
+                (0.0, 1.0)
             );
             assert_eq!(
-                edge_pager_visibility(true, 800.0, 0.0, 1200.0, 400.0),
-                (true, false)
+                edge_pager_alphas(Some(990.0), 1000.0, 800.0, 0.0, 1200.0, 400.0),
+                (0.0, 0.0)
             );
             assert_eq!(win.imp().home_content_refresh_btn.margin_end(), 16);
             assert_eq!(win.imp().new_content_refresh_btn.margin_end(), 16);
@@ -6236,6 +6305,11 @@ mod tests {
                 g_sib = child.next_sibling();
                 if child.has_css_class("hesper-hscroll-edge-compact") {
                     compact_edges += 1;
+                    let compact_btn = child
+                        .first_child()
+                        .and_downcast::<gtk::Button>()
+                        .expect("compact edge pager button");
+                    assert_eq!(compact_btn.margin_bottom(), 0);
                 }
             }
             assert_eq!(compact_edges, 2);
