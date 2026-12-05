@@ -9,10 +9,11 @@ template $HesperPlayerBar: Gtk.Box {
 
   Gtk.CenterBox main_row_box {
     hexpand: true;
+    valign: center;
     margin-start: 14;
     margin-end: 14;
-    margin-top: 8;
-    margin-bottom: 8;
+    margin-top: 2;
+    margin-bottom: 2;
 
     [start]
     Gtk.Button open_lyrics_button {
@@ -78,7 +79,7 @@ template $HesperPlayerBar: Gtk.Box {
         hexpand: true;
         halign: fill;
         valign: center;
-        spacing: 2;
+        spacing: 5;
 
         // 中区官方 5 键对称播控（🔀 — ⏮ — ⏸ — ⏭ — 🔁）+ 进度条
         Gtk.Box transport_buttons_box {
@@ -154,6 +155,7 @@ template $HesperPlayerBar: Gtk.Box {
             label: "0:00";
             width-chars: 4;
             xalign: 1.0;
+            valign: center;
             styles ["caption", "numeric", "dim-label"]
           }
 
@@ -177,6 +179,7 @@ template $HesperPlayerBar: Gtk.Box {
             label: "0:00";
             width-chars: 4;
             xalign: 0.0;
+            valign: center;
             styles ["caption", "numeric", "dim-label"]
           }
         }
