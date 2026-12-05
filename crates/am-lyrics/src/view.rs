@@ -7,6 +7,7 @@
 //! - 零 `GskGLShader`、零热路径 CSS 查找。
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,8 +28,8 @@ use crate::metrics::{
     ClockTracker, FrameLatencyStats, FrameLatencyTracker, MAX_FRAME_DT_SECS, RESUME_SNAP_GAP_SECS,
 };
 use crate::render::{
-    build_lyrics_color_set, prepare_blurred_line_caches, prepare_word_glyph_caches,
-    render_lyrics_foreground,
+    LyricsForeground, build_lyrics_color_set, capture_lyrics_foreground,
+    prepare_blurred_line_caches, prepare_word_glyph_caches,
 };
 use crate::spring::pos_y_spring_policy;
 use crate::timeline::{
@@ -43,7 +44,7 @@ const BRIGHTNESS_WINDOW_LINES: usize = 2;
 /// Retained lyrics foreground for the fullscreen page's visibility animation.
 #[derive(Clone)]
 pub struct LyricsRenderLayer {
-    foreground: gsk::RenderNode,
+    foreground: Rc<LyricsForeground>,
     backdrop: Option<LyricsBlendBackdrop>,
     viewport: graphene::Rect,
 }
@@ -57,24 +58,25 @@ struct LyricsBlendBackdrop {
 }
 
 impl LyricsRenderLayer {
-    pub fn snapshot(&self, snapshot: &gtk::Snapshot, opacity: f64, defocus_radius: f64) {
-        // GTK's radius is about twice the CSS sigma. Keep both the blur and
-        // blend offscreen passes within the lyric ink and its blur halo.
-        let blur_bounds = if defocus_radius > 0.0 {
-            let pad = (defocus_radius as f32 * 1.8).ceil() + 20.0;
-            self.foreground.bounds().inset_r(-pad, -pad)
+    pub fn snapshot(&self, snapshot: &gtk::Snapshot, opacity: f64, fade_blur_px: f64) {
+        let clip = if opacity < 1.0 {
+            let Some(clip) = self
+                .foreground
+                .bounds()
+                .and_then(|bounds| bounds.intersection(&self.viewport))
+            else {
+                return;
+            };
+            clip
         } else {
             self.viewport
-        };
-        let Some(clip) = blur_bounds.intersection(&self.viewport) else {
-            return;
         };
         snapshot.push_clip(&clip);
         if let Some(backdrop) = &self.backdrop {
             snapshot.push_blend(backdrop.mode);
             // A retained foreground can outlive the live widget on fade-out.
             // Keep its blend sample in sync with the fluid background below.
-            let current = if defocus_radius > 0.0 {
+            let current = if opacity < 1.0 {
                 backdrop
                     .shared
                     .as_ref()
@@ -89,15 +91,8 @@ impl LyricsRenderLayer {
             );
             snapshot.pop();
         }
-        snapshot.push_opacity(opacity);
-        if defocus_radius > 0.0 {
-            snapshot.push_blur(defocus_radius);
-            snapshot.append_node(&self.foreground);
-            snapshot.pop();
-        } else {
-            snapshot.append_node(&self.foreground);
-        }
-        snapshot.pop();
+        self.foreground
+            .snapshot(snapshot, opacity, fade_blur_px as f32);
         if self.backdrop.is_some() {
             snapshot.pop();
         }
@@ -435,8 +430,7 @@ mod imp {
             // The page transition can keep requesting frames, but it does not
             // change the focus of a synced line.
             let depth_blur_enabled = !user_scroll_active && !is_unsynced;
-            let blur_allowed =
-                depth_blur_enabled && !self.latency_tracker.borrow().is_blur_downgraded();
+            let blur_allowed = !self.latency_tracker.borrow().is_blur_downgraded();
 
             // 预筛选视口可见行并按亮度窗口懒构建 L2 逐词缓存
             let mut visible_buf = self.scratch_visible.borrow_mut();
@@ -494,8 +488,8 @@ mod imp {
                         frame_start,
                     );
                     if word_bakes == 0
+                        && depth_blur_enabled
                         && blur_allowed
-                        && !is_unsynced
                         && self.hover_unblur.get() <= 0.001
                     {
                         prepare_blurred_line_caches(
@@ -564,11 +558,9 @@ mod imp {
                 None
             };
 
-            let foreground = gtk::Snapshot::new();
-            {
+            let foreground = {
                 let engine = self.engine.borrow();
-                render_lyrics_foreground(
-                    &foreground,
+                capture_lyrics_foreground(
                     &viewport_bounds,
                     &engine,
                     &colors,
@@ -583,12 +575,12 @@ mod imp {
                     self.show_translations.get(),
                     top_fade_strength,
                     bottom_fade_strength,
-                );
-            }
+                )
+            };
 
-            let layer = if let Some(foreground) = foreground.to_node() {
+            let layer = if let Some(foreground) = foreground {
                 let layer = LyricsRenderLayer {
-                    foreground,
+                    foreground: Rc::new(foreground),
                     backdrop,
                     viewport: viewport_bounds,
                 };

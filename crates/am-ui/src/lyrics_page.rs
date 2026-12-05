@@ -440,6 +440,7 @@ impl MetadataLayer {
 }
 
 const METADATA_PARTS: usize = 4;
+const ALBUM_METADATA_INDEX: usize = 3;
 
 #[derive(Clone)]
 struct MetadataPart {
@@ -603,7 +604,13 @@ mod body_imp {
                 frame.placement = from.placement.interpolate(placement, progress as f32);
                 let cover_dx = placement.center.x() - from.placement.center.x();
                 let cover_dy = placement.center.y() - from.placement.center.y();
-                for (part, old) in frame.metadata.iter_mut().zip(&from.metadata) {
+                for (index, (part, old)) in
+                    frame.metadata.iter_mut().zip(&from.metadata).enumerate()
+                {
+                    // The narrow header has no album row. Fade it at its poster
+                    // position instead of taking it along with the artwork.
+                    let pin_album = index == ALBUM_METADATA_INDEX
+                        && body.orientation() == gtk::Orientation::Vertical;
                     match (part.as_mut(), old) {
                         (Some(target), Some(old)) => {
                             target.anchor = old.anchor.interpolate(&target.anchor, progress);
@@ -613,7 +620,7 @@ mod body_imp {
                                 target.lyrics.clone_from(&old.lyrics);
                             }
                         }
-                        (Some(target), None) => {
+                        (Some(target), None) if !pin_album => {
                             target.anchor = graphene::Point::new(
                                 target.anchor.x() - cover_dx * (1.0 - progress as f32),
                                 target.anchor.y() - cover_dy * (1.0 - progress as f32),
@@ -621,13 +628,15 @@ mod body_imp {
                         }
                         (None, Some(old)) => {
                             let mut departing = old.clone();
-                            departing.anchor = graphene::Point::new(
-                                old.anchor.x() + cover_dx * progress as f32,
-                                old.anchor.y() + cover_dy * progress as f32,
-                            );
+                            if !pin_album {
+                                departing.anchor = graphene::Point::new(
+                                    old.anchor.x() + cover_dx * progress as f32,
+                                    old.anchor.y() + cover_dy * progress as f32,
+                                );
+                            }
                             *part = Some(departing);
                         }
-                        (None, None) => {}
+                        (Some(_), None) | (None, None) => {}
                     }
                 }
                 if !lyrics_visible {
@@ -2638,6 +2647,37 @@ impl HesperLyricsPage {
 mod tests {
     use super::*;
 
+    fn assert_line_blurs(node: gsk::RenderNode, depth: usize) -> usize {
+        if let Some(blur) = node.downcast_ref::<gsk::BlurNode>() {
+            assert_eq!(depth, 0, "nested line blur");
+            assert!(blur.bounds().height() < 160.0, "blur spans several lines");
+            assert_line_blurs(blur.child(), depth + 1);
+            return 1;
+        }
+        if let Some(container) = node.downcast_ref::<gsk::ContainerNode>() {
+            return (0..container.n_children())
+                .map(|index| assert_line_blurs(container.child(index), depth))
+                .sum();
+        }
+        if let Some(blend) = node.downcast_ref::<gsk::BlendNode>() {
+            assert_eq!(assert_line_blurs(blend.bottom_child(), depth), 0);
+            return assert_line_blurs(blend.top_child(), depth);
+        }
+        if let Some(mask) = node.downcast_ref::<gsk::MaskNode>() {
+            return assert_line_blurs(mask.source(), depth);
+        }
+        if let Some(opacity) = node.downcast_ref::<gsk::OpacityNode>() {
+            return assert_line_blurs(opacity.child(), depth);
+        }
+        if let Some(transform) = node.downcast_ref::<gsk::TransformNode>() {
+            return assert_line_blurs(transform.child(), depth);
+        }
+        if let Some(clip) = node.downcast_ref::<gsk::ClipNode>() {
+            return assert_line_blurs(clip.child(), depth);
+        }
+        0
+    }
+
     #[test]
     fn allocated_width_switches_between_stacked_lyrics_and_two_columns() {
         crate::run_gtk_test(|| {
@@ -2748,6 +2788,70 @@ mod tests {
                 Some(imp.album_label.upcast_ref())
             );
             assert_ne!(lyrics.width(), imp.body_box.width());
+        });
+    }
+
+    #[test]
+    fn narrow_artwork_and_lyrics_ink_start_at_the_same_x() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let page = HesperLyricsPage::new();
+            let lyrics = LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
+            lyrics.set_blend_plus_lighter(false);
+            lyrics.set_lyrics(Some(Arc::new(
+                am_lyrics::parse_ttml(
+                    r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p>I found the narrow edge</p></div></body></tt>"#,
+                )
+                .unwrap(),
+            )));
+            page.mount_lyrics_view(&lyrics);
+            let artwork = gdk::MemoryTexture::new(
+                2,
+                2,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from_owned([0, 255, 0, 255].repeat(4)),
+                8,
+            );
+            page.set_artwork_texture(Some(artwork.upcast_ref()));
+            let window = gtk::Window::builder().child(&page).build();
+            window.present();
+
+            for width in [500, 800, 879] {
+                page.prepare_for_window_size(width, 800);
+                page.allocate(width, 800, -1, None);
+                let picture = page.cover_frame().picture().unwrap();
+                assert!(picture.is_mapped());
+                let picture_x = picture
+                    .compute_point(&lyrics, &graphene::Point::zero())
+                    .unwrap()
+                    .x();
+                assert_eq!(picture_x, NARROW_FULLSCREEN_LYRICS_INSET_PX as f32);
+
+                let snapshot = gtk::Snapshot::new();
+                lyrics.parent().unwrap().snapshot_child(&lyrics, &snapshot);
+                let mut surface = gtk::cairo::ImageSurface::create(
+                    gtk::cairo::Format::ARgb32,
+                    lyrics.width(),
+                    lyrics.height(),
+                )
+                .unwrap();
+                let cr = gtk::cairo::Context::new(&surface).unwrap();
+                snapshot.to_node().unwrap().draw(&cr);
+                drop(cr);
+                let stride = surface.stride() as usize;
+                let pixels = surface.data().unwrap();
+                let text_x = pixels
+                    .chunks_exact(stride)
+                    .filter_map(|row| {
+                        row.chunks_exact(4).position(|pixel| {
+                            u32::from_ne_bytes(pixel.try_into().unwrap()) >> 24 > 32
+                        })
+                    })
+                    .min()
+                    .unwrap();
+                assert_eq!(text_x as f32, picture_x, "{width}px window");
+            }
+            window.close();
         });
     }
 
@@ -2891,15 +2995,14 @@ mod tests {
                 let snapshot = gtk::Snapshot::new();
                 layer.snapshot(&snapshot, frame.lyrics_opacity);
                 let node = snapshot.to_node().unwrap();
-                let count_blurs = |node: &gsk::RenderNode| {
-                    String::from_utf8_lossy(node.serialize().as_ref())
-                        .matches("blur {")
-                        .count()
-                };
-                assert_eq!(
-                    count_blurs(&node),
-                    count_blurs(&layer.node) + usize::from(expect_blur)
-                );
+                let count = assert_line_blurs(node, 0);
+                let normal_count = assert_line_blurs(layer.node.clone(), 0);
+                if expect_blur {
+                    assert!(count > normal_count, "focused lines are also defocused");
+                    assert!(count > 1, "defocus applies to each visible line");
+                } else {
+                    assert_eq!(count, normal_count);
+                }
             };
             assert_rendered_defocus(&mid, true);
             assert_eq!(
@@ -2935,7 +3038,15 @@ mod tests {
             fade_out.skip();
             assert!(!page.lyrics_slot().is_visible());
             assert!(imp.poster_anim.borrow().is_none());
-            assert!(draw(800).lyrics.is_none());
+            let poster = draw(800);
+            assert!(poster.lyrics.is_none());
+            let album_anchor = |frame: &LyricsBodyFrame| {
+                let part = frame.metadata[ALBUM_METADATA_INDEX].as_ref().unwrap();
+                assert!(part.poster.is_some());
+                assert!(part.lyrics.is_none());
+                part.anchor
+            };
+            let poster_album_anchor = album_anchor(&poster);
             assert_eq!(page.title_label().xalign(), 0.5);
 
             toggle.set_active(true);
@@ -2943,12 +3054,42 @@ mod tests {
             assert!(page.lyrics_slot().is_visible());
             assert!(page.lyrics_slot().can_target());
             assert!(draw(800).lyrics_opacity.abs() < f64::EPSILON);
+            body.progress.set(0.4);
+            imp.body_box.queue_draw();
+            let album_leaving = draw(800);
+            assert_eq!(album_anchor(&album_leaving), poster_album_anchor);
+            assert!((album_leaving.lyrics_opacity - 0.4).abs() < f64::EPSILON);
+
+            toggle.set_active(false);
+            let album_reversing = draw(800);
+            assert_eq!(album_anchor(&album_reversing), poster_album_anchor);
+            assert_eq!(album_reversing.lyrics_opacity, album_leaving.lyrics_opacity);
+            body.progress.set(0.5);
+            imp.body_box.queue_draw();
+            let album_returning = draw(800);
+            assert_eq!(album_anchor(&album_returning), poster_album_anchor);
+            assert!((album_returning.lyrics_opacity - 0.2).abs() < f64::EPSILON);
+
+            toggle.set_active(true);
             let fade_in = imp.poster_anim.borrow().clone().unwrap();
             fade_in.skip();
             assert!(imp.poster_anim.borrow().is_none());
             let shown = draw(800);
             assert!((shown.lyrics_opacity - 1.0).abs() < f64::EPSILON);
             assert_rendered_defocus(&shown, false);
+            assert!(shown.metadata[ALBUM_METADATA_INDEX].is_none());
+
+            toggle.set_active(false);
+            assert_eq!(album_anchor(&draw(800)), poster_album_anchor);
+            body.progress.set(0.4);
+            imp.body_box.queue_draw();
+            let album_entering = draw(800);
+            assert_eq!(album_anchor(&album_entering), poster_album_anchor);
+            assert!((album_entering.lyrics_opacity - 0.6).abs() < f64::EPSILON);
+            toggle.set_active(true);
+            let fade_in = imp.poster_anim.borrow().clone().unwrap();
+            fade_in.skip();
+            draw(800);
 
             let assert_depth_blur = |frame: &LyricsBodyFrame, width| {
                 let node = &frame.lyrics.as_ref().unwrap().node;

@@ -100,6 +100,7 @@ impl BlurCacheKey {
 #[derive(Debug, Clone)]
 pub struct CachedLineVisuals {
     pub main_layout: pango::Layout,
+    pub(crate) main_ink_offset_x: f32,
     pub main_height: f32,
     pub main_words: Vec<WordUnit>,
     pub main_wave_spans: Vec<WaveWordSpan>,
@@ -578,8 +579,17 @@ impl LyricsLayoutEngine {
             main_layout.set_width((max_w * (pango::SCALE as f32)).round() as i32);
             main_layout.set_text(&line.main_text);
             let (mx0, mx1, main_h) = measure_layout_bounds(&main_layout, self.main_font_px * 1.15);
-            let mut raw_min_x = mx0;
-            let mut raw_max_x = mx1;
+            let main_ink_offset_x =
+                if self.calculator.narrow_fullscreen_layout && align == pango::Alignment::Left {
+                    // Align the visible glyph edge with the cover, accounting for
+                    // the first glyph's side bearing in the Pango layout.
+                    let (ink, _) = main_layout.extents();
+                    -(ink.x() as f32 / pango::SCALE as f32)
+                } else {
+                    0.0
+                };
+            let mut raw_min_x = mx0 + main_ink_offset_x;
+            let mut raw_max_x = mx1 + main_ink_offset_x;
 
             let (trans_layout, trans_h) =
                 if show_translations && let Some(ref tr) = line.translation {
@@ -661,6 +671,7 @@ impl LyricsLayoutEngine {
 
             self.cached_lines.push(CachedLineVisuals {
                 main_layout,
+                main_ink_offset_x,
                 main_height: main_h,
                 main_words: Vec::new(),
                 main_wave_spans: Vec::new(),

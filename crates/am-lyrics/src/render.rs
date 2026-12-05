@@ -24,6 +24,7 @@ use crate::word_anim::{DEFAULT_WORD_FADE_WIDTH, WordCharTransform, compute_line_
 /// GTK4 `GskBlurNode` 半径约等价于 `2σ`（是 CSS `filter: blur(σ)` 强度的 1/2），因此需乘以 2.0 还原。
 const GTK_BLUR_RADIUS_SCALE: f32 = 2.0;
 const MAX_GTK_BLUR_RADIUS_PX: f32 = 12.0;
+const MAX_BLUR_HALO_PX: f32 = 24.0;
 /// GTK4 `gsk::Shadow` 同样采用 `2σ` 半径定义，对标 CSS `text-shadow` 需乘以 2.0。
 const GTK_SHADOW_RADIUS_SCALE: f32 = 2.0;
 /// 活跃正在扫光 / 已唱亮词的克制环境辉光强度与 CSS 半径（em）。
@@ -298,7 +299,10 @@ pub fn prepare_blurred_line_caches(
 
             let main_color = with_alpha(colors.active, 0.20);
             tmp.save();
-            tmp.translate(&graphene::Point::new(line_x_off, cur_y));
+            tmp.translate(&graphene::Point::new(
+                line_x_off + cached.main_ink_offset_x,
+                cur_y,
+            ));
             tmp.append_layout(&cached.main_layout, &main_color);
             tmp.restore();
             cur_y += cached.main_height;
@@ -512,7 +516,90 @@ pub fn prepare_word_glyph_caches(
     bakes
 }
 
-/// 在仅对进入顶部/底部羽化区的歌词组施加透明遮罩的前提下渲染纯歌词前景。
+/// The sharp foreground is retained so a hidden view can fade out without
+/// snapshotting the widget again or blurring an already blurred texture.
+pub(crate) struct LyricsForeground {
+    groups: Vec<ForegroundGroup>,
+    fade_blur_allowed: bool,
+}
+
+struct ForegroundGroup {
+    sharp: gsk::RenderNode,
+    ink_bounds: graphene::Rect,
+    depth_radius: f32,
+    cached_depth: Option<gsk::RenderNode>,
+    hover_pill: Option<gsk::RenderNode>,
+    feather: Option<gsk::RenderNode>,
+}
+
+impl ForegroundGroup {
+    fn paint_bounds(&self) -> graphene::Rect {
+        let halo_bounds = self
+            .ink_bounds
+            .inset_r(-MAX_BLUR_HALO_PX, -MAX_BLUR_HALO_PX);
+        self.hover_pill
+            .as_ref()
+            .map_or(halo_bounds, |pill| halo_bounds.union(&pill.bounds()))
+    }
+}
+
+impl LyricsForeground {
+    pub(crate) fn bounds(&self) -> Option<graphene::Rect> {
+        self.groups
+            .iter()
+            .map(ForegroundGroup::paint_bounds)
+            .reduce(|a, b| a.union(&b))
+    }
+
+    pub(crate) fn snapshot(&self, snapshot: &gtk::Snapshot, opacity: f64, fade_blur_px: f32) {
+        let fade_blur_px = if self.fade_blur_allowed {
+            fade_blur_px
+        } else {
+            0.0
+        };
+        for group in &self.groups {
+            if opacity < 1.0 {
+                snapshot.push_opacity(opacity);
+            }
+            if group.feather.is_some() {
+                snapshot.push_mask(gsk::MaskMode::Alpha);
+            }
+            if let Some(pill) = &group.hover_pill {
+                snapshot.append_node(pill);
+            }
+            // Gaussian variances add. Respect the depth blur radius cap when
+            // both effects are active.
+            let radius = group
+                .depth_radius
+                .hypot(fade_blur_px)
+                .min(MAX_GTK_BLUR_RADIUS_PX);
+            if let Some(cached) = &group.cached_depth
+                && radius - group.depth_radius <= 0.35
+            {
+                snapshot.append_node(cached);
+            } else if radius > 0.35 {
+                let pad = (radius * 1.8).ceil() + 2.0;
+                snapshot.push_clip(&group.ink_bounds.inset_r(-pad, -pad));
+                snapshot.push_blur(f64::from(radius));
+                snapshot.append_node(&group.sharp);
+                snapshot.pop();
+                snapshot.pop();
+            } else {
+                snapshot.append_node(&group.sharp);
+            }
+            if let Some(feather) = &group.feather {
+                snapshot.pop();
+                snapshot.append_node(feather);
+                snapshot.pop();
+            }
+            if opacity < 1.0 {
+                snapshot.pop();
+            }
+        }
+    }
+}
+
+/// Render the lyrics foreground with its normal depth and viewport feather.
 #[allow(clippy::too_many_arguments)]
 pub fn render_lyrics_foreground(
     snapshot: &gtk::Snapshot,
@@ -531,6 +618,46 @@ pub fn render_lyrics_foreground(
     top_fade_strength: f32,
     bottom_fade_strength: f32,
 ) {
+    if let Some(foreground) = capture_lyrics_foreground(
+        viewport_bounds,
+        engine,
+        colors,
+        visible_indices,
+        interlude_draw,
+        hover_unblur,
+        depth_blur_enabled,
+        blur_allowed,
+        is_playing,
+        is_unsynced,
+        is_non_dynamic,
+        show_translations,
+        top_fade_strength,
+        bottom_fade_strength,
+    ) {
+        foreground.snapshot(snapshot, 1.0, 0.0);
+    }
+}
+
+/// Capture each lyric group and its viewport feather independently.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_lyrics_foreground(
+    viewport_bounds: &graphene::Rect,
+    engine: &LyricsLayoutEngine,
+    colors: &LyricsColorSet,
+    visible_indices: &[usize],
+    interlude_draw: Option<(&InterludeDotsSnapshot, f32, f32)>,
+    hover_unblur: f32,
+    depth_blur_enabled: bool,
+    blur_allowed: bool,
+    is_playing: bool,
+    is_unsynced: bool,
+    is_non_dynamic: bool,
+    show_translations: bool,
+    top_fade_strength: f32,
+    bottom_fade_strength: f32,
+) -> Option<LyricsForeground> {
+    let mut groups =
+        Vec::with_capacity(visible_indices.len() + usize::from(interlude_draw.is_some()));
     let vp_h = viewport_bounds.height();
     let vp_y = viewport_bounds.y();
     let top_px = (vp_h * 0.12).clamp(32.0, 96.0);
@@ -558,13 +685,24 @@ pub fn render_lyrics_foreground(
         }
     };
 
+    let capture_feather = |bounds: &graphene::Rect| {
+        let clip = band_clip_for(bounds.y(), bounds.bottom_right().y())?;
+        let clip = clip.intersection(bounds)?;
+        let mask = gtk::Snapshot::new();
+        append_top_bottom_feather_mask(
+            &mask,
+            viewport_bounds,
+            &clip,
+            top_fade_strength,
+            bottom_fade_strength,
+        );
+        mask.to_node()
+    };
+
     if let Some((dots_snap, dots_x, dots_y)) = interlude_draw {
-        let mask_rect = band_clip_for(dots_y - 16.0, dots_y + engine.interlude_box_height + 16.0);
-        if mask_rect.is_some() {
-            snapshot.push_mask(gsk::MaskMode::Alpha);
-        }
+        let snapshot = gtk::Snapshot::new();
         draw_interlude_dots(
-            snapshot,
+            &snapshot,
             dots_snap,
             dots_x,
             dots_y,
@@ -572,16 +710,18 @@ pub fn render_lyrics_foreground(
             engine.interlude_box_height,
             colors,
         );
-        if let Some(ref clip_rect) = mask_rect {
-            snapshot.pop();
-            append_top_bottom_feather_mask(
-                snapshot,
-                viewport_bounds,
-                clip_rect,
-                top_fade_strength,
-                bottom_fade_strength,
-            );
-            snapshot.pop();
+        if let Some(sharp) = snapshot.to_node() {
+            let ink_bounds = sharp.bounds();
+            let mut group = ForegroundGroup {
+                sharp,
+                ink_bounds,
+                depth_radius: 0.0,
+                cached_depth: None,
+                hover_pill: None,
+                feather: None,
+            };
+            group.feather = capture_feather(&group.paint_bounds());
+            groups.push(group);
         }
     }
 
@@ -601,14 +741,7 @@ pub fn render_lyrics_foreground(
                 continue;
             };
 
-            let draw_y = anim.pos_y.position() as f32;
-            let mask_rect = band_clip_for(draw_y - 48.0, draw_y + anim.current_height + 48.0);
-            if mask_rect.is_some() {
-                snapshot.push_mask(gsk::MaskMode::Alpha);
-            }
-
-            draw_single_line_group(
-                snapshot,
+            if let Some(mut group) = capture_single_line_group(
                 line,
                 cached,
                 anim,
@@ -624,21 +757,16 @@ pub fn render_lyrics_foreground(
                 is_non_dynamic,
                 show_translations,
                 colors,
-            );
-
-            if let Some(ref clip_rect) = mask_rect {
-                snapshot.pop();
-                append_top_bottom_feather_mask(
-                    snapshot,
-                    viewport_bounds,
-                    clip_rect,
-                    top_fade_strength,
-                    bottom_fade_strength,
-                );
-                snapshot.pop();
+            ) {
+                group.feather = capture_feather(&group.paint_bounds());
+                groups.push(group);
             }
         }
     }
+    (!groups.is_empty()).then_some(LyricsForeground {
+        groups,
+        fade_blur_allowed: blur_allowed,
+    })
 }
 
 fn append_top_bottom_feather_mask(
@@ -688,8 +816,7 @@ fn append_top_bottom_feather_mask(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_single_line_group(
-    snapshot: &gtk::Snapshot,
+fn capture_single_line_group(
     line: &ProcessedLine,
     cached: &CachedLineVisuals,
     anim: &LineAnimEntry,
@@ -705,7 +832,7 @@ fn draw_single_line_group(
     is_non_dynamic: bool,
     show_translations: bool,
     colors: &LyricsColorSet,
-) {
+) -> Option<ForegroundGroup> {
     let draw_y = anim.pos_y.position() as f32;
     let line_x_off = if has_duet && line.is_duet_right {
         content_w * 0.15
@@ -713,8 +840,9 @@ fn draw_single_line_group(
         0.0
     };
 
-    snapshot.save();
-    snapshot.translate(&graphene::Point::new(h_pad, draw_y));
+    let snapshot = gtk::Snapshot::new();
+    let origin = graphene::Point::new(h_pad, draw_y);
+    snapshot.translate(&origin);
 
     let desired_css_blur = if depth_blur_enabled && !is_unsynced {
         anim.blur_px * (1.0 - hover_unblur).clamp(0.0, 1.0)
@@ -722,10 +850,9 @@ fn draw_single_line_group(
         0.0
     };
     let desired_gtk_blur = (desired_css_blur * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
-    let effective_css_blur = if blur_allowed { desired_css_blur } else { 0.0 };
-    let gtk_blur_radius = (effective_css_blur * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
     let main_scale = ((anim.main_scale.position() as f32) / 100.0).clamp(0.7, 1.2);
 
+    let mut cached_depth = None;
     if depth_blur_enabled
         && !is_unsynced
         && is_line_blur_cache_eligible(cached, anim, is_playing, desired_gtk_blur, hover_unblur)
@@ -734,21 +861,25 @@ fn draw_single_line_group(
         if let Some((cached_key, ref tex, ref render_rect)) = cached.blurred_cache
             && (cached_key == key || cached_key.is_compatible_stale(&key))
         {
-            snapshot.append_texture(tex, render_rect);
-            snapshot.restore();
-            return;
+            cached_depth =
+                Some(gsk::TextureNode::new(tex, &render_rect.offset_r(h_pad, draw_y)).upcast());
         }
     }
 
-    if !is_unsynced && anim.hover_alpha > 0.004 {
+    let hover_pill = if !is_unsynced && anim.hover_alpha > 0.004 {
         let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
-        let hover_rect =
-            graphene::Rect::new(-14.0, -6.0, content_w + 28.0, anim.current_height + 12.0);
+        let hover_rect = graphene::Rect::new(
+            h_pad - 14.0,
+            draw_y - 6.0,
+            content_w + 28.0,
+            anim.current_height + 12.0,
+        );
         let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
-        snapshot.push_rounded_clip(&rounded);
-        snapshot.append_color(&pill_color, &hover_rect);
-        snapshot.pop();
-    }
+        let color = gsk::ColorNode::new(&pill_color, &hover_rect);
+        Some(gsk::RoundedClipNode::new(color, &rounded).upcast())
+    } else {
+        None
+    };
 
     // 主行缩放（基于中心偏左/偏右锚点）
     let anchor_x = if has_duet && line.is_duet_right {
@@ -761,20 +892,6 @@ fn draw_single_line_group(
         snapshot.translate(&graphene::Point::new(anchor_x, anchor_y));
         snapshot.scale(main_scale, main_scale);
         snapshot.translate(&graphene::Point::new(-anchor_x, -anchor_y));
-    }
-
-    // 景深模糊（CSS σ × 2.0 还原为 GTK4 模糊半径；严密内扩裁剪包住完整光晕）
-    let use_blur = gtk_blur_radius > 0.35;
-    if use_blur {
-        let pad = (gtk_blur_radius * 1.8).ceil() + 20.0;
-        let clip_rect = graphene::Rect::new(
-            cached.ink_bounds.x() - pad,
-            cached.ink_bounds.y() - pad,
-            cached.ink_bounds.width() + pad * 2.0,
-            cached.ink_bounds.height() + pad * 2.0,
-        );
-        snapshot.push_clip(&clip_rect);
-        snapshot.push_blur(f64::from(gtk_blur_radius));
     }
 
     let hover_boost = if is_unsynced { 0.0 } else { hover_unblur };
@@ -793,7 +910,7 @@ fn draw_single_line_group(
         let bg_total = cached.bg_height + bg_gap;
         let bg_y = cur_y + (slide_y / 100.0) * bg_total;
         draw_bg_line(
-            snapshot,
+            &snapshot,
             cached,
             anim,
             line_x_off,
@@ -810,7 +927,7 @@ fn draw_single_line_group(
 
     // 绘制主歌词行
     draw_main_line(
-        snapshot,
+        &snapshot,
         cached,
         anim,
         line_x_off,
@@ -853,7 +970,7 @@ fn draw_single_line_group(
     if bg_visible && !line.is_bg_first {
         let bg_y = cur_y + bg_gap + (slide_y / 100.0) * (cached.bg_height + bg_gap);
         draw_bg_line(
-            snapshot,
+            &snapshot,
             cached,
             anim,
             line_x_off,
@@ -867,12 +984,22 @@ fn draw_single_line_group(
         );
     }
 
-    if use_blur {
-        snapshot.pop();
-        snapshot.pop();
-    }
-
-    snapshot.restore();
+    let sharp = snapshot.to_node()?;
+    let ink_bounds = cached.ink_bounds.scale(main_scale, main_scale).offset_r(
+        h_pad + anchor_x * (1.0 - main_scale),
+        draw_y + anchor_y * (1.0 - main_scale),
+    );
+    let ink_bounds = ink_bounds
+        .intersection(&sharp.bounds())
+        .unwrap_or(ink_bounds);
+    Some(ForegroundGroup {
+        sharp,
+        ink_bounds,
+        depth_radius: if blur_allowed { desired_gtk_blur } else { 0.0 },
+        cached_depth,
+        hover_pill,
+        feather: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -888,6 +1015,7 @@ fn draw_main_line(
     is_non_dynamic: bool,
     colors: &LyricsColorSet,
 ) {
+    let line_x_off = line_x_off + cached.main_ink_offset_x;
     if is_unsynced {
         let color = with_alpha(colors.active, 0.92);
         snapshot.save();
