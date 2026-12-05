@@ -3495,6 +3495,22 @@ fn radial_pager_alpha(
     t * t * (3.0 - 2.0 * t)
 }
 
+fn hold_scroll_step(
+    cur: f64,
+    lower: f64,
+    max_val: f64,
+    direction: f64,
+    dt_sec: f64,
+) -> Option<(f64, bool)> {
+    if dt_sec <= 0.0 {
+        return None;
+    }
+    let next = (cur + direction * 720.0 * dt_sec).clamp(lower, max_val);
+    let at_edge =
+        (direction < 0.0 && next <= lower + 0.5) || (direction > 0.0 && next >= max_val - 0.5);
+    Some((next, at_edge))
+}
+
 fn attach_horizontal_edge_pagers(
     overlay: &gtk::Overlay,
     scroll: &gtk::ScrolledWindow,
@@ -3551,6 +3567,8 @@ fn attach_horizontal_edge_pagers(
     let hadj = scroll.hadjustment();
     let pointer_pos: std::rc::Rc<std::cell::Cell<Option<(f64, f64)>>> =
         std::rc::Rc::new(std::cell::Cell::new(None));
+    let prev_pressed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let next_pressed = std::rc::Rc::new(std::cell::Cell::new(false));
 
     let button_center = |btn: &gtk::Button, ov: &gtk::Overlay| -> Option<(f64, f64)> {
         let bounds = btn.compute_bounds(ov)?;
@@ -3566,6 +3584,8 @@ fn attach_horizontal_edge_pagers(
     let sync_buttons = {
         let overlay_w = overlay.downgrade();
         let pointer_c = std::rc::Rc::clone(&pointer_pos);
+        let prev_pressed_c = std::rc::Rc::clone(&prev_pressed);
+        let next_pressed_c = std::rc::Rc::clone(&next_pressed);
         let adj_c = hadj.clone();
         let prev_c = prev_btn.clone();
         let next_c = next_btn.clone();
@@ -3582,8 +3602,16 @@ fn attach_horizontal_edge_pagers(
             };
 
             let ptr = pointer_c.get();
-            let left_alpha = radial_pager_alpha(ptr, left_center, can_left);
-            let right_alpha = radial_pager_alpha(ptr, right_center, can_right);
+            let left_alpha = if can_left && prev_pressed_c.get() {
+                1.0
+            } else {
+                radial_pager_alpha(ptr, left_center, can_left)
+            };
+            let right_alpha = if can_right && next_pressed_c.get() {
+                1.0
+            } else {
+                radial_pager_alpha(ptr, right_center, can_right)
+            };
             prev_c.set_opacity(left_alpha);
             prev_c.set_can_target(left_alpha > 0.05);
             next_c.set_opacity(right_alpha);
@@ -3630,8 +3658,9 @@ fn attach_horizontal_edge_pagers(
     overlay.add_controller(motion);
 
     let anim_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
-    let wire_step = |btn: &gtk::Button, direction: f64| {
-        let press_active = std::rc::Rc::new(std::cell::Cell::new(false));
+    let wire_step = |btn: &gtk::Button,
+                     direction: f64,
+                     press_active: std::rc::Rc<std::cell::Cell<bool>>| {
         let is_holding = std::rc::Rc::new(std::cell::Cell::new(false));
         let hold_timer: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>> =
             std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -3717,12 +3746,16 @@ fn attach_horizontal_edge_pagers(
                             };
                             last_time.set(Some(now));
                             let dt_sec = ((now - prev_t) as f64 / 1_000_000.0).clamp(0.0, 0.05);
-                            let max_val = (adj2.upper() - adj2.page_size()).max(adj2.lower());
+                            let lower = adj2.lower();
+                            let max_val = (adj2.upper() - adj2.page_size()).max(lower);
                             let cur = adj2.value();
-                            let next =
-                                (cur + direction * 720.0 * dt_sec).clamp(adj2.lower(), max_val);
+                            let Some((next, at_edge)) =
+                                hold_scroll_step(cur, lower, max_val, direction, dt_sec)
+                            else {
+                                return glib::ControlFlow::Continue;
+                            };
                             adj2.set_value(next);
-                            if (next - cur).abs() < 0.05 && dt_sec > 0.0 {
+                            if at_edge {
                                 press2.set(false);
                                 hold2.set(false);
                                 if let Some(b) = btn_tick_w.upgrade() {
@@ -3798,20 +3831,20 @@ fn attach_horizontal_edge_pagers(
         }
         {
             let stop = make_stop_hold();
-            gesture.connect_stopped(move |_| stop());
-        }
-        {
-            let stop = make_stop_hold();
             gesture.connect_unpaired_release(move |_, _, _, _, _| stop());
         }
         {
             let stop = make_stop_hold();
             gesture.connect_cancel(move |_, _| stop());
         }
+        {
+            let stop = make_stop_hold();
+            btn.connect_unmap(move |_| stop());
+        }
         btn.add_controller(gesture);
     };
-    wire_step(&prev_btn, -1.0);
-    wire_step(&next_btn, 1.0);
+    wire_step(&prev_btn, -1.0, prev_pressed);
+    wire_step(&next_btn, 1.0, next_pressed);
 }
 
 fn build_horizontal_edge_pager_overlay(
@@ -6104,6 +6137,23 @@ mod tests {
                 radial_pager_alpha(Some((970.0, 260.0)), Some((970.0, 120.0)), true),
                 0.0
             );
+            assert_eq!(hold_scroll_step(100.0, 0.0, 800.0, 1.0, 0.0), None);
+            let tiny_dt =
+                hold_scroll_step(100.0, 0.0, 800.0, 1.0, 0.00001).expect("positive dt step");
+            assert!(!tiny_dt.1);
+            assert!(tiny_dt.0 > 100.0 && tiny_dt.0 < 100.05);
+            let mid_step =
+                hold_scroll_step(100.0, 0.0, 800.0, 1.0, 0.004).expect("normal mid step");
+            assert!(!mid_step.1);
+            assert!((mid_step.0 - 102.88).abs() < 1e-6);
+            let right_edge =
+                hold_scroll_step(799.8, 0.0, 800.0, 1.0, 0.016).expect("right edge step");
+            assert!(right_edge.1);
+            assert_eq!(right_edge.0, 800.0);
+            let left_edge =
+                hold_scroll_step(0.2, 0.0, 800.0, -1.0, 0.016).expect("left edge step");
+            assert!(left_edge.1);
+            assert_eq!(left_edge.0, 0.0);
             assert_eq!(win.imp().home_content_refresh_btn.margin_end(), 16);
             assert_eq!(win.imp().new_content_refresh_btn.margin_end(), 16);
             assert_eq!(win.imp().radio_content_refresh_btn.margin_end(), 16);
