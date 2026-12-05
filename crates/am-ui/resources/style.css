@@ -570,7 +570,8 @@ togglebutton.hesper-drawer-toggle:checked {
   border-radius: 20px;
   background-color: alpha(currentColor, 0.08);
   box-shadow: 0px 18px 42px rgba(0, 0, 0, 0.42), 0px 4px 12px rgba(0, 0, 0, 0.22);
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 240ms ease;
+  transform: scale(1.0);
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 420ms ease;
 }
 
 .hesper-lyrics-controls-wrap {
@@ -623,15 +624,21 @@ togglebutton.hesper-drawer-toggle:checked {
   color: alpha(#141822, 0.66);
 }
 
-.hesper-lyrics-artwork-frame.hesper-cover-paused {
+.hesper-lyrics-artwork-frame.is-paused {
   transform: scale(0.92);
-  box-shadow: 0px 6px 18px rgba(0, 0, 0, 0.28);
+  box-shadow: 0px 8px 22px rgba(0, 0, 0, 0.28), 0px 2px 8px rgba(0, 0, 0, 0.16);
 }
 
 .hesper-lyrics-artwork-compact {
   border-radius: 10px;
   background-color: alpha(currentColor, 0.08);
   box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.24);
+  transform: scale(1.0);
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 420ms ease;
+}
+
+.hesper-lyrics-artwork-compact.is-paused {
+  transform: scale(0.94);
 }
 
 /* 全屏歌词页纤细素雅进度条与弱化音量条：清空水平内缩，严格与封面/歌名/时间戳四线齐平 */
@@ -710,6 +717,49 @@ button.hesper-lyrics-top-btn:hover,
 togglebutton.hesper-lyrics-top-btn:hover,
 menubutton.hesper-lyrics-top-btn > button:hover {
   background-color: alpha(currentColor, 0.12);
+}
+
+button.hesper-lyrics-collapse-handle {
+  min-width: 72px;
+  min-height: 28px;
+  padding: 8px 12px;
+  border-radius: 9999px;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+button.hesper-lyrics-collapse-handle:hover,
+button.hesper-lyrics-collapse-handle:active {
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.hesper-lyrics-collapse-pill {
+  background-color: rgba(255, 255, 255, 0.34);
+  border-radius: 9999px;
+  transition: background-color 180ms ease, transform 180ms ease;
+}
+
+button.hesper-lyrics-collapse-handle:hover .hesper-lyrics-collapse-pill {
+  background-color: rgba(255, 255, 255, 0.68);
+  transform: scaleX(1.12);
+}
+
+button.hesper-lyrics-collapse-handle:active .hesper-lyrics-collapse-pill {
+  background-color: rgba(255, 255, 255, 0.85);
+  transform: scaleX(1.04);
+}
+
+.hesper-light .hesper-lyrics-collapse-pill {
+  background-color: rgba(20, 24, 34, 0.28);
+}
+
+.hesper-light button.hesper-lyrics-collapse-handle:hover .hesper-lyrics-collapse-pill {
+  background-color: rgba(20, 24, 34, 0.56);
+}
+
+.hesper-light button.hesper-lyrics-collapse-handle:active .hesper-lyrics-collapse-pill {
+  background-color: rgba(20, 24, 34, 0.72);
 }
 
 button.hesper-play-button.hesper-lyrics-play-button {

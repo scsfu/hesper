@@ -29,6 +29,23 @@ template $HesperLyricsPage: Gtk.Box {
         hexpand: true;
         styles ["hesper-lyrics-controls-wrap"]
 
+        [center]
+        Gtk.Button top_collapse_handle_btn {
+          tooltip-text: "Close Fullscreen Lyrics";
+          focus-on-click: false;
+          halign: center;
+          valign: center;
+          styles ["flat", "hesper-lyrics-collapse-handle"]
+
+          child: Gtk.Box {
+            halign: center;
+            valign: center;
+            width-request: 48;
+            height-request: 5;
+            styles ["hesper-lyrics-collapse-pill"]
+          };
+        }
+
         [end]
         Gtk.Box top_right_controls {
           orientation: horizontal;
@@ -731,6 +748,17 @@ template $HesperLyricsPage: Gtk.Box {
                 value: 1.0;
               };
             }
+          }
+
+          Gtk.ToggleButton lyrics_visibility_toggle {
+            icon-name: "media-view-subtitles-symbolic";
+            active: true;
+            tooltip-text: "Show / Hide Lyrics";
+            focus-on-click: false;
+            valign: center;
+            width-request: 36;
+            height-request: 36;
+            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
           }
 
           Gtk.ToggleButton drawer_toggle_button {

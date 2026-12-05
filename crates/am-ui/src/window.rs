@@ -2093,6 +2093,10 @@ impl HesperWindow {
         }
     }
 
+    pub fn set_has_lyrics(&self, has_lyrics: bool) {
+        self.imp().lyrics_page.set_has_lyrics(has_lyrics);
+    }
+
     /// 配置全屏歌词页 `⋮` 更多菜单已接通的能力集合（未接通项自动隐藏，不渲染空壳按钮）。
     pub fn set_track_menu_capabilities(&self, capabilities: TrackMenuCapabilities) {
         self.imp()
@@ -3069,7 +3073,7 @@ impl HesperWindow {
             imp.lyrics_page
                 .prepare_for_window_size(self.width(), self.height());
             if let Some(lv) = imp.lyrics_view.get() {
-                lv.notify_transition_started(180);
+                lv.notify_transition_started(380);
             }
         }
         imp.root_view_stack
@@ -5469,6 +5473,104 @@ mod tests {
             assert!(!lv.show_translations());
             win.set_lyrics_show_translations(true);
             assert!(lv.show_translations());
+
+            // 验证全屏歌词页 4 项 SPlayer-Next 体验打磨：SlideUpDown 转场、顶栏居中收起胶囊、歌词显隐开关/纯音乐居中海报、暂停缩放与静止隐藏光标
+            assert_eq!(
+                win.imp().root_view_stack.transition_type(),
+                gtk::StackTransitionType::SlideUpDown
+            );
+            assert_eq!(win.imp().root_view_stack.transition_duration(), 360);
+            assert_eq!(
+                win.lyrics_page().top_collapse_handle_btn().parent().as_ref(),
+                Some(win.lyrics_page().top_bar().upcast_ref::<gtk::Widget>())
+            );
+            while win.action_receiver().try_recv().is_ok() {}
+            win.lyrics_page().top_collapse_handle_btn().emit_clicked();
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::SetLyricsOpen(false))
+            );
+
+            // 歌词显隐开关默认开启 + 纯音乐自动进入居中海报模式 + 窄屏下保持 <= 500px
+            assert!(win.lyrics_page().lyrics_visibility_toggle().is_active());
+            assert!(win.lyrics_page().lyrics_visibility_toggle().is_sensitive());
+            assert!(!win.lyrics_page().is_poster_mode());
+            assert!(
+                win.lyrics_page()
+                    .lyrics_slot()
+                    .property::<bool>("visible")
+            );
+
+            win.lyrics_page().lyrics_visibility_toggle().set_active(false);
+            assert!(win.lyrics_page().is_poster_mode());
+            assert!(
+                !win.lyrics_page()
+                    .lyrics_slot()
+                    .property::<bool>("visible")
+            );
+            assert_eq!(
+                win.lyrics_page().imp().left_column.halign(),
+                gtk::Align::Center
+            );
+            assert_eq!(win.lyrics_page().imp().left_width_guide.content_width(), 0);
+
+            win.lyrics_page().set_narrow(true);
+            let (narrow_poster_min, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                narrow_poster_min <= 500,
+                "narrow poster min_width {narrow_poster_min} > 500"
+            );
+            win.lyrics_page().set_narrow(false);
+
+            win.lyrics_page().lyrics_visibility_toggle().set_active(true);
+            assert!(!win.lyrics_page().is_poster_mode());
+            assert!(
+                win.lyrics_page()
+                    .lyrics_slot()
+                    .property::<bool>("visible")
+            );
+
+            win.set_has_lyrics(false);
+            assert!(win.lyrics_page().is_poster_mode());
+            assert!(
+                !win.lyrics_page()
+                    .lyrics_slot()
+                    .property::<bool>("visible")
+            );
+            assert!(!win.lyrics_page().lyrics_visibility_toggle().is_sensitive());
+            win.set_has_lyrics(true);
+            assert!(!win.lyrics_page().is_poster_mode());
+            assert!(
+                win.lyrics_page()
+                    .lyrics_slot()
+                    .property::<bool>("visible")
+            );
+            assert!(win.lyrics_page().lyrics_visibility_toggle().is_sensitive());
+
+            // 暂停态封面 .is-paused 类与沉浸静止隐藏光标校验
+            let mut pause_snap = playing_snap.clone();
+            pause_snap.state = PlaybackState::Paused;
+            win.bind_playback_snapshot(&pause_snap);
+            assert!(win.lyrics_page().cover_frame().has_css_class("is-paused"));
+            assert!(!win.lyrics_page().is_cursor_hidden());
+
+            win.bind_playback_snapshot(&playing_snap);
+            assert!(!win.lyrics_page().cover_frame().has_css_class("is-paused"));
+            assert!(
+                win.lyrics_page()
+                    .imp()
+                    .reveal_state
+                    .borrow_mut()
+                    .on_idle_timeout()
+            );
+            win.lyrics_page().apply_controls_reveal_visuals();
+            assert!(!win.lyrics_page().is_controls_revealed());
+            assert!(win.lyrics_page().is_cursor_hidden());
+
+            win.bind_playback_snapshot(&pause_snap);
+            assert!(win.lyrics_page().is_controls_revealed());
+            assert!(!win.lyrics_page().is_cursor_hidden());
+            win.bind_playback_snapshot(&playing_snap);
 
             // 4. 列表（含 `&` 字符防腐）与独立三子页 Library 缓存保留校验
             win.set_search_results(&[

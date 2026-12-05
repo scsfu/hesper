@@ -35,8 +35,8 @@ template $HesperWindow: Adw.ApplicationWindow {
       content: Gtk.Stack root_view_stack {
         hexpand: true;
         vexpand: true;
-        transition-type: over_up_down;
-        transition-duration: 160;
+        transition-type: slide_up_down;
+        transition-duration: 360;
 
         Gtk.StackPage {
           name: "main";

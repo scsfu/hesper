@@ -1169,9 +1169,12 @@ fn wire_glib_event_loops(
                     let st = state_upd.borrow();
                     if st.active_session_id == session_id
                         && st.active_track_id.as_deref() == Some(&track_id)
-                        && let Some(lv) = win.lyrics_view()
                     {
-                        lv.set_lyrics(lyrics);
+                        let has_lyrics = lyrics.as_ref().is_some_and(|p| !p.lines.is_empty());
+                        if let Some(lv) = win.lyrics_view() {
+                            lv.set_lyrics(lyrics);
+                        }
+                        win.set_has_lyrics(has_lyrics);
                     }
                 }
                 UiUpdate::ArtworkLoaded {
