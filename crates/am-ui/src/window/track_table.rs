@@ -2,7 +2,13 @@ use super::*;
 
 const PLAY_ICON: &str = "media-playback-start-symbolic";
 const TRACK_PLAYING_ICON: &str = "hesper-track-playing-symbolic";
+const SONG_COLUMN_WIDTH: i32 = 96;
 const COLUMN_AVAILABLE_WIDTH: i32 = 72;
+const COLUMN_GAP: i32 = 10;
+const COVER_WIDTH: i32 = 40;
+const STAR_WIDTH: i32 = 14;
+const DURATION_WIDTH: i32 = 42;
+const MENU_WIDTH: i32 = 32;
 
 #[derive(Default)]
 pub(in crate::window) struct TrackTableState {
@@ -12,6 +18,8 @@ pub(in crate::window) struct TrackTableState {
     favorite_stars: RefCell<HashMap<String, Vec<glib::WeakRef<gtk::Image>>>>,
     library_ids: RefCell<HashMap<String, Option<String>>>,
     metadata_columns: OnceCell<gtk::SizeGroup>,
+    duration_column: OnceCell<gtk::SizeGroup>,
+    menu_column: OnceCell<gtk::SizeGroup>,
 }
 
 #[derive(Copy, Clone)]
@@ -120,24 +128,28 @@ impl HesperWindow {
             .focusable(false)
             .build();
         row.add_css_class("hesper-track-table-header");
-        let grid = gtk::Grid::builder().column_spacing(10).build();
-        let title = track_label("Song");
+        let grid = gtk::Grid::builder().column_spacing(COLUMN_GAP).build();
+        let title = track_column_label("Song");
+        title.set_width_request(SONG_COLUMN_WIDTH);
         title.set_hexpand(true);
-        let artist = self.track_column_cell(&track_label("Artist"));
-        let album = self.track_column_cell(&track_label("Album"));
+        let artist = self.track_column_cell(&track_column_label("Artist"));
+        let album = self.track_column_cell(&track_column_label("Album"));
         self.register_album_column(album.upcast_ref());
         let duration = gtk::Label::builder().label("Time").xalign(1.0).build();
-        duration.set_width_request(42);
+        self.group_track_duration(&duration);
         let menu_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        menu_gap.set_width_request(32);
-        let song_indent = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        song_indent.set_width_request(14 + 40 + 10);
-        grid.attach(&song_indent, 0, 0, 1, 1);
-        grid.attach(&title, 1, 0, 1, 1);
-        grid.attach(&artist, 2, 0, 1, 1);
-        grid.attach(&album, 3, 0, 1, 1);
-        grid.attach(&duration, 4, 0, 1, 1);
-        grid.attach(&menu_gap, 5, 0, 1, 1);
+        self.group_track_menu(&menu_gap);
+        let star_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        star_space.set_width_request(STAR_WIDTH);
+        let cover_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        cover_space.set_width_request(COVER_WIDTH);
+        grid.attach(&star_space, 0, 0, 1, 1);
+        grid.attach(&cover_space, 1, 0, 1, 1);
+        grid.attach(&title, 2, 0, 1, 1);
+        grid.attach(&artist, 3, 0, 1, 1);
+        grid.attach(&album, 4, 0, 1, 1);
+        grid.attach(&duration, 5, 0, 1, 1);
+        grid.attach(&menu_gap, 6, 0, 1, 1);
         row.set_child(Some(&grid));
         list.append(&row);
     }
@@ -153,7 +165,7 @@ impl HesperWindow {
             .selectable(false)
             .build();
         row.add_css_class("hesper-track-table-row");
-        let grid = gtk::Grid::builder().column_spacing(10).build();
+        let grid = gtk::Grid::builder().column_spacing(COLUMN_GAP).build();
         let star = self.build_track_star(track.track_id);
         grid.attach(&star, 0, 0, 1, 1);
 
@@ -182,9 +194,14 @@ impl HesperWindow {
         self.register_track_row_indicator(track.track_id, &indicator, true);
 
         let title = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-        title.set_hexpand(true);
-        title.set_valign(gtk::Align::Center);
-        let title_label = track_label(track.title);
+        let title_label = if matches!(layout, TrackTableLayout::Songs) {
+            title.set_width_request(SONG_COLUMN_WIDTH);
+            let label = track_column_label(track.title);
+            label.set_hexpand(true);
+            label
+        } else {
+            track_label(track.title)
+        };
         title_label.set_tooltip_text(Some(track.title));
         title.append(&title_label);
         if track.metadata.explicit {
@@ -193,7 +210,28 @@ impl HesperWindow {
             explicit.set_tooltip_text(Some("Explicit"));
             title.append(&explicit);
         }
-        grid.attach(&title, 2, 0, 1, 1);
+        if matches!(layout, TrackTableLayout::Compact) {
+            let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            labels.set_hexpand(true);
+            labels.set_valign(gtk::Align::Center);
+            labels.append(&title);
+            let subtitle = [Some(track.album), track.metadata.release_year.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !subtitle.is_empty() {
+                let subtitle_label = track_label(&subtitle);
+                subtitle_label.add_css_class("hesper-artist-track-subtitle");
+                labels.append(&subtitle_label);
+            }
+            grid.attach(&labels, 2, 0, 1, 1);
+        } else {
+            title.set_hexpand(true);
+            title.set_valign(gtk::Align::Center);
+            grid.attach(&title, 2, 0, 1, 1);
+        }
 
         if matches!(layout, TrackTableLayout::Songs) {
             let artist = self.build_track_column(&track, SearchResultKind::Artist);
@@ -203,14 +241,24 @@ impl HesperWindow {
             grid.attach(&album, 4, 0, 1, 1);
         }
 
-        let duration = gtk::Label::builder().xalign(1.0).build();
-        if let Some(duration_ms) = track.duration_ms {
-            duration.set_label(&format_duration_ms(duration_ms));
+        if !matches!(layout, TrackTableLayout::Compact) {
+            let duration = gtk::Label::builder().xalign(1.0).build();
+            if let Some(duration_ms) = track.duration_ms {
+                duration.set_label(&format_duration_ms(duration_ms));
+            }
+            if matches!(layout, TrackTableLayout::Songs) {
+                self.group_track_duration(&duration);
+            } else {
+                duration.set_width_request(DURATION_WIDTH);
+            }
+            duration.add_css_class("hesper-track-duration");
+            grid.attach(&duration, 5, 0, 1, 1);
         }
-        duration.set_width_request(42);
-        duration.add_css_class("hesper-track-duration");
-        grid.attach(&duration, 5, 0, 1, 1);
-        grid.attach(&self.build_track_menu(&track), 6, 0, 1, 1);
+        let menu = self.build_track_menu(&track);
+        if matches!(layout, TrackTableLayout::Songs) {
+            self.group_track_menu(&menu);
+        }
+        grid.attach(&menu, 6, 0, 1, 1);
         row.set_child(Some(&grid));
         let tx = self.imp().action_tx.clone();
         let activate = gio::SimpleAction::new("play", None);
@@ -277,7 +325,7 @@ impl HesperWindow {
     fn build_track_star(&self, track_id: &str) -> gtk::Image {
         let star = gtk::Image::from_icon_name("starred-symbolic");
         star.set_pixel_size(12);
-        star.set_width_request(14);
+        star.set_width_request(STAR_WIDTH);
         star.set_can_target(false);
         star.set_valign(gtk::Align::Center);
         star.add_css_class("hesper-track-star");
@@ -340,12 +388,8 @@ impl HesperWindow {
                 overlay.set_child(Some(&number));
             }
             TrackTableLayout::Songs | TrackTableLayout::Compact => {
-                let size = if matches!(layout, TrackTableLayout::Compact) {
-                    36
-                } else {
-                    40
-                };
-                let cover = self.create_bound_thumb(track.artwork_url, size, "hesper-drawer-thumb");
+                let cover =
+                    self.create_bound_thumb(track.artwork_url, COVER_WIDTH, "hesper-drawer-thumb");
                 overlay.set_child(Some(&cover));
                 hover.add_css_class("hesper-track-row-playback");
                 indicator.add_css_class("hesper-track-row-playback");
@@ -362,7 +406,7 @@ impl HesperWindow {
         } else {
             (track.album, track.metadata.album_id.as_deref())
         };
-        let label = track_label(title);
+        let label = track_column_label(title);
         if title.trim().is_empty() {
             return self.track_column_cell(&label);
         }
@@ -410,6 +454,7 @@ impl HesperWindow {
         cell.set_width_request(COLUMN_AVAILABLE_WIDTH);
         cell.set_homogeneous(true);
         cell.set_valign(gtk::Align::Center);
+        cell.set_hexpand(true);
         cell.add_css_class("hesper-track-metadata-column");
         child.set_hexpand(true);
         cell.append(child);
@@ -419,6 +464,24 @@ impl HesperWindow {
             .get_or_init(|| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
             .add_widget(&cell);
         cell
+    }
+
+    fn group_track_duration(&self, widget: &impl IsA<gtk::Widget>) {
+        widget.set_width_request(DURATION_WIDTH);
+        self.imp()
+            .track_table_state
+            .duration_column
+            .get_or_init(|| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
+            .add_widget(widget);
+    }
+
+    fn group_track_menu(&self, widget: &impl IsA<gtk::Widget>) {
+        widget.set_width_request(MENU_WIDTH);
+        self.imp()
+            .track_table_state
+            .menu_column
+            .get_or_init(|| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
+            .add_widget(widget);
     }
 
     fn build_track_menu(&self, track: &TrackTableRow<'_>) -> gtk::MenuButton {
@@ -563,4 +626,12 @@ fn track_label(text: &str) -> gtk::Label {
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .single_line_mode(true)
         .build()
+}
+
+fn track_column_label(text: &str) -> gtk::Label {
+    let label = track_label(text);
+    // The shared column width drives ellipsizing. Long names must not affect the
+    // grid's natural width or move that row's column boundaries.
+    label.set_max_width_chars(1);
+    label
 }

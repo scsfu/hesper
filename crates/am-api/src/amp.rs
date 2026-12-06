@@ -48,6 +48,8 @@ pub struct CatalogSong {
     pub artist_id: Option<String>,
     pub album_id: Option<String>,
     pub is_explicit: bool,
+    pub track_number: Option<u32>,
+    pub release_year: Option<String>,
     pub name: String,
     pub artist_name: String,
     pub album_name: String,
@@ -113,10 +115,20 @@ pub struct ArtistDetail {
     pub genre: String,
     pub artwork_url: Option<String>,
     pub biography: Option<String>,
+    pub latest_release: Option<ArtistLatestRelease>,
     pub library_albums: Vec<CatalogCollectionSummary>,
     pub top_songs: Vec<CatalogSong>,
     pub catalog_albums: Vec<CatalogCollectionSummary>,
     pub singles: Vec<CatalogCollectionSummary>,
+    pub appears_on: Vec<CatalogCollectionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistLatestRelease {
+    pub album: CatalogCollectionSummary,
+    pub release_date: Option<String>,
+    pub track_count: Option<u32>,
+    pub in_library: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +139,10 @@ pub struct AlbumDetail {
     pub year: Option<String>,
     pub artwork_color: Option<String>,
     pub in_library: bool,
+    pub release_date: Option<String>,
+    pub track_count: Option<u32>,
+    pub catalog_track_count: Option<u32>,
+    pub copyright: Option<String>,
 }
 
 /// 专辑或歌单完整详情（含曲目列表）。
@@ -1004,20 +1020,7 @@ impl<S: SecretStorage> AmpClient<S> {
                     track.artist_id.clone_from(&album.artist_id);
                 }
             }
-            if self
-                .auth
-                .media_user_token()
-                .await
-                .is_ok_and(|token| token.is_some())
-                && let Ok(membership) = self
-                    .fetch_library_catalog_mapping(
-                        LibraryResource::Albums,
-                        std::slice::from_ref(&collection.id),
-                    )
-                    .await
-            {
-                album.in_library = membership.contains_key(&collection.id);
-            }
+            album.in_library = self.catalog_album_is_in_library(&collection.id).await;
         }
         Ok(collection)
     }
@@ -1175,7 +1178,7 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(items)
     }
 
-    /// 获取艺人详情页聚合数据（资料库专辑 + 目录页 `top-songs` / `full-albums` / `singles`）。
+    /// 获取艺人资料库专辑和目录详情分区。
     pub async fn fetch_artist_detail(
         &self,
         storefront: &str,
@@ -1236,11 +1239,14 @@ impl<S: SecretStorage> AmpClient<S> {
 
         if let Some(cid) = cat_id {
             let cat_url = format!(
-                "{}/v1/catalog/{sf}/artists/{cid}?views=top-songs,full-albums,singles&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,artistBio&l={lang}",
+                "{}/v1/catalog/{sf}/artists/{cid}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,artistBio&l={lang}",
                 self.base_url
             );
             let cat_json = self.get_json_with_auth(&cat_url, false).await?;
             let mut detail = parse_catalog_artist_detail_json(&cat_json, &cid, library_albums)?;
+            if let Some(release) = detail.latest_release.as_mut() {
+                release.in_library = self.catalog_album_is_in_library(&release.album.id).await;
+            }
             if let Some(lid) = library_artist_id {
                 detail.id = lid.to_string();
                 detail.catalog_id = Some(cid);
@@ -1263,10 +1269,12 @@ impl<S: SecretStorage> AmpClient<S> {
             genre: String::new(),
             artwork_url: library_albums.first().and_then(|a| a.artwork_url.clone()),
             biography: None,
+            latest_release: None,
             library_albums,
             top_songs: Vec::new(),
             catalog_albums: Vec::new(),
             singles: Vec::new(),
+            appears_on: Vec::new(),
         })
     }
 
@@ -1345,6 +1353,28 @@ impl<S: SecretStorage> AmpClient<S> {
                 col.tracks.extend(tracks);
             }
             next = non_empty_str(page.get("next")).map(ToOwned::to_owned);
+        }
+        if let Some(album) = col.album.as_mut()
+            && album.catalog_track_count.is_none()
+            && let Some(catalog_id) = album.catalog_id.as_deref()
+        {
+            let url = format!(
+                "{}/v1/catalog/{}/albums/{catalog_id}?include=artists",
+                self.base_url,
+                normalize_storefront(storefront)
+            );
+            if let Ok(catalog) = self.get_json_with_auth(&url, false).await
+                && let Some(item) = catalog.pointer("/data/0")
+            {
+                let catalog = parse_album_detail(&catalog, item, false);
+                album.catalog_track_count = catalog.track_count;
+                album.artist_id = catalog.artist_id.or_else(|| album.artist_id.take());
+                album.release_date = catalog.release_date.or_else(|| album.release_date.take());
+                album.copyright = catalog.copyright.or_else(|| album.copyright.take());
+                album.year = catalog.year.or_else(|| album.year.take());
+                album.genre = catalog.genre.or_else(|| album.genre.take());
+                album.artwork_color = catalog.artwork_color.or_else(|| album.artwork_color.take());
+            }
         }
         Ok(col)
     }
@@ -1916,6 +1946,20 @@ impl<S: SecretStorage> AmpClient<S> {
     ) -> Result<HashMap<String, String>, AmpError> {
         self.fetch_library_catalog_mapping(LibraryResource::Songs, song_ids)
             .await
+    }
+
+    async fn catalog_album_is_in_library(&self, album_id: &str) -> bool {
+        if !self
+            .auth
+            .media_user_token()
+            .await
+            .is_ok_and(|token| token.is_some())
+        {
+            return false;
+        }
+        self.fetch_library_catalog_mapping(LibraryResource::Albums, &[album_id.to_owned()])
+            .await
+            .is_ok_and(|mapping| mapping.contains_key(album_id))
     }
 
     async fn fetch_library_catalog_mapping(
@@ -2632,21 +2676,36 @@ fn parse_album_detail(root: &Value, item: &Value, in_library: bool) -> AlbumDeta
             .and_then(|attrs| attrs.pointer(path))
             .or_else(|| attrs.and_then(|attrs| attrs.pointer(path)))
     };
+    let release_date = non_empty_str(attribute("/releaseDate"));
     AlbumDetail {
         artist_id: catalog
             .and_then(|node| relationship_id(node, "artists"))
             .or_else(|| relationship_id(item, "artists")),
         catalog_id: catalog_relationship_id(item).map(ToOwned::to_owned),
         genre: non_empty_str(attribute("/genreNames/0")).map(ToOwned::to_owned),
-        year: non_empty_str(attribute("/releaseDate"))
-            .and_then(|date| date.get(..4))
-            .filter(|year| year.bytes().all(|byte| byte.is_ascii_digit()))
-            .map(ToOwned::to_owned),
+        year: release_year(release_date),
         artwork_color: non_empty_str(attribute("/artwork/bgColor"))
             .filter(|color| color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .map(ToOwned::to_owned),
         in_library,
+        release_date: release_date.map(ToOwned::to_owned),
+        track_count: parse_track_metadata_number(attrs.and_then(|a| a.get("trackCount"))),
+        catalog_track_count: parse_track_metadata_number(
+            catalog.and_then(|node| node.pointer("/attributes/trackCount")),
+        ),
+        copyright: non_empty_str(attribute("/copyright")).map(ToOwned::to_owned),
     }
+}
+
+fn parse_track_metadata_number(value: Option<&Value>) -> Option<u32> {
+    u32::try_from(value?.as_u64()?).ok().filter(|n| *n > 0)
+}
+
+fn release_year(date: Option<&str>) -> Option<String> {
+    date?
+        .get(..4)
+        .filter(|year| year.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(ToOwned::to_owned)
 }
 
 fn parse_search_songs_json(v: &Value) -> Result<Vec<CatalogSong>, AmpError> {
@@ -2730,6 +2789,8 @@ fn parse_song_node(item: &Value) -> Result<CatalogSong, AmpError> {
         artist_id: relationship_id(item, "artists"),
         album_id: relationship_id(item, "albums"),
         is_explicit: attrs.get("contentRating").and_then(Value::as_str) == Some("explicit"),
+        track_number: parse_track_metadata_number(attrs.get("trackNumber")),
+        release_year: release_year(non_empty_str(attrs.get("releaseDate"))),
         name,
         artist_name,
         album_name,
@@ -2849,6 +2910,12 @@ fn parse_library_song_node(root: &Value, item: &Value) -> Result<CatalogSong, Am
             .or_else(|| attrs.get("contentRating"))
             .and_then(Value::as_str)
             == Some("explicit"),
+        track_number: parse_track_metadata_number(catalog_attrs.and_then(|a| a.get("trackNumber")))
+            .or_else(|| parse_track_metadata_number(attrs.get("trackNumber"))),
+        release_year: release_year(
+            non_empty_str(catalog_attrs.and_then(|a| a.get("releaseDate")))
+                .or_else(|| non_empty_str(attrs.get("releaseDate"))),
+        ),
         name,
         artist_name,
         album_name,
@@ -3153,34 +3220,29 @@ pub fn parse_catalog_artist_detail_json(
                 .collect()
         })
         .unwrap_or_default();
-    let catalog_albums = node
-        .pointer("/views/full-albums/data")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|entry| {
-                    parse_collection_summary(
-                        resolve_map_node(v, entry),
-                        CatalogCollectionKind::Album,
-                    )
-                })
-                .collect()
+    let album_views = |name| {
+        node.get("views")
+            .and_then(|views| views.get(name))
+            .and_then(|view| view.get("data"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|entry| resolve_map_node(v, entry))
+    };
+    let albums = |name| {
+        album_views(name)
+            .filter_map(|entry| parse_collection_summary(entry, CatalogCollectionKind::Album))
+            .collect()
+    };
+    let latest_release = album_views("latest-release").find_map(|entry| {
+        Some(ArtistLatestRelease {
+            album: parse_collection_summary(entry, CatalogCollectionKind::Album)?,
+            release_date: non_empty_str(entry.pointer("/attributes/releaseDate"))
+                .map(ToOwned::to_owned),
+            track_count: parse_track_metadata_number(entry.pointer("/attributes/trackCount")),
+            in_library: false,
         })
-        .unwrap_or_default();
-    let singles = node
-        .pointer("/views/singles/data")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|entry| {
-                    parse_collection_summary(
-                        resolve_map_node(v, entry),
-                        CatalogCollectionKind::Album,
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    });
 
     Ok(ArtistDetail {
         id: id.clone(),
@@ -3189,10 +3251,12 @@ pub fn parse_catalog_artist_detail_json(
         genre,
         artwork_url,
         biography,
+        latest_release,
         library_albums,
         top_songs,
-        catalog_albums,
-        singles,
+        catalog_albums: albums("full-albums"),
+        singles: albums("singles"),
+        appears_on: albums("appears-on-albums"),
     })
 }
 
@@ -5013,13 +5077,15 @@ track_gr128.m3u8
         let payload = serde_json::json!({
             "data": [{
                 "id": "l.saved",
-                "attributes": {"name": "Saved Album", "artistName": "Artist"},
+                "attributes": {"name": "Saved Album", "artistName": "Artist", "trackCount": 1},
                 "relationships": {
                     "catalog": {"data": [{
                         "id": "202",
                         "attributes": {
                             "genreNames": ["Electronic"],
                             "releaseDate": "2024-02-01",
+                            "trackCount": 12,
+                            "copyright": "℗ Example Records",
                             "artwork": {"bgColor": "1050a0"}
                         },
                         "relationships": {"artists": {"data": [{"id": "303"}]}}
@@ -5029,7 +5095,7 @@ track_gr128.m3u8
                         "attributes": {"name": "Saved Song", "playParams": {"catalogId": "101"}},
                         "relationships": {"catalog": {"data": [{
                             "id": "101",
-                            "attributes": {"contentRating": "explicit"},
+                            "attributes": {"contentRating": "explicit", "trackNumber": 8},
                             "relationships": {
                                 "artists": {"data": [{"id": "303"}]},
                                 "albums": {"data": [{"id": "202"}]}
@@ -5048,6 +5114,10 @@ track_gr128.m3u8
         assert_eq!(album.artist_id.as_deref(), Some("303"));
         assert_eq!(album.genre.as_deref(), Some("Electronic"));
         assert_eq!(album.year.as_deref(), Some("2024"));
+        assert_eq!(album.release_date.as_deref(), Some("2024-02-01"));
+        assert_eq!(album.track_count, Some(1));
+        assert_eq!(album.catalog_track_count, Some(12));
+        assert_eq!(album.copyright.as_deref(), Some("℗ Example Records"));
         assert_eq!(album.artwork_color.as_deref(), Some("1050a0"));
         let track = &collection.tracks[0];
         assert_eq!(track.id, "101");
@@ -5055,6 +5125,7 @@ track_gr128.m3u8
         assert_eq!(track.artist_id.as_deref(), Some("303"));
         assert_eq!(track.album_id.as_deref(), Some("202"));
         assert!(track.is_explicit);
+        assert_eq!(track.track_number, Some(8));
     }
 
     #[test]
@@ -6269,19 +6340,29 @@ track_gr128.m3u8
                     "type": "artists",
                     "attributes": {"name": "Artist Alpha", "genreNames": ["Electronic"]},
                     "views": {
-                        "top-songs": {"data": [{"id": "901", "type": "songs", "attributes": {"name": "Top Song", "artistName": "Artist Alpha", "albumName": "LP", "durationInMillis": 180000}}]},
+                        "latest-release": {"data": [{"id": "601", "type": "albums", "attributes": {"name": "Latest LP", "releaseDate": "2026-02-17", "trackCount": 11}}]},
+                        "top-songs": {"data": [{"id": "901", "type": "songs", "attributes": {"name": "Top Song", "artistName": "Artist Alpha", "albumName": "LP", "durationInMillis": 180000, "releaseDate": "2020-11-30", "trackNumber": 5}}]},
                         "full-albums": {"data": [{"id": "801", "type": "albums", "attributes": {"name": "Full LP", "artistName": "Artist Alpha"}}]},
-                        "singles": {"data": [{"id": "701", "type": "albums", "attributes": {"name": "Single EP", "artistName": "Artist Alpha"}}]}
+                        "singles": {"data": [{"id": "701", "type": "albums", "attributes": {"name": "Single EP", "artistName": "Artist Alpha"}}]},
+                        "appears-on-albums": {"data": [{"id": "501", "type": "albums"}]}
                     }
-                }]
+                }],
+                "resources": {"albums": {"501": {"id": "501", "type": "albums", "attributes": {"name": "Collaboration"}}}}
             }"#,
         )
         .unwrap();
         let detail =
             parse_catalog_artist_detail_json(&detail_json, "555", vec![]).expect("artist detail");
         assert_eq!(detail.top_songs.len(), 1);
+        assert_eq!(detail.top_songs[0].track_number, Some(5));
+        assert_eq!(detail.top_songs[0].release_year.as_deref(), Some("2020"));
         assert_eq!(detail.catalog_albums.len(), 1);
         assert_eq!(detail.singles.len(), 1);
+        assert_eq!(detail.appears_on[0].name, "Collaboration");
+        let latest = detail.latest_release.unwrap();
+        assert_eq!(latest.album.name, "Latest LP");
+        assert_eq!(latest.release_date.as_deref(), Some("2026-02-17"));
+        assert_eq!(latest.track_count, Some(11));
     }
 
     #[test]

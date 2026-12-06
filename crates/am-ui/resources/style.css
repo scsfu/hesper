@@ -147,10 +147,30 @@ button.hesper-cover-card:focus-visible {
 }
 
 button.hesper-album-artist {
-  color: @accent_color;
+  color: var(--accent-color);
   padding: 2px 0;
   min-height: 22px;
   min-width: 0;
+}
+
+button.hesper-collection-circle,
+button.hesper-collection-play {
+  min-height: 36px;
+  border: none;
+}
+
+button.hesper-collection-circle {
+  min-width: 36px;
+  padding: 0;
+}
+
+button.hesper-collection-play {
+  min-width: 52px;
+  padding: 0 12px;
+}
+
+.hesper-collection-metadata {
+  font-size: 0.9em;
 }
 
 .hesper-artist-artwork {
@@ -161,8 +181,18 @@ button.hesper-album-artist {
   background-color: #000;
 }
 
+.hesper-artist-surface {
+  --hesper-artist-background: rgb(20, 20, 24);
+  background-color: var(--hesper-artist-background);
+}
+
+.hesper-light .hesper-artist-surface {
+  --hesper-artist-background: rgb(246, 245, 250);
+}
+
 .hesper-artist-hero-gradient {
-  background-image: linear-gradient(to bottom, transparent 25%, alpha(#000, 0.70) 81%, @window_bg_color 100%);
+  border: none;
+  background-image: linear-gradient(to bottom, transparent 25%, alpha(#000, 0.7) 78%, var(--hesper-artist-background) 99%, var(--hesper-artist-background) 100%);
 }
 
 .hesper-artist-hero-controls {
@@ -176,9 +206,42 @@ button.hesper-album-artist {
   font-weight: 800;
 }
 
-.hesper-artist-play {
-  min-width: 38px;
-  min-height: 38px;
+button.hesper-artist-play {
+  min-width: 56px;
+  min-height: 56px;
+  padding: 0;
+  border: none;
+}
+
+button.hesper-artist-secondary {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: none;
+}
+
+.hesper-artist-hero-controls button.hesper-artist-secondary {
+  color: #fff;
+  background-color: alpha(#121218, 0.74);
+}
+
+.hesper-artist-hero-controls button.hesper-artist-secondary:hover {
+  background-color: alpha(#393941, 0.92);
+}
+
+.hesper-artist-latest-section {
+  min-width: 252px;
+}
+
+.hesper-artist-latest {
+  padding: 6px;
+  border-radius: 12px;
+  background-color: alpha(currentColor, 0.045);
+}
+
+button.hesper-artist-latest-link {
+  padding: 0;
+  border: none;
 }
 
 .hesper-artist-sticky-bar {
@@ -1037,6 +1100,11 @@ togglebutton.hesper-drawer-mode-pill:hover {
 .hesper-track-duration,
 .hesper-track-number {
   color: alpha(currentColor, 0.70);
+}
+
+.hesper-artist-track-subtitle {
+  color: alpha(currentColor, 0.70);
+  font-size: 0.86em;
 }
 
 .hesper-track-duration,

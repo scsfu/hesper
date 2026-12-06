@@ -44,9 +44,10 @@ use am_core::{
 use am_lyrics::ParsedLyrics;
 #[cfg(feature = "online")]
 use am_ui::{
-    AlbumDetailViewModel, AuthTokenState, BrowseCategoryViewModel, DiscoveryCardKind,
-    DiscoveryShelfViewModel, GenreChipViewModel, LibraryTrackRowMetadata, TrackRowMetadata,
-    WrapperHealthState, decode_thumbnail_rgba, extract_palette_pair_from_image_bytes,
+    AlbumDetailViewModel, ArtistLatestReleaseViewModel, AuthTokenState, BrowseCategoryViewModel,
+    DiscoveryCardKind, DiscoveryShelfViewModel, GenreChipViewModel, LibraryTrackRowMetadata,
+    TrackRowMetadata, WrapperHealthState, decode_thumbnail_rgba,
+    extract_palette_pair_from_image_bytes,
 };
 use am_ui::{
     ArtistDetailViewModel, AuthStatus, BrowseCategoryTargetUi, BrowseDrilldownViewModel,
@@ -2406,7 +2407,13 @@ async fn run_backend_coordinator(
                                     .collection_kinds
                                     .insert(alb.id.clone(), SearchResultKind::Album);
                             }
-                            for alb in detail.catalog_albums.iter().chain(detail.singles.iter()) {
+                            for alb in detail
+                                .catalog_albums
+                                .iter()
+                                .chain(&detail.singles)
+                                .chain(&detail.appears_on)
+                                .chain(detail.latest_release.iter().map(|release| &release.album))
+                            {
                                 search_kind_cache.insert(alb.id.clone(), SearchResultKind::Album);
                             }
                             let vm = artist_detail_to_ui(
@@ -2462,6 +2469,13 @@ async fn run_backend_coordinator(
                                         .and_then(|collection| collection.album.as_mut())
                                     {
                                         album.in_library = true;
+                                    }
+                                    for artist in lib_cache.artist_detail_cache.values_mut() {
+                                        if let Some(release) = artist.latest_release.as_mut()
+                                            && release.album.id == album_id
+                                        {
+                                            release.in_library = true;
+                                        }
                                     }
                                     let _ = ui_tx.send(UiUpdate::AlbumAddedToLibrary(album_id)).await;
                                 }
@@ -9453,6 +9467,8 @@ fn catalog_track_row_metadata(song: &CatalogSong) -> TrackRowMetadata {
         album_id: song.album_id.clone(),
         library_id: song.library_id.clone(),
         explicit: song.is_explicit,
+        release_year: song.release_year.clone(),
+        track_number: song.track_number,
     }
 }
 
@@ -9494,11 +9510,17 @@ fn collection_to_ui(
         artwork_url: col.artwork_url.clone(),
         album: col.album.as_ref().map(|album| AlbumDetailViewModel {
             artist_id: album.artist_id.clone(),
-            complete_album_id: album.catalog_id.clone(),
+            complete_album_id: album
+                .catalog_track_count
+                .filter(|&count| count as usize > col.tracks.len())
+                .and(album.catalog_id.clone()),
             genre: album.genre.clone(),
             year: album.year.clone(),
             artwork_color: album.artwork_color.clone(),
             in_library: album.in_library,
+            release_date: album.release_date.clone(),
+            track_count: album.track_count,
+            copyright: album.copyright.clone(),
         }),
         tracks: col
             .tracks
@@ -9522,6 +9544,17 @@ fn artist_detail_to_ui(
         genre: detail.genre.clone(),
         artwork_url: detail.artwork_url.clone(),
         biography: detail.biography.clone(),
+        latest_release: detail.latest_release.as_ref().map(|release| {
+            ArtistLatestReleaseViewModel {
+                album: collection_summary_to_search_item(
+                    &release.album,
+                    Some(SearchResultKind::Album),
+                ),
+                release_date: release.release_date.clone(),
+                track_count: release.track_count,
+                in_library: release.in_library,
+            }
+        }),
         library_albums: detail
             .library_albums
             .iter()
@@ -9540,6 +9573,11 @@ fn artist_detail_to_ui(
             .collect(),
         singles: detail
             .singles
+            .iter()
+            .map(|alb| collection_summary_to_search_item(alb, Some(SearchResultKind::Album)))
+            .collect(),
+        appears_on: detail
+            .appears_on
             .iter()
             .map(|alb| collection_summary_to_search_item(alb, Some(SearchResultKind::Album)))
             .collect(),

@@ -24,6 +24,7 @@ mod imp {
         pub fill_allocation: Cell<bool>,
         pub aspect_ratio_wh: Cell<Option<f64>>,
         pub vertical_offset_px: Cell<i32>,
+        pub vertical_overscan_px: Cell<i32>,
     }
 
     impl Default for HesperArtworkFrame {
@@ -39,6 +40,7 @@ mod imp {
                 fill_allocation: Cell::new(false),
                 aspect_ratio_wh: Cell::new(None),
                 vertical_offset_px: Cell::new(0),
+                vertical_overscan_px: Cell::new(0),
             }
         }
     }
@@ -115,7 +117,9 @@ mod imp {
                         && let Some(ratio) = self.aspect_ratio_wh.get()
                     {
                         let min_h = self.min_height_px.get().max(1) as f64;
-                        let h = ((for_size as f64) / ratio).round().clamp(min_h, 360.0) as i32;
+                        let h = ((for_size as f64) / ratio)
+                            .round()
+                            .clamp(min_h, min_h.max(360.0)) as i32;
                         return (h, h, -1, -1);
                     }
                     let min = self.min_height_px.get().max(1);
@@ -126,13 +130,18 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            if width <= 0 || height <= 0 {
+                return;
+            }
             if let Some(stack) = self.stack.get() {
                 if self.fill_allocation.get() {
-                    let alloc_w = width.max(1);
-                    let offset = self.vertical_offset_px.get();
+                    // Keep the image covering the whole clipped Hero while its
+                    // artwork moves down relative to the scrolling page.
+                    let overscan = self.vertical_overscan_px.get().min(height - 1);
+                    let offset = self.vertical_offset_px.get().min(overscan) - overscan;
                     stack.allocate(
-                        alloc_w,
-                        height.max(1),
+                        width,
+                        height.saturating_add(overscan),
                         baseline,
                         (offset != 0).then(|| {
                             gtk::gsk::Transform::new()
@@ -144,12 +153,12 @@ mod imp {
                 let is_square = self.min_width_px.get() == self.min_height_px.get()
                     && self.target_width_px.get() == self.target_height_px.get();
                 let (alloc_w, alloc_h) = if is_square {
-                    let side = width.min(height).max(1);
+                    let side = width.min(height);
                     (side, side)
                 } else {
                     (
-                        width.min(self.target_width_px.get()).max(1),
-                        height.min(self.target_height_px.get()).max(1),
+                        width.min(self.target_width_px.get()),
+                        height.min(self.target_height_px.get()),
                     )
                 };
                 let x = (width - alloc_w) / 2;
@@ -178,9 +187,13 @@ impl HesperArtworkFrame {
         glib::Object::new()
     }
 
-    pub(crate) fn set_vertical_offset(&self, offset: i32) {
-        let offset = offset.max(0);
-        if self.imp().vertical_offset_px.replace(offset) != offset {
+    pub(crate) fn set_vertical_parallax(&self, offset: i32, overscan: i32) {
+        let overscan = overscan.max(0);
+        let offset = offset.clamp(0, overscan);
+        let imp = self.imp();
+        let offset_changed = imp.vertical_offset_px.replace(offset) != offset;
+        let overscan_changed = imp.vertical_overscan_px.replace(overscan) != overscan;
+        if offset_changed || overscan_changed {
             self.queue_allocate();
         }
     }
@@ -231,7 +244,7 @@ impl HesperArtworkFrame {
         let imp = self.imp();
         imp.fill_allocation.set(true);
         imp.aspect_ratio_wh
-            .set(aspect_ratio_wh.filter(|r| *r > 0.1));
+            .set(aspect_ratio_wh.filter(|r| r.is_finite() && *r > 0.1));
         imp.min_width_px.set(mw);
         imp.target_width_px.set(nw);
         imp.min_height_px.set(mh);

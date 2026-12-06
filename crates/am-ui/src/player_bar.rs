@@ -123,7 +123,10 @@ mod track_trigger_layout_imp {
         }
 
         fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, baseline: i32) {
-            if let Some(child) = widget.first_child().filter(WidgetExt::should_layout) {
+            if width > 0
+                && height > 0
+                && let Some(child) = widget.first_child().filter(WidgetExt::should_layout)
+            {
                 child.allocate(width, height, baseline, None);
             }
         }

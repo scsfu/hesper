@@ -47,12 +47,13 @@ pub use seek::{
     SeekDecision, SmoothClockSampler,
 };
 pub use window::{
-    AlbumDetailViewModel, ArtistDetailViewModel, BrowseCategoryTargetUi, BrowseCategoryViewModel,
-    BrowseDrilldownViewModel, CollectionViewModel, DiscoveryCardItem, DiscoveryCardKind,
-    DiscoveryShelfViewModel, GenreChipViewModel, HesperWindow, HomePageViewModel, LibraryTab,
-    LibraryTrackRowMetadata, LibraryViewModel, NewPageViewModel, RadioPageViewModel,
-    SearchLandingViewModel, SearchResultItem, SearchResultKind, SidebarPage, SidebarPlaylistItem,
-    TrackListItem, TrackRowMetadata, UiAction, build_plain_toast,
+    AlbumDetailViewModel, ArtistDetailViewModel, ArtistLatestReleaseViewModel,
+    BrowseCategoryTargetUi, BrowseCategoryViewModel, BrowseDrilldownViewModel, CollectionViewModel,
+    DiscoveryCardItem, DiscoveryCardKind, DiscoveryShelfViewModel, GenreChipViewModel,
+    HesperWindow, HomePageViewModel, LibraryTab, LibraryTrackRowMetadata, LibraryViewModel,
+    NewPageViewModel, RadioPageViewModel, SearchLandingViewModel, SearchResultItem,
+    SearchResultKind, SidebarPage, SidebarPlaylistItem, TrackListItem, TrackRowMetadata, UiAction,
+    build_plain_toast,
 };
 
 pub const RESOURCE_PREFIX: &str = "/io/github/hesper/Hesper";

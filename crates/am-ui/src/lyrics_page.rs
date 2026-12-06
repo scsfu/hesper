@@ -454,6 +454,19 @@ struct LyricsLayer {
     foreground: Option<(LyricsRenderLayer, graphene::Point)>,
 }
 
+fn finite_render_point(point: graphene::Point) -> bool {
+    point.x().is_finite() && point.y().is_finite()
+}
+
+fn positive_render_bounds(bounds: graphene::Rect) -> bool {
+    bounds.x().is_finite()
+        && bounds.y().is_finite()
+        && bounds.width().is_finite()
+        && bounds.height().is_finite()
+        && bounds.width() > 0.0
+        && bounds.height() > 0.0
+}
+
 #[derive(Clone, Copy)]
 enum LyricsFade {
     Defocus,
@@ -462,7 +475,7 @@ enum LyricsFade {
 
 impl LyricsLayer {
     fn snapshot(&self, snapshot: &gtk::Snapshot, opacity: f64, fade: LyricsFade) {
-        if opacity <= 0.0 {
+        if !opacity.is_finite() || opacity <= 0.0 {
             return;
         }
 
@@ -529,15 +542,22 @@ mod body_imp {
         // GTK caches each child node. Capture it through its immediate parent and
         // place it in body coordinates without including its siblings.
         fn capture(&self, child: &impl IsA<gtk::Widget>) -> Option<gsk::RenderNode> {
+            if child.width() <= 0 || child.height() <= 0 {
+                return None;
+            }
             let body = self.obj();
             let parent = child.parent()?;
             let snapshot = gtk::Snapshot::new();
             parent.snapshot_child(child, &snapshot);
-            let node = snapshot.to_node()?;
+            let node = snapshot
+                .to_node()
+                .filter(|node| positive_render_bounds(node.bounds()))?;
             if parent == *body.upcast_ref::<gtk::Widget>() {
                 return Some(node);
             }
-            let offset = parent.compute_point(&*body, &graphene::Point::zero())?;
+            let offset = parent
+                .compute_point(&*body, &graphene::Point::zero())
+                .filter(|offset| finite_render_point(*offset))?;
             let transform = gsk::Transform::new().translate(&offset);
             Some(gsk::TransformNode::new(node, Some(&transform)).upcast())
         }
@@ -550,7 +570,9 @@ mod body_imp {
                 .and_then(|lyrics| {
                     Some((
                         lyrics.render_layer()?,
-                        lyrics.compute_point(&*self.obj(), &graphene::Point::zero())?,
+                        lyrics
+                            .compute_point(&*self.obj(), &graphene::Point::zero())
+                            .filter(|offset| finite_render_point(*offset))?,
                     ))
                 });
             Some(LyricsLayer { node, foreground })
@@ -560,6 +582,9 @@ mod body_imp {
     impl WidgetImpl for HesperLyricsBody {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let body = self.obj();
+            if body.width() <= 0 || body.height() <= 0 {
+                return;
+            }
             let (Some(cover), Some(metadata), Some(left_column), Some(lyrics_slot)) = (
                 self.cover.upgrade(),
                 self.metadata.upgrade(),
@@ -573,7 +598,7 @@ mod body_imp {
                 self.parent_snapshot(snapshot);
                 return;
             };
-            if cover_bounds.width() <= 0.0 {
+            if !positive_render_bounds(cover_bounds) {
                 self.parent_snapshot(snapshot);
                 return;
             }
@@ -1115,10 +1140,10 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
-            self.root_overlay.allocate(width, height, baseline, None);
             if width <= 0 || height <= 0 {
                 return;
             }
+            self.root_overlay.allocate(width, height, baseline, None);
             if self.last_alloc_size.get() != (width, height)
                 || self.known_size.get() != (width, height)
             {

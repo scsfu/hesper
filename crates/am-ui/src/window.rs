@@ -204,10 +204,20 @@ pub struct ArtistDetailViewModel {
     pub genre: String,
     pub artwork_url: Option<String>,
     pub biography: Option<String>,
+    pub latest_release: Option<ArtistLatestReleaseViewModel>,
     pub library_albums: Vec<SearchResultItem>,
     pub top_songs: Vec<TrackListItem>,
     pub catalog_albums: Vec<SearchResultItem>,
     pub singles: Vec<SearchResultItem>,
+    pub appears_on: Vec<SearchResultItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistLatestReleaseViewModel {
+    pub album: SearchResultItem,
+    pub release_date: Option<String>,
+    pub track_count: Option<u32>,
+    pub in_library: bool,
 }
 
 /// 搜索结果条目类型。
@@ -245,6 +255,8 @@ pub struct TrackRowMetadata {
     pub album_id: Option<String>,
     pub library_id: Option<String>,
     pub explicit: bool,
+    pub release_year: Option<String>,
+    pub track_number: Option<u32>,
 }
 
 /// 专辑/歌单或队列/历史曲目视图模型。
@@ -274,6 +286,9 @@ pub struct AlbumDetailViewModel {
     pub year: Option<String>,
     pub artwork_color: Option<String>,
     pub in_library: bool,
+    pub release_date: Option<String>,
+    pub track_count: Option<u32>,
+    pub copyright: Option<String>,
 }
 
 /// 专辑/歌单详情视图模型。
@@ -1077,6 +1092,12 @@ mod imp {
         #[template_child]
         pub collection_complete_btn: TemplateChild<gtk::Button>,
         #[template_child]
+        pub collection_release_date: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub collection_track_summary: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub collection_copyright: TemplateChild<gtk::Label>,
+        #[template_child]
         pub collection_artwork: TemplateChild<HesperArtworkFrame>,
         #[template_child]
         pub collection_title_label: TemplateChild<gtk::Label>,
@@ -1125,6 +1146,22 @@ mod imp {
         #[template_child]
         pub artist_library_albums_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
+        pub artist_highlights: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_latest_release_section: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_latest_artwork: TemplateChild<HesperArtworkFrame>,
+        #[template_child]
+        pub artist_latest_album_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub artist_latest_title: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub artist_latest_date: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub artist_latest_track_count: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub artist_latest_library_btn: TemplateChild<gtk::Button>,
+        #[template_child]
         pub artist_top_songs_section: TemplateChild<gtk::Box>,
         #[template_child]
         pub artist_top_songs_list: TemplateChild<gtk::FlowBox>,
@@ -1136,6 +1173,10 @@ mod imp {
         pub artist_singles_section: TemplateChild<gtk::Box>,
         #[template_child]
         pub artist_singles_grid: TemplateChild<gtk::FlowBox>,
+        #[template_child]
+        pub artist_appears_on_section: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_appears_on_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
         pub artist_empty_content_status: TemplateChild<adw::StatusPage>,
         #[template_child]
@@ -1206,6 +1247,7 @@ mod imp {
         pub current_collection_is_playlist: Cell<bool>,
         pub current_artist_id: RefCell<Option<String>>,
         pub current_artist_bio: RefCell<Option<String>>,
+        pub current_artist_latest_album: RefCell<Option<SearchResultItem>>,
         pub collection_album_artist: RefCell<Option<UiAction>>,
         pub collection_complete_album: RefCell<Option<String>>,
         pub collection_artwork_color: Cell<Option<(f64, f64, f64)>>,
@@ -1359,6 +1401,9 @@ mod imp {
                 collection_artist_btn: Default::default(),
                 collection_library_btn: Default::default(),
                 collection_complete_btn: Default::default(),
+                collection_release_date: Default::default(),
+                collection_track_summary: Default::default(),
+                collection_copyright: Default::default(),
                 collection_artwork: Default::default(),
                 collection_title_label: Default::default(),
                 collection_subtitle_label: Default::default(),
@@ -1383,12 +1428,22 @@ mod imp {
                 artist_shuffle_btn: Default::default(),
                 artist_library_albums_section: Default::default(),
                 artist_library_albums_grid: Default::default(),
+                artist_highlights: Default::default(),
+                artist_latest_release_section: Default::default(),
+                artist_latest_artwork: Default::default(),
+                artist_latest_album_btn: Default::default(),
+                artist_latest_title: Default::default(),
+                artist_latest_date: Default::default(),
+                artist_latest_track_count: Default::default(),
+                artist_latest_library_btn: Default::default(),
                 artist_top_songs_section: Default::default(),
                 artist_top_songs_list: Default::default(),
                 artist_catalog_albums_section: Default::default(),
                 artist_catalog_albums_grid: Default::default(),
                 artist_singles_section: Default::default(),
                 artist_singles_grid: Default::default(),
+                artist_appears_on_section: Default::default(),
+                artist_appears_on_grid: Default::default(),
                 artist_empty_content_status: Default::default(),
                 browse_drilldown_stack: Default::default(),
                 browse_drilldown_empty_status: Default::default(),
@@ -1430,6 +1485,7 @@ mod imp {
                 current_collection_is_playlist: Cell::new(false),
                 current_artist_id: RefCell::new(None),
                 current_artist_bio: RefCell::new(None),
+                current_artist_latest_album: RefCell::new(None),
                 collection_album_artist: RefCell::new(None),
                 collection_complete_album: RefCell::new(None),
                 collection_artwork_color: Cell::new(None),
@@ -1576,13 +1632,15 @@ impl HesperWindow {
         });
 
         let imp = window.imp();
-        imp.collection_artwork.set_responsive_size(134, 220);
+        imp.collection_artwork.set_fixed_size(224);
         imp.collection_header
             .set_measure_overlay(&*imp.collection_header_content, true);
         imp.artist_artwork
-            .set_responsive_dimensions(1, 1, 245, 320, Some(2.55));
+            .set_responsive_dimensions(32, 32, 252, 360, Some(2.0));
+        imp.artist_latest_artwork.set_fixed_size(144);
         window.set_signed_in(false);
         window.restore_startup_page(SidebarPage::New);
+        imp.open_auth_button.grab_focus();
 
         window
     }
@@ -2763,6 +2821,7 @@ impl HesperWindow {
             Self::push_nav_history(&mut imp.nav_history.borrow_mut(), prev);
         }
         *imp.current_page.borrow_mut() = SidebarPage::BrowseDrilldown;
+        self.sync_sidebar_selection(&SidebarPage::BrowseDrilldown);
         imp.content_stack.set_visible_child_name("browse_drilldown");
         imp.content_nav_page.set_title(&vm.title);
         imp.header_title.set_subtitle(&vm.subtitle);
@@ -2813,7 +2872,10 @@ impl HesperWindow {
         let imp = self.imp();
         let weak = self.downgrade();
         imp.collection_tint
-            .set_draw_func(move |_, context, _, height| {
+            .set_draw_func(move |_, context, width, height| {
+                if width <= 0 || height <= 0 {
+                    return;
+                }
                 let Some(window) = weak.upgrade() else { return };
                 let Some((r, g, b)) = window.imp().collection_artwork_color.get() else {
                     return;
@@ -2883,6 +2945,24 @@ impl HesperWindow {
                 dialog.present(Some(&window));
             }
         });
+        let weak = self.downgrade();
+        imp.artist_latest_album_btn.connect_clicked(move |_| {
+            if let Some(window) = weak.upgrade()
+                && let Some(album) = window.imp().current_artist_latest_album.borrow().clone()
+            {
+                window.emit_action(UiAction::OpenSearchResult(album));
+            }
+        });
+        let weak = self.downgrade();
+        imp.artist_latest_library_btn.connect_clicked(move |_| {
+            if let Some(window) = weak.upgrade()
+                && let Some(album) = window.imp().current_artist_latest_album.borrow().as_ref()
+            {
+                window.emit_action(UiAction::AddAlbumToLibrary {
+                    album_id: album.id.clone(),
+                });
+            }
+        });
     }
 
     fn set_collection_header(&self, col: &CollectionViewModel) {
@@ -2946,12 +3026,6 @@ impl HesperWindow {
             col.album.as_ref().is_some_and(|album| album.in_library),
         );
 
-        let complete = col
-            .album
-            .as_ref()
-            .and_then(|album| album.complete_album_id.clone());
-        imp.collection_complete_btn.set_visible(complete.is_some());
-        *imp.collection_complete_album.borrow_mut() = complete;
         imp.collection_artwork_color
             .set(col.album.as_ref().and_then(|album| {
                 let color = album.artwork_color.as_deref()?;
@@ -2968,12 +3042,57 @@ impl HesperWindow {
         imp.collection_tint.queue_draw();
     }
 
+    fn set_collection_footer(&self, col: &CollectionViewModel) {
+        let imp = self.imp();
+        let album = col.album.as_ref();
+        let release_date = album.and_then(|album| album.release_date.as_deref());
+        let copyright = album.and_then(|album| album.copyright.as_deref());
+        for (label, value) in [
+            (&imp.collection_release_date, release_date),
+            (&imp.collection_copyright, copyright),
+        ] {
+            label.set_label(value.unwrap_or_default());
+            label.set_visible(value.is_some_and(|value| !value.is_empty()));
+        }
+        let track_count = album
+            .and_then(|album| album.track_count)
+            .map_or(col.tracks.len(), |count| count as usize);
+        let duration_ms = col.tracks.iter().try_fold(0_u64, |total, track| {
+            (track.duration_ms > 0).then(|| total.saturating_add(track.duration_ms))
+        });
+        let mut summary = format!(
+            "{track_count} {}",
+            if track_count == 1 { "song" } else { "songs" }
+        );
+        if track_count == col.tracks.len()
+            && let Some(duration_ms) = duration_ms.filter(|&duration| duration > 0)
+        {
+            summary.push_str(" · ");
+            summary.push_str(&format_duration_ms(duration_ms));
+        }
+        imp.collection_track_summary.set_label(&summary);
+        imp.collection_track_summary.set_visible(track_count != 0);
+        let complete = album.and_then(|album| album.complete_album_id.clone());
+        imp.collection_complete_btn.set_visible(complete.is_some());
+        *imp.collection_complete_album.borrow_mut() = complete;
+    }
+
     pub fn set_album_in_library(&self, album_id: &str, in_library: bool) {
         let imp = self.imp();
-        if imp.current_collection_id.borrow().as_deref() != Some(album_id) {
-            return;
+        if imp.current_collection_id.borrow().as_deref() == Some(album_id) {
+            Self::sync_album_library_button(&imp.collection_library_btn, in_library);
         }
-        let button = &imp.collection_library_btn;
+        if imp
+            .current_artist_latest_album
+            .borrow()
+            .as_ref()
+            .is_some_and(|album| album.id == album_id)
+        {
+            Self::sync_album_library_button(&imp.artist_latest_library_btn, in_library);
+        }
+    }
+
+    fn sync_album_library_button(button: &gtk::Button, in_library: bool) {
         button.set_icon_name(if in_library {
             "object-select-symbolic"
         } else {
@@ -2990,17 +3109,25 @@ impl HesperWindow {
     fn sync_artist_scroll(&self) {
         let imp = self.imp();
         let offset = imp.artist_scroll.vadjustment().value();
-        let height = f64::from(imp.artist_hero.height().max(1));
-        let progress = (offset / height).clamp(0.0, 1.0);
-        imp.artist_artwork
-            .set_vertical_offset((progress * 38.0).round() as i32);
+        let height = f64::from(imp.artist_hero.height());
+        let (progress, sticky) = if offset.is_finite() && height > 0.0 {
+            (
+                (offset / height).clamp(0.0, 1.0),
+                ((offset - height + 32.0) / 64.0).clamp(0.0, 1.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        const PARALLAX_PX: i32 = 38;
+        imp.artist_artwork.set_vertical_parallax(
+            (progress * f64::from(PARALLAX_PX)).round() as i32,
+            PARALLAX_PX,
+        );
         imp.artist_scroll_shade.set_opacity(progress * 0.64);
         imp.artist_hero_controls.set_opacity(1.0 - progress.powi(2));
-        let sticky = ((offset - height + 32.0) / 64.0).clamp(0.0, 1.0);
         let sticky = sticky * sticky * (3.0 - 2.0 * sticky);
         imp.artist_sticky_bar.set_opacity(sticky);
-        imp.artist_sticky_bar
-            .set_visible(sticky > 0.0 && height > 1.0);
+        imp.artist_sticky_bar.set_visible(sticky > 0.0);
     }
 
     /// 更新专辑/歌单详情视图（点播列表内任一曲目自动将该合集余曲加入队列）。
@@ -3028,6 +3155,7 @@ impl HesperWindow {
         self.bind_static_artwork_url(&imp.collection_artwork, col.artwork_url.as_deref());
         imp.collection_title_label.set_label(&col.title);
         self.set_collection_header(col);
+        self.set_collection_footer(col);
 
         let has_tracks = !col.tracks.is_empty();
         imp.collection_play_all_btn.set_sensitive(has_tracks);
@@ -3041,7 +3169,13 @@ impl HesperWindow {
             let row = self.build_track_table_row(
                 track.into(),
                 if col.album.is_some() {
-                    TrackTableLayout::Album(idx + 1)
+                    TrackTableLayout::Album(
+                        track
+                            .row_metadata
+                            .track_number
+                            .filter(|&number| number > 0)
+                            .map_or(idx + 1, |number| number as usize),
+                    )
                 } else {
                     TrackTableLayout::Songs
                 },
@@ -3104,7 +3238,9 @@ impl HesperWindow {
         clear_flow_box(&imp.artist_top_songs_list);
         clear_flow_box(&imp.artist_catalog_albums_grid);
         clear_flow_box(&imp.artist_singles_grid);
+        clear_flow_box(&imp.artist_appears_on_grid);
         self.prune_dead_thumb_slots();
+        self.set_artist_latest_release(detail.and_then(|artist| artist.latest_release.as_ref()));
 
         let Some(artist) = detail else {
             *imp.current_artist_id.borrow_mut() = None;
@@ -3144,6 +3280,8 @@ impl HesperWindow {
         }
 
         imp.artist_top_songs_section.set_visible(has_top_songs);
+        imp.artist_highlights
+            .set_visible(has_top_songs || artist.latest_release.is_some());
         for (idx, track) in artist.top_songs.iter().enumerate() {
             let row = self.build_compact_track(
                 track,
@@ -3178,12 +3316,52 @@ impl HesperWindow {
             );
         }
 
+        imp.artist_appears_on_section
+            .set_visible(!artist.appears_on.is_empty());
+        self.append_artist_album_cards(
+            &imp.artist_appears_on_grid,
+            &artist.appears_on,
+            UiAction::OpenSearchResult,
+        );
+
         let all_empty = artist.library_albums.is_empty()
             && artist.top_songs.is_empty()
             && artist.catalog_albums.is_empty()
-            && artist.singles.is_empty();
+            && artist.singles.is_empty()
+            && artist.latest_release.is_none()
+            && artist.appears_on.is_empty();
         imp.artist_empty_content_status.set_visible(all_empty);
         imp.artist_stack.set_visible_child_name("loaded");
+    }
+
+    fn set_artist_latest_release(&self, release: Option<&ArtistLatestReleaseViewModel>) {
+        let imp = self.imp();
+        *imp.current_artist_latest_album.borrow_mut() =
+            release.map(|release| release.album.clone());
+        imp.artist_latest_release_section
+            .set_visible(release.is_some());
+        if let Some(release) = release {
+            imp.artist_latest_album_btn
+                .set_tooltip_text(Some(&release.album.title));
+            imp.artist_latest_title.set_label(&release.album.title);
+            imp.artist_latest_date
+                .set_label(release.release_date.as_deref().unwrap_or_default());
+            imp.artist_latest_date
+                .set_visible(release.release_date.is_some());
+            let count = match release.track_count {
+                Some(1) => "1 song".to_owned(),
+                Some(count) => format!("{count} songs"),
+                None => String::new(),
+            };
+            imp.artist_latest_track_count.set_label(&count);
+            imp.artist_latest_track_count
+                .set_visible(release.track_count.is_some());
+            Self::sync_album_library_button(&imp.artist_latest_library_btn, release.in_library);
+        }
+        self.bind_static_artwork_url(
+            &imp.artist_latest_artwork,
+            release.and_then(|release| release.album.artwork_url.as_deref()),
+        );
     }
 
     /// 绑定并导航至艺人详情页，将上一页压入 `nav_history` 返回栈（保留当前侧边栏高亮）。
@@ -3195,6 +3373,7 @@ impl HesperWindow {
             Self::push_nav_history(&mut imp.nav_history.borrow_mut(), prev);
         }
         *imp.current_page.borrow_mut() = SidebarPage::Artist;
+        self.sync_sidebar_selection(&SidebarPage::Artist);
         imp.content_stack.set_visible_child_name("artist");
         imp.content_nav_page.set_title(&detail.name);
         imp.header_title
@@ -3638,10 +3817,18 @@ impl HesperWindow {
     }
 
     fn sync_sidebar_selection(&self, page: &SidebarPage) {
+        let imp = self.imp();
+        let settings_open = *page == SidebarPage::Settings;
+        if !settings_open {
+            imp.nav_footer_list.unselect_all();
+            if imp.nav_settings_row.has_focus() {
+                gtk::prelude::GtkWindowExt::set_focus(self, None::<&gtk::Widget>);
+            }
+        }
+        imp.nav_settings_row.set_selectable(settings_open);
         if matches!(page, SidebarPage::Collection | SidebarPage::Artist) {
             return;
         }
-        let imp = self.imp();
         for lb in [
             &imp.nav_discovery_list,
             &imp.nav_library_list,
@@ -4596,7 +4783,7 @@ impl HesperWindow {
     {
         let (art_w, art_h, art_css, max_chars) = match geometry {
             CardGeometry::Square => (176, 176, "hesper-cover-card-art", 18),
-            CardGeometry::ArtistAlbum => (116, 116, "hesper-cover-card-art", 13),
+            CardGeometry::ArtistAlbum => (184, 184, "hesper-cover-card-art", 18),
             CardGeometry::HeroPoster => (224, 298, "hesper-hero-card-art", 22),
             CardGeometry::HeroSquareComposite => (224, 224, "hesper-hero-composite-art", 20),
             CardGeometry::WideHero => (340, 195, "hesper-wide-hero-art", 32),
@@ -5346,6 +5533,45 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_settings_selection_follows_the_open_page() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.hesper.HesperSidebarTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            win.restore_startup_page(SidebarPage::LibrarySongs);
+            win.present();
+            let imp = win.imp();
+            assert_eq!(
+                imp.nav_library_list.selected_row(),
+                Some(imp.nav_library_songs_row.get())
+            );
+            assert!(imp.nav_footer_list.selected_row().is_none());
+            assert!(!imp.nav_settings_row.is_selectable());
+            assert!(!imp.nav_settings_row.has_focus());
+
+            imp.nav_settings_row.emit_activate();
+            assert_eq!(
+                imp.nav_footer_list.selected_row(),
+                Some(imp.nav_settings_row.get())
+            );
+            assert!(imp.nav_library_list.selected_row().is_none());
+
+            win.navigate_to(SidebarPage::New);
+            assert_eq!(
+                imp.nav_discovery_list.selected_row(),
+                Some(imp.nav_new_row.get())
+            );
+            assert!(imp.nav_footer_list.selected_row().is_none());
+            assert!(!imp.nav_settings_row.has_focus());
+            win.close();
+        });
+    }
+
+    #[test]
     fn track_table_menu_picks_up_favorite_and_library_changes() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -5444,6 +5670,116 @@ mod tests {
             assert!(
                 matches!(win.action_receiver().try_recv(), Ok(UiAction::RemoveTrackFromLibrary { track_id, library_id }) if track_id == "456" && library_id == "i.saved")
             );
+            win.close();
+        });
+    }
+
+    #[test]
+    fn collection_header_and_song_columns_align_at_tile_widths() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.hesper.HesperCollectionTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            win.present_loaded_collection(
+                &CollectionViewModel {
+                    id: "playlist".into(),
+                    title: "Favorite Songs".into(),
+                    subtitle: "Apple Music".into(),
+                    description: None,
+                    artwork_url: None,
+                    album: None,
+                    tracks: vec![TrackListItem {
+                        track_id: "123".into(),
+                        title: "Long title ".repeat(12),
+                        artist: "Long name ".repeat(12),
+                        album: "Long album ".repeat(12),
+                        duration_ms: 36_000_000,
+                        codec: String::new(),
+                        sample_rate_hz: 0,
+                        bit_depth: 0,
+                        is_playing: false,
+                        is_current: false,
+                        artwork_url: None,
+                        queue_index: 0,
+                        is_autoplay: false,
+                        row_metadata: TrackRowMetadata {
+                            explicit: true,
+                            ..Default::default()
+                        },
+                    }],
+                },
+                SidebarPage::Collection,
+            );
+            let imp = win.imp();
+            assert_eq!(imp.collection_track_summary.label(), "1 song · 10:00:00");
+            let list = &*imp.collection_tracks_list;
+            let header = list
+                .row_at_index(0)
+                .unwrap()
+                .child()
+                .and_downcast::<gtk::Grid>()
+                .unwrap();
+            let row = list
+                .row_at_index(1)
+                .unwrap()
+                .child()
+                .and_downcast::<gtk::Grid>()
+                .unwrap();
+            for width in [500, 650, 651, 900] {
+                win.set_track_columns_compact(width <= 650);
+                imp.collection_scroll.allocate(width, 760, -1, None);
+                let cover = imp
+                    .collection_artwork
+                    .compute_bounds(&*imp.collection_scroll)
+                    .unwrap();
+                let table = list.compute_bounds(&*imp.collection_scroll).unwrap();
+                assert_eq!(cover.width(), cover.height());
+                let gap = table.y() - cover.y() - cover.height();
+                assert!(
+                    (24.0..=32.0).contains(&gap),
+                    "header and table are {gap}px apart at {width}px"
+                );
+                let play = imp
+                    .collection_play_all_btn
+                    .compute_bounds(&*imp.collection_scroll)
+                    .unwrap();
+                let shuffle = imp
+                    .collection_shuffle_btn
+                    .compute_bounds(&*imp.collection_scroll)
+                    .unwrap();
+                let queue = imp
+                    .collection_queue_all_btn
+                    .compute_bounds(&*imp.collection_scroll)
+                    .unwrap();
+                assert_eq!(play.y(), shuffle.y());
+                assert_eq!(play.y(), queue.y());
+                assert_eq!(play.y() + play.height(), cover.y() + cover.height());
+                assert_eq!(shuffle.width(), shuffle.height());
+                assert_eq!(queue.width(), queue.height());
+                for column in 2..=5 {
+                    let header_cell = header.child_at(column, 0).unwrap();
+                    let row_cell = row.child_at(column, 0).unwrap();
+                    if column == 4 && width <= 650 {
+                        assert!(!header_cell.get_visible() && !row_cell.get_visible());
+                        continue;
+                    }
+                    let header_bounds = header_cell.compute_bounds(list).unwrap();
+                    let row_bounds = row_cell.compute_bounds(list).unwrap();
+                    assert_eq!(
+                        (header_bounds.x(), header_bounds.width()),
+                        (row_bounds.x(), row_bounds.width()),
+                        "column {column} at {width}px, grid widths {} and {}, grid bounds {:?} and {:?}",
+                        header.width(),
+                        row.width(),
+                        header.compute_bounds(list),
+                        row.compute_bounds(list),
+                    );
+                }
+            }
             win.close();
         });
     }
@@ -6532,6 +6868,7 @@ mod tests {
                             album_id: Some("421".to_string()),
                             library_id: Some("i.song".to_string()),
                             explicit: true,
+                            ..Default::default()
                         },
                     }),
                 }],
@@ -6655,7 +6992,7 @@ mod tests {
                 .child()
                 .and_downcast::<gtk::Grid>()
                 .unwrap()
-                .child_at(3, 0)
+                .child_at(4, 0)
                 .unwrap();
             assert!(album.get_visible() && header_album.get_visible());
             win.set_track_columns_compact(true);
@@ -6812,7 +7149,22 @@ mod tests {
                 artwork_url: None,
                 queue_index: 0,
                 is_autoplay: false,
-                row_metadata: TrackRowMetadata::default(),
+                row_metadata: TrackRowMetadata {
+                    release_year: Some("2026".to_string()),
+                    track_number: Some(7),
+                    ..Default::default()
+                },
+            };
+            let latest_album = SearchResultItem {
+                id: "album.latest".to_string(),
+                kind: SearchResultKind::Album,
+                title: "Latest Album".to_string(),
+                subtitle: "Artist & Co".to_string(),
+                artwork_url: None,
+                audio_traits: Vec::new(),
+                duration_ms: None,
+                preview_only: false,
+                track_row: None,
             };
             win.present_artist_detail(&ArtistDetailViewModel {
                 id: "r.artist1".to_string(),
@@ -6821,6 +7173,12 @@ mod tests {
                 genre: "Electronic".to_string(),
                 artwork_url: None,
                 biography: Some("Artist biography".into()),
+                latest_release: Some(ArtistLatestReleaseViewModel {
+                    album: latest_album.clone(),
+                    release_date: Some("2026-08-01".to_string()),
+                    track_count: Some(9),
+                    in_library: false,
+                }),
                 library_albums: vec![SearchResultItem {
                     id: "l.alb1".to_string(),
                     kind: SearchResultKind::Album,
@@ -6835,6 +7193,7 @@ mod tests {
                 top_songs: vec![top_song.clone()],
                 catalog_albums: Vec::new(),
                 singles: Vec::new(),
+                appears_on: vec![latest_album],
             });
             assert_eq!(
                 win.imp().content_stack.visible_child_name().as_deref(),
@@ -6848,6 +7207,19 @@ mod tests {
             assert!(win.imp().artist_bio_btn.get_visible());
             assert_eq!(win.imp().artist_sticky_title.label(), "Artist & Co");
             assert!(!win.imp().artist_sticky_bar.get_visible());
+            assert!(win.imp().artist_latest_release_section.get_visible());
+            assert!(win.imp().artist_appears_on_section.get_visible());
+            assert_eq!(win.imp().artist_latest_title.label(), "Latest Album");
+            assert_eq!(win.imp().artist_latest_track_count.label(), "9 songs");
+            assert_eq!(
+                win.imp().artist_latest_library_btn.icon_name().as_deref(),
+                Some("list-add-symbolic")
+            );
+            win.set_album_in_library("album.latest", true);
+            assert_eq!(
+                win.imp().artist_latest_library_btn.icon_name().as_deref(),
+                Some("object-select-symbolic")
+            );
 
             while win.action_receiver().try_recv().is_ok() {}
             win.imp().artist_shuffle_btn.emit_clicked();
@@ -6873,6 +7245,9 @@ mod tests {
                         year: Some("2024".into()),
                         artwork_color: Some("af5322".into()),
                         in_library: true,
+                        release_date: Some("2024-05-31".into()),
+                        track_count: Some(9),
+                        copyright: Some("℗ 2024 Example Records".into()),
                     }),
                     tracks: vec![top_song.clone()],
                 },
@@ -6890,6 +7265,19 @@ mod tests {
             assert_eq!(win.imp().collection_subtitle_label.label(), "Electronic · 2024");
             assert!(win.imp().collection_complete_btn.get_visible());
             assert!(!win.imp().collection_library_btn.get_sensitive());
+            assert_eq!(
+                win.imp().collection_library_btn.icon_name().as_deref(),
+                Some("object-select-symbolic")
+            );
+            win.set_album_in_library("l.alb1", false);
+            assert_eq!(
+                win.imp().collection_library_btn.icon_name().as_deref(),
+                Some("list-add-symbolic")
+            );
+            win.set_album_in_library("l.alb1", true);
+            assert_eq!(win.imp().collection_release_date.label(), "2024-05-31");
+            assert_eq!(win.imp().collection_track_summary.label(), "9 songs");
+            assert_eq!(win.imp().collection_copyright.label(), "℗ 2024 Example Records");
             while win.action_receiver().try_recv().is_ok() {}
             win.imp().collection_complete_btn.emit_clicked();
             assert_eq!(
@@ -6909,7 +7297,7 @@ mod tests {
             assert!(album_grid.child_at(4, 0).is_none());
             let number = album_grid.child_at(1, 0).and_downcast::<gtk::Overlay>()
                 .unwrap().child().and_downcast::<gtk::Label>().unwrap();
-            assert_eq!(number.label(), "1");
+            assert_eq!(number.label(), "7");
             win.set_track_row_indicator(Some(("ts-1", "media-playback-pause-symbolic")));
             let indicator = win.imp().track_row_indicators.borrow()["ts-1"]
                 .iter().filter_map(glib::WeakRef::upgrade)
