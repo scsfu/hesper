@@ -88,13 +88,25 @@ pub fn load_base_stylesheet() {
 }
 
 #[cfg(test)]
+fn has_graphical_display_env() -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY", "GDK_BACKEND"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
+#[cfg(test)]
 pub(crate) fn run_gtk_test(test: impl FnOnce() + Send + 'static) {
+    if !has_graphical_display_env() {
+        eprintln!("Skipping GTK test: no graphical display available");
+        return;
+    }
     // GTK must be initialized and used from the same thread across tests.
     static GTK_TEST_THREAD: std::sync::OnceLock<glib::ThreadPool> = std::sync::OnceLock::new();
+    static GTK_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let thread = GTK_TEST_THREAD.get_or_init(|| glib::ThreadPool::exclusive(1).unwrap());
     let result = thread
         .push(move || {
-            if gtk4::init().is_ok() {
+            if *GTK_AVAILABLE.get_or_init(|| gtk4::init().is_ok()) {
                 test();
             } else {
                 eprintln!("Skipping GTK test: no graphical display available");
