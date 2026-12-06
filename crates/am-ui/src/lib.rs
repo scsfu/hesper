@@ -34,7 +34,8 @@ pub use lyrics_page::{
 };
 pub use palette::{
     DecodedRgbaImage, DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK,
-    THEME_CLASS_LIGHT, THEME_CLASS_OPAQUE, decode_thumbnail_rgba, default_palette_for_scheme,
+    THEME_CLASS_LIGHT, THEME_CLASS_OPAQUE, decode_thumbnail_rgba,
+    decode_thumbnail_rgba_with_palette, default_palette_for_scheme,
     extract_palette_from_image_bytes, extract_palette_pair_from_image_bytes, generate_palette_css,
     palette_pair_from_seed, sync_window_opaque_class, sync_window_theme_class,
 };
@@ -47,13 +48,13 @@ pub use seek::{
     SeekDecision, SmoothClockSampler,
 };
 pub use window::{
-    AlbumDetailViewModel, ArtistDetailViewModel, ArtistLatestReleaseViewModel,
-    BrowseCategoryTargetUi, BrowseCategoryViewModel, BrowseDrilldownViewModel, CollectionViewModel,
-    DiscoveryCardItem, DiscoveryCardKind, DiscoveryShelfViewModel, GenreChipViewModel,
-    HesperWindow, HomePageViewModel, LibraryTab, LibraryTrackRowMetadata, LibraryViewModel,
-    NewPageViewModel, RadioPageViewModel, SearchLandingViewModel, SearchResultItem,
-    SearchResultKind, SidebarPage, SidebarPlaylistItem, TrackListItem, TrackRowMetadata, UiAction,
-    build_plain_toast,
+    ARTIST_BLUR_THUMBNAIL_PX, AlbumDetailViewModel, ArtistDetailViewModel,
+    ArtistLatestReleaseViewModel, BrowseCategoryTargetUi, BrowseCategoryViewModel,
+    BrowseDrilldownViewModel, CollectionViewModel, DiscoveryCardItem, DiscoveryCardKind,
+    DiscoveryShelfViewModel, GenreChipViewModel, HesperWindow, HomePageViewModel, LibraryTab,
+    LibraryTrackRowMetadata, LibraryViewModel, NewPageViewModel, RadioPageViewModel,
+    SearchLandingViewModel, SearchResultItem, SearchResultKind, SidebarPage, SidebarPlaylistItem,
+    TrackListItem, TrackRowMetadata, UiAction, build_plain_toast,
 };
 
 pub const RESOURCE_PREFIX: &str = "/io/github/hesper/Hesper";

@@ -7,7 +7,7 @@ use am_core::{DynamicPalette, RgbaColor};
 use am_lyrics::LyricsView;
 use gtk4 as gtk;
 use gtk4::{gdk, prelude::*};
-use image::ImageReader;
+use image::{DynamicImage, ImageReader};
 use material_colors::color::Rgb;
 use material_colors::quantize::{Quantizer, QuantizerCelebi};
 use material_colors::scheme::Scheme;
@@ -48,6 +48,15 @@ pub struct DecodedRgbaImage {
 
 /// 在后台线程将封面字节解码并按比例缩放为 RGBA8 缩略图（兼顾正方封面、宽版 Hero 与高清小图；严禁在 GTK 主线程同步解码）。
 pub fn decode_thumbnail_rgba(bytes: &[u8], target_px: u32) -> Option<DecodedRgbaImage> {
+    decode_thumbnail_rgba_with_palette(bytes, target_px, false).map(|(image, _)| image)
+}
+
+/// Decode a thumbnail and optionally extract its tint from the same decoded artwork.
+pub fn decode_thumbnail_rgba_with_palette(
+    bytes: &[u8],
+    target_px: u32,
+    extract_palette: bool,
+) -> Option<(DecodedRgbaImage, Option<PalettePair>)> {
     let size = target_px.clamp(16, 800);
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -56,17 +65,28 @@ pub fn decode_thumbnail_rgba(bytes: &[u8], target_px: u32) -> Option<DecodedRgba
     if decoded.width() == 0 || decoded.height() == 0 {
         return None;
     }
+    let palette = extract_palette
+        .then(|| extract_palette_from_decoded(&decoded).ok())
+        .flatten();
     let resized = if decoded.width() <= size && decoded.height() <= size {
         decoded
     } else {
         decoded.resize(size, size, image::imageops::FilterType::CatmullRom)
     };
     let rgba = resized.to_rgba8();
-    Some(DecodedRgbaImage {
-        width: rgba.width(),
-        height: rgba.height(),
-        pixels: rgba.into_raw(),
-    })
+    let rgba = if size == crate::ARTIST_BLUR_THUMBNAIL_PX {
+        image::imageops::blur(&rgba, 1.8)
+    } else {
+        rgba
+    };
+    Some((
+        DecodedRgbaImage {
+            width: rgba.width(),
+            height: rgba.height(),
+            pixels: rgba.into_raw(),
+        },
+        palette,
+    ))
 }
 
 impl PalettePair {
@@ -97,6 +117,10 @@ pub fn default_palette_for_scheme(is_dark: bool) -> DynamicPalette {
 pub fn extract_palette_pair_from_image_bytes(bytes: &[u8]) -> Result<PalettePair, PaletteError> {
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let decoded = reader.decode()?;
+    extract_palette_from_decoded(&decoded)
+}
+
+fn extract_palette_from_decoded(decoded: &DynamicImage) -> Result<PalettePair, PaletteError> {
     if decoded.width() == 0 || decoded.height() == 0 {
         return Err(PaletteError::EmptyImage);
     }
@@ -236,8 +260,23 @@ pub fn generate_palette_css(palette: &DynamicPalette) -> String {
         palette.surface_container.b,
         (palette.surface_container.a + 0.03).clamp(0.0, 1.0),
     );
+    let is_default = *palette == default_palette_for_scheme(palette.is_dark);
+    let (base, tint_strength, translucent_alpha) = if palette.is_dark {
+        (RgbaColor::rgb(0.078, 0.078, 0.094), 0.38, 0.72)
+    } else {
+        (RgbaColor::rgb(0.965, 0.961, 0.980), 0.22, 0.76)
+    };
+    // M3's primary container is already tone-mapped. Blending it into the neutral base
+    // further limits brightness and chroma without clipping individual hue channels.
+    let (page, chrome) = if is_default {
+        (base, blend_rgba(base, palette.surface_container, 0.78))
+    } else {
+        let page = blend_rgba(base, palette.fluid_stops[0], tint_strength);
+        (page, blend_rgba(page, palette.surface_container, 0.62))
+    };
+    let translucent_page = RgbaColor::new(page.r, page.g, page.b, translucent_alpha);
     format!(
-        ".hesper-window {{\n  --accent-bg-color: {};\n  --accent-fg-color: {};\n  --hesper-surface-tint: {};\n  --hesper-surface-container: {};\n  --hesper-surface-container-high: {};\n  --hesper-on-surface: {};\n  --hesper-on-surface-muted: {};\n}}\n",
+        ".hesper-window {{\n  --accent-bg-color: {};\n  --accent-fg-color: {};\n  --hesper-surface-tint: {};\n  --hesper-surface-container: {};\n  --hesper-surface-container-high: {};\n  --hesper-on-surface: {};\n  --hesper-on-surface-muted: {};\n  --hesper-page-bg: {};\n  --hesper-page-alpha: {};\n  --hesper-chrome-bg: {};\n}}\n",
         format_css_rgba(palette.accent),
         format_css_rgba(palette.on_accent),
         format_css_rgba(palette.surface_tint),
@@ -245,6 +284,9 @@ pub fn generate_palette_css(palette: &DynamicPalette) -> String {
         format_css_rgba(container_high),
         format_css_rgba(palette.lyric_active),
         format_css_rgba(palette.lyric_bg_vocal),
+        format_css_rgba(page),
+        format_css_rgba(translucent_page),
+        format_css_rgba(RgbaColor::rgb(chrome.r, chrome.g, chrome.b)),
     )
 }
 

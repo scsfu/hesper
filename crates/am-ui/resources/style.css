@@ -18,10 +18,14 @@
   --hesper-surface-container-high: rgba(44, 44, 54, 0.96);
   --hesper-on-surface: rgba(245, 245, 250, 0.94);
   --hesper-on-surface-muted: rgba(210, 210, 224, 0.68);
+  --hesper-page-bg: rgb(20, 20, 24);
+  --hesper-page-alpha: rgba(20, 20, 24, 0.72);
+  --hesper-chrome-bg: rgb(27, 27, 32);
+  transition: background-color 380ms ease-in-out;
 }
 
 .hesper-window.hesper-dark {
-  background-color: rgba(18, 18, 24, 0.72);
+  background-color: var(--hesper-page-alpha);
   color: var(--hesper-on-surface);
   backdrop-filter: blur(1px);
   --hesper-surface-container: rgba(34, 34, 42, 0.94);
@@ -31,23 +35,36 @@
 }
 
 .hesper-window.hesper-light {
-  background-color: rgba(246, 245, 250, 0.76);
+  background-color: var(--hesper-page-alpha);
   color: var(--hesper-on-surface);
   backdrop-filter: blur(1px);
   --hesper-surface-container: rgba(238, 236, 244, 0.95);
   --hesper-surface-container-high: rgba(229, 226, 238, 0.97);
   --hesper-on-surface: rgba(22, 22, 28, 0.94);
   --hesper-on-surface-muted: rgba(54, 54, 66, 0.68);
+  --hesper-page-bg: rgb(246, 245, 250);
+  --hesper-page-alpha: rgba(246, 245, 250, 0.76);
+  --hesper-chrome-bg: rgb(243, 241, 246);
 }
 
-.hesper-window.hesper-opaque.hesper-dark {
-  background-color: rgb(20, 20, 24);
-  backdrop-filter: none;
-}
-
+.hesper-window.hesper-opaque.hesper-dark,
 .hesper-window.hesper-opaque.hesper-light {
-  background-color: rgb(246, 245, 250);
+  background-color: var(--hesper-page-bg);
   backdrop-filter: none;
+}
+
+.hesper-navigation-split {
+  --sidebar-bg-color: transparent;
+}
+
+.hesper-sidebar-surface,
+headerbar.hesper-header-surface {
+  background-color: alpha(var(--hesper-chrome-bg), 0.84);
+  transition: background-color 380ms ease-in-out;
+}
+
+.hesper-sidebar-surface headerbar.hesper-header-surface {
+  background-color: transparent;
 }
 
 /* 侧边栏官方三大分组、胶囊行与用户歌单列表 */
@@ -162,6 +179,7 @@ button.hesper-collection-play {
 button.hesper-collection-circle {
   min-width: 36px;
   padding: 0;
+  color: var(--window-fg-color);
 }
 
 button.hesper-collection-play {
@@ -173,26 +191,38 @@ button.hesper-collection-play {
   font-size: 0.9em;
 }
 
+button.hesper-complete-album {
+  min-height: 24px;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--accent-color);
+}
+
+button.hesper-complete-album:hover label {
+  text-decoration-line: underline;
+}
+
 .hesper-artist-artwork {
   background-color: mix(@window_bg_color, @accent_bg_color, 0.32);
 }
 
 .hesper-artist-scroll-shade {
-  background-color: #000;
+  background-color: var(--hesper-page-bg);
+  transition: background-color 380ms ease-in-out;
 }
 
 .hesper-artist-surface {
-  --hesper-artist-background: rgb(20, 20, 24);
-  background-color: var(--hesper-artist-background);
-}
-
-.hesper-light .hesper-artist-surface {
-  --hesper-artist-background: rgb(246, 245, 250);
+  background-color: var(--hesper-page-bg);
+  transition: background-color 380ms ease-in-out;
 }
 
 .hesper-artist-hero-gradient {
   border: none;
-  background-image: linear-gradient(to bottom, transparent 25%, alpha(#000, 0.7) 78%, var(--hesper-artist-background) 99%, var(--hesper-artist-background) 100%);
+  background-image: linear-gradient(to bottom,
+    transparent 24%, alpha(#000, 0.48) 72%, var(--hesper-page-bg) 100%);
+  transition: background-image 380ms ease-in-out;
 }
 
 .hesper-artist-hero-controls {
@@ -207,41 +237,54 @@ button.hesper-collection-play {
 }
 
 button.hesper-artist-play {
-  min-width: 56px;
-  min-height: 56px;
+  min-width: 62px;
+  min-height: 62px;
   padding: 0;
   border: none;
+  color: #161419;
+  background-color: #faf7fa;
 }
 
-button.hesper-artist-secondary {
+button.hesper-artist-play:hover {
+  background-color: #ddd8e4;
+}
+
+button.hesper-artist-play:disabled {
+  opacity: 0.56;
+}
+
+button.hesper-artist-secondary,
+button.hesper-artist-back {
   min-width: 36px;
   min-height: 36px;
   padding: 0;
   border: none;
 }
 
-.hesper-artist-hero-controls button.hesper-artist-secondary {
+.hesper-artist-hero-controls button.hesper-artist-secondary,
+button.hesper-artist-back {
   color: #fff;
   background-color: alpha(#121218, 0.74);
 }
 
-.hesper-artist-hero-controls button.hesper-artist-secondary:hover {
+.hesper-artist-hero-controls button.hesper-artist-secondary:hover,
+button.hesper-artist-back:hover {
   background-color: alpha(#393941, 0.92);
 }
 
-.hesper-artist-latest-section {
-  min-width: 252px;
+.hesper-artist-hero-controls button.hesper-artist-secondary:disabled {
+  opacity: 0.42;
 }
 
-.hesper-artist-latest {
-  padding: 6px;
-  border-radius: 12px;
-  background-color: alpha(currentColor, 0.045);
-}
-
-button.hesper-artist-latest-link {
+button.hesper-artist-latest-link,
+button.hesper-artist-top-songs-heading {
   padding: 0;
   border: none;
+}
+
+button.hesper-artist-top-songs-heading:hover {
+  color: var(--accent-color);
+  background-color: transparent;
 }
 
 .hesper-artist-sticky-bar {
@@ -280,11 +323,12 @@ button.hesper-search-btn {
 /* 底部停靠 M3 Tonal 播放栏：AdwToolbarView 实体占位，顶部全宽超细进度条贴合上边界，零内部 backdrop-filter */
 .hesper-floating-bar,
 .hesper-player-bar {
-  background-color: var(--hesper-surface-container);
+  background-color: var(--hesper-chrome-bg);
   border-radius: 0px;
   padding: 0px;
   border: none;
   backdrop-filter: none;
+  transition: background-color 380ms ease-in-out;
 }
 
 .hesper-player-bar-row {
@@ -751,26 +795,18 @@ togglebutton.hesper-drawer-toggle:checked {
 
 /* 全屏进度条与两侧时间同排，清空水平内缩。 */
 scale.hesper-lyrics-seek-scale {
-  padding-top: 2px;
-  padding-bottom: 2px;
-  padding-left: 0px;
-  padding-right: 0px;
-  margin-left: 0px;
-  margin-right: 0px;
+  padding: 0;
+  margin: 0;
 }
 
 scale.hesper-lyrics-seek-scale > contents {
-  padding-left: 0px;
-  padding-right: 0px;
-  margin-left: 0px;
-  margin-right: 0px;
+  padding: 0;
+  margin: 0;
 }
 
 scale.hesper-lyrics-seek-scale trough {
-  margin-left: 0px;
-  margin-right: 0px;
-  padding-left: 0px;
-  padding-right: 0px;
+  padding: 0;
+  margin: 0;
   background-color: rgba(255, 255, 255, 0.18);
 }
 
@@ -1118,11 +1154,11 @@ togglebutton.hesper-drawer-mode-pill:hover {
 }
 
 label.hesper-track-explicit {
-  min-width: 13px;
-  min-height: 13px;
+  min-width: 14px;
+  min-height: 14px;
   border-radius: 3px;
-  background-color: alpha(currentColor, 0.12);
-  font-size: 0.72em;
+  background-color: alpha(currentColor, 0.16);
+  font-size: 10px;
   font-weight: 700;
 }
 
@@ -1137,7 +1173,7 @@ button.hesper-track-column-link:hover label {
   text-decoration-line: underline;
 }
 
-menubutton.hesper-track-menu > button {
+button.hesper-track-menu {
   padding: 0;
   min-width: 32px;
   min-height: 32px;

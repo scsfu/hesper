@@ -61,7 +61,7 @@ pub struct CatalogSong {
 }
 
 /// 专辑或歌单类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CatalogCollectionKind {
     Album,
     Playlist,
@@ -1117,6 +1117,21 @@ impl<S: SecretStorage> AmpClient<S> {
         }
     }
 
+    pub async fn find_favorite_songs_playlist(&self) -> Result<Option<String>, AmpError> {
+        let mut offset = 0;
+        loop {
+            let page = self.fetch_sidebar_playlists(100, offset).await?;
+            let next_offset = offset.saturating_add(page.items.len() as u32);
+            if let Some(playlist) = page.items.into_iter().find(|item| item.is_favorite_songs) {
+                return Ok(Some(playlist.id));
+            }
+            if !page.has_more || next_offset <= offset {
+                return Ok(None);
+            }
+            offset = next_offset;
+        }
+    }
+
     /// 分页获取个人资料库「最近添加」（专辑与歌单，自动跳过视频并补查缺失目录封面）。
     pub async fn fetch_library_recently_added(
         &self,
@@ -2059,6 +2074,67 @@ impl<S: SecretStorage> AmpClient<S> {
         let url = format!("{}/v1/me/library/songs/{library_id}", self.base_url);
         let _ = self
             .request_optional_json_with_auth(reqwest::Method::DELETE, &url, None, true, true)
+            .await?;
+        self.invalidate_library_catalog_index();
+        Ok(())
+    }
+
+    /// Resolve the library resource before removing a catalog album.
+    pub async fn remove_album_from_library(&self, album_id: &str) -> Result<(), AmpError> {
+        let library_id = if album_id.starts_with("l.") {
+            album_id.to_owned()
+        } else {
+            self.fetch_library_catalog_mapping(LibraryResource::Albums, &[album_id.to_owned()])
+                .await?
+                .remove(album_id)
+                .ok_or_else(|| AmpError::NotFound(album_id.to_owned()))?
+        };
+        if !library_id.starts_with("l.") || library_id.contains(['/', '?', '#']) {
+            return Err(AmpError::NotFound(album_id.to_owned()));
+        }
+        let url = format!("{}/v1/me/library/albums/{library_id}", self.base_url);
+        self.request_optional_json_with_auth(reqwest::Method::DELETE, &url, None, true, true)
+            .await?;
+        self.invalidate_library_catalog_index();
+        Ok(())
+    }
+
+    pub async fn artist_is_favorite(&self, catalog_id: &str) -> Result<bool, AmpError> {
+        let Some(library_id) = self
+            .fetch_library_catalog_mapping(LibraryResource::Artists, &[catalog_id.to_owned()])
+            .await?
+            .remove(catalog_id)
+        else {
+            return Ok(false);
+        };
+        let url = format!(
+            "{}/v1/me/library/artists/{library_id}?extend=tags",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, true).await?;
+        Ok(json
+            .pointer("/data/0/attributes/tags")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some("favorited"))))
+    }
+
+    pub async fn set_artist_favorite(
+        &self,
+        artist_id: &str,
+        favorite: bool,
+    ) -> Result<(), AmpError> {
+        if artist_id.is_empty() || !artist_id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(AmpError::NotFound(artist_id.to_owned()));
+        }
+        let mut url = url::Url::parse(&format!("{}/v1/me/favorites", self.base_url))
+            .map_err(|error| AmpError::Parse(error.to_string()))?;
+        url.query_pairs_mut().append_pair("ids[artists]", artist_id);
+        let method = if favorite {
+            reqwest::Method::POST
+        } else {
+            reqwest::Method::DELETE
+        };
+        self.request_optional_json_with_auth(method, url.as_str(), None, true, true)
             .await?;
         self.invalidate_library_catalog_index();
         Ok(())
@@ -5536,13 +5612,9 @@ track_gr128.m3u8
                             "403 Forbidden",
                             format!(r#"{{"error":"forbidden","echo":"{echo_tok}"}}"#).into_bytes(),
                         )
-                    } else if method == "GET" && path == "/v1/me/ratings/songs?ids=1440857781" {
-                        (
-                            "200 OK",
-                            br#"{"data":[{"id":"1440857781","type":"ratings","attributes":{"value":1}}]}"#
-                                .to_vec(),
-                        )
-                    } else if method == "PUT" && path == "/v1/me/ratings/songs/1440857781" {
+                    } else if (method == "GET" && path == "/v1/me/ratings/songs?ids=1440857781")
+                        || (method == "PUT" && path == "/v1/me/ratings/songs/1440857781")
+                    {
                         (
                             "200 OK",
                             br#"{"data":[{"id":"1440857781","type":"ratings","attributes":{"value":1}}]}"#

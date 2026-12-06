@@ -576,74 +576,15 @@ template $HesperLyricsPage: Gtk.Widget {
     [overlay]
     Gtk.Box controls_reveal_box {
       orientation: vertical;
-      spacing: 5;
       hexpand: true;
       halign: fill;
       valign: end;
       styles ["hesper-lyrics-controls-wrap", "hesper-lyrics-floating-bar"]
 
-      // 五键独立居中，进度条与角按钮排在下一行。
-      Gtk.Box transport_row {
-        orientation: horizontal;
-        spacing: 14;
-        halign: center;
-        valign: center;
-
-        Gtk.ToggleButton shuffle_button {
-          icon-name: "media-playlist-shuffle-symbolic";
-          tooltip-text: "Shuffle: Off";
-          focus-on-click: false;
-          valign: center;
-          width-request: 32;
-          height-request: 32;
-          styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
-        }
-
-        Gtk.Button prev_button {
-          icon-name: "media-skip-backward-symbolic";
-          tooltip-text: "Previous Track";
-          focus-on-click: false;
-          valign: center;
-          width-request: 36;
-          height-request: 36;
-          styles ["flat", "circular", "hesper-lyrics-top-btn"]
-        }
-
-        Gtk.Button play_pause_button {
-          icon-name: "media-playback-start-symbolic";
-          tooltip-text: "Play / Pause";
-          focus-on-click: false;
-          valign: center;
-          width-request: 44;
-          height-request: 44;
-          styles ["circular", "hesper-play-button", "hesper-lyrics-play-button", "hesper-play-paused"]
-        }
-
-        Gtk.Button next_button {
-          icon-name: "media-skip-forward-symbolic";
-          tooltip-text: "Next Track";
-          focus-on-click: false;
-          valign: center;
-          width-request: 36;
-          height-request: 36;
-          styles ["flat", "circular", "hesper-lyrics-top-btn"]
-        }
-
-        Gtk.Button repeat_button {
-          icon-name: "media-playlist-repeat-symbolic";
-          tooltip-text: "Repeat: Off (click for Repeat All)";
-          focus-on-click: false;
-          valign: center;
-          width-request: 32;
-          height-request: 32;
-          styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
-        }
-      }
-
-      Gtk.CenterBox seek_row {
+      Gtk.CenterBox bottom_controls_row {
         hexpand: true;
         halign: fill;
-        valign: center;
+        valign: end;
 
         // 左下角：仅保留清爽的收起全屏 ⌄
         [start]
@@ -656,40 +597,105 @@ template $HesperLyricsPage: Gtk.Widget {
         }
 
         [center]
-        Gtk.Box seek_section_box {
-          orientation: horizontal;
-          spacing: 8;
+        Gtk.Box center_controls {
+          orientation: vertical;
+          spacing: 3;
           halign: center;
-          valign: center;
+          valign: end;
 
-          Gtk.Label position_label {
-            label: "0:00";
-            width-chars: 7;
-            xalign: 1.0;
-            styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
-          }
-
-          Gtk.Scale seek_scale {
+          Gtk.Box transport_row {
             orientation: horizontal;
-            width-request: 170;
-            hexpand: true;
-            draw-value: false;
+            spacing: 14;
+            halign: center;
             valign: center;
-            styles ["hesper-seek-scale", "hesper-lyrics-seek-scale"]
-            adjustment: Gtk.Adjustment seek_adjustment {
-              lower: 0.0;
-              upper: 100.0;
-              step-increment: 1.0;
-              page-increment: 5.0;
-              value: 0.0;
-            };
+
+            Gtk.ToggleButton shuffle_button {
+              icon-name: "media-playlist-shuffle-symbolic";
+              tooltip-text: "Shuffle: Off";
+              focus-on-click: false;
+              valign: center;
+              width-request: 32;
+              height-request: 32;
+              styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
+            }
+
+            Gtk.Button prev_button {
+              icon-name: "media-skip-backward-symbolic";
+              tooltip-text: "Previous Track";
+              focus-on-click: false;
+              valign: center;
+              width-request: 36;
+              height-request: 36;
+              styles ["flat", "circular", "hesper-lyrics-top-btn"]
+            }
+
+            Gtk.Button play_pause_button {
+              icon-name: "media-playback-start-symbolic";
+              tooltip-text: "Play / Pause";
+              focus-on-click: false;
+              valign: center;
+              width-request: 44;
+              height-request: 44;
+              styles ["circular", "hesper-play-button", "hesper-lyrics-play-button", "hesper-play-paused"]
+            }
+
+            Gtk.Button next_button {
+              icon-name: "media-skip-forward-symbolic";
+              tooltip-text: "Next Track";
+              focus-on-click: false;
+              valign: center;
+              width-request: 36;
+              height-request: 36;
+              styles ["flat", "circular", "hesper-lyrics-top-btn"]
+            }
+
+            Gtk.Button repeat_button {
+              icon-name: "media-playlist-repeat-symbolic";
+              tooltip-text: "Repeat: Off (click for Repeat All)";
+              focus-on-click: false;
+              valign: center;
+              width-request: 32;
+              height-request: 32;
+              styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
+            }
           }
 
-          Gtk.Label duration_label {
-            label: "0:00";
-            width-chars: 7;
-            xalign: 0.0;
-            styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
+          Gtk.Box seek_section_box {
+            orientation: horizontal;
+            spacing: 8;
+            halign: center;
+            valign: end;
+
+            Gtk.Label position_label {
+              label: "0:00";
+              width-chars: 7;
+              xalign: 1.0;
+              styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
+            }
+
+            Gtk.Scale seek_scale {
+              orientation: horizontal;
+              width-request: 170;
+              height-request: 20;
+              hexpand: true;
+              draw-value: false;
+              valign: center;
+              styles ["hesper-seek-scale", "hesper-lyrics-seek-scale"]
+              adjustment: Gtk.Adjustment seek_adjustment {
+                lower: 0.0;
+                upper: 100.0;
+                step-increment: 1.0;
+                page-increment: 5.0;
+                value: 0.0;
+              };
+            }
+
+            Gtk.Label duration_label {
+              label: "0:00";
+              width-chars: 7;
+              xalign: 0.0;
+              styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
+            }
           }
         }
 

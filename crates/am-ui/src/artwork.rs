@@ -117,9 +117,8 @@ mod imp {
                         && let Some(ratio) = self.aspect_ratio_wh.get()
                     {
                         let min_h = self.min_height_px.get().max(1) as f64;
-                        let h = ((for_size as f64) / ratio)
-                            .round()
-                            .clamp(min_h, min_h.max(360.0)) as i32;
+                        let max_h = f64::from(self.target_height_px.get().max(360));
+                        let h = ((for_size as f64) / ratio).round().clamp(min_h, max_h) as i32;
                         return (h, h, -1, -1);
                     }
                     let min = self.min_height_px.get().max(1);

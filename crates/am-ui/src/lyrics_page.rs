@@ -208,7 +208,9 @@ pub fn compute_fullscreen_layout_metrics(width: i32, height: i32) -> FullscreenL
     let cover_side = compute_lyrics_cover_side(width, height);
     let column_gap = (w * 0.036).round().clamp(40.0, 56.0) as i32;
     let left_column_width = (w * 0.39).round().clamp(f64::from(cover_side + 16), 760.0) as i32;
-    let seek_bar_width = (w * 0.34).round().clamp(260.0, 400.0) as i32;
+    // GTK allocates both the center column and its children on integral pixels.
+    // An even width keeps the play button centered when the scale sets the column width.
+    let seek_bar_width = ((w * 0.17).round() as i32 * 2).clamp(260, 400);
     FullscreenLayoutMetrics {
         left_column_width,
         cover_side,
@@ -1241,9 +1243,9 @@ impl HesperLyricsPage {
         let imp = self.imp();
         // Leave room for both timestamps and the larger right corner group
         // without letting the seek row shift away from the window center.
-        let width = (viewport_width / 2 - 80).clamp(170, 360);
+        let width = (viewport_width / 4 * 2 - 80).clamp(170, 360);
         if imp.last_seek_bar_w.replace(width) != width {
-            imp.seek_scale.set_size_request(width, -1);
+            imp.seek_scale.set_width_request(width);
         }
     }
 
@@ -1265,7 +1267,7 @@ impl HesperLyricsPage {
         imp.left_clamp.set_maximum_size(cover_side);
         imp.cover_frame.set_responsive_size(120, cover_side);
         imp.left_inner_box.set_size_request(cover_side, -1);
-        imp.seek_scale.set_size_request(metrics.seek_bar_width, -1);
+        imp.seek_scale.set_width_request(metrics.seek_bar_width);
     }
 
     /// 注入无锁 PipeWire 音频时钟接口，驱动全屏进度条按 VSync 帧级平滑推进。
@@ -2978,9 +2980,15 @@ mod tests {
                 let pill = pill.compute_bounds(&page).unwrap();
                 assert_eq!(pill.center().y(), 38.0);
                 let play = imp.play_pause_button.compute_bounds(&page).unwrap();
-                assert!((play.x() + play.width() / 2.0 - width as f32 / 2.0).abs() <= 0.5);
+                assert!(
+                    (play.center().x() - width as f32 / 2.0).abs() <= 0.5,
+                    "play center at {width}px: {play:?}"
+                );
                 let seek = page.seek_scale().compute_bounds(&page).unwrap();
-                assert!((seek.center().x() - width as f32 / 2.0).abs() <= 0.5);
+                assert!(
+                    (seek.center().x() - width as f32 / 2.0).abs() <= 0.5,
+                    "seek center at {width}px: {seek:?}"
+                );
                 assert!(seek.width() >= if width == 500 { 170.0 } else { 260.0 });
                 let position = imp.position_label.compute_bounds(&page).unwrap();
                 let duration = imp.duration_label.compute_bounds(&page).unwrap();
@@ -2990,10 +2998,10 @@ mod tests {
                 );
                 assert!((position.center().y() - seek.center().y()).abs() <= 0.5);
                 assert!((duration.center().y() - seek.center().y()).abs() <= 0.5);
-                let seek_row = imp.position_label.parent().unwrap().parent().unwrap();
+                let seek_row = imp.position_label.parent().unwrap();
                 let seek_row = seek_row.compute_bounds(&page).unwrap();
-                assert!((4.0..=6.0).contains(&(seek_row.y() - play.y() - play.height())));
-                assert_eq!(seek_row.height(), 36.0);
+                assert!((2.0..=4.0).contains(&(seek_row.y() - play.y() - play.height())));
+                assert_eq!(seek_row.y() + seek_row.height(), bottom_y + 36.0);
                 assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
             }
         });

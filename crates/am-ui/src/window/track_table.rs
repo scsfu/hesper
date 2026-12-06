@@ -5,8 +5,9 @@ const TRACK_PLAYING_ICON: &str = "hesper-track-playing-symbolic";
 const SONG_COLUMN_WIDTH: i32 = 96;
 const COLUMN_AVAILABLE_WIDTH: i32 = 72;
 const COLUMN_GAP: i32 = 10;
+const LEAD_GAP: i32 = 7;
 const COVER_WIDTH: i32 = 40;
-const STAR_WIDTH: i32 = 14;
+const STAR_WIDTH: i32 = 16;
 const DURATION_WIDTH: i32 = 42;
 const MENU_WIDTH: i32 = 32;
 
@@ -19,7 +20,34 @@ pub(in crate::window) struct TrackTableState {
     library_ids: RefCell<HashMap<String, Option<String>>>,
     metadata_columns: OnceCell<gtk::SizeGroup>,
     duration_column: OnceCell<gtk::SizeGroup>,
-    menu_column: OnceCell<gtk::SizeGroup>,
+    menu: OnceCell<TrackMenu>,
+}
+
+#[derive(Clone)]
+struct TrackMenuTarget {
+    id: String,
+    fallback_library_id: Option<String>,
+}
+
+struct TrackMenu {
+    popover: gtk::Popover,
+    stack: gtk::Stack,
+    playlists: gtk::Box,
+    favorite: gtk::Label,
+    library: gtk::Label,
+    target: RefCell<Option<TrackMenuTarget>>,
+    anchor: glib::WeakRef<gtk::Button>,
+}
+
+#[derive(Clone, Copy)]
+enum TrackMenuEntry {
+    Next,
+    Last,
+    Playlist,
+    Station,
+    Favorite,
+    Library,
+    Copy,
 }
 
 #[derive(Copy, Clone)]
@@ -129,23 +157,25 @@ impl HesperWindow {
             .build();
         row.add_css_class("hesper-track-table-header");
         let grid = gtk::Grid::builder().column_spacing(COLUMN_GAP).build();
-        let title = track_column_label("Song");
-        title.set_width_request(SONG_COLUMN_WIDTH);
-        title.set_hexpand(true);
+        let title_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        title_space.set_width_request(SONG_COLUMN_WIDTH);
+        title_space.set_hexpand(true);
         let artist = self.track_column_cell(&track_column_label("Artist"));
         let album = self.track_column_cell(&track_column_label("Album"));
         self.register_album_column(album.upcast_ref());
         let duration = gtk::Label::builder().label("Time").xalign(1.0).build();
         self.group_track_duration(&duration);
         let menu_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        self.group_track_menu(&menu_gap);
+        menu_gap.set_width_request(MENU_WIDTH);
         let star_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         star_space.set_width_request(STAR_WIDTH);
-        let cover_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        cover_space.set_width_request(COVER_WIDTH);
-        grid.attach(&star_space, 0, 0, 1, 1);
-        grid.attach(&cover_space, 1, 0, 1, 1);
-        grid.attach(&title, 2, 0, 1, 1);
+        let heading = track_label("Song");
+        heading.set_width_request(COVER_WIDTH);
+        let star_and_heading = gtk::Box::new(gtk::Orientation::Horizontal, LEAD_GAP);
+        star_and_heading.append(&star_space);
+        star_and_heading.append(&heading);
+        grid.attach(&star_and_heading, 1, 0, 1, 1);
+        grid.attach(&title_space, 2, 0, 1, 1);
         grid.attach(&artist, 3, 0, 1, 1);
         grid.attach(&album, 4, 0, 1, 1);
         grid.attach(&duration, 5, 0, 1, 1);
@@ -166,11 +196,9 @@ impl HesperWindow {
             .build();
         row.add_css_class("hesper-track-table-row");
         let grid = gtk::Grid::builder().column_spacing(COLUMN_GAP).build();
-        let star = self.build_track_star(track.track_id);
-        grid.attach(&star, 0, 0, 1, 1);
-
         let (cover, hover_play, indicator) = self.build_track_table_lead(&track, layout);
-        grid.attach(&cover, 1, 0, 1, 1);
+        let lead = self.build_track_star_lead(track.track_id, &cover);
+        grid.attach(&lead, 1, 0, 1, 1);
         let motion = gtk::EventControllerMotion::new();
         motion.connect_enter({
             let hover_play = hover_play.clone();
@@ -193,23 +221,7 @@ impl HesperWindow {
         row.add_controller(motion);
         self.register_track_row_indicator(track.track_id, &indicator, true);
 
-        let title = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-        let title_label = if matches!(layout, TrackTableLayout::Songs) {
-            title.set_width_request(SONG_COLUMN_WIDTH);
-            let label = track_column_label(track.title);
-            label.set_hexpand(true);
-            label
-        } else {
-            track_label(track.title)
-        };
-        title_label.set_tooltip_text(Some(track.title));
-        title.append(&title_label);
-        if track.metadata.explicit {
-            let explicit = gtk::Label::new(Some("E"));
-            explicit.add_css_class("hesper-track-explicit");
-            explicit.set_tooltip_text(Some("Explicit"));
-            title.append(&explicit);
-        }
+        let title = track_title_cell(track.title, track.metadata.explicit, None);
         if matches!(layout, TrackTableLayout::Compact) {
             let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
             labels.set_hexpand(true);
@@ -227,6 +239,13 @@ impl HesperWindow {
                 labels.append(&subtitle_label);
             }
             grid.attach(&labels, 2, 0, 1, 1);
+        } else if matches!(layout, TrackTableLayout::Songs) {
+            let space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            space.set_width_request(SONG_COLUMN_WIDTH);
+            let cell = gtk::Overlay::builder().child(&space).hexpand(true).build();
+            title.set_valign(gtk::Align::Center);
+            cell.add_overlay(&title);
+            grid.attach(&cell, 2, 0, 1, 1);
         } else {
             title.set_hexpand(true);
             title.set_valign(gtk::Align::Center);
@@ -255,9 +274,6 @@ impl HesperWindow {
             grid.attach(&duration, 5, 0, 1, 1);
         }
         let menu = self.build_track_menu(&track);
-        if matches!(layout, TrackTableLayout::Songs) {
-            self.group_track_menu(&menu);
-        }
         grid.attach(&menu, 6, 0, 1, 1);
         row.set_child(Some(&grid));
         let tx = self.imp().action_tx.clone();
@@ -322,9 +338,20 @@ impl HesperWindow {
         state.album_columns.borrow_mut().push(column.downgrade());
     }
 
+    pub(super) fn build_track_star_lead(
+        &self,
+        track_id: &str,
+        cover: &impl IsA<gtk::Widget>,
+    ) -> gtk::Box {
+        let lead = gtk::Box::new(gtk::Orientation::Horizontal, LEAD_GAP);
+        lead.append(&self.build_track_star(track_id));
+        lead.append(cover);
+        lead
+    }
+
     fn build_track_star(&self, track_id: &str) -> gtk::Image {
         let star = gtk::Image::from_icon_name("starred-symbolic");
-        star.set_pixel_size(12);
+        star.set_pixel_size(10);
         star.set_width_request(STAR_WIDTH);
         star.set_can_target(false);
         star.set_valign(gtk::Align::Center);
@@ -475,138 +502,255 @@ impl HesperWindow {
             .add_widget(widget);
     }
 
-    fn group_track_menu(&self, widget: &impl IsA<gtk::Widget>) {
-        widget.set_width_request(MENU_WIDTH);
+    fn build_track_menu(&self, track: &TrackTableRow<'_>) -> gtk::Button {
         self.imp()
             .track_table_state
-            .menu_column
-            .get_or_init(|| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
-            .add_widget(widget);
-    }
-
-    fn build_track_menu(&self, track: &TrackTableRow<'_>) -> gtk::MenuButton {
-        let button = gtk::MenuButton::builder()
+            .menu
+            .get_or_init(|| TrackMenu::new(self));
+        let button = gtk::Button::builder()
+            .label("⋯")
             .tooltip_text("More track actions")
             .valign(gtk::Align::Center)
             .focus_on_click(false)
+            .width_request(MENU_WIDTH)
             .build();
-        button.set_child(Some(&gtk::Label::new(Some("⋯"))));
         button.add_css_class("flat");
         button.add_css_class("hesper-track-menu");
-        let id = track.track_id.to_owned();
-        let fallback_id = track
-            .metadata
-            .library_id
-            .clone()
-            .or_else(|| id.starts_with("i.").then(|| id.clone()));
+        let target = TrackMenuTarget {
+            id: track.track_id.to_owned(),
+            fallback_library_id: track.metadata.library_id.clone().or_else(|| {
+                track
+                    .track_id
+                    .starts_with("i.")
+                    .then(|| track.track_id.to_owned())
+            }),
+        };
         let win = self.downgrade();
-        button.set_create_popup_func(move |button| {
-            let Some(win) = win.upgrade() else {
-                return;
-            };
-            let state = &win.imp().track_table_state;
-            let favorite = state.favorites.borrow().contains(&id);
-            let library_id = state
-                .library_ids
-                .borrow()
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| fallback_id.clone());
-            let library_action = if let Some(library_id) = library_id {
-                (
-                    "Remove from Library",
-                    UiAction::RemoveTrackFromLibrary {
-                        track_id: id.clone(),
-                        library_id,
-                    },
-                )
-            } else {
-                (
-                    "Add to Library",
-                    UiAction::AddTrackToLibrary {
-                        track_id: id.clone(),
-                    },
-                )
-            };
-            let actions = [
-                (
-                    "Play Next",
-                    UiAction::EnqueueTrackNext {
-                        track_id: id.clone(),
-                    },
-                ),
-                (
-                    "Play Last",
-                    UiAction::EnqueueTrack {
-                        track_id: id.clone(),
-                    },
-                ),
-                (
-                    "Add to Playlist",
-                    UiAction::AddTrackToPlaylist {
-                        track_id: id.clone(),
-                    },
-                ),
-                (
-                    "Create Station",
-                    UiAction::CreateTrackStation {
-                        track_id: id.clone(),
-                    },
-                ),
-                (
-                    if favorite {
-                        "Undo Favorite"
-                    } else {
-                        "Favorite"
-                    },
-                    UiAction::SetTrackFavoriteFromList {
-                        track_id: id.clone(),
-                        favorite: !favorite,
-                    },
-                ),
-                library_action,
-                (
-                    "Copy Link",
-                    UiAction::CopyTrackLink {
-                        track_id: id.clone(),
-                    },
-                ),
-            ];
-            // A row allocates its popover only when opened, including on later opens after mutations.
-            let popover = gtk::Popover::new();
-            let items = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            for (label, action) in actions {
-                let label = gtk::Label::builder().label(label).xalign(0.0).build();
-                let item = gtk::Button::builder().child(&label).build();
-                item.add_css_class("flat");
-                let tx = win.imp().action_tx.clone();
-                let popover = popover.downgrade();
-                item.connect_clicked(move |_| {
-                    let _ = tx.try_send(action.clone());
-                    if let Some(popover) = popover.upgrade() {
-                        popover.popdown();
-                    }
-                });
-                items.append(&item);
+        button.connect_clicked(move |button| {
+            if let Some(win) = win.upgrade()
+                && let Some(menu) = win.imp().track_table_state.menu.get()
+            {
+                menu.open(&win, button, &target);
             }
-            popover.set_child(Some(&items));
-            let button_weak = button.downgrade();
-            popover.connect_closed(move |this| {
-                let button_weak = button_weak.clone();
-                let this = this.downgrade();
-                glib::idle_add_local_once(move || {
-                    if let (Some(button), Some(this)) = (button_weak.upgrade(), this.upgrade())
-                        && !button.is_active()
-                        && button.popover().as_ref() == Some(&this)
-                    {
-                        button.set_popover(gtk::Popover::NONE);
-                    }
-                });
-            });
-            button.set_popover(Some(&popover));
+        });
+        let win = self.downgrade();
+        button.connect_unmap(move |button| {
+            if let Some(win) = win.upgrade()
+                && let Some(menu) = win.imp().track_table_state.menu.get()
+                && menu.anchor.upgrade().as_ref() == Some(button)
+            {
+                menu.popover.popdown();
+                menu.anchor.set(None);
+            }
         });
         button
     }
+
+    pub(super) fn refresh_track_menu_playlists(&self) {
+        if let Some(menu) = self.imp().track_table_state.menu.get() {
+            menu.set_playlists(self);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn track_menu_popover(&self) -> gtk::Popover {
+        self.imp()
+            .track_table_state
+            .menu
+            .get()
+            .unwrap()
+            .popover
+            .clone()
+    }
+}
+
+impl TrackMenu {
+    fn new(win: &HesperWindow) -> Self {
+        let popover = gtk::Popover::new();
+        popover.set_position(gtk::PositionType::Bottom);
+        let stack = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .vhomogeneous(false)
+            .build();
+        let actions = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let favorite = gtk::Label::builder().xalign(0.0).build();
+        let library = gtk::Label::builder().xalign(0.0).build();
+        for (entry, label) in [
+            (TrackMenuEntry::Next, track_menu_label("Play Next")),
+            (TrackMenuEntry::Last, track_menu_label("Play Last")),
+            (
+                TrackMenuEntry::Playlist,
+                track_menu_label("Add to Playlist"),
+            ),
+            (TrackMenuEntry::Station, track_menu_label("Create Station")),
+            (TrackMenuEntry::Favorite, favorite.clone()),
+            (TrackMenuEntry::Library, library.clone()),
+            (TrackMenuEntry::Copy, track_menu_label("Copy Link")),
+        ] {
+            let button = track_menu_button(&label);
+            let weak = win.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(win) = weak.upgrade()
+                    && let Some(menu) = win.imp().track_table_state.menu.get()
+                {
+                    menu.activate(&win, entry);
+                }
+            });
+            actions.append(&button);
+        }
+        stack.add_named(&actions, Some("actions"));
+        let picker = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let back = track_menu_button(&track_menu_label("‹  Track Actions"));
+        back.connect_clicked({
+            let weak = stack.downgrade();
+            move |_| {
+                if let Some(stack) = weak.upgrade() {
+                    stack.set_visible_child_name("actions");
+                }
+            }
+        });
+        picker.append(&back);
+        let playlists = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(260)
+            .propagate_natural_height(true)
+            .child(&playlists)
+            .build();
+        picker.append(&scroll);
+        stack.add_named(&picker, Some("playlists"));
+        popover.set_child(Some(&stack));
+        // The popup has one stable parent, outside every track row and size group.
+        win.imp().track_menu_overlay.add_overlay(&popover);
+        let menu = Self {
+            popover,
+            stack,
+            playlists,
+            favorite,
+            library,
+            target: Default::default(),
+            anchor: Default::default(),
+        };
+        menu.set_playlists(win);
+        menu
+    }
+
+    fn open(&self, win: &HesperWindow, button: &gtk::Button, target: &TrackMenuTarget) {
+        let Some(bounds) = button.compute_bounds(&*win.imp().track_menu_overlay) else {
+            return;
+        };
+        let state = &win.imp().track_table_state;
+        let favorite = state.favorites.borrow().contains(&target.id);
+        self.favorite.set_label(if favorite {
+            "Undo Favorite"
+        } else {
+            "Favorite"
+        });
+        self.library
+            .set_label(if target.library_id(state).is_some() {
+                "Remove from Library"
+            } else {
+                "Add to Library"
+            });
+        self.stack.set_visible_child_name("actions");
+        *self.target.borrow_mut() = Some(target.clone());
+        self.anchor.set(Some(button));
+        self.popover.set_pointing_to(Some(&gdk::Rectangle::new(
+            bounds.x().round() as i32,
+            bounds.y().round() as i32,
+            bounds.width().round() as i32,
+            bounds.height().round() as i32,
+        )));
+        self.popover.popup();
+    }
+
+    fn set_playlists(&self, win: &HesperWindow) {
+        while let Some(child) = self.playlists.first_child() {
+            self.playlists.remove(&child);
+        }
+        let playlists = win.imp().sidebar_playlists.borrow();
+        if playlists.is_empty() {
+            let label = track_menu_label("No playlists available");
+            label.add_css_class("dim-label");
+            self.playlists.append(&label);
+        }
+        for playlist in playlists.iter() {
+            let label = track_menu_label(&playlist.name);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_max_width_chars(30);
+            let button = track_menu_button(&label);
+            let playlist_id = playlist.id.clone();
+            let playlist_name = playlist.name.clone();
+            let weak = win.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(win) = weak.upgrade()
+                    && let Some(menu) = win.imp().track_table_state.menu.get()
+                    && let Some(target) = menu.target.borrow().as_ref()
+                {
+                    win.emit_action(UiAction::AddTrackToPlaylistTarget {
+                        track_id: target.id.clone(),
+                        playlist_id: playlist_id.clone(),
+                        playlist_name: playlist_name.clone(),
+                    });
+                    menu.popover.popdown();
+                }
+            });
+            self.playlists.append(&button);
+        }
+    }
+
+    fn activate(&self, win: &HesperWindow, entry: TrackMenuEntry) {
+        let target = self.target.borrow();
+        let Some(target) = target.as_ref() else {
+            return;
+        };
+        let state = &win.imp().track_table_state;
+        let track_id = target.id.clone();
+        let action = match entry {
+            TrackMenuEntry::Next => UiAction::EnqueueTrackNext { track_id },
+            TrackMenuEntry::Last => UiAction::EnqueueTrack { track_id },
+            TrackMenuEntry::Playlist => {
+                self.stack.set_visible_child_name("playlists");
+                return;
+            }
+            TrackMenuEntry::Station => UiAction::CreateTrackStation { track_id },
+            TrackMenuEntry::Favorite => UiAction::SetTrackFavoriteFromList {
+                favorite: !state.favorites.borrow().contains(&track_id),
+                track_id,
+            },
+            TrackMenuEntry::Library => match target.library_id(state) {
+                Some(library_id) => UiAction::RemoveTrackFromLibrary {
+                    track_id,
+                    library_id,
+                },
+                None => UiAction::AddTrackToLibrary { track_id },
+            },
+            TrackMenuEntry::Copy => UiAction::CopyTrackLink { track_id },
+        };
+        win.emit_action(action);
+        self.popover.popdown();
+    }
+}
+
+impl TrackMenuTarget {
+    fn library_id(&self, state: &TrackTableState) -> Option<String> {
+        state
+            .library_ids
+            .borrow()
+            .get(&self.id)
+            .cloned()
+            .unwrap_or_else(|| self.fallback_library_id.clone())
+    }
+}
+
+fn track_menu_label(text: &str) -> gtk::Label {
+    gtk::Label::builder().label(text).xalign(0.0).build()
+}
+
+fn track_menu_button(label: &gtk::Label) -> gtk::Button {
+    let button = gtk::Button::builder().child(label).build();
+    button.add_css_class("flat");
+    button
 }
 
 fn overlay_image(icon: &str) -> gtk::Image {
@@ -626,6 +770,24 @@ fn track_label(text: &str) -> gtk::Label {
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .single_line_mode(true)
         .build()
+}
+
+pub(super) fn track_title_cell(text: &str, explicit: bool, style: Option<&str>) -> gtk::Box {
+    let title = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let label = track_label(text);
+    label.set_tooltip_text(Some(text));
+    if let Some(style) = style {
+        label.add_css_class(style);
+    }
+    title.append(&label);
+    if explicit {
+        let badge = gtk::Label::new(Some("E"));
+        badge.add_css_class("hesper-track-explicit");
+        badge.set_tooltip_text(Some("Explicit"));
+        badge.set_valign(gtk::Align::Center);
+        title.append(&badge);
+    }
+    title
 }
 
 fn track_column_label(text: &str) -> gtk::Label {
