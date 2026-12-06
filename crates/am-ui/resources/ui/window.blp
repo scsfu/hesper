@@ -398,7 +398,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                       tooltip-text: "Back to Sidebar";
                       focus-on-click: false;
                       visible: false;
-                      styles ["flat", "circular"]
+                      styles ["flat", "circular", "hesper-content-back"]
                     }
 
                   }
@@ -426,8 +426,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                             orientation: horizontal;
                             spacing: 8;
                             margin-top: 20;
-                            margin-start: 24;
-                            margin-end: 20;
+                            margin-start: 28;
+                            margin-end: 28;
 
                             Gtk.SearchEntry search_entry {
                               hexpand: true;
@@ -452,7 +452,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                               child: Gtk.ScrolledWindow {
                                 vexpand: true;
                                 hscrollbar-policy: never;
-                                overlay-scrolling: false;
                                 styles ["hesper-main-scroll"]
 
                                 Gtk.Box {
@@ -460,8 +459,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   spacing: 20;
                                   margin-top: 8;
                                   margin-bottom: 24;
-                                  margin-start: 24;
-                                  margin-end: 8;
+                                  margin-start: 28;
+                                  margin-end: 28;
 
                                   Gtk.Label search_landing_status_label {
                                     xalign: 0.0;
@@ -508,15 +507,14 @@ template $HesperWindow: Adw.ApplicationWindow {
                               child: Gtk.ScrolledWindow {
                                 vexpand: true;
                                 hscrollbar-policy: never;
-                                overlay-scrolling: false;
                                 styles ["hesper-main-scroll"]
 
                                 Gtk.ListBox search_results_list {
                                   selection-mode: none;
                                   margin-top: 8;
                                   margin-bottom: 24;
-                                  margin-start: 24;
-                                  margin-end: 8;
+                                  margin-start: 28;
+                                  margin-end: 28;
                                   styles ["boxed-list"]
                                 }
                               };
@@ -608,7 +606,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Gtk.ScrolledWindow {
                               vexpand: true;
                               hscrollbar-policy: never;
-                              overlay-scrolling: false;
                               styles ["hesper-main-scroll"]
 
                               Gtk.Box {
@@ -616,8 +613,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 spacing: 18;
                                 margin-top: 20;
                                 margin-bottom: 24;
-                                margin-start: 24;
-                                margin-end: 8;
+                                margin-start: 28;
+                                margin-end: 28;
 
                                 Gtk.Box {
                                   orientation: horizontal;
@@ -642,7 +639,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     icon-name: "view-refresh-symbolic";
                                     tooltip-text: "Refresh Home";
                                     valign: center;
-                                    margin-end: 16;
                                     focus-on-click: false;
                                     styles ["flat", "circular"]
                                   }
@@ -699,7 +695,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Gtk.ScrolledWindow {
                               vexpand: true;
                               hscrollbar-policy: never;
-                              overlay-scrolling: false;
                               styles ["hesper-main-scroll"]
 
                               Gtk.Box {
@@ -707,8 +702,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 spacing: 22;
                                 margin-top: 20;
                                 margin-bottom: 24;
-                                margin-start: 24;
-                                margin-end: 8;
+                                margin-start: 28;
+                                margin-end: 28;
 
                                 Gtk.Box {
                                   orientation: horizontal;
@@ -733,7 +728,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     icon-name: "view-refresh-symbolic";
                                     tooltip-text: "Refresh New";
                                     valign: center;
-                                    margin-end: 16;
                                     focus-on-click: false;
                                     styles ["flat", "circular"]
                                   }
@@ -878,7 +872,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Gtk.ScrolledWindow {
                               vexpand: true;
                               hscrollbar-policy: never;
-                              overlay-scrolling: false;
                               styles ["hesper-main-scroll"]
 
                               Gtk.Box {
@@ -886,8 +879,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 spacing: 22;
                                 margin-top: 20;
                                 margin-bottom: 24;
-                                margin-start: 24;
-                                margin-end: 8;
+                                margin-start: 28;
+                                margin-end: 28;
 
                                 Gtk.Box {
                                   orientation: horizontal;
@@ -912,7 +905,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     icon-name: "view-refresh-symbolic";
                                     tooltip-text: "Refresh Radio";
                                     valign: center;
-                                    margin-end: 16;
                                     focus-on-click: false;
                                     styles ["flat", "circular"]
                                   }
@@ -960,8 +952,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                             orientation: horizontal;
                             spacing: 10;
                             margin-top: 20;
-                            margin-start: 24;
-                            margin-end: 20;
+                            margin-start: 28;
+                            margin-end: 28;
 
                             Gtk.Label library_heading_label {
                               label: "Songs";
@@ -1056,16 +1048,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
-                                        overlay-scrolling: false;
-                                        styles ["hesper-main-scroll"]
+                                                styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
                                           margin-top: 8;
                                           margin-bottom: 24;
-                                          margin-start: 24;
-                                          margin-end: 8;
+                                          margin-start: 28;
+                                          margin-end: 28;
 
                                           Gtk.FlowBox library_recently_added_grid {
                                             selection-mode: none;
@@ -1077,13 +1068,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             valign: start;
                                           }
 
-                                          Gtk.Button library_recently_added_more_btn {
-                                            label: "Load More";
-                                            halign: center;
-                                            visible: false;
-                                            focus-on-click: false;
-                                            styles ["pill"]
-                                          }
                                         }
                                       };
                                     }
@@ -1112,7 +1096,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                         Gtk.ScrolledWindow {
                                           vexpand: true;
                                           hscrollbar-policy: never;
-                                          width-request: 224;
+                                          width-request: 256;
                                           styles ["hesper-library-artists-master"]
                                           Gtk.Box {
                                             orientation: vertical;
@@ -1120,16 +1104,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             margin-top: 8;
                                             margin-bottom: 12;
                                             margin-start: 12;
-                                            margin-end: 8;
+                                            margin-end: 10;
                                             Gtk.ListBox library_artists_list {
                                               selection-mode: single;
-                                            }
-                                            Gtk.Button library_artists_more_btn {
-                                              label: "Load More";
-                                              halign: center;
-                                              visible: false;
-                                              focus-on-click: false;
-                                              styles ["pill"]
                                             }
                                           }
                                         }
@@ -1141,25 +1118,33 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           styles ["hesper-main-scroll"]
                                           Gtk.Box {
                                             orientation: vertical;
-                                            spacing: 12;
+                                            spacing: 22;
                                             margin-top: 12;
                                             margin-bottom: 24;
-                                            margin-start: 14;
-                                            margin-end: 10;
+                                            margin-start: 28;
+                                            margin-end: 28;
                                             Gtk.Box {
                                               spacing: 2;
+                                              Gtk.Label library_artist_plain_name {
+                                                hexpand: true;
+                                                ellipsize: end;
+                                                xalign: 0;
+                                                styles ["title-2"]
+                                              }
                                               Gtk.Button library_artist_open {
+                                                visible: false;
                                                 hexpand: true;
                                                 focus-on-click: false;
                                                 styles ["flat", "hesper-library-artist-open"]
                                                 child: Gtk.Box {
+                                                  halign: start;
                                                   spacing: 5;
                                                   Gtk.Label library_artist_name {
                                                     ellipsize: end;
                                                     xalign: 0;
                                                     styles ["title-2"]
                                                   }
-                                                  Gtk.Image { icon-name: "go-next-symbolic"; pixel-size: 14; }
+                                                  Gtk.Image library_artist_chevron { icon-name: "go-next-symbolic"; pixel-size: 14; visible: false; }
                                                 };
                                               }
                                               Gtk.Button library_artist_play {
@@ -1223,16 +1208,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
-                                        overlay-scrolling: false;
-                                        styles ["hesper-main-scroll"]
+                                                styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
                                           margin-top: 8;
                                           margin-bottom: 24;
-                                          margin-start: 24;
-                                          margin-end: 8;
+                                          margin-start: 28;
+                                          margin-end: 28;
 
                                           Gtk.FlowBox library_albums_grid {
                                             selection-mode: none;
@@ -1244,13 +1228,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             valign: start;
                                           }
 
-                                          Gtk.Button library_albums_more_btn {
-                                            label: "Load More";
-                                            halign: center;
-                                            visible: false;
-                                            focus-on-click: false;
-                                            styles ["pill"]
-                                          }
                                         }
                                       };
                                     }
@@ -1277,29 +1254,21 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
-                                        overlay-scrolling: false;
-                                        styles ["hesper-main-scroll"]
+                                                styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
                                           margin-top: 8;
                                           margin-bottom: 24;
-                                          margin-start: 24;
-                                          margin-end: 8;
+                                          margin-start: 28;
+                                          margin-end: 28;
 
                                           Gtk.ListBox library_songs_list {
                                             selection-mode: none;
                                             styles ["hesper-track-table"]
                                           }
 
-                                          Gtk.Button library_songs_more_btn {
-                                            label: "Load More";
-                                            halign: center;
-                                            visible: false;
-                                            focus-on-click: false;
-                                            styles ["pill"]
-                                          }
                                         }
                                       };
                                     }
@@ -1326,16 +1295,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
-                                        overlay-scrolling: false;
-                                        styles ["hesper-main-scroll"]
+                                                styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
                                           margin-top: 8;
                                           margin-bottom: 24;
-                                          margin-start: 24;
-                                          margin-end: 8;
+                                          margin-start: 28;
+                                          margin-end: 28;
 
                                           Gtk.FlowBox library_made_for_you_grid {
                                             selection-mode: none;
@@ -1347,13 +1315,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             valign: start;
                                           }
 
-                                          Gtk.Button library_made_for_you_more_btn {
-                                            label: "Load More";
-                                            halign: center;
-                                            visible: false;
-                                            focus-on-click: false;
-                                            styles ["pill"]
-                                          }
                                         }
                                       };
                                     }
@@ -1380,16 +1341,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       child: Gtk.ScrolledWindow {
                                         vexpand: true;
                                         hscrollbar-policy: never;
-                                        overlay-scrolling: false;
-                                        styles ["hesper-main-scroll"]
+                                                styles ["hesper-main-scroll"]
 
                                         Gtk.Box {
                                           orientation: vertical;
                                           spacing: 12;
                                           margin-top: 8;
                                           margin-bottom: 24;
-                                          margin-start: 24;
-                                          margin-end: 8;
+                                          margin-start: 28;
+                                          margin-end: 28;
 
                                           Gtk.FlowBox library_playlists_grid {
                                             selection-mode: none;
@@ -1401,13 +1361,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             valign: start;
                                           }
 
-                                          Gtk.Button library_playlists_more_btn {
-                                            label: "Load More";
-                                            halign: center;
-                                            visible: false;
-                                            focus-on-click: false;
-                                            styles ["pill"]
-                                          }
                                         }
                                       };
                                     }
@@ -1428,6 +1381,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                           Gtk.Stack collection_stack {
                             vexpand: true;
                             transition-type: none;
+
+                            Gtk.StackPage {
+                              name: "loading";
+                              child: Gtk.Box {
+                                halign: center;
+                                valign: center;
+                                Adw.Spinner collection_loading_spinner {
+                                  width-request: 28;
+                                  height-request: 28;
+                                }
+                              };
+                            }
 
                             Gtk.StackPage {
                               name: "signed_out";
@@ -1479,8 +1444,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                               child: Gtk.ScrolledWindow collection_scroll {
                                 vexpand: true;
                                 hscrollbar-policy: never;
-                                // Overlay indicators can collapse the styled scrollbar border below zero width.
-                                overlay-scrolling: false;
                                 styles ["hesper-main-scroll"]
 
                                 Gtk.Box {
@@ -1528,10 +1491,13 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             styles ["hesper-album-title"]
                                           }
 
-                                          Gtk.Button collection_artist_btn {
+                                          Gtk.FlowBox collection_artist_links {
+                                            visible: false;
+                                            selection-mode: none;
+                                            min-children-per-line: 1;
+                                            max-children-per-line: 30;
                                             halign: start;
-                                            focus-on-click: false;
-                                            styles ["flat", "hesper-album-artist"]
+                                            styles ["hesper-album-artist-links"]
                                           }
 
                                           Gtk.Label collection_subtitle_label {
@@ -1598,13 +1564,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     margin-start: 18;
                                     margin-end: 18;
 
-                                    Adw.Spinner collection_loading_spinner {
-                                      visible: false;
-                                      halign: center;
-                                      margin-top: 18;
-                                      margin-bottom: 18;
-                                    }
-
                                     Gtk.ListBox collection_tracks_list {
                                       selection-mode: none;
                                       styles ["hesper-track-table"]
@@ -1665,6 +1624,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                             transition-type: none;
 
                             Gtk.StackPage {
+                              name: "loading";
+                              child: Gtk.Box {
+                                halign: center;
+                                valign: center;
+                                Adw.Spinner artist_loading_spinner {
+                                  width-request: 28;
+                                  height-request: 28;
+                                }
+                              };
+                            }
+
+                            Gtk.StackPage {
                               name: "empty";
                               child: Adw.StatusPage artist_empty_status {
                                 icon-name: "audio-input-microphone-symbolic";
@@ -1679,8 +1650,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 Gtk.ScrolledWindow artist_scroll {
                                   vexpand: true;
                                   hscrollbar-policy: never;
-                                  overlay-scrolling: false;
-                                  styles ["hesper-main-scroll", "hesper-artist-surface"]
+                                    styles ["hesper-main-scroll", "hesper-artist-surface"]
 
                                   Gtk.Box {
                                     orientation: vertical;
@@ -1789,145 +1759,122 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       spacing: 24;
                                       margin-top: 18;
                                       margin-bottom: 24;
-                                      margin-start: 18;
-                                      margin-end: 18;
+                                      margin-start: 28;
+                                      margin-end: 28;
 
-                                      Adw.BreakpointBin artist_highlights_bin {
-                                        width-request: 220;
-                                        height-request: 1;
+                                      Gtk.Grid artist_highlights {
                                         visible: false;
+                                        column-homogeneous: true;
+                                        column-spacing: 18;
+                                        row-spacing: 20;
 
-                                        Adw.Breakpoint {
-                                          condition ("min-width: 500px")
-
-                                          setters {
-                                            artist_top_songs_list.min-children-per-line: 2;
-                                            artist_top_songs_list.max-children-per-line: 2;
+                                        Gtk.Box artist_latest_release_section {
+                                          orientation: vertical;
+                                          spacing: 10;
+                                          valign: start;
+                                          visible: false;
+                                          layout {
+                                            row: 0;
+                                            column: 0;
+                                            column-span: 7;
                                           }
-                                        }
 
-                                        Adw.Breakpoint artist_highlights_breakpoint {
-                                          condition ("min-width: 700px")
-
-                                          setters {
-                                            artist_top_songs_list.min-children-per-line: 3;
-                                            artist_top_songs_list.max-children-per-line: 3;
+                                          Gtk.Label {
+                                            label: "Latest Release";
+                                            xalign: 0.0;
+                                            styles ["title-3"]
                                           }
-                                        }
 
-                                        child: Gtk.Grid artist_highlights {
-                                          column-homogeneous: true;
-                                          column-spacing: 18;
-                                          row-spacing: 20;
+                                          Gtk.Box {
+                                            spacing: 8;
 
-                                          Gtk.Box artist_latest_release_section {
-                                            orientation: vertical;
-                                            spacing: 10;
-                                            valign: start;
-                                            visible: false;
-                                            layout {
-                                              row: 0;
-                                              column: 0;
-                                              column-span: 7;
-                                            }
+                                            Gtk.Button artist_latest_album_btn {
+                                              focus-on-click: false;
+                                              valign: center;
+                                              styles ["flat", "hesper-artist-latest-link"]
 
-                                            Gtk.Label {
-                                              label: "Latest Release";
-                                              xalign: 0.0;
-                                              styles ["title-3"]
-                                            }
-
-                                            Gtk.Box {
-                                              spacing: 8;
-
-                                              Gtk.Button artist_latest_album_btn {
-                                                focus-on-click: false;
-                                                valign: center;
-                                                styles ["flat", "hesper-artist-latest-link"]
-
-                                                child: $HesperArtworkFrame artist_latest_artwork {
-                                                  styles ["hesper-cover-card-art"]
+                                              child: $HesperArtworkFrame artist_latest_artwork {
+                                                styles ["hesper-cover-card-art"]
                                               };
                                             }
 
-                                              Gtk.Box {
-                                                orientation: vertical;
-                                                spacing: 4;
-                                                valign: center;
-                                                hexpand: true;
+                                            Gtk.Box {
+                                              orientation: vertical;
+                                              spacing: 4;
+                                              valign: center;
+                                              hexpand: true;
 
-                                                Gtk.Label artist_latest_date {
-                                                  xalign: 0.0;
-                                                  ellipsize: end;
-                                                  styles ["hesper-card-subtitle"]
-                                                }
-
-                                                Gtk.Label artist_latest_title {
-                                                  xalign: 0.0;
-                                                  ellipsize: end;
-                                                  styles ["hesper-card-title"]
-                                                }
-
-                                                Gtk.Label artist_latest_track_count {
-                                                  xalign: 0.0;
-                                                  ellipsize: end;
-                                                  styles ["hesper-card-subtitle"]
-                                                }
+                                              Gtk.Label artist_latest_date {
+                                                xalign: 0.0;
+                                                ellipsize: end;
+                                                styles ["hesper-card-subtitle"]
                                               }
 
-                                              Gtk.Button artist_latest_library_btn {
-                                                icon-name: "list-add-symbolic";
-                                                valign: center;
-                                                focus-on-click: false;
-                                                styles ["circular", "hesper-artist-secondary"]
+                                              Gtk.Label artist_latest_title {
+                                                xalign: 0.0;
+                                                ellipsize: end;
+                                                styles ["hesper-card-title"]
+                                              }
+
+                                              Gtk.Label artist_latest_track_count {
+                                                xalign: 0.0;
+                                                ellipsize: end;
+                                                styles ["hesper-card-subtitle"]
                                               }
                                             }
-                                          }
 
-                                          Gtk.Box artist_top_songs_section {
-                                            orientation: vertical;
-                                            valign: start;
-                                            hexpand: true;
-                                            spacing: 10;
-                                            visible: false;
-
-                                            layout {
-                                              row: 1;
-                                              column: 0;
-                                              column-span: 7;
-                                            }
-
-                                            Gtk.Button artist_top_songs_more_btn {
-                                              halign: start;
+                                            Gtk.Button artist_latest_library_btn {
+                                              icon-name: "list-add-symbolic";
+                                              valign: center;
                                               focus-on-click: false;
-                                              styles ["flat", "hesper-artist-top-songs-heading"]
-
-                                              Gtk.Box {
-                                                spacing: 6;
-
-                                                Gtk.Label {
-                                                  label: "Top Songs";
-                                                  xalign: 0.0;
-                                                  styles ["title-3"]
-                                                }
-
-                                                Gtk.Image {
-                                                  icon-name: "go-next-symbolic";
-                                                  pixel-size: 12;
-                                                }
-                                              }
-                                            }
-
-                                            Gtk.FlowBox artist_top_songs_list {
-                                              selection-mode: none;
-                                              homogeneous: true;
-                                              column-spacing: 12;
-                                              row-spacing: 2;
-                                              min-children-per-line: 1;
-                                              max-children-per-line: 1;
+                                              styles ["circular", "hesper-artist-secondary"]
                                             }
                                           }
-                                        };
+                                        }
+
+                                        Gtk.Box artist_top_songs_section {
+                                          orientation: vertical;
+                                          valign: start;
+                                          hexpand: true;
+                                          spacing: 10;
+                                          visible: false;
+
+                                          layout {
+                                            row: 1;
+                                            column: 0;
+                                            column-span: 7;
+                                          }
+
+                                          Gtk.Button artist_top_songs_more_btn {
+                                            halign: start;
+                                            focus-on-click: false;
+                                            styles ["flat", "hesper-artist-top-songs-heading"]
+
+                                            Gtk.Box {
+                                              spacing: 6;
+
+                                              Gtk.Label {
+                                                label: "Top Songs";
+                                                xalign: 0.0;
+                                                styles ["title-3"]
+                                              }
+
+                                              Gtk.Image {
+                                                icon-name: "go-next-symbolic";
+                                                pixel-size: 12;
+                                              }
+                                            }
+                                          }
+
+                                          Gtk.FlowBox artist_top_songs_list {
+                                            selection-mode: none;
+                                            homogeneous: true;
+                                            column-spacing: 12;
+                                            row-spacing: 2;
+                                            min-children-per-line: 1;
+                                            max-children-per-line: 1;
+                                          }
+                                        }
                                       }
 
                                       Gtk.Box artist_library_albums_section {
@@ -2014,14 +1961,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                         }
                                       }
 
-                                      Adw.Spinner artist_loading_spinner {
-                                        visible: false;
-                                        halign: center;
-                                        valign: start;
-                                        width-request: 28;
-                                        height-request: 28;
-                                      }
-
                                       Adw.StatusPage artist_empty_content_status {
                                         visible: false;
                                         icon-name: "audio-input-microphone-symbolic";
@@ -2032,6 +1971,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   }
                                 }
 
+                                [overlay]
+                                Gtk.Box artist_header_fade {
+                                  halign: fill;
+                                  valign: start;
+                                  height-request: 44;
+                                  opacity: 0.0;
+                                  can-target: false;
+                                  styles ["hesper-artist-header-fade"]
+                                }
                               };
                             }
                           }
@@ -2058,7 +2006,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Gtk.ScrolledWindow {
                               vexpand: true;
                               hscrollbar-policy: never;
-                              overlay-scrolling: false;
                               styles ["hesper-main-scroll"]
 
                               Gtk.Box {
@@ -2066,8 +2013,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 spacing: 20;
                                 margin-top: 20;
                                 margin-bottom: 24;
-                                margin-start: 24;
-                                margin-end: 8;
+                                margin-start: 28;
+                                margin-end: 28;
 
                                 Gtk.Box {
                                   orientation: horizontal;

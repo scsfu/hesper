@@ -25,6 +25,7 @@ pub(in crate::window) struct TrackTableState {
     metadata_columns: OnceCell<gtk::SizeGroup>,
     duration_column: OnceCell<gtk::SizeGroup>,
     menu: OnceCell<TrackMenu>,
+    artist_picker: OnceCell<gtk::Popover>,
 }
 
 #[derive(Clone)]
@@ -448,16 +449,37 @@ impl HesperWindow {
     }
 
     fn build_track_column(&self, track: &TrackTableRow<'_>, kind: SearchResultKind) -> gtk::Box {
+        let artists = &track.metadata.artists;
         let (title, id) = if kind == SearchResultKind::Artist {
-            (track.artist, track.metadata.artist_id.as_deref())
+            (track.artist, None)
         } else {
             (track.album, track.metadata.album_id.as_deref())
         };
         let label = track_column_label(title);
-        if title.trim().is_empty() {
+        if title.trim().is_empty() && (kind != SearchResultKind::Artist || artists.is_empty()) {
             return self.track_column_cell(&label);
         }
-        let action = if let Some(id) = id {
+        let button = gtk::Button::builder()
+            .child(&label)
+            .focus_on_click(false)
+            .css_classes(["flat", "hesper-track-column-link"])
+            .tooltip_text(title)
+            .build();
+        if kind == SearchResultKind::Artist && artists.len() > 1 {
+            let weak = self.downgrade();
+            let artists = artists.clone();
+            button.connect_clicked(move |button| {
+                if let Some(win) = weak.upgrade() {
+                    win.open_track_artist_picker(button, &artists);
+                }
+            });
+            return self.track_column_cell(&button);
+        }
+        let action = if kind == SearchResultKind::Artist
+            && let [artist] = artists.as_slice()
+        {
+            artist.open(title)
+        } else if let Some(id) = id {
             let item = SearchResultItem {
                 id: id.to_owned(),
                 kind,
@@ -482,18 +504,56 @@ impl HesperWindow {
                 artist: track.artist.to_owned(),
             }
         };
-        let button = gtk::Button::builder()
-            .child(&label)
-            .focus_on_click(false)
-            .build();
-        button.add_css_class("flat");
-        button.add_css_class("hesper-track-column-link");
-        button.set_tooltip_text(Some(title));
         let tx = self.imp().action_tx.clone();
         button.connect_clicked(move |_| {
             let _ = tx.try_send(action.clone());
         });
         self.track_column_cell(&button)
+    }
+
+    fn open_track_artist_picker(&self, button: &gtk::Button, artists: &[ArtistLink]) {
+        let imp = self.imp();
+        let Some(bounds) = button.compute_bounds(&*imp.track_menu_overlay) else {
+            return;
+        };
+        let picker = imp.track_table_state.artist_picker.get_or_init(|| {
+            let popover = gtk::Popover::new();
+            popover.set_position(gtk::PositionType::Bottom);
+            imp.track_menu_overlay.add_overlay(&popover);
+            popover
+        });
+        let choices = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for artist in artists {
+            let label = track_menu_label(artist.label(&artist.id));
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_max_width_chars(30);
+            let choice = track_menu_button(&label);
+            let action = artist.open(&artist.id);
+            let weak = picker.downgrade();
+            let tx = imp.action_tx.clone();
+            choice.connect_clicked(move |_| {
+                if let Some(picker) = weak.upgrade() {
+                    picker.popdown();
+                }
+                let _ = tx.try_send(action.clone());
+            });
+            choices.append(&choice);
+        }
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(260)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .child(&choices)
+            .build();
+        picker.set_child(Some(&scroll));
+        picker.set_pointing_to(Some(&gdk::Rectangle::new(
+            bounds.x().round() as i32,
+            bounds.y().round() as i32,
+            bounds.width().round() as i32,
+            bounds.height().round() as i32,
+        )));
+        picker.popup();
     }
 
     fn track_column_cell(&self, child: &impl IsA<gtk::Widget>) -> gtk::Box {
@@ -592,6 +652,11 @@ impl HesperWindow {
             .unwrap()
             .popover
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn track_artist_picker(&self) -> Option<&gtk::Popover> {
+        self.imp().track_table_state.artist_picker.get()
     }
 }
 

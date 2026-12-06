@@ -90,6 +90,32 @@ headerbar.hesper-content-header.over-artist.on-light label {
   text-shadow: 0 1px 3px alpha(white, 0.64);
 }
 
+headerbar.hesper-content-header.over-artist button.hesper-content-back {
+  background-color: alpha(black, 0.36);
+}
+
+headerbar.hesper-content-header.over-artist button.hesper-content-back:hover {
+  background-color: alpha(black, 0.52);
+}
+
+headerbar.hesper-content-header.over-artist.on-light button.hesper-content-back {
+  background-color: alpha(white, 0.48);
+}
+
+headerbar.hesper-content-header.over-artist.on-light button.hesper-content-back:hover {
+  background-color: alpha(white, 0.66);
+}
+
+.hesper-artist-header-fade {
+  background-image: linear-gradient(to bottom,
+    alpha(var(--hesper-page-bg), 0.97) 0%,
+    alpha(var(--hesper-page-bg), 0.95) 32%,
+    alpha(var(--hesper-page-bg), 0.72) 64%,
+    alpha(var(--hesper-page-bg), 0.26) 88%,
+    transparent 100%);
+  transition: background-image 380ms ease-in-out;
+}
+
 /* 侧边栏官方三大分组、胶囊行与用户歌单列表 */
 .hesper-nav-section-header {
   padding: 10px 24px 2px 24px;
@@ -179,17 +205,21 @@ button.hesper-library-artist-action {
 }
 
 /* 资料库 / 艺人 / 发现页封面卡片与详情封面 */
+flowbox.hesper-cover-grid > flowboxchild,
 button.hesper-cover-card {
-  padding: 4px;
+  padding: 0;
+  border: none;
+}
+
+button.hesper-cover-card {
   border-radius: 12px;
   background-color: transparent;
-  border: 1px solid transparent;
-  transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+  transition: background-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
 }
 
 button.hesper-cover-card:hover {
   background-color: alpha(currentColor, 0.06);
-  border-color: alpha(currentColor, 0.06);
+  box-shadow: 0 0 0 3px alpha(currentColor, 0.06);
 }
 
 button.hesper-cover-card:active {
@@ -239,6 +269,10 @@ button.hesper-album-artist {
   padding: 2px 0;
   min-height: 22px;
   min-width: 0;
+}
+
+flowbox.hesper-album-artist-links > flowboxchild {
+  padding: 0;
 }
 
 button.hesper-collection-circle,
@@ -1395,13 +1429,13 @@ button.hesper-category-card {
   padding: 0px;
   border-radius: 12px;
   background-color: alpha(currentColor, 0.06);
-  border: 1px solid alpha(white, 0.14);
-  box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.16);
-  transition: border-color 140ms ease, transform 120ms ease;
+  border: none;
+  box-shadow: inset 0 0 0 1px alpha(white, 0.14), 0px 4px 12px rgba(0, 0, 0, 0.16);
+  transition: box-shadow 140ms ease, transform 120ms ease;
 }
 
 button.hesper-category-card:hover {
-  border-color: alpha(white, 0.28);
+  box-shadow: inset 0 0 0 1px alpha(white, 0.28), 0px 4px 12px rgba(0, 0, 0, 0.16);
 }
 
 button.hesper-category-card:active {
@@ -1489,46 +1523,55 @@ button.hesper-genre-chip.is-selected {
   border: 1px solid alpha(currentColor, 0.10);
 }
 
-scrolledwindow.hesper-main-scroll > scrollbar.vertical {
+.hesper-window scrollbar,
+.hesper-window scrollbar > range,
+.hesper-window scrollbar > range > trough {
   background-color: transparent;
   background-image: none;
   border: none;
   box-shadow: none;
-  padding: 4px 6px 4px 0px;
-  min-width: 12px;
-}
-
-scrolledwindow.hesper-main-scroll > scrollbar.vertical > range {
-  background-color: transparent;
-  border: none;
+  transition: none;
   padding: 0px;
   margin: 0px;
 }
 
-scrolledwindow.hesper-main-scroll > scrollbar.vertical > range > trough {
-  background-color: transparent;
-  border: none;
-  box-shadow: none;
-  padding: 0px;
-  margin: 0px;
-  min-width: 6px;
+.hesper-window scrollbar.vertical,
+.hesper-window scrollbar.vertical > range > trough {
+  min-width: 5px;
 }
 
-scrolledwindow.hesper-main-scroll > scrollbar.vertical > range > trough > slider {
-  min-width: 6px;
-  min-height: 36px;
+.hesper-window scrollbar.horizontal,
+.hesper-window scrollbar.horizontal > range > trough {
+  min-height: 5px;
+}
+
+.hesper-window scrollbar slider {
   border-radius: 9999px;
   margin: 0px;
   border: none;
+  padding: 0px;
+  /* The default overlay inset would exceed the width of this slider. */
+  outline: none;
+  outline-offset: 0px;
   background-color: alpha(currentColor, 0.22);
   transition: background-color 140ms ease;
 }
 
-scrolledwindow.hesper-main-scroll > scrollbar.vertical:hover > range > trough > slider,
-scrolledwindow.hesper-main-scroll > scrollbar.vertical > range > trough > slider:hover {
+.hesper-window scrollbar.vertical slider {
+  min-width: 5px;
+  min-height: 36px;
+}
+
+.hesper-window scrollbar.horizontal slider {
+  min-width: 36px;
+  min-height: 5px;
+}
+
+.hesper-window scrollbar:hover slider,
+.hesper-window scrollbar slider:hover {
   background-color: alpha(currentColor, 0.40);
 }
 
-scrolledwindow.hesper-main-scroll > scrollbar.vertical > range > trough > slider:active {
+.hesper-window scrollbar slider:active {
   background-color: alpha(currentColor, 0.56);
 }

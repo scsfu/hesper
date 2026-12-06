@@ -26,9 +26,11 @@ impl HesperWindow {
         let weak = self.downgrade();
         imp.library_artist_open.connect_clicked(move |_| {
             if let Some(win) = weak.upgrade()
-                && let Some(item) = win.imp().library_artist_selection.borrow().clone()
+                && let Some(mut item) = win.imp().library_artist_selection.borrow().clone()
+                && let Some(catalog_id) = win.imp().library_artist_catalog_id.borrow().clone()
             {
-                win.emit_action(UiAction::OpenLibraryItem(item));
+                item.id = catalog_id;
+                win.emit_action(UiAction::OpenSearchResult(item));
             }
         });
         for (button, shuffle) in [
@@ -105,17 +107,21 @@ impl HesperWindow {
         imp.library_artist_status.set_visible(false);
         imp.library_artist_play.set_sensitive(false);
         imp.library_artist_shuffle.set_sensitive(false);
-        imp.library_artist_open.set_sensitive(item.is_some());
+        imp.library_artist_open.set_visible(false);
+        imp.library_artist_chevron.set_visible(false);
+        imp.library_artist_plain_name.set_visible(item.is_some());
         imp.library_artist_loading.set_visible(item.is_some());
         *imp.library_artist_selection.borrow_mut() = item.clone();
         if let Some(item) = item {
             imp.library_artist_name.set_label(&item.title);
+            imp.library_artist_plain_name.set_label(&item.title);
             self.emit_action(UiAction::LoadLibraryArtist {
                 id: item.id,
                 request,
             });
         } else {
             imp.library_artist_name.set_label("");
+            imp.library_artist_plain_name.set_label("");
         }
     }
 
@@ -130,6 +136,10 @@ impl HesperWindow {
             return;
         }
         if let Some((catalog_id, favorite)) = identity {
+            let mapped = catalog_id.is_some();
+            imp.library_artist_open.set_visible(mapped);
+            imp.library_artist_chevron.set_visible(mapped);
+            imp.library_artist_plain_name.set_visible(!mapped);
             self.set_library_artist_favorite(catalog_id.as_ref().map(|_| favorite));
             *imp.library_artist_catalog_id.borrow_mut() = catalog_id;
         }
@@ -255,6 +265,11 @@ mod tests {
             );
             assert!(imp.library_artist_loading.get_visible());
             assert!(!imp.library_artist_favorite.is_sensitive());
+            assert!(!imp.library_artist_open.get_visible());
+            assert!(imp.library_artist_plain_name.get_visible());
+            win.set_library_artist(beta_request, Some((None, false)), None);
+            imp.library_artist_open.emit_clicked();
+            assert!(rx.try_recv().is_err());
 
             let album = item("l.album", "Saved album", SearchResultKind::Album);
             win.set_library_artist(
@@ -276,19 +291,26 @@ mod tests {
                 .last_child()
                 .and_downcast::<gtk::ScrolledWindow>()
                 .unwrap();
-            assert!(panes.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
+            let minimum = panes.measure(gtk::Orientation::Horizontal, -1).0;
+            assert!(minimum <= 500, "artist panes need {minimum}px");
             panes.allocate(500, 640, -1, None);
+            assert_ne!(master.vadjustment(), detail.vadjustment());
+            panes.allocate(760, 640, -1, None);
             assert!(
-                (220..=240).contains(&master.width()),
+                (250..=270).contains(&master.width()),
                 "master allocated {}px, detail allocated {}px",
                 master.width(),
                 detail.width()
             );
             assert!(master.width() < detail.width());
-            assert_ne!(master.vadjustment(), detail.vadjustment());
 
             imp.library_artist_open.emit_clicked();
-            assert_eq!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(beta.clone())));
+            let mut catalog_artist = beta.clone();
+            catalog_artist.id = "202".into();
+            assert_eq!(
+                rx.try_recv(),
+                Ok(UiAction::OpenSearchResult(catalog_artist))
+            );
             let album_card = imp
                 .library_artist_albums
                 .child_at_index(0)
@@ -296,6 +318,12 @@ mod tests {
                 .child()
                 .and_downcast::<gtk::Button>()
                 .unwrap();
+            let title_x = imp.library_artist_name.compute_bounds(&detail).unwrap().x();
+            let first_card_x = album_card.compute_bounds(&detail).unwrap().x();
+            let actions = imp.library_artist_favorite.compute_bounds(&detail).unwrap();
+            assert_eq!(title_x, 28.0);
+            assert_eq!(first_card_x, title_x);
+            assert_eq!(detail.width() as f32 - actions.x() - actions.width(), 28.0);
             album_card.emit_clicked();
             assert_eq!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(album)));
             for (button, shuffle) in [
