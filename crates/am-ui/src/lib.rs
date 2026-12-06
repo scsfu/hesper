@@ -33,8 +33,8 @@ pub use lyrics_page::{
     compute_poster_cover_side, format_lyrics_badge_label,
 };
 pub use palette::{
-    DecodedRgbaImage, DynamicCssManager, PaletteError, PalettePair, THEME_CLASS_DARK,
-    THEME_CLASS_LIGHT, THEME_CLASS_OPAQUE, decode_thumbnail_rgba,
+    ArtworkLuminance, DecodedRgbaImage, DynamicCssManager, PaletteError, PalettePair,
+    THEME_CLASS_DARK, THEME_CLASS_LIGHT, THEME_CLASS_OPAQUE, decode_thumbnail_rgba,
     decode_thumbnail_rgba_with_palette, default_palette_for_scheme,
     extract_palette_from_image_bytes, extract_palette_pair_from_image_bytes, generate_palette_css,
     palette_pair_from_seed, sync_window_opaque_class, sync_window_theme_class,

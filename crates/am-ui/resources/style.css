@@ -57,14 +57,37 @@
   --sidebar-bg-color: transparent;
 }
 
-.hesper-sidebar-surface,
-headerbar.hesper-header-surface {
+.hesper-sidebar-surface {
   background-color: alpha(var(--hesper-chrome-bg), 0.84);
   transition: background-color 380ms ease-in-out;
 }
 
-.hesper-sidebar-surface headerbar.hesper-header-surface {
+headerbar.hesper-header-surface,
+headerbar.hesper-content-header {
   background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border-style: none;
+}
+
+headerbar.hesper-content-header,
+headerbar.hesper-content-header windowcontrols button,
+headerbar.hesper-content-header button.flat {
+  color: #fff;
+}
+
+headerbar.hesper-content-header.on-light,
+headerbar.hesper-content-header.on-light windowcontrols button,
+headerbar.hesper-content-header.on-light button.flat {
+  color: #15151a;
+}
+
+headerbar.hesper-content-header.over-artist label {
+  text-shadow: 0 1px 3px alpha(black, 0.50);
+}
+
+headerbar.hesper-content-header.over-artist.on-light label {
+  text-shadow: 0 1px 3px alpha(white, 0.64);
 }
 
 /* 侧边栏官方三大分组、胶囊行与用户歌单列表 */
@@ -105,6 +128,54 @@ headerbar.hesper-header-surface {
   border-top: 1px solid alpha(currentColor, 0.08);
   padding-top: 6px;
   margin-top: 2px;
+}
+
+.hesper-library-artists-master,
+.hesper-library-artists-master list {
+  background-color: transparent;
+}
+
+row.hesper-library-artist-row {
+  min-height: 40px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+
+row.hesper-library-artist-row:hover {
+  background-color: alpha(currentColor, 0.06);
+}
+
+row.hesper-library-artist-row:selected,
+row.hesper-library-artist-row:selected:hover {
+  background-color: alpha(currentColor, 0.12);
+  color: inherit;
+}
+
+.hesper-library-artist-avatar {
+  border-radius: 9999px;
+  background-color: alpha(currentColor, 0.08);
+}
+
+.hesper-library-artist-avatar image {
+  opacity: 0;
+}
+
+button.hesper-library-artist-open {
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 4px 0 0;
+  border-radius: 6px;
+}
+
+button.hesper-library-artist-open image {
+  opacity: 0.72;
+}
+
+button.hesper-library-artist-action {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
 }
 
 /* 资料库 / 艺人 / 发现页封面卡片与详情封面 */
@@ -221,7 +292,14 @@ button.hesper-complete-album:hover label {
 .hesper-artist-hero-gradient {
   border: none;
   background-image: linear-gradient(to bottom,
-    transparent 24%, alpha(#000, 0.48) 72%, var(--hesper-page-bg) 100%);
+    transparent 45%,
+    alpha(var(--hesper-page-bg), 0.04) 51%,
+    alpha(var(--hesper-page-bg), 0.15) 60%,
+    alpha(var(--hesper-page-bg), 0.36) 70%,
+    alpha(var(--hesper-page-bg), 0.64) 81%,
+    alpha(var(--hesper-page-bg), 0.87) 91%,
+    alpha(var(--hesper-page-bg), 0.97) 97%,
+    var(--hesper-page-bg) 100%);
   transition: background-image 380ms ease-in-out;
 }
 
@@ -249,26 +327,32 @@ button.hesper-artist-play:hover {
   background-color: #ddd8e4;
 }
 
+button.hesper-artist-play image {
+  margin-left: 2px;
+}
+
 button.hesper-artist-play:disabled {
   opacity: 0.56;
 }
 
-button.hesper-artist-secondary,
-button.hesper-artist-back {
+button.hesper-artist-secondary {
   min-width: 36px;
   min-height: 36px;
   padding: 0;
   border: none;
 }
 
-.hesper-artist-hero-controls button.hesper-artist-secondary,
-button.hesper-artist-back {
+.hesper-artist-hero-controls button.hesper-artist-secondary {
   color: #fff;
   background-color: alpha(#121218, 0.74);
 }
 
-.hesper-artist-hero-controls button.hesper-artist-secondary:hover,
-button.hesper-artist-back:hover {
+.hesper-artist-hero-controls button.hesper-artist-secondary {
+  min-width: 40px;
+  min-height: 40px;
+}
+
+.hesper-artist-hero-controls button.hesper-artist-secondary:hover {
   background-color: alpha(#393941, 0.92);
 }
 
@@ -285,12 +369,6 @@ button.hesper-artist-top-songs-heading {
 button.hesper-artist-top-songs-heading:hover {
   color: var(--accent-color);
   background-color: transparent;
-}
-
-.hesper-artist-sticky-bar {
-  padding: 6px 18px;
-  background-color: @window_bg_color;
-  border-bottom: 1px solid alpha(currentColor, 0.10);
 }
 
 searchentry.hesper-search-entry,
@@ -1112,14 +1190,15 @@ togglebutton.hesper-drawer-mode-pill:hover {
 
 .hesper-track-table > row.hesper-track-table-row,
 .hesper-track-table > row.hesper-track-table-header {
-  border-bottom: 1px solid alpha(white, 0.08);
+  border: none;
   border-radius: 0;
-  padding: 4px 8px;
+  padding: 4px 0;
+  box-shadow: inset 0 -1px 0 alpha(white, 0.08);
 }
 
 .hesper-light .hesper-track-table > row.hesper-track-table-row,
 .hesper-light .hesper-track-table > row.hesper-track-table-header {
-  border-bottom-color: alpha(black, 0.08);
+  box-shadow: inset 0 -1px 0 alpha(black, 0.08);
 }
 
 .hesper-track-table > row.hesper-track-table-row:hover {

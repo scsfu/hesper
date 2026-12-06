@@ -380,11 +380,14 @@ template $HesperWindow: Adw.ApplicationWindow {
               content: Adw.NavigationPage content_nav_page {
                 title: "Search";
 
-                child: Adw.ToolbarView {
+                child: Adw.ToolbarView content_toolbar_view {
+                  top-bar-style: flat;
+
                   [top]
-                  Adw.HeaderBar {
+                  Adw.HeaderBar content_header {
                     show-back-button: false;
-                    styles ["hesper-header-surface"]
+                    show-start-title-buttons: false;
+                    styles ["flat", "hesper-content-header"]
                     title-widget: Adw.WindowTitle header_title {
                       title: "Search";
                     };
@@ -393,7 +396,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                     Gtk.Button content_back_button {
                       icon-name: "go-previous-symbolic";
                       tooltip-text: "Back to Sidebar";
+                      focus-on-click: false;
                       visible: false;
+                      styles ["flat", "circular"]
                     }
 
                   }
@@ -1102,31 +1107,95 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                     Gtk.StackPage {
                                       name: "list";
-                                      child: Gtk.ScrolledWindow {
+                                      child: Gtk.Box {
                                         vexpand: true;
-                                        hscrollbar-policy: never;
-                                        overlay-scrolling: false;
-                                        styles ["hesper-main-scroll"]
-
-                                        Gtk.Box {
-                                          orientation: vertical;
-                                          spacing: 12;
-                                          margin-top: 8;
-                                          margin-bottom: 24;
-                                          margin-start: 24;
-                                          margin-end: 8;
-
-                                          Gtk.ListBox library_artists_list {
-                                            selection-mode: none;
-                                            styles ["boxed-list"]
+                                        Gtk.ScrolledWindow {
+                                          vexpand: true;
+                                          hscrollbar-policy: never;
+                                          width-request: 224;
+                                          styles ["hesper-library-artists-master"]
+                                          Gtk.Box {
+                                            orientation: vertical;
+                                            spacing: 8;
+                                            margin-top: 8;
+                                            margin-bottom: 12;
+                                            margin-start: 12;
+                                            margin-end: 8;
+                                            Gtk.ListBox library_artists_list {
+                                              selection-mode: single;
+                                            }
+                                            Gtk.Button library_artists_more_btn {
+                                              label: "Load More";
+                                              halign: center;
+                                              visible: false;
+                                              focus-on-click: false;
+                                              styles ["pill"]
+                                            }
                                           }
-
-                                          Gtk.Button library_artists_more_btn {
-                                            label: "Load More";
-                                            halign: center;
-                                            visible: false;
-                                            focus-on-click: false;
-                                            styles ["pill"]
+                                        }
+                                        Gtk.Separator { orientation: vertical; }
+                                        Gtk.ScrolledWindow {
+                                          hexpand: true;
+                                          vexpand: true;
+                                          hscrollbar-policy: never;
+                                          styles ["hesper-main-scroll"]
+                                          Gtk.Box {
+                                            orientation: vertical;
+                                            spacing: 12;
+                                            margin-top: 12;
+                                            margin-bottom: 24;
+                                            margin-start: 14;
+                                            margin-end: 10;
+                                            Gtk.Box {
+                                              spacing: 2;
+                                              Gtk.Button library_artist_open {
+                                                hexpand: true;
+                                                focus-on-click: false;
+                                                styles ["flat", "hesper-library-artist-open"]
+                                                child: Gtk.Box {
+                                                  spacing: 5;
+                                                  Gtk.Label library_artist_name {
+                                                    ellipsize: end;
+                                                    xalign: 0;
+                                                    styles ["title-2"]
+                                                  }
+                                                  Gtk.Image { icon-name: "go-next-symbolic"; pixel-size: 14; }
+                                                };
+                                              }
+                                              Gtk.Button library_artist_play {
+                                                icon-name: "media-playback-start-symbolic";
+                                                tooltip-text: "Play Saved Albums";
+                                                focus-on-click: false;
+                                                styles ["flat", "circular", "hesper-library-artist-action"]
+                                              }
+                                              Gtk.Button library_artist_shuffle {
+                                                icon-name: "media-playlist-shuffle-symbolic";
+                                                tooltip-text: "Shuffle Saved Albums";
+                                                focus-on-click: false;
+                                                styles ["flat", "circular", "hesper-library-artist-action"]
+                                              }
+                                              Gtk.Button library_artist_favorite {
+                                                icon-name: "hesper-star-outline-symbolic";
+                                                tooltip-text: "Favorite Artist";
+                                                focus-on-click: false;
+                                                styles ["flat", "circular", "hesper-library-artist-action"]
+                                              }
+                                            }
+                                            Gtk.Spinner library_artist_loading { spinning: true; halign: center; visible: false; }
+                                            Gtk.Label library_artist_status {
+                                              wrap: true;
+                                              xalign: 0;
+                                              visible: false;
+                                              styles ["dim-label"]
+                                            }
+                                            Gtk.FlowBox library_artist_albums {
+                                              selection-mode: none;
+                                              min-children-per-line: 1;
+                                              max-children-per-line: 10;
+                                              column-spacing: 12;
+                                              row-spacing: 12;
+                                              valign: start;
+                                            }
                                           }
                                         }
                                       };
@@ -1437,15 +1506,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       margin-start: 18;
                                       margin-end: 18;
 
-                                      Gtk.Button collection_back_btn {
-                                        icon-name: "go-previous-symbolic";
-                                        tooltip-text: "Back";
-                                        halign: start;
-                                        focus-on-click: false;
-                                        styles ["flat", "circular"]
-                                      }
-
-                                      Gtk.Box {
+                                      Gtk.Box collection_artwork_row {
                                         orientation: horizontal;
                                         spacing: 16;
 
@@ -1549,7 +1610,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       styles ["hesper-track-table"]
                                     }
 
-                                    Gtk.Box {
+                                    Gtk.Box collection_footer {
                                       orientation: vertical;
                                       spacing: 4;
                                       margin-top: 12;
@@ -1685,18 +1746,26 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           halign: center;
 
                                           Gtk.Button artist_bio_btn {
-                                            icon-name: "dialog-information-symbolic";
                                             tooltip-text: "About the Artist";
                                             valign: center;
                                             focus-on-click: false;
                                             styles ["circular", "hesper-artist-secondary"]
+
+                                            child: Gtk.Image {
+                                              icon-name: "help-about-symbolic";
+                                              pixel-size: 20;
+                                            };
                                           }
 
                                           Gtk.Button artist_play_btn {
-                                            icon-name: "media-playback-start-symbolic";
                                             tooltip-text: "Play Top Songs";
                                             focus-on-click: false;
                                             styles ["circular", "hesper-artist-play"]
+
+                                            child: Gtk.Image {
+                                              icon-name: "media-playback-start-symbolic";
+                                              pixel-size: 24;
+                                            };
                                           }
 
                                           Gtk.Button artist_favorite_btn {
@@ -1704,21 +1773,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             valign: center;
                                             focus-on-click: false;
                                             styles ["circular", "hesper-artist-secondary"]
+
+                                            child: Gtk.Image artist_favorite_icon {
+                                              icon-name: "non-starred-symbolic";
+                                              pixel-size: 20;
+                                            };
                                           }
                                         }
                                       }
 
-                                      [overlay]
-                                      Gtk.Button artist_back_btn {
-                                        icon-name: "go-previous-symbolic";
-                                        tooltip-text: "Back";
-                                        halign: start;
-                                        valign: start;
-                                        margin-top: 12;
-                                        margin-start: 18;
-                                        focus-on-click: false;
-                                        styles ["circular", "hesper-artist-back"]
-                                      }
                                     }
 
                                     Gtk.Box {
@@ -1969,35 +2032,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   }
                                 }
 
-                                [overlay]
-                                Gtk.Box artist_sticky_bar {
-                                  spacing: 10;
-                                  valign: start;
-                                  opacity: 0.0;
-                                  visible: false;
-                                  styles ["hesper-artist-sticky-bar"]
-
-                                  Gtk.Button artist_sticky_back_btn {
-                                    icon-name: "go-previous-symbolic";
-                                    tooltip-text: "Back";
-                                    focus-on-click: false;
-                                    styles ["flat", "circular"]
-                                  }
-
-                                  Gtk.Label artist_sticky_title {
-                                    xalign: 0.0;
-                                    ellipsize: end;
-                                    hexpand: true;
-                                    styles ["title-4"]
-                                  }
-
-                                  Gtk.Button artist_sticky_play_btn {
-                                    icon-name: "media-playback-start-symbolic";
-                                    tooltip-text: "Play Top Songs";
-                                    focus-on-click: false;
-                                    styles ["suggested-action", "circular"]
-                                  }
-                                }
                               };
                             }
                           }
@@ -2038,14 +2072,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 Gtk.Box {
                                   orientation: horizontal;
                                   spacing: 12;
-
-                                  Gtk.Button browse_drilldown_back_btn {
-                                    icon-name: "go-previous-symbolic";
-                                    tooltip-text: "Back";
-                                    valign: center;
-                                    focus-on-click: false;
-                                    styles ["flat", "circular"]
-                                  }
 
                                   Gtk.Box {
                                     orientation: vertical;

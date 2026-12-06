@@ -44,6 +44,70 @@ pub struct DecodedRgbaImage {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    pub luminance: Option<ArtworkLuminance>,
+}
+
+const LUMINANCE_BANDS: usize = 24;
+
+/// Vertical luminance samples of decoded Hero artwork, including source alpha.
+#[derive(Clone, Debug)]
+pub struct ArtworkLuminance {
+    aspect_ratio: f32,
+    bands: [(f32, f32); LUMINANCE_BANDS],
+}
+
+impl ArtworkLuminance {
+    pub(crate) fn from_rgba(rgba: &image::RgbaImage) -> Self {
+        let (width, height) = rgba.dimensions();
+        let bands = std::array::from_fn(|band| {
+            let top = band as u32 * height / LUMINANCE_BANDS as u32;
+            let bottom = ((band + 1) as u32 * height / LUMINANCE_BANDS as u32).max(top + 1);
+            let (mut sum, mut alpha_sum, mut count) = (0.0, 0.0, 0);
+            for y in (top..bottom).step_by(3) {
+                for x in (0..width).step_by(3) {
+                    let [r, g, b, a] = rgba.get_pixel(x, y).0.map(|c| f32::from(c) / 255.0);
+                    sum += luminance(r, g, b) * a;
+                    alpha_sum += a;
+                    count += 1;
+                }
+            }
+            (sum / count as f32, alpha_sum / count as f32)
+        });
+        Self {
+            aspect_ratio: width as f32 / height as f32,
+            bands,
+        }
+    }
+
+    /// Sample the slice of the centered cover crop currently behind the toolbar.
+    pub(crate) fn behind_header(
+        &self,
+        width: f32,
+        height: f32,
+        top: f32,
+        header_height: f32,
+        background: f32,
+    ) -> f32 {
+        let cover_height = height.max(width / self.aspect_ratio);
+        let crop_top = (cover_height - height) * 0.5;
+        let average = (0..4)
+            .map(|sample| {
+                let y = top + header_height * (sample as f32 + 0.5) / 4.0;
+                if y >= height {
+                    return background;
+                }
+                let index = ((crop_top + y).max(0.0) / cover_height * LUMINANCE_BANDS as f32)
+                    .floor() as usize;
+                let (value, alpha) = self.bands[index.min(LUMINANCE_BANDS - 1)];
+                value + background * (1.0 - alpha)
+            })
+            .sum::<f32>();
+        average / 4.0
+    }
+}
+
+pub(crate) fn luminance(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 /// 在后台线程将封面字节解码并按比例缩放为 RGBA8 缩略图（兼顾正方封面、宽版 Hero 与高清小图；严禁在 GTK 主线程同步解码）。
@@ -79,11 +143,14 @@ pub fn decode_thumbnail_rgba_with_palette(
     } else {
         rgba
     };
+    let luminance = (extract_palette || size == crate::ARTIST_BLUR_THUMBNAIL_PX)
+        .then(|| ArtworkLuminance::from_rgba(&rgba));
     Some((
         DecodedRgbaImage {
             width: rgba.width(),
             height: rgba.height(),
             pixels: rgba.into_raw(),
+            luminance,
         },
         palette,
     ))
@@ -260,20 +327,16 @@ pub fn generate_palette_css(palette: &DynamicPalette) -> String {
         palette.surface_container.b,
         (palette.surface_container.a + 0.03).clamp(0.0, 1.0),
     );
-    let is_default = *palette == default_palette_for_scheme(palette.is_dark);
-    let (base, tint_strength, translucent_alpha) = if palette.is_dark {
-        (RgbaColor::rgb(0.078, 0.078, 0.094), 0.38, 0.72)
-    } else {
-        (RgbaColor::rgb(0.965, 0.961, 0.980), 0.22, 0.76)
-    };
-    // M3's primary container is already tone-mapped. Blending it into the neutral base
-    // further limits brightness and chroma without clipping individual hue channels.
-    let (page, chrome) = if is_default {
-        (base, blend_rgba(base, palette.surface_container, 0.78))
-    } else {
-        let page = blend_rgba(base, palette.fluid_stops[0], tint_strength);
-        (page, blend_rgba(page, palette.surface_container, 0.62))
-    };
+    let page = page_background(palette);
+    let (chrome_strength, translucent_alpha) = (
+        if *palette == default_palette_for_scheme(palette.is_dark) {
+            0.78
+        } else {
+            0.62
+        },
+        if palette.is_dark { 0.72 } else { 0.76 },
+    );
+    let chrome = blend_rgba(page, palette.surface_container, chrome_strength);
     let translucent_page = RgbaColor::new(page.r, page.g, page.b, translucent_alpha);
     format!(
         ".hesper-window {{\n  --accent-bg-color: {};\n  --accent-fg-color: {};\n  --hesper-surface-tint: {};\n  --hesper-surface-container: {};\n  --hesper-surface-container-high: {};\n  --hesper-on-surface: {};\n  --hesper-on-surface-muted: {};\n  --hesper-page-bg: {};\n  --hesper-page-alpha: {};\n  --hesper-chrome-bg: {};\n}}\n",
@@ -288,6 +351,20 @@ pub fn generate_palette_css(palette: &DynamicPalette) -> String {
         format_css_rgba(translucent_page),
         format_css_rgba(RgbaColor::rgb(chrome.r, chrome.g, chrome.b)),
     )
+}
+
+pub(crate) fn page_background(palette: &DynamicPalette) -> RgbaColor {
+    let (base, tint_strength) = if palette.is_dark {
+        (RgbaColor::rgb(0.078, 0.078, 0.094), 0.38)
+    } else {
+        (RgbaColor::rgb(0.965, 0.961, 0.980), 0.22)
+    };
+    // The primary container is already tone-mapped. The base further limits brightness and chroma.
+    if *palette == default_palette_for_scheme(palette.is_dark) {
+        base
+    } else {
+        blend_rgba(base, palette.fluid_stops[0], tint_strength)
+    }
 }
 
 /// 可复用的单一 `gtk::CssProvider` 管理器，防止频繁换肤时叠加重复 Provider。

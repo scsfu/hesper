@@ -5,11 +5,15 @@ const TRACK_PLAYING_ICON: &str = "hesper-track-playing-symbolic";
 const SONG_COLUMN_WIDTH: i32 = 96;
 const COLUMN_AVAILABLE_WIDTH: i32 = 72;
 const COLUMN_GAP: i32 = 10;
-const LEAD_GAP: i32 = 7;
+const LEAD_GAP: i32 = 8;
 const COVER_WIDTH: i32 = 40;
 const STAR_WIDTH: i32 = 16;
+const ROW_INSET: i32 = 8;
+const ALBUM_NUMBER_WIDTH: i32 = 20;
 const DURATION_WIDTH: i32 = 42;
 const MENU_WIDTH: i32 = 32;
+
+pub(super) const COLLECTION_LEAD_OFFSET: i32 = ROW_INSET + STAR_WIDTH + LEAD_GAP;
 
 #[derive(Default)]
 pub(in crate::window) struct TrackTableState {
@@ -53,8 +57,16 @@ enum TrackMenuEntry {
 #[derive(Copy, Clone)]
 pub(super) enum TrackTableLayout {
     Songs,
-    Album(usize),
+    Album { number: usize, width: i32 },
     Compact,
+}
+
+pub(super) fn album_track_number(track: &TrackListItem, index: usize) -> usize {
+    track
+        .row_metadata
+        .track_number
+        .filter(|&number| number > 0)
+        .map_or(index + 1, |number| number as usize)
 }
 
 pub(super) struct TrackTableRow<'a> {
@@ -156,7 +168,7 @@ impl HesperWindow {
             .focusable(false)
             .build();
         row.add_css_class("hesper-track-table-header");
-        let grid = gtk::Grid::builder().column_spacing(COLUMN_GAP).build();
+        let grid = track_table_grid();
         let title_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         title_space.set_width_request(SONG_COLUMN_WIDTH);
         title_space.set_hexpand(true);
@@ -195,7 +207,7 @@ impl HesperWindow {
             .selectable(false)
             .build();
         row.add_css_class("hesper-track-table-row");
-        let grid = gtk::Grid::builder().column_spacing(COLUMN_GAP).build();
+        let grid = track_table_grid();
         let (cover, hover_play, indicator) = self.build_track_table_lead(&track, layout);
         let lead = self.build_track_star_lead(track.track_id, &cover);
         grid.attach(&lead, 1, 0, 1, 1);
@@ -261,7 +273,10 @@ impl HesperWindow {
         }
 
         if !matches!(layout, TrackTableLayout::Compact) {
-            let duration = gtk::Label::builder().xalign(1.0).build();
+            let duration = gtk::Label::builder()
+                .xalign(1.0)
+                .valign(gtk::Align::Center)
+                .build();
             if let Some(duration_ms) = track.duration_ms {
                 duration.set_label(&format_duration_ms(duration_ms));
             }
@@ -344,6 +359,7 @@ impl HesperWindow {
         cover: &impl IsA<gtk::Widget>,
     ) -> gtk::Box {
         let lead = gtk::Box::new(gtk::Orientation::Horizontal, LEAD_GAP);
+        lead.set_valign(gtk::Align::Center);
         lead.append(&self.build_track_star(track_id));
         lead.append(cover);
         lead
@@ -380,9 +396,13 @@ impl HesperWindow {
         let hover = overlay_image(PLAY_ICON);
         let indicator = overlay_image(TRACK_PLAYING_ICON);
         match layout {
-            TrackTableLayout::Album(number) => {
-                let number = gtk::Label::new(Some(&number.to_string()));
-                number.set_width_request(30);
+            TrackTableLayout::Album { number, width } => {
+                let number = gtk::Label::builder()
+                    .label(number.to_string())
+                    .xalign(0.0)
+                    .valign(gtk::Align::Center)
+                    .width_request(width)
+                    .build();
                 number.add_css_class("hesper-track-number");
                 indicator.add_css_class("hesper-track-number-indicator");
                 hover.add_css_class("hesper-track-number-indicator");
@@ -500,6 +520,17 @@ impl HesperWindow {
             .duration_column
             .get_or_init(|| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
             .add_widget(widget);
+    }
+
+    pub(super) fn album_number_width(&self, max_number: usize) -> i32 {
+        let layout = self
+            .imp()
+            .collection_tracks_list
+            .create_pango_layout(Some(&max_number.to_string()));
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrFontFeatures::new("tnum"));
+        layout.set_attributes(Some(&attrs));
+        layout.pixel_size().0.max(ALBUM_NUMBER_WIDTH)
     }
 
     fn build_track_menu(&self, track: &TrackTableRow<'_>) -> gtk::Button {
@@ -763,6 +794,14 @@ fn overlay_image(icon: &str) -> gtk::Image {
         .build()
 }
 
+fn track_table_grid() -> gtk::Grid {
+    gtk::Grid::builder()
+        .column_spacing(COLUMN_GAP)
+        .margin_start(ROW_INSET)
+        .margin_end(ROW_INSET)
+        .build()
+}
+
 fn track_label(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
@@ -775,6 +814,7 @@ fn track_label(text: &str) -> gtk::Label {
 pub(super) fn track_title_cell(text: &str, explicit: bool, style: Option<&str>) -> gtk::Box {
     let title = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let label = track_label(text);
+    label.set_valign(gtk::Align::Center);
     label.set_tooltip_text(Some(text));
     if let Some(style) = style {
         label.add_css_class(style);

@@ -1168,7 +1168,7 @@ impl<S: SecretStorage> AmpClient<S> {
         parse_library_artists_page_json(&json, offset, clamped_limit)
     }
 
-    /// 获取资料库某位艺人在本地资料库中的专辑列表。
+    /// 获取资料库某位艺人的全部入库专辑。
     pub async fn fetch_library_artist_albums(
         &self,
         storefront: &str,
@@ -1180,17 +1180,71 @@ impl<S: SecretStorage> AmpClient<S> {
             "{}/v1/me/library/artists/{library_artist_id}/albums?limit={clamped_limit}&include=catalog",
             self.base_url
         );
-        let json = self.get_json_with_auth(&url, true).await?;
-        let mut items = parse_library_collections_page_json(
-            &json,
-            CatalogCollectionKind::Album,
-            0,
-            clamped_limit,
-        )?
-        .items;
+        let mut next = Some(url);
+        let mut visited = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        while let Some(url) = next.take().filter(|url| visited.insert(url.clone())) {
+            let json = self.get_json_with_auth(&url, true).await?;
+            items.extend(
+                parse_library_collections_page_json(
+                    &json,
+                    CatalogCollectionKind::Album,
+                    0,
+                    clamped_limit,
+                )?
+                .items
+                .into_iter()
+                .filter(|album| seen.insert(album.id.clone())),
+            );
+            next = non_empty_str(json.get("next"))
+                .filter(|path| path.starts_with("/v1/"))
+                .map(|path| format!("{}{path}", self.base_url));
+        }
         self.backfill_library_collections_artwork(storefront, &mut items)
             .await;
         Ok(items)
+    }
+
+    pub async fn fetch_library_artist(
+        &self,
+        id: &str,
+    ) -> Result<(LibraryArtistSummary, bool), AmpError> {
+        let url = format!(
+            "{}/v1/me/library/artists/{id}?include=catalog&extend=tags&l={}",
+            self.base_url,
+            amp_locale_tag()
+        );
+        let json = self.get_json_with_auth(&url, true).await?;
+        let artist = parse_library_artists_page_json(&json, 0, 1)?
+            .items
+            .into_iter()
+            .next()
+            .ok_or_else(|| AmpError::NotFound(id.to_owned()))?;
+        let favorite = json
+            .pointer("/data/0")
+            .map(|node| resolve_map_node(&json, node))
+            .and_then(|node| node.pointer("/attributes/tags"))
+            .and_then(Value::as_array)
+            .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some("favorited")));
+        Ok((artist, favorite))
+    }
+
+    pub async fn fetch_library_artist_album_tracks(
+        &self,
+        storefront: &str,
+        albums: &[String],
+    ) -> Result<Vec<CatalogSong>, AmpError> {
+        let mut tracks = Vec::new();
+        for batch in albums.chunks(4) {
+            let requests = batch.iter().map(|id| {
+                self.fetch_library_collection(storefront, CatalogCollectionKind::Album, id)
+            });
+            for album in futures_util::future::try_join_all(requests).await? {
+                tracks.extend(album.tracks);
+            }
+        }
+        Ok(tracks)
     }
 
     /// 获取艺人资料库专辑和目录详情分区。
@@ -1205,92 +1259,63 @@ impl<S: SecretStorage> AmpClient<S> {
         let library_artist_id = library_artist_id.map(str::trim).filter(|s| !s.is_empty());
         let mut cat_id = catalog_artist_id
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit()))
             .map(ToOwned::to_owned);
-        let mapped_library_id = if library_artist_id.is_none()
-            && let Some(cid) = cat_id.as_ref()
-            && self
-                .auth
-                .media_user_token()
-                .await
-                .is_ok_and(|token| token.is_some())
-        {
-            self.fetch_library_catalog_mapping(LibraryResource::Artists, std::slice::from_ref(cid))
-                .await
-                .ok()
-                .and_then(|mut mapping| mapping.remove(cid))
-        } else {
-            None
-        };
-        let lib_id = library_artist_id.or(mapped_library_id.as_deref());
-
-        let mut library_albums = Vec::new();
         let mut fallback_name = None;
-        if let Some(lid) = lib_id {
-            let lib_artist_url = format!(
-                "{}/v1/me/library/artists/{lid}?include=catalog&l={lang}",
-                self.base_url
-            );
-            let (artist_res, albums_res) = tokio::join!(
-                self.get_json_with_auth(&lib_artist_url, true),
-                self.fetch_library_artist_albums(sf, lid, 50)
-            );
-            if let Ok(aj) = artist_res {
-                fallback_name = aj
-                    .pointer("/data/0/attributes/name")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                if cat_id.is_none() {
-                    cat_id = aj
-                        .pointer("/data/0/relationships/catalog/data/0/id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
+        if cat_id.is_none()
+            && let Some(lid) = library_artist_id
+        {
+            let (artist, _) = self.fetch_library_artist(lid).await?;
+            fallback_name = Some(artist.name);
+            cat_id = artist.catalog_id;
+        }
+        let cid = cat_id
+            .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
+        let cat_url = format!(
+            "{}/v1/catalog/{sf}/artists/{cid}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,artistBio&l={lang}",
+            self.base_url
+        );
+        let (cat_json, library_albums) =
+            tokio::join!(self.get_json_with_auth(&cat_url, false), async {
+                let mapped_library_id = if library_artist_id.is_none()
+                    && self
+                        .auth
+                        .media_user_token()
+                        .await
+                        .is_ok_and(|token| token.is_some())
+                {
+                    self.fetch_library_catalog_mapping(
+                        LibraryResource::Artists,
+                        std::slice::from_ref(&cid),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|mut mapping| mapping.remove(&cid))
+                } else {
+                    None
+                };
+                match library_artist_id.or(mapped_library_id.as_deref()) {
+                    Some(id) => self
+                        .fetch_library_artist_albums(sf, id, 100)
+                        .await
+                        .unwrap_or_default(),
+                    None => Vec::new(),
                 }
-            }
-            if let Ok(albs) = albums_res {
-                library_albums = albs;
-            }
+            });
+        let mut detail = parse_catalog_artist_detail_json(&cat_json?, &cid, library_albums)?;
+        if let Some(release) = detail.latest_release.as_mut() {
+            release.in_library = self.catalog_album_is_in_library(&release.album.id).await;
         }
-
-        if let Some(cid) = cat_id {
-            let cat_url = format!(
-                "{}/v1/catalog/{sf}/artists/{cid}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,artistBio&l={lang}",
-                self.base_url
-            );
-            let cat_json = self.get_json_with_auth(&cat_url, false).await?;
-            let mut detail = parse_catalog_artist_detail_json(&cat_json, &cid, library_albums)?;
-            if let Some(release) = detail.latest_release.as_mut() {
-                release.in_library = self.catalog_album_is_in_library(&release.album.id).await;
-            }
-            if let Some(lid) = library_artist_id {
-                detail.id = lid.to_string();
-                detail.catalog_id = Some(cid);
-            }
-            if detail.name == "Unknown Artist"
-                && let Some(nm) = fallback_name
-            {
-                detail.name = nm;
-            }
-            return Ok(detail);
+        if let Some(lid) = library_artist_id {
+            detail.id = lid.to_owned();
+            detail.catalog_id = Some(cid);
         }
-
-        let Some(lid) = lib_id else {
-            return Err(AmpError::NotFound("艺人 ID 不能为空".to_string()));
-        };
-        Ok(ArtistDetail {
-            id: lid.to_string(),
-            catalog_id: None,
-            name: fallback_name.unwrap_or_else(|| "Library Artist".to_string()),
-            genre: String::new(),
-            artwork_url: library_albums.first().and_then(|a| a.artwork_url.clone()),
-            biography: None,
-            latest_release: None,
-            library_albums,
-            top_songs: Vec::new(),
-            catalog_albums: Vec::new(),
-            singles: Vec::new(),
-            appears_on: Vec::new(),
-        })
+        if detail.name == "Unknown Artist"
+            && let Some(name) = fallback_name
+        {
+            detail.name = name;
+        }
+        Ok(detail)
     }
 
     /// 拉取「专属推荐（Made For You）」歌单组（合并入库 `made-for-you` 与 `/v1/me/recommendations` 个人混音并按 catalog/globalId 与歌单名去重）。

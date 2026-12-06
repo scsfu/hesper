@@ -23,7 +23,7 @@ mod imp {
         pub target_height_px: Cell<i32>,
         pub fill_allocation: Cell<bool>,
         pub aspect_ratio_wh: Cell<Option<f64>>,
-        pub vertical_offset_px: Cell<i32>,
+        pub vertical_offset_px: Cell<f32>,
         pub vertical_overscan_px: Cell<i32>,
     }
 
@@ -39,7 +39,7 @@ mod imp {
                 target_height_px: Cell::new(52),
                 fill_allocation: Cell::new(false),
                 aspect_ratio_wh: Cell::new(None),
-                vertical_offset_px: Cell::new(0),
+                vertical_offset_px: Cell::new(0.0),
                 vertical_overscan_px: Cell::new(0),
             }
         }
@@ -134,19 +134,8 @@ mod imp {
             }
             if let Some(stack) = self.stack.get() {
                 if self.fill_allocation.get() {
-                    // Keep the image covering the whole clipped Hero while its
-                    // artwork moves down relative to the scrolling page.
                     let overscan = self.vertical_overscan_px.get().min(height - 1);
-                    let offset = self.vertical_offset_px.get().min(overscan) - overscan;
-                    stack.allocate(
-                        width,
-                        height.saturating_add(overscan),
-                        baseline,
-                        (offset != 0).then(|| {
-                            gtk::gsk::Transform::new()
-                                .translate(&gtk::graphene::Point::new(0.0, offset as f32))
-                        }),
-                    );
+                    stack.allocate(width, height.saturating_add(overscan), baseline, None);
                     return;
                 }
                 let is_square = self.min_width_px.get() == self.min_height_px.get()
@@ -163,6 +152,27 @@ mod imp {
                 let x = (width - alloc_w) / 2;
                 let y = (height - alloc_h) / 2;
                 stack.size_allocate(&gtk::Allocation::new(x, y, alloc_w, alloc_h), baseline);
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let widget = self.obj();
+            let overscan = self
+                .vertical_overscan_px
+                .get()
+                .min((widget.height() - 1).max(0)) as f32;
+            if overscan == 0.0 {
+                self.parent_snapshot(snapshot);
+                return;
+            }
+            if let Some(stack) = self.stack.get() {
+                // Move the artwork within its existing clip without reallocating
+                // the child when the scroll adjustment changes.
+                let offset = self.vertical_offset_px.get().min(overscan) - overscan;
+                snapshot.save();
+                snapshot.translate(&gtk::graphene::Point::new(0.0, offset));
+                widget.snapshot_child(stack, snapshot);
+                snapshot.restore();
             }
         }
     }
@@ -186,14 +196,15 @@ impl HesperArtworkFrame {
         glib::Object::new()
     }
 
-    pub(crate) fn set_vertical_parallax(&self, offset: i32, overscan: i32) {
+    pub(crate) fn set_vertical_parallax(&self, offset: f32, overscan: i32) {
         let overscan = overscan.max(0);
-        let offset = offset.clamp(0, overscan);
+        let offset = offset.clamp(0.0, overscan as f32);
         let imp = self.imp();
-        let offset_changed = imp.vertical_offset_px.replace(offset) != offset;
-        let overscan_changed = imp.vertical_overscan_px.replace(overscan) != overscan;
-        if offset_changed || overscan_changed {
+        if imp.vertical_overscan_px.replace(overscan) != overscan {
             self.queue_allocate();
+        }
+        if imp.vertical_offset_px.replace(offset) != offset {
+            self.queue_draw();
         }
     }
 
