@@ -592,16 +592,16 @@ template $HesperLyricsPage: Gtk.Widget {
           icon-name: "go-down-symbolic";
           tooltip-text: "Exit Fullscreen Lyrics (Esc)";
           focus-on-click: false;
-          valign: end;
-          styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn"]
+          valign: center;
+          styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn", "hesper-lyrics-bottom-side"]
         }
 
         [center]
         Gtk.Box center_controls {
           orientation: vertical;
-          spacing: 3;
+          spacing: 7;
           halign: center;
-          valign: end;
+          valign: center;
 
           Gtk.Box transport_row {
             orientation: horizontal;
@@ -662,9 +662,9 @@ template $HesperLyricsPage: Gtk.Widget {
 
           Gtk.Box seek_section_box {
             orientation: horizontal;
-            spacing: 8;
+            spacing: 5;
             halign: center;
-            valign: end;
+            valign: center;
             styles ["hesper-lyrics-seek-row"]
 
             Gtk.Label position_label {
@@ -678,7 +678,7 @@ template $HesperLyricsPage: Gtk.Widget {
             Gtk.Scale seek_scale {
               orientation: horizontal;
               width-request: 170;
-              height-request: 20;
+              height-request: 16;
               hexpand: true;
               draw-value: false;
               valign: center;
@@ -707,7 +707,8 @@ template $HesperLyricsPage: Gtk.Widget {
         Gtk.Box {
           orientation: horizontal;
           spacing: 8;
-          valign: end;
+          valign: center;
+          styles ["hesper-lyrics-bottom-side"]
 
           Gtk.MenuButton volume_menu_button {
             icon-name: "audio-volume-high-symbolic";

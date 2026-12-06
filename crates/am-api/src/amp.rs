@@ -101,6 +101,7 @@ pub struct CatalogCollectionSummary {
     pub name: String,
     pub subtitle: String,
     pub artwork_url: Option<String>,
+    pub is_explicit: bool,
     pub is_favorite_songs: bool,
 }
 
@@ -2696,6 +2697,8 @@ fn parse_collection_summary(
         name,
         subtitle,
         artwork_url,
+        is_explicit: kind == CatalogCollectionKind::Album
+            && attrs.get("contentRating").and_then(Value::as_str) == Some("explicit"),
         is_favorite_songs: false,
     })
 }
@@ -3224,6 +3227,8 @@ fn parse_library_collection_summary_node(
         name,
         subtitle,
         artwork_url,
+        is_explicit: kind == CatalogCollectionKind::Album
+            && attrs.get("contentRating").and_then(Value::as_str) == Some("explicit"),
         is_favorite_songs,
     })
 }
@@ -6683,7 +6688,7 @@ track_gr128.m3u8
                     "type": "artists",
                     "attributes": {"name": "Artist Alpha", "genreNames": ["Electronic"]},
                     "views": {
-                        "latest-release": {"data": [{"id": "601", "type": "albums", "attributes": {"name": "Latest LP", "releaseDate": "2026-02-17", "trackCount": 11}}]},
+                        "latest-release": {"data": [{"id": "601", "type": "albums", "attributes": {"name": "Latest LP", "releaseDate": "2026-02-17", "trackCount": 11, "contentRating": "explicit"}}]},
                         "top-songs": {"data": [{"id": "901", "type": "songs", "attributes": {"name": "Top Song", "artistName": "Artist Alpha", "albumName": "LP", "durationInMillis": 180000, "releaseDate": "2020-11-30", "trackNumber": 5}}]},
                         "full-albums": {"data": [{"id": "801", "type": "albums", "attributes": {"name": "Full LP", "artistName": "Artist Alpha"}}]},
                         "singles": {"data": [{"id": "701", "type": "albums", "attributes": {"name": "Single EP", "artistName": "Artist Alpha"}}]},
@@ -6706,6 +6711,7 @@ track_gr128.m3u8
         assert_eq!(latest.album.name, "Latest LP");
         assert_eq!(latest.release_date.as_deref(), Some("2026-02-17"));
         assert_eq!(latest.track_count, Some(11));
+        assert!(latest.album.is_explicit);
     }
 
     #[test]

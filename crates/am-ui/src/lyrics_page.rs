@@ -2958,12 +2958,12 @@ mod tests {
             for width in [500, 879, 880, 1280] {
                 page.prepare_for_window_size(width, height);
                 page.allocate(width, height, -1, None);
-                let right_x = width as f32 - 20.0 - 36.0;
-                let bottom_y = height as f32 - 20.0 - 36.0;
+                let right_x = width as f32 - 24.0 - 36.0;
+                let bottom_y = height as f32 - 24.0 - 36.0;
                 let positions = [
-                    (20.0, 20.0),
-                    (right_x, 20.0),
-                    (20.0, bottom_y),
+                    (24.0, 24.0),
+                    (right_x, 24.0),
+                    (24.0, bottom_y),
                     (right_x - 36.0 - 8.0, bottom_y),
                     (right_x, bottom_y),
                 ];
@@ -2978,7 +2978,7 @@ mod tests {
                 }
 
                 let pill = pill.compute_bounds(&page).unwrap();
-                assert_eq!(pill.center().y(), 38.0);
+                assert_eq!(pill.center().y(), 42.0);
                 let play = imp.play_pause_button.compute_bounds(&page).unwrap();
                 assert!(
                     (play.center().x() - width as f32 / 2.0).abs() <= 0.5,
@@ -3001,16 +3001,12 @@ mod tests {
                 let seek_track = page.seek_scale().range_rect();
                 let seek_track_center_y =
                     seek.y() + seek_track.y() as f32 + seek_track.height() as f32 / 2.0;
-                let corner_center_y = bottom_y + 18.0;
-                assert_eq!(seek.center().y(), corner_center_y, "seek at {width}px");
-                assert_eq!(
-                    seek_track_center_y, corner_center_y,
-                    "seek track at {width}px"
-                );
+                assert_eq!(seek.height(), 16.0);
+                assert_eq!(seek_track_center_y, seek.center().y(), "seek at {width}px");
                 let seek_row = imp.position_label.parent().unwrap();
                 let seek_row = seek_row.compute_bounds(&page).unwrap();
-                assert!((2.0..=4.0).contains(&(seek_row.y() - play.y() - play.height())));
-                assert_eq!(seek_row.y() + seek_row.height(), bottom_y + 36.0);
+                assert_eq!(seek_row.y() - play.y() - play.height(), 7.0);
+                assert_eq!(height as f32 - seek_row.y() - seek_row.height(), 11.0);
                 assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
             }
         });

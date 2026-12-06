@@ -164,8 +164,29 @@ headerbar.hesper-content-header windowcontrols button > image {
 }
 
 .hesper-library-artists-master,
+.hesper-library-artists-master > viewport,
 .hesper-library-artists-master list {
   background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+scrolledwindow.hesper-library-artists-master {
+  padding: 0;
+  margin: 0;
+}
+
+scrolledwindow.hesper-library-artists-master > undershoot {
+  background: none;
+  box-shadow: none;
+}
+
+separator.hesper-library-artists-divider {
+  min-width: 1px;
+  background-color: alpha(white, 0.08);
+  border: none;
+  box-shadow: none;
 }
 
 row.hesper-library-artist-row {
@@ -444,6 +465,10 @@ button.hesper-artist-top-songs-heading:hover {
 
 .hesper-artist-top-songs .hesper-artist-track-content {
   padding: 6px 6px 6px 0;
+}
+
+.hesper-artist-top-songs flowboxchild.hesper-artist-top-songs-last-row .hesper-track-table-line {
+  background-image: none;
 }
 
 searchentry.hesper-search-entry,
@@ -891,15 +916,20 @@ togglebutton.hesper-drawer-toggle:checked {
   border: none;
   border-radius: 0px;
   box-shadow: none;
-  padding: 0 20px;
+  padding: 0 24px;
 }
 
 .hesper-lyrics-top-bar {
-  padding-top: 20px;
+  padding-top: 24px;
 }
 
 .hesper-lyrics-floating-bar {
-  padding-bottom: 20px;
+  padding-bottom: 11px;
+}
+
+/* Center the side groups in the bar, then nudge them to a 24px corner inset. */
+.hesper-lyrics-floating-bar .hesper-lyrics-bottom-side {
+  margin-top: 5px;
 }
 
 .hesper-floating-time-label {
@@ -946,9 +976,7 @@ togglebutton.hesper-drawer-toggle:checked {
   font-size: 16px;
 }
 
-/* Match the height of the corner buttons so the entire bottom line shares a center. */
 .hesper-lyrics-seek-row {
-  min-height: 36px;
   padding: 0;
   margin: 0;
 }
@@ -956,20 +984,24 @@ togglebutton.hesper-drawer-toggle:checked {
 scale.hesper-lyrics-seek-scale {
   padding: 0;
   margin: 0;
+  min-height: 16px;
 }
 
 scale.hesper-lyrics-seek-scale > contents {
   padding: 0;
   margin: 0;
+  min-height: 16px;
 }
 
 scale.hesper-lyrics-seek-scale trough {
   padding: 0;
   margin: 0;
+  min-height: 2px;
   background-color: rgba(255, 255, 255, 0.18);
 }
 
 scale.hesper-lyrics-seek-scale trough highlight {
+  min-height: 2px;
   background-color: rgba(255, 255, 255, 0.88);
 }
 

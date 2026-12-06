@@ -1066,7 +1066,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             selection-mode: none;
                                             homogeneous: true;
                                             row-spacing: 22;
-                                            column-spacing: 18;
+                                            column-spacing: 10;
                                             min-children-per-line: 1;
                                             max-children-per-line: 10;
                                             valign: start;
@@ -1108,13 +1108,17 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             margin-top: 8;
                                             margin-bottom: 12;
                                             margin-start: 12;
-                                            margin-end: 10;
+                                            margin-end: 0;
                                             Gtk.ListBox library_artists_list {
                                               selection-mode: single;
+                                              margin-end: 8;
                                             }
                                           }
                                         }
-                                        Gtk.Separator { orientation: vertical; }
+                                        Gtk.Separator {
+                                          orientation: vertical;
+                                          styles ["hesper-library-artists-divider"]
+                                        }
                                         Gtk.ScrolledWindow {
                                           hexpand: true;
                                           vexpand: true;
@@ -1226,7 +1230,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             selection-mode: none;
                                             homogeneous: true;
                                             row-spacing: 22;
-                                            column-spacing: 18;
+                                            column-spacing: 10;
                                             min-children-per-line: 1;
                                             max-children-per-line: 10;
                                             valign: start;
@@ -1313,7 +1317,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             selection-mode: none;
                                             homogeneous: true;
                                             row-spacing: 22;
-                                            column-spacing: 18;
+                                            column-spacing: 10;
                                             min-children-per-line: 1;
                                             max-children-per-line: 10;
                                             valign: start;
@@ -1359,7 +1363,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             selection-mode: none;
                                             homogeneous: true;
                                             row-spacing: 22;
-                                            column-spacing: 18;
+                                            column-spacing: 10;
                                             min-children-per-line: 1;
                                             max-children-per-line: 10;
                                             valign: start;
@@ -1790,6 +1794,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                           Gtk.Box {
                                             spacing: 12;
+                                            margin-top: 6;
 
                                             Gtk.Button artist_latest_album_btn {
                                               focus-on-click: false;
@@ -1889,7 +1894,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             selection-mode: none;
                                             homogeneous: true;
                                             column-spacing: 12;
-                                            row-spacing: 2;
+                                            row-spacing: 8;
                                             min-children-per-line: 1;
                                             max-children-per-line: 1;
                                             styles ["hesper-artist-top-songs"]

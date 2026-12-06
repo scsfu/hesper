@@ -10300,6 +10300,7 @@ fn artist_detail_to_ui(
                 release_date: release.release_date.clone(),
                 track_count: release.track_count,
                 in_library: release.in_library,
+                is_explicit: release.album.is_explicit,
             }
         }),
         library_albums: detail
