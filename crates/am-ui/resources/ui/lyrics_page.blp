@@ -665,11 +665,13 @@ template $HesperLyricsPage: Gtk.Widget {
             spacing: 8;
             halign: center;
             valign: end;
+            styles ["hesper-lyrics-seek-row"]
 
             Gtk.Label position_label {
               label: "0:00";
               width-chars: 7;
               xalign: 1.0;
+              valign: center;
               styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
             }
 
@@ -694,6 +696,7 @@ template $HesperLyricsPage: Gtk.Widget {
               label: "0:00";
               width-chars: 7;
               xalign: 0.0;
+              valign: center;
               styles ["caption", "numeric", "dim-label", "hesper-floating-time-label"]
             }
           }

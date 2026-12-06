@@ -1147,7 +1147,7 @@ impl<S: SecretStorage> AmpClient<S> {
         limit: u32,
         offset: u32,
     ) -> Result<LibraryPage<CatalogCollectionSummary>, AmpError> {
-        let clamped_limit = limit.clamp(1, 100);
+        let clamped_limit = limit.clamp(1, 25);
         let lang = amp_locale_tag();
         let url = format!(
             "{}/v1/me/library/recently-added?limit={clamped_limit}&offset={offset}&include=catalog&l={lang}",
@@ -6526,18 +6526,105 @@ track_gr128.m3u8
         assert_eq!(genres[0].name, "Pop");
     }
 
+    #[tokio::test]
+    async fn recently_added_caps_requests_at_25_and_keeps_pagination() {
+        use crate::auth::{AuthError, DeveloperTokenProvider, SecretString};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct MockSecretStore;
+        impl SecretStorage for MockSecretStore {
+            async fn load_media_user_token(&self) -> Result<Option<SecretString>, AuthError> {
+                Ok(Some(SecretString::new("test-user-token")))
+            }
+            async fn save_media_user_token(&self, _: &SecretString) -> Result<(), AuthError> {
+                unreachable!("read-only test")
+            }
+            async fn delete_media_user_token(&self) -> Result<(), AuthError> {
+                unreachable!("read-only test")
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_url = base_url.clone();
+        let server = tokio::spawn(async move {
+            for offset in [0, 25] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let path = str::from_utf8(&request)
+                    .unwrap()
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .unwrap();
+                let url = url::Url::parse(&format!("{server_url}{path}")).unwrap();
+                let query: HashMap<_, _> = url.query_pairs().collect();
+                assert_eq!(url.path(), "/v1/me/library/recently-added");
+                assert_eq!(query["offset"], offset.to_string());
+                let (status, body) = if query["limit"] != "25" {
+                    ("400 Bad Request", r#"{"errors":[{"status":"400"}]}"#)
+                } else if offset == 0 {
+                    (
+                        "200 OK",
+                        r#"{"data":[],"next":"/v1/me/library/recently-added?offset=25"}"#,
+                    )
+                } else {
+                    ("200 OK", r#"{"data":[]}"#)
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let http = default_http_client().unwrap();
+        let dev = Arc::new(DeveloperTokenProvider::with_custom_endpoints(
+            http.clone(),
+            &base_url,
+            Some("test.dev.jwt".into()),
+            None,
+        ));
+        let auth = Arc::new(AuthSessionManager::new(dev, Arc::new(MockSecretStore)));
+        let amp = AmpClient::with_base_url(http, auth, &base_url);
+
+        let first = amp
+            .fetch_library_recently_added("us", 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(first.limit, 25);
+        let next = first.next_offset.expect("next page");
+        assert_eq!(next, 25);
+        let last = amp
+            .fetch_library_recently_added("us", 100, next)
+            .await
+            .unwrap();
+        assert_eq!(last.limit, 25);
+        assert_eq!(last.next_offset, None);
+        server.await.unwrap();
+    }
+
     #[test]
     fn library_pagination_advances_past_unrenderable_entries() {
         let mut response = serde_json::json!({
             "data": [{"id": "v.1", "type": "library-music-videos"}],
-            "next": "/v1/me/library/recently-added?offset=100",
-            "meta": {"total": 101}
+            "next": "/v1/me/library/recently-added?offset=25",
+            "meta": {"total": 26}
         });
         let parse =
-            |response: &Value| parse_library_recently_added_page_json(response, 0, 100).unwrap();
+            |response: &Value| parse_library_recently_added_page_json(response, 0, 25).unwrap();
         let page = parse(&response);
         assert!(page.items.is_empty());
-        assert_eq!(page.next_offset, Some(100));
+        assert_eq!(page.next_offset, Some(25));
 
         response.as_object_mut().unwrap().remove("next");
         assert_eq!(parse(&response).next_offset, Some(1));

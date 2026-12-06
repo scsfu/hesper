@@ -788,6 +788,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   }
 
                                   Gtk.Overlay new_top_albums_overlay {
+                                    styles ["hesper-cover-rail"]
+
                                     Gtk.ScrolledWindow new_top_albums_scroll {
                                       hscrollbar-policy: external;
                                       vscrollbar-policy: never;
@@ -813,6 +815,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   }
 
                                   Gtk.Overlay new_top_playlists_overlay {
+                                    styles ["hesper-cover-rail"]
+
                                     Gtk.ScrolledWindow new_top_playlists_scroll {
                                       hscrollbar-policy: external;
                                       vscrollbar-policy: never;
@@ -1646,8 +1650,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                             Gtk.StackPage {
                               name: "loaded";
-                              child: Gtk.Overlay {
-                                Gtk.ScrolledWindow artist_scroll {
+                              child: Gtk.ScrolledWindow artist_scroll {
                                   vexpand: true;
                                   hscrollbar-policy: never;
                                     styles ["hesper-main-scroll", "hesper-artist-surface"]
@@ -1786,7 +1789,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           }
 
                                           Gtk.Box {
-                                            spacing: 8;
+                                            spacing: 12;
 
                                             Gtk.Button artist_latest_album_btn {
                                               focus-on-click: false;
@@ -1810,10 +1813,25 @@ template $HesperWindow: Adw.ApplicationWindow {
                                                 styles ["hesper-card-subtitle"]
                                               }
 
-                                              Gtk.Label artist_latest_title {
-                                                xalign: 0.0;
-                                                ellipsize: end;
-                                                styles ["hesper-card-title"]
+                                              Gtk.Box {
+                                                spacing: 6;
+
+                                                Gtk.Label artist_latest_title {
+                                                  xalign: 0.0;
+                                                  wrap: true;
+                                                  wrap-mode: word_char;
+                                                  lines: 2;
+                                                  ellipsize: end;
+                                                  styles ["hesper-card-title"]
+                                                }
+
+                                                Gtk.Label artist_latest_explicit {
+                                                  label: "E";
+                                                  tooltip-text: "Explicit";
+                                                  valign: start;
+                                                  visible: false;
+                                                  styles ["hesper-track-explicit"]
+                                                }
                                               }
 
                                               Gtk.Label artist_latest_track_count {
@@ -1821,13 +1839,14 @@ template $HesperWindow: Adw.ApplicationWindow {
                                                 ellipsize: end;
                                                 styles ["hesper-card-subtitle"]
                                               }
-                                            }
 
-                                            Gtk.Button artist_latest_library_btn {
-                                              icon-name: "list-add-symbolic";
-                                              valign: center;
-                                              focus-on-click: false;
-                                              styles ["circular", "hesper-artist-secondary"]
+                                              Gtk.Button artist_latest_library_btn {
+                                                icon-name: "list-add-symbolic";
+                                                halign: start;
+                                                focus-on-click: false;
+                                                margin-top: 4;
+                                                styles ["circular", "hesper-artist-secondary"]
+                                              }
                                             }
                                           }
                                         }
@@ -1873,6 +1892,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             row-spacing: 2;
                                             min-children-per-line: 1;
                                             max-children-per-line: 1;
+                                            styles ["hesper-artist-top-songs"]
                                           }
                                         }
                                       }
@@ -1969,17 +1989,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       }
                                     }
                                   }
-                                }
-
-                                [overlay]
-                                Gtk.Box artist_header_fade {
-                                  halign: fill;
-                                  valign: start;
-                                  height-request: 44;
-                                  opacity: 0.0;
-                                  can-target: false;
-                                  styles ["hesper-artist-header-fade"]
-                                }
                               };
                             }
                           }

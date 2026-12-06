@@ -319,10 +319,21 @@ mod tests {
                 .and_downcast::<gtk::Button>()
                 .unwrap();
             let title_x = imp.library_artist_name.compute_bounds(&detail).unwrap().x();
-            let first_card_x = album_card.compute_bounds(&detail).unwrap().x();
+            let artwork = album_card
+                .first_child()
+                .unwrap()
+                .first_child()
+                .unwrap()
+                .first_child()
+                .unwrap();
+            let artwork_x = artwork.compute_bounds(&detail).unwrap().x();
             let actions = imp.library_artist_favorite.compute_bounds(&detail).unwrap();
             assert_eq!(title_x, 28.0);
-            assert_eq!(first_card_x, title_x);
+            assert_eq!(artwork_x, title_x);
+            assert_eq!(
+                artwork_x - album_card.compute_bounds(&detail).unwrap().x(),
+                8.0
+            );
             assert_eq!(detail.width() as f32 - actions.x() - actions.width(), 28.0);
             album_card.emit_clicked();
             assert_eq!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(album)));

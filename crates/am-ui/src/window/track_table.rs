@@ -209,9 +209,15 @@ impl HesperWindow {
             .build();
         row.add_css_class("hesper-track-table-row");
         let grid = track_table_grid();
+        let compact = matches!(layout, TrackTableLayout::Compact);
         let (cover, hover_play, indicator) = self.build_track_table_lead(&track, layout);
-        let lead = self.build_track_star_lead(track.track_id, &cover);
-        grid.attach(&lead, 1, 0, 1, 1);
+        if compact {
+            grid.add_css_class("hesper-artist-track-content");
+            grid.attach(&cover, 1, 0, 1, 1);
+        } else {
+            let lead = self.build_track_star_lead(track.track_id, &cover);
+            grid.attach(&lead, 1, 0, 1, 1);
+        }
         let motion = gtk::EventControllerMotion::new();
         motion.connect_enter({
             let hover_play = hover_play.clone();
@@ -235,7 +241,10 @@ impl HesperWindow {
         self.register_track_row_indicator(track.track_id, &indicator, true);
 
         let title = track_title_cell(track.title, track.metadata.explicit, None);
-        if matches!(layout, TrackTableLayout::Compact) {
+        if compact {
+            let star = self.build_track_star(track.track_id);
+            star.set_width_request(-1);
+            title.append(&star);
             let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
             labels.set_hexpand(true);
             labels.set_valign(gtk::Align::Center);
@@ -273,7 +282,7 @@ impl HesperWindow {
             grid.attach(&album, 4, 0, 1, 1);
         }
 
-        if !matches!(layout, TrackTableLayout::Compact) {
+        if !compact {
             let duration = gtk::Label::builder()
                 .xalign(1.0)
                 .valign(gtk::Align::Center)
@@ -862,8 +871,7 @@ fn overlay_image(icon: &str) -> gtk::Image {
 fn track_table_grid() -> gtk::Grid {
     gtk::Grid::builder()
         .column_spacing(COLUMN_GAP)
-        .margin_start(ROW_INSET)
-        .margin_end(ROW_INSET)
+        .css_classes(["hesper-track-table-line"])
         .build()
 }
 

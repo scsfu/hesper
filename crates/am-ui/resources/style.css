@@ -70,16 +70,16 @@ headerbar.hesper-content-header {
   border-style: none;
 }
 
-headerbar.hesper-content-header,
-headerbar.hesper-content-header windowcontrols button,
-headerbar.hesper-content-header button.flat {
+headerbar.hesper-content-header {
   color: #fff;
+  --hesper-header-button-bg: alpha(black, 0.36);
+  --hesper-header-button-hover: alpha(black, 0.52);
 }
 
-headerbar.hesper-content-header.on-light,
-headerbar.hesper-content-header.on-light windowcontrols button,
-headerbar.hesper-content-header.on-light button.flat {
+headerbar.hesper-content-header.on-light {
   color: #15151a;
+  --hesper-header-button-bg: alpha(white, 0.48);
+  --hesper-header-button-hover: alpha(white, 0.66);
 }
 
 headerbar.hesper-content-header.over-artist label {
@@ -90,30 +90,37 @@ headerbar.hesper-content-header.over-artist.on-light label {
   text-shadow: 0 1px 3px alpha(white, 0.64);
 }
 
-headerbar.hesper-content-header.over-artist button.hesper-content-back {
-  background-color: alpha(black, 0.36);
+headerbar.hesper-content-header button.hesper-content-back,
+headerbar.hesper-content-header windowcontrols button {
+  min-width: 30px;
+  min-height: 30px;
+  margin: 2px 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--hesper-header-button-bg);
+  color: inherit;
+  box-shadow: none;
 }
 
-headerbar.hesper-content-header.over-artist button.hesper-content-back:hover {
-  background-color: alpha(black, 0.52);
+headerbar.hesper-content-header button.hesper-content-back:hover,
+headerbar.hesper-content-header windowcontrols button:hover {
+  background-color: var(--hesper-header-button-hover);
 }
 
-headerbar.hesper-content-header.over-artist.on-light button.hesper-content-back {
-  background-color: alpha(white, 0.48);
+headerbar.hesper-content-header windowcontrols button > image {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
 }
 
-headerbar.hesper-content-header.over-artist.on-light button.hesper-content-back:hover {
-  background-color: alpha(white, 0.66);
-}
-
-.hesper-artist-header-fade {
-  background-image: linear-gradient(to bottom,
-    alpha(var(--hesper-page-bg), 0.97) 0%,
-    alpha(var(--hesper-page-bg), 0.95) 32%,
-    alpha(var(--hesper-page-bg), 0.72) 64%,
-    alpha(var(--hesper-page-bg), 0.26) 88%,
-    transparent 100%);
-  transition: background-image 380ms ease-in-out;
+headerbar.hesper-content-header button.hesper-content-back > image,
+headerbar.hesper-content-header windowcontrols button > image {
+  -gtk-icon-size: 16px;
 }
 
 /* 侧边栏官方三大分组、胶囊行与用户歌单列表 */
@@ -204,35 +211,61 @@ button.hesper-library-artist-action {
   padding: 0;
 }
 
-/* 资料库 / 艺人 / 发现页封面卡片与详情封面 */
-flowbox.hesper-cover-grid > flowboxchild,
-button.hesper-cover-card {
+.hesper-cover-grid,
+.hesper-cover-rail {
+  min-width: 16px;
+  margin-left: -8px;
+  margin-right: -8px;
+}
+
+.hesper-window flowbox > flowboxchild,
+.hesper-window flowbox > flowboxchild:hover,
+.hesper-window flowbox > flowboxchild:selected,
+.hesper-track-table > row,
+.hesper-track-table > row:hover,
+.hesper-track-table > row:selected,
+.hesper-window row.hesper-song-action-row,
+.hesper-window row.hesper-song-action-row:hover,
+.hesper-window row.hesper-song-action-row:selected,
+.hesper-drawer-list > row.hesper-drawer-row,
+.hesper-drawer-list > row.hesper-drawer-row:hover {
+  background: transparent;
   padding: 0;
+  margin: 0;
   border: none;
+  box-shadow: none;
 }
 
-button.hesper-cover-card {
+/* 资料库 / 艺人 / 发现页封面卡片与详情封面 */
+button.hesper-cover-card,
+button.hesper-category-card {
+  padding: 8px;
+  border: none;
   border-radius: 12px;
-  background-color: transparent;
-  transition: background-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+  background: transparent;
+  box-shadow: none;
+  transition: background-color 140ms ease, transform 140ms ease;
 }
 
-button.hesper-cover-card:hover {
+button.hesper-cover-card:hover,
+button.hesper-category-card:hover {
   background-color: alpha(currentColor, 0.06);
-  box-shadow: 0 0 0 3px alpha(currentColor, 0.06);
 }
 
-button.hesper-cover-card:active {
+button.hesper-cover-card:active,
+button.hesper-category-card:active {
   transform: scale(0.98);
 }
 
-button.hesper-cover-card:focus:not(:focus-visible) {
+button.hesper-cover-card:focus:not(:focus-visible),
+button.hesper-category-card:focus:not(:focus-visible) {
   outline-width: 0px;
   outline-color: transparent;
   box-shadow: none;
 }
 
-button.hesper-cover-card:focus-visible {
+button.hesper-cover-card:focus-visible,
+button.hesper-category-card:focus-visible {
   outline: 2px solid alpha(var(--accent-bg-color), 0.72);
   outline-offset: -2px;
 }
@@ -403,6 +436,14 @@ button.hesper-artist-top-songs-heading {
 button.hesper-artist-top-songs-heading:hover {
   color: var(--accent-color);
   background-color: transparent;
+}
+
+.hesper-artist-top-songs > flowboxchild {
+  padding: 0;
+}
+
+.hesper-artist-top-songs .hesper-artist-track-content {
+  padding: 6px 6px 6px 0;
 }
 
 searchentry.hesper-search-entry,
@@ -905,7 +946,13 @@ togglebutton.hesper-drawer-toggle:checked {
   font-size: 16px;
 }
 
-/* 全屏进度条与两侧时间同排，清空水平内缩。 */
+/* Match the height of the corner buttons so the entire bottom line shares a center. */
+.hesper-lyrics-seek-row {
+  min-height: 36px;
+  padding: 0;
+  margin: 0;
+}
+
 scale.hesper-lyrics-seek-scale {
   padding: 0;
   margin: 0;
@@ -1180,19 +1227,18 @@ togglebutton.hesper-drawer-mode-pill:hover {
   background-color: transparent;
 }
 
-.hesper-drawer-list > row {
-  background-color: transparent;
+.hesper-drawer-row-content {
   border-radius: 10px;
   padding: 6px 8px;
   margin: 2px 0px;
   transition: background-color 120ms ease;
 }
 
-.hesper-drawer-list > row:hover {
+.hesper-drawer-list > row:hover > .hesper-drawer-row-content {
   background-color: alpha(currentColor, 0.06);
 }
 
-.hesper-drawer-list > row.hesper-drawer-row-current {
+.hesper-drawer-row-current > .hesper-drawer-row-content {
   background-color: alpha(var(--accent-bg-color), 0.15);
 }
 
@@ -1222,21 +1268,26 @@ togglebutton.hesper-drawer-mode-pill:hover {
   background-color: transparent;
 }
 
-.hesper-track-table > row.hesper-track-table-row,
-.hesper-track-table > row.hesper-track-table-header {
-  border: none;
-  border-radius: 0;
-  padding: 4px 0;
-  box-shadow: inset 0 -1px 0 alpha(white, 0.08);
+.hesper-track-table-line {
+  padding: 4px 8px;
+  background-image: linear-gradient(alpha(currentColor, 0.08), alpha(currentColor, 0.08));
+  background-size: 100% 1px;
+  background-position: bottom;
+  background-repeat: no-repeat;
 }
 
-.hesper-light .hesper-track-table > row.hesper-track-table-row,
-.hesper-light .hesper-track-table > row.hesper-track-table-header {
-  box-shadow: inset 0 -1px 0 alpha(black, 0.08);
-}
-
-.hesper-track-table > row.hesper-track-table-row:hover {
+.hesper-track-table-row:hover > .hesper-track-table-line {
   background-color: alpha(currentColor, 0.045);
+  border-radius: 10px;
+}
+
+row.hesper-song-action-row > box.header {
+  padding: 6px 8px;
+  border-radius: 10px;
+}
+
+row.hesper-song-action-row:hover > box.header {
+  background-color: alpha(currentColor, 0.06);
 }
 
 .hesper-track-table-header {
@@ -1425,31 +1476,9 @@ label.hesper-preview-badge {
   opacity: 0.78;
 }
 
-button.hesper-category-card {
-  padding: 0px;
-  border-radius: 12px;
-  background-color: alpha(currentColor, 0.06);
-  border: none;
-  box-shadow: inset 0 0 0 1px alpha(white, 0.14), 0px 4px 12px rgba(0, 0, 0, 0.16);
-  transition: box-shadow 140ms ease, transform 120ms ease;
-}
-
-button.hesper-category-card:hover {
-  box-shadow: inset 0 0 0 1px alpha(white, 0.28), 0px 4px 12px rgba(0, 0, 0, 0.16);
-}
-
-button.hesper-category-card:active {
-  transform: scale(0.98);
-}
-
-button.hesper-category-card:focus:not(:focus-visible) {
-  outline-width: 0px;
-  outline-color: transparent;
-  box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.16);
-}
-
 .hesper-category-card-frame {
   border-radius: 12px;
+  background-color: alpha(currentColor, 0.06);
 }
 
 .hesper-category-card-scrim {

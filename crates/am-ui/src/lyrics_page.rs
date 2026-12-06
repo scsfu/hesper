@@ -2998,6 +2998,15 @@ mod tests {
                 );
                 assert!((position.center().y() - seek.center().y()).abs() <= 0.5);
                 assert!((duration.center().y() - seek.center().y()).abs() <= 0.5);
+                let seek_track = page.seek_scale().range_rect();
+                let seek_track_center_y =
+                    seek.y() + seek_track.y() as f32 + seek_track.height() as f32 / 2.0;
+                let corner_center_y = bottom_y + 18.0;
+                assert_eq!(seek.center().y(), corner_center_y, "seek at {width}px");
+                assert_eq!(
+                    seek_track_center_y, corner_center_y,
+                    "seek track at {width}px"
+                );
                 let seek_row = imp.position_label.parent().unwrap();
                 let seek_row = seek_row.compute_bounds(&page).unwrap();
                 assert!((2.0..=4.0).contains(&(seek_row.y() - play.y() - play.height())));

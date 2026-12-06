@@ -44,6 +44,8 @@ pub const ARTIST_BLUR_THUMBNAIL_PX: u32 = 96;
 pub const ARTIST_HERO_THUMBNAIL_PX: u32 = 1200;
 const ARTIST_HERO_PARALLAX_PX: i32 = 38;
 const ARTIST_TOP_SONGS_PREVIEW: usize = 9;
+const ARTIST_LATEST_COVER_PX: i32 = 160;
+const ARTIST_HIGHLIGHTS_SIDE_BY_SIDE_PX: i32 = 920;
 const ARTIST_HERO_MIN_HEIGHT: i32 = 218;
 const COVER_CARD_PX: i32 = 184;
 const COVER_CARD_SPACING: i32 = 16;
@@ -1245,8 +1247,6 @@ mod imp {
         #[template_child]
         pub artist_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
-        pub artist_header_fade: TemplateChild<gtk::Box>,
-        #[template_child]
         pub artist_hero: TemplateChild<gtk::Overlay>,
         #[template_child]
         pub artist_scroll_shade: TemplateChild<gtk::Box>,
@@ -1280,6 +1280,8 @@ mod imp {
         pub artist_latest_album_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub artist_latest_title: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub artist_latest_explicit: TemplateChild<gtk::Label>,
         #[template_child]
         pub artist_latest_date: TemplateChild<gtk::Label>,
         #[template_child]
@@ -1568,7 +1570,6 @@ mod imp {
                 collection_loading_spinner: Default::default(),
                 artist_stack: Default::default(),
                 artist_scroll: Default::default(),
-                artist_header_fade: Default::default(),
                 artist_hero: Default::default(),
                 artist_scroll_shade: Default::default(),
                 artist_hero_controls: Default::default(),
@@ -1586,6 +1587,7 @@ mod imp {
                 artist_latest_artwork: Default::default(),
                 artist_latest_album_btn: Default::default(),
                 artist_latest_title: Default::default(),
+                artist_latest_explicit: Default::default(),
                 artist_latest_date: Default::default(),
                 artist_latest_track_count: Default::default(),
                 artist_latest_library_btn: Default::default(),
@@ -1799,7 +1801,8 @@ impl HesperWindow {
                 None,
             );
         }
-        imp.artist_latest_artwork.set_fixed_size(100);
+        imp.artist_latest_artwork
+            .set_fixed_size(ARTIST_LATEST_COVER_PX);
         window.set_signed_in(false);
         window.restore_startup_page(SidebarPage::New);
 
@@ -3444,30 +3447,35 @@ impl HesperWindow {
             500.. => 2,
             _ => 1,
         };
-        if songs.max_children_per_line() == columns {
-            return;
+        if songs.max_children_per_line() != columns {
+            songs.set_min_children_per_line(1);
+            songs.set_max_children_per_line(columns);
+            songs.set_min_children_per_line(columns);
         }
-        songs.set_min_children_per_line(1);
-        songs.set_max_children_per_line(columns);
-        songs.set_min_children_per_line(columns);
 
         let grid = &imp.artist_highlights;
-        let wide = columns == 3;
+        let wide = width >= ARTIST_HIGHLIGHTS_SIDE_BY_SIDE_PX
+            && imp.artist_latest_release_section.get_visible()
+            && imp.artist_top_songs_section.get_visible();
         let layout = grid
             .layout_manager()
             .expect("artist highlights grid layout");
-        let latest_cell = layout
-            .layout_child(&*imp.artist_latest_release_section)
-            .downcast::<gtk::GridLayoutChild>()
-            .expect("latest release grid layout");
         let top_cell = layout
             .layout_child(&*imp.artist_top_songs_section)
             .downcast::<gtk::GridLayoutChild>()
             .expect("top songs grid layout");
+        let top_row = i32::from(!wide);
+        if top_cell.row() == top_row {
+            return;
+        }
+        let latest_cell = layout
+            .layout_child(&*imp.artist_latest_release_section)
+            .downcast::<gtk::GridLayoutChild>()
+            .expect("latest release grid layout");
         latest_cell.set_column_span(if wide { 2 } else { 7 });
         top_cell.set_column(if wide { 2 } else { 0 });
         top_cell.set_column_span(if wide { 5 } else { 7 });
-        top_cell.set_row(if wide { 0 } else { 1 });
+        top_cell.set_row(top_row);
     }
 
     fn sync_artist_scroll(&self) {
@@ -3487,7 +3495,6 @@ impl HesperWindow {
             .set_opacity(ease(progress / 0.68));
         imp.artist_scroll_shade
             .set_opacity(ease((progress - 0.10) / 0.90));
-        imp.artist_header_fade.set_opacity(ease(offset / 44.0));
         let controls = 1.0 - ease(progress / 0.88);
         imp.artist_hero_controls.set_opacity(controls);
         imp.artist_hero_controls.set_can_target(controls > 0.0);
@@ -3674,7 +3681,7 @@ impl HesperWindow {
         clear_flow_box(&imp.artist_singles_grid);
         clear_flow_box(&imp.artist_appears_on_grid);
         self.prune_dead_thumb_slots();
-        self.set_artist_latest_release(detail.and_then(|artist| artist.latest_release.as_ref()));
+        self.set_artist_latest_release(detail);
 
         let Some(artist) = detail else {
             *imp.current_artist_id.borrow_mut() = None;
@@ -3734,6 +3741,7 @@ impl HesperWindow {
         imp.artist_top_songs_section.set_visible(has_top_songs);
         imp.artist_highlights
             .set_visible(has_top_songs || artist.latest_release.is_some());
+        self.sync_artist_highlights_layout(imp.artist_scroll.hadjustment().page_size() as i32 - 56);
         for (idx, track) in artist
             .top_songs
             .iter()
@@ -3794,16 +3802,24 @@ impl HesperWindow {
         imp.artist_stack.set_visible_child_name("loaded");
     }
 
-    fn set_artist_latest_release(&self, release: Option<&ArtistLatestReleaseViewModel>) {
+    fn set_artist_latest_release(&self, artist: Option<&ArtistDetailViewModel>) {
         let imp = self.imp();
+        let release = artist.and_then(|artist| artist.latest_release.as_ref());
         *imp.current_artist_latest_album.borrow_mut() =
             release.map(|release| release.album.clone());
         imp.artist_latest_release_section
             .set_visible(release.is_some());
-        if let Some(release) = release {
+        if let (Some(artist), Some(release)) = (artist, release) {
             imp.artist_latest_album_btn
                 .set_tooltip_text(Some(&release.album.title));
             imp.artist_latest_title.set_label(&release.album.title);
+            // The detail view model carries song ratings but no album rating.
+            // A track from this exact release can establish that it is explicit.
+            imp.artist_latest_explicit
+                .set_visible(artist.top_songs.iter().any(|song| {
+                    song.row_metadata.explicit
+                        && song.row_metadata.album_id.as_deref() == Some(release.album.id.as_str())
+                }));
             imp.artist_latest_date
                 .set_label(release.release_date.as_deref().unwrap_or_default());
             imp.artist_latest_date
@@ -4307,8 +4323,7 @@ impl HesperWindow {
         let gradient = fade_progress * fade_progress * (3.0 - 2.0 * fade_progress);
         let shade = imp.artist_scroll_shade.opacity() as f32;
         let shade = shade + (1.0 - shade) * gradient;
-        let fade = imp.artist_header_fade.opacity() as f32 * 0.85;
-        Some(image + (background - image) * (shade + (1.0 - shade) * fade))
+        Some(image + (background - image) * shade)
     }
 
     /// 绑定账号认证状态到内置设置页与 Account & Wrapper 子页面。
@@ -5487,6 +5502,7 @@ impl HesperWindow {
             row.set_activatable(true);
 
             if item.kind == SearchResultKind::Song {
+                row.add_css_class("hesper-song-action-row");
                 let thumb = self.create_track_row_thumb(&item.id, item.artwork_url.as_deref());
                 row.add_prefix(&self.build_track_star_lead(&item.id, &thumb));
             } else if item.artwork_url.is_some() {
@@ -5868,6 +5884,7 @@ impl HesperWindow {
                 .child(&row_box)
                 .build();
             let overlay = build_horizontal_edge_pager_overlay(&scroll, false);
+            overlay.add_css_class("hesper-cover-rail");
             section.append(&overlay);
             container.append(&section);
         }
@@ -5928,6 +5945,7 @@ fn build_track_list_row(
 
     // 必须先关闭 use_markup 再设置 title/subtitle，防止 `&` 被当作 Pango 实体解析
     let row = adw::ActionRow::new();
+    row.add_css_class("hesper-song-action-row");
     row.set_use_markup(false);
     row.set_title(&track.title);
     row.set_subtitle(&subtitle);
@@ -5999,6 +6017,7 @@ fn build_drawer_queue_row(
     }
 
     let outer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    outer.add_css_class("hesper-drawer-row-content");
     outer.set_valign(gtk::Align::Center);
     outer.append(&win.build_track_star_lead(&track.track_id, &thumb));
 
@@ -6092,6 +6111,7 @@ fn build_drawer_history_row(
     row.add_css_class("hesper-drawer-row");
 
     let outer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    outer.add_css_class("hesper-drawer-row-content");
     outer.set_valign(gtk::Align::Center);
     outer.append(&win.build_track_star_lead(&track.track_id, &thumb));
 
@@ -8247,6 +8267,8 @@ mod tests {
                 queue_index: 0,
                 is_autoplay: false,
                 row_metadata: TrackRowMetadata {
+                    album_id: Some("album.latest".to_string()),
+                    explicit: true,
                     release_year: Some("2026".to_string()),
                     track_number: Some(7),
                     ..Default::default()
@@ -8344,16 +8366,26 @@ mod tests {
             let grid = &*win.imp().artist_highlights;
             let songs = &*win.imp().artist_top_songs_list;
             assert_eq!(songs.observe_children().n_items(), 9);
-            for (width, expected_columns) in [(440, 1), (550, 2), (760, 3)] {
+            for (width, expected_columns, side_by_side) in
+                [(440, 1, false), (550, 2, false), (760, 3, false), (960, 3, true)]
+            {
                 win.sync_artist_highlights_layout(width);
                 let (_, height, _, _) = grid.measure(gtk::Orientation::Vertical, width);
                 grid.allocate(width, height, -1, None);
                 let latest = win.imp().artist_latest_release_section.compute_bounds(grid).unwrap();
                 let top = win.imp().artist_top_songs_section.compute_bounds(grid).unwrap();
-                if expected_columns == 3 {
+                if side_by_side {
                     let proportion = latest.width() / width as f32;
                     assert!((0.26..0.31).contains(&proportion), "{latest:?} at {width}px");
                     assert_eq!(latest.y(), top.y());
+                    let artwork = win.imp().artist_latest_artwork.compute_bounds(grid).unwrap();
+                    assert_eq!(artwork.width(), 160.0);
+                    assert_eq!(artwork.height(), 160.0);
+                    assert!((songs.height() as f32 - artwork.height()).abs() <= 8.0);
+                    let menu = win.imp().artist_latest_library_btn.compute_bounds(grid).unwrap();
+                    let count = win.imp().artist_latest_track_count.compute_bounds(grid).unwrap();
+                    assert_eq!(menu.x(), count.x());
+                    assert!(menu.y() >= count.y() + count.height());
                 } else {
                     assert!(latest.y() + latest.height() < top.y());
                 }
@@ -8363,8 +8395,16 @@ mod tests {
                 let row_y = first.compute_bounds(songs).unwrap().y();
                 assert_eq!(last.compute_bounds(songs).unwrap().y(), row_y);
                 assert!(next.compute_bounds(songs).unwrap().y() > row_y);
+                let first_list = first.child().and_downcast::<gtk::ListBox>().unwrap();
+                let first_row = first_list.row_at_index(0).unwrap();
+                let first_grid = first_row.child().and_downcast::<gtk::Grid>().unwrap();
+                let cover = first_grid.child_at(1, 0).unwrap().compute_bounds(grid).unwrap();
+                let heading = win.imp().artist_top_songs_more_btn.compute_bounds(grid).unwrap();
+                assert_eq!(cover.x(), heading.x());
             }
             assert_eq!(win.imp().artist_latest_title.label(), "Latest Album");
+            assert!(win.imp().artist_latest_explicit.get_visible());
+            assert_eq!(win.imp().artist_latest_title.lines(), 2);
             assert_eq!(win.imp().artist_latest_track_count.label(), "9 songs");
             assert_eq!(
                 win.imp().artist_latest_library_btn.icon_name().as_deref(),
@@ -8839,6 +8879,14 @@ mod tests {
                 .child()
                 .and_downcast::<gtk::ScrolledWindow>()
                 .expect("hero ScrolledWindow inside GtkOverlay");
+            hero_section.allocate(640, 400, -1, None);
+            let title = hero_section.first_child().unwrap();
+            let first_card = hero_scroll.child().unwrap().first_child().unwrap().first_child().unwrap();
+            let art = first_card.first_child().unwrap().first_child().unwrap().first_child().unwrap();
+            let bounds = |widget: &gtk::Widget| widget.compute_bounds(&hero_section).unwrap();
+            assert_eq!(bounds(&art).x(), bounds(&title).x());
+            assert_eq!(bounds(&art).x() - bounds(&first_card).x(), 8.0);
+            assert_eq!(bounds(&art).y() - bounds(&first_card).y(), 8.0);
             assert_eq!(hero_scroll.hscrollbar_policy(), gtk::PolicyType::External);
             let mut left_btn_opt = None;
             let mut right_btn_opt = None;
