@@ -32,7 +32,10 @@ use pw::types::ObjectType;
 use rtrb::{Consumer, Producer, RingBuffer};
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::decoder::{AudioDecoder, FfmpegDecoder};
+use crate::atmos_ipc::{
+    AtmosPacketPipeline, AtmosPumpOutput, OrenderDiscovery, iec61937_burst_to_s32le_slots,
+};
+use crate::decoder::{AudioDecoder, DecodedPcmChunk, DecoderError, FfmpegDecoder};
 use crate::ffi_pw::{build_iec958_eac3_format_pod, build_s32le_format_pod, stream_get_nsec};
 use crate::rate_switch::{
     DriverClockObservation, RateSwitchAction, RateSwitchPlanner, verify_driver_clock,
@@ -1577,7 +1580,31 @@ impl LocalPlaybackEngine {
                 .send(PlaybackEvent::RateSwitched { from_hz, to_hz });
         }
 
-        let mut current_volume = ctrl.volume();
+        let mut atmos_pipe = if info.is_eac3_codec() {
+            let discovery = OrenderDiscovery::probe();
+            let route_state = self.evaluate_atmos_route(
+                StreamMediaKind::DolbyAtmosEac3Joc,
+                48_000,
+                self.hdmi_passthrough_enabled(),
+                discovery.is_ready(),
+            );
+            Some(AtmosPacketPipeline::from_route_state(
+                route_state,
+                &discovery,
+                &[],
+            ))
+        } else {
+            None
+        };
+        let use_iec958_passthrough = matches!(
+            atmos_pipe.as_ref().map(AtmosPacketPipeline::state),
+            Some(AudioFallbackState::PassthroughIec61937)
+        );
+        let mut current_volume = if use_iec958_passthrough {
+            1.0
+        } else {
+            ctrl.volume()
+        };
         let mut current_strict = ctrl.is_strict();
         let open_paused = ctrl.is_paused();
         let generation = self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1616,7 +1643,7 @@ impl LocalPlaybackEngine {
                         channels: info.channels,
                         volume: current_volume,
                         initial_paused: open_paused,
-                        iec958_eac3_passthrough: false,
+                        iec958_eac3_passthrough: use_iec958_passthrough,
                         consumer: cons,
                         generation,
                         generation_seq: Arc::clone(&self.generation_seq),
@@ -1657,7 +1684,11 @@ impl LocalPlaybackEngine {
                     self.finish_owned_stream_on_stop(my_owner, None);
                     return Ok(TrackEndReason::Cancelled);
                 }
-                match decoder.read_next_chunk() {
+                match read_next_playback_chunk(
+                    decoder.as_mut(),
+                    &mut atmos_pipe,
+                    info.channels as usize,
+                ) {
                     Ok(Some(chunk)) => {
                         match push_all_blocking_with_pause_and_ctrl(
                             &mut producer,
@@ -1808,27 +1839,42 @@ impl LocalPlaybackEngine {
         );
 
         if !needs_clock_verify {
-            let verdict = verify_now(&telemetry, current_volume, current_strict);
-            if !self.update_snapshot_if_owner(my_owner, |s| {
-                s.badge = verdict.badge.clone();
-                s.driver_rate_hz = telemetry.driver_rate_hz;
-                s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
-                s.active_sink_name = telemetry.active_sink_name.clone();
-                s.route_mode = if matches!(verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
-                    OutputRouteMode::PcmBitPerfect
-                } else {
-                    OutputRouteMode::PcmStandard
-                };
-            }) {
-                return Ok(TrackEndReason::Cancelled);
-            }
-            let _ = self
-                .event_tx
-                .send(PlaybackEvent::BadgeChanged(verdict.badge.clone()));
+            if let Some(ref pipe) = atmos_pipe {
+                let badge = pipe.badge();
+                let route_mode = pipe.state().route_mode(false);
+                if !self.update_snapshot_if_owner(my_owner, |s| {
+                    s.badge = badge.clone();
+                    s.driver_rate_hz = telemetry.driver_rate_hz;
+                    s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                    s.active_sink_name = telemetry.active_sink_name.clone();
+                    s.route_mode = route_mode;
+                }) {
+                    return Ok(TrackEndReason::Cancelled);
+                }
+                let _ = self.event_tx.send(PlaybackEvent::BadgeChanged(badge));
+            } else {
+                let verdict = verify_now(&telemetry, current_volume, current_strict);
+                if !self.update_snapshot_if_owner(my_owner, |s| {
+                    s.badge = verdict.badge.clone();
+                    s.driver_rate_hz = telemetry.driver_rate_hz;
+                    s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                    s.active_sink_name = telemetry.active_sink_name.clone();
+                    s.route_mode = if matches!(verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
+                        OutputRouteMode::PcmBitPerfect
+                    } else {
+                        OutputRouteMode::PcmStandard
+                    };
+                }) {
+                    return Ok(TrackEndReason::Cancelled);
+                }
+                let _ = self
+                    .event_tx
+                    .send(PlaybackEvent::BadgeChanged(verdict.badge.clone()));
 
-            if let Err(err) = verdict.strict_result {
-                self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
-                return Err(err);
+                if let Err(err) = verdict.strict_result {
+                    self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
+                    return Err(err);
+                }
             }
         }
 
@@ -2335,9 +2381,12 @@ impl LocalPlaybackEngine {
             let next_chunk = if let Some((samples, offset, frames)) = pending_samples.take() {
                 Ok(Some((samples, offset, frames)))
             } else {
-                decoder
-                    .read_next_chunk()
-                    .map(|opt| opt.map(|chunk| (chunk.samples_s32, 0usize, chunk.frames as u64)))
+                read_next_playback_chunk(
+                    decoder.as_mut(),
+                    &mut atmos_pipe,
+                    info.channels as usize,
+                )
+                .map(|opt| opt.map(|chunk| (chunk.samples_s32, 0usize, chunk.frames as u64)))
             };
 
             match next_chunk {
@@ -2985,6 +3034,48 @@ fn collect_rates_from_enum_pod(pod: &spa::pod::Pod, out: &mut Vec<u32>) {
     let mut sorted: Vec<u32> = rates_set.into_iter().collect();
     sorted.sort_unstable();
     *out = sorted;
+}
+
+/// M3：按需分流 E-AC-3 JOC 原始包至 `AtmosPacketPipeline`，常规 PCM 与降级流严格走 FFmpeg 软解。
+fn read_next_playback_chunk(
+    decoder: &mut dyn AudioDecoder,
+    atmos_pipe: &mut Option<AtmosPacketPipeline>,
+    channels: usize,
+) -> Result<Option<DecodedPcmChunk>, DecoderError> {
+    if let Some(pipe) = atmos_pipe.as_mut()
+        && matches!(
+            pipe.state(),
+            AudioFallbackState::PassthroughIec61937 | AudioFallbackState::AtmosSubprocessOrender
+        )
+    {
+        if let Some(pkt) = decoder.read_next_encoded_packet()? {
+            match pipe.process_eac3_frame(&pkt.data) {
+                AtmosPumpOutput::Iec61937Burst(burst) => {
+                    let mut slots = Vec::new();
+                    iec61937_burst_to_s32le_slots(&burst, &mut slots);
+                    let frames = slots.len() / 2;
+                    return Ok(Some(DecodedPcmChunk {
+                        samples_s32: slots,
+                        frames,
+                        pts_ms: pkt.pts_ms,
+                    }));
+                }
+                AtmosPumpOutput::RenderedPcmS32(samples_s32) => {
+                    let ch = channels.max(1);
+                    let frames = samples_s32.len() / ch;
+                    return Ok(Some(DecodedPcmChunk {
+                        samples_s32,
+                        frames,
+                        pts_ms: pkt.pts_ms,
+                    }));
+                }
+                AtmosPumpOutput::FallbackToFfmpegCore { .. } => {}
+            }
+        } else {
+            return Ok(None);
+        }
+    }
+    decoder.read_next_chunk()
 }
 
 /// M3：解析 Sink `SPA_PARAM_EnumFormat` Pod，检测是否声明 `SPA_AUDIO_IEC958_CODEC_EAC3`。

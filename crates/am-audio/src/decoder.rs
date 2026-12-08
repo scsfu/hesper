@@ -79,6 +79,10 @@ pub trait AudioDecoder: Send {
     fn info(&self) -> &AudioStreamInfo;
     fn read_next_chunk(&mut self) -> Result<Option<DecodedPcmChunk>, DecoderError>;
     fn seek_ms(&mut self, position_ms: u64) -> Result<(), DecoderError>;
+    /// M3 可选能力：按包零软解读取原始音频帧（默认返回 `Ok(None)`，兼容常规测试桩）。
+    fn read_next_encoded_packet(&mut self) -> Result<Option<EncodedAudioPacket>, DecoderError> {
+        Ok(None)
+    }
 }
 
 /// 严格阻塞型读封装：绝不返回 `WouldBlock` / `TimedOut`（防止 `AVIOContext` 状态永久中毒）。
@@ -403,6 +407,10 @@ impl FfmpegDecoder {
 impl AudioDecoder for FfmpegDecoder {
     fn info(&self) -> &AudioStreamInfo {
         &self.info
+    }
+
+    fn read_next_encoded_packet(&mut self) -> Result<Option<EncodedAudioPacket>, DecoderError> {
+        FfmpegDecoder::read_next_encoded_packet(self)
     }
 
     fn read_next_chunk(&mut self) -> Result<Option<DecodedPcmChunk>, DecoderError> {
