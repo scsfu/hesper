@@ -4872,6 +4872,25 @@ pub fn select_best_pcm_variant(
         })
 }
 
+/// M3 音轨选择器：
+/// - `allow_atmos == false` 时严格委托给 `select_best_pcm_variant`（零行为回归）；
+/// - `allow_atmos == true` 时优先匹配 `AudioCodecKind::AtmosEac3`（优先多声道 / 高码率），无 Atmos 时回退 PCM/AAC。
+pub fn select_best_audio_variant(
+    variants: &[HlsAudioVariant],
+    prefer_hires: bool,
+    allow_atmos: bool,
+) -> Option<&HlsAudioVariant> {
+    if allow_atmos
+        && let Some(atmos) = variants
+            .iter()
+            .filter(|v| v.codec_kind == AudioCodecKind::AtmosEac3)
+            .max_by_key(|v| (v.channels, v.sample_rate_hz))
+    {
+        return Some(atmos);
+    }
+    select_best_pcm_variant(variants, prefer_hires)
+}
+
 /// 生成未配置/未启动 `Wrapper v2` 时的用户引导说明（禁止绕过 DRM 或引入 Widevine L3）。
 pub fn wrapper_v2_onboarding_guide(wrapper_url: &str, song: Option<&CatalogSong>) -> String {
     let traits = song

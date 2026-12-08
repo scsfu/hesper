@@ -54,3 +54,46 @@ pub fn build_s32le_format_pod(rate_hz: u32, channels: u32) -> Result<Vec<u8>, St
 
     Ok(cursor.into_inner())
 }
+
+/// M3：构造 PipeWire `SPA_PARAM_EnumFormat` 的 HDMI IEC 61937 E-AC-3 直通 Pod（严格使用 `libspa_sys`）。
+pub fn build_iec958_eac3_format_pod(carrier_rate_hz: u32) -> Result<Vec<u8>, String> {
+    let rate = if carrier_rate_hz == 0 {
+        crate::atmos_ipc::IEC61937_EAC3_CARRIER_HZ
+    } else {
+        carrier_rate_hz
+    };
+    let props = vec![
+        spa::pod::Property {
+            key: spa_sys::SPA_FORMAT_mediaType,
+            flags: spa::pod::PropertyFlags::empty(),
+            value: spa::pod::Value::Id(spa::utils::Id(spa_sys::SPA_MEDIA_TYPE_audio)),
+        },
+        spa::pod::Property {
+            key: spa_sys::SPA_FORMAT_mediaSubtype,
+            flags: spa::pod::PropertyFlags::empty(),
+            value: spa::pod::Value::Id(spa::utils::Id(spa_sys::SPA_MEDIA_SUBTYPE_iec958)),
+        },
+        spa::pod::Property {
+            key: spa_sys::SPA_FORMAT_AUDIO_iec958Codec,
+            flags: spa::pod::PropertyFlags::empty(),
+            value: spa::pod::Value::Id(spa::utils::Id(spa_sys::SPA_AUDIO_IEC958_CODEC_EAC3)),
+        },
+        spa::pod::Property {
+            key: spa_sys::SPA_FORMAT_AUDIO_rate,
+            flags: spa::pod::PropertyFlags::empty(),
+            value: spa::pod::Value::Int(rate as i32),
+        },
+    ];
+
+    let (cursor, _) = PodSerializer::serialize(
+        Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(spa::pod::Object {
+            type_: spa_sys::SPA_TYPE_OBJECT_Format,
+            id: spa_sys::SPA_PARAM_EnumFormat,
+            properties: props,
+        }),
+    )
+    .map_err(|e| format!("序列化 SPA IEC958 E-AC-3 Pod 失败: {e:?}"))?;
+
+    Ok(cursor.into_inner())
+}

@@ -9325,6 +9325,9 @@ fn build_track_info_dialog_text(
                     bit_depth,
                 }) => format!("Lossless · ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
                 Some(OnlineQualityTier::Aac256Fallback) => "AAC 256 kbps Fallback".to_string(),
+                Some(OnlineQualityTier::DolbyAtmosEac3 { channels }) => {
+                    format!("Dolby Atmos · E-AC-3 JOC ({channels}ch / 48000Hz)")
+                }
                 None => snap
                     .current_track
                     .as_ref()
@@ -9582,6 +9585,9 @@ async fn start_track_session(
                         bit_depth,
                     } => format!("Lossless ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
                     OnlineQualityTier::Aac256Fallback => "AAC 256 kbps Fallback".to_string(),
+                    OnlineQualityTier::DolbyAtmosEac3 { channels } => {
+                        format!("Dolby Atmos E-AC-3 JOC ({channels}ch)")
+                    }
                 };
                 let _ = ui_tx
                     .send(UiUpdate::Status(format!(

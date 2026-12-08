@@ -11,7 +11,7 @@ use directories::ProjectDirs;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::offset::LyricsOffsetStore;
+use crate::offset::{LyricsOffsetStore, OutputRouteMode};
 use crate::queue::{PlaybackControlState, RepeatMode};
 
 /// 环境变量覆盖 `developer-token` 的逃生口名称。
@@ -90,6 +90,12 @@ pub struct HesperConfig {
     pub lyrics_blend_plus_lighter: bool,
     /// 全屏歌词页是否显示翻译/音译行（默认开启）。
     pub lyrics_show_translations: bool,
+    /// M3：是否允许选择 Dolby Atmos（E-AC-3 JOC）音轨（默认关闭，严格隔离 ALAC 链路）。
+    pub atmos_enabled: bool,
+    /// M3：是否允许在支持的 Sink 上启用 HDMI IEC 61937 E-AC-3 直通（默认关闭）。
+    pub hdmi_passthrough_enabled: bool,
+    /// M3：Atmos 渲染偏好模式（默认双耳渲染，可切换多声道或直通）。
+    pub atmos_route_mode: OutputRouteMode,
 }
 
 impl std::fmt::Debug for HesperConfig {
@@ -111,6 +117,9 @@ impl std::fmt::Debug for HesperConfig {
             .field("last_page", &self.last_page)
             .field("lyrics_blend_plus_lighter", &self.lyrics_blend_plus_lighter)
             .field("lyrics_show_translations", &self.lyrics_show_translations)
+            .field("atmos_enabled", &self.atmos_enabled)
+            .field("hdmi_passthrough_enabled", &self.hdmi_passthrough_enabled)
+            .field("atmos_route_mode", &self.atmos_route_mode)
             .finish()
     }
 }
@@ -135,6 +144,9 @@ impl Default for HesperConfig {
             last_page: None,
             lyrics_blend_plus_lighter: default_true(),
             lyrics_show_translations: default_true(),
+            atmos_enabled: false,
+            hdmi_passthrough_enabled: false,
+            atmos_route_mode: OutputRouteMode::AtmosBinaural,
         }
     }
 }
