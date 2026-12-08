@@ -12,8 +12,7 @@ pub use atmos_ipc::{
     badge_for_atmos_fallback, f32_to_s32le, iec61937_burst_to_s32le_slots,
 };
 pub use decoder::{
-    AudioDecoder, AudioStreamInfo, DecodedPcmChunk, DecoderError, EncodedAudioPacket,
-    FfmpegDecoder,
+    AudioDecoder, AudioStreamInfo, DecodedPcmChunk, DecoderError, EncodedAudioPacket, FfmpegDecoder,
 };
 pub use pipewire_engine::{
     DecoderTrackSource, InteractiveTrackControl, LocalPlaybackEngine, OpenDecoderFn,

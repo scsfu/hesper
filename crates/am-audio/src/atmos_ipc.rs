@@ -359,11 +359,10 @@ impl AtmosPacketPipeline {
             },
             AtmosPipelineMode::OrenderSubprocess(proc) => {
                 if let Some(exit_reason) = proc.check_exited() {
-                    self.state = self
-                        .state
-                        .transition(AudioFallbackEvent::OrenderSubprocessFailed {
-                            reason: exit_reason.clone(),
-                        });
+                    let ev = AudioFallbackEvent::OrenderSubprocessFailed {
+                        reason: exit_reason.clone(),
+                    };
+                    self.state = self.state.transition(ev);
                     self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
                         reason: exit_reason.clone(),
                     };
@@ -372,11 +371,10 @@ impl AtmosPacketPipeline {
                     };
                 }
                 if let Err(reason) = proc.write_eac3_frame(payload) {
-                    self.state = self
-                        .state
-                        .transition(AudioFallbackEvent::OrenderSubprocessFailed {
-                            reason: reason.clone(),
-                        });
+                    let ev = AudioFallbackEvent::OrenderSubprocessFailed {
+                        reason: reason.clone(),
+                    };
+                    self.state = self.state.transition(ev);
                     self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
                         reason: reason.clone(),
                     };
@@ -386,11 +384,10 @@ impl AtmosPacketPipeline {
                 match proc.read_rendered_s32le(&mut self.raw_read_buf, &mut pcm) {
                     Ok(_) => AtmosPumpOutput::RenderedPcmS32(pcm),
                     Err(reason) => {
-                        self.state = self
-                            .state
-                            .transition(AudioFallbackEvent::OrenderSubprocessFailed {
-                                reason: reason.clone(),
-                            });
+                        let ev = AudioFallbackEvent::OrenderSubprocessFailed {
+                            reason: reason.clone(),
+                        };
+                        self.state = self.state.transition(ev);
                         self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
                             reason: reason.clone(),
                         };
@@ -408,8 +405,7 @@ impl AtmosPacketPipeline {
 
     /// 暂停/空闲期生成 IEC 61937 Pause Burst（仅 HDMI 直通模式返回 `Some`，防止功放掉锁爆音）。
     pub fn pause_keepalive_burst(&self) -> Option<Vec<u8>> {
-        matches!(self.mode, AtmosPipelineMode::HdmiIec61937)
-            .then(Iec61937Packer::build_pause_burst)
+        matches!(self.mode, AtmosPipelineMode::HdmiIec61937).then(Iec61937Packer::build_pause_burst)
     }
 
     /// HDMI 直通设备热拔出时显式触发降级转移。
