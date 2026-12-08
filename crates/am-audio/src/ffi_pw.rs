@@ -97,3 +97,15 @@ pub fn build_iec958_eac3_format_pod(carrier_rate_hz: u32) -> Result<Vec<u8>, Str
 
     Ok(cursor.into_inner())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iec958_eac3_format_pod_serializes_valid_pod() {
+        let bytes = build_iec958_eac3_format_pod(0).expect("serialize iec958 pod");
+        assert!(!bytes.is_empty());
+        assert!(spa::pod::Pod::from_bytes(&bytes).is_some());
+    }
+}

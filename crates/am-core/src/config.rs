@@ -514,4 +514,17 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn legacy_toml_without_m3_fields_deserializes_with_safe_defaults() {
+        let legacy = r#"
+device_id = "0123456789abcdef"
+strict_bit_perfect = true
+volume = 0.85
+"#;
+        let cfg: HesperConfig = toml::from_str(legacy).expect("legacy config must deserialize");
+        assert!(!cfg.atmos_enabled);
+        assert!(!cfg.hdmi_passthrough_enabled);
+        assert_eq!(cfg.atmos_route_mode, OutputRouteMode::AtmosBinaural);
+    }
 }

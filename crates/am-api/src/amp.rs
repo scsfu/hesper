@@ -5081,6 +5081,13 @@ mod tests {
             parse_enhanced_hls_master(aac_only_master, "https://cdn.example.com/m.m3u8");
         let chosen = select_best_pcm_variant(&fallback_vars, true).expect("aac fallback");
         assert_eq!(chosen.codec_kind, AudioCodecKind::Aac256);
+
+        // M3 select_best_audio_variant：开启 allow_atmos 选 Atmos，关闭严格走 PCM
+        let atmos = select_best_audio_variant(&vars, true, true).expect("atmos enabled");
+        assert_eq!(atmos.codec_kind, AudioCodecKind::AtmosEac3);
+        let pcm_only = select_best_audio_variant(&vars, true, false).expect("atmos disabled");
+        assert_eq!(pcm_only.codec_kind, AudioCodecKind::Alac);
+        assert_eq!(pcm_only.sample_rate_hz, 192_000);
     }
 
     #[test]

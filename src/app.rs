@@ -25,7 +25,7 @@ use am_api::auth::{
 #[cfg(feature = "online")]
 use am_api::stream::{
     OnlineFragmentReader, OnlineQualityTier, PrefetchCoordinator, ResolvedOnlineTrackPlan,
-    locate_segment_for_ms, resolve_online_track_plan,
+    locate_segment_for_ms, resolve_online_track_plan_with_options,
 };
 #[cfg(feature = "online")]
 use am_api::wrapper::{LoginOutcome, TwoFactorChallengeHandle, WrapperClient, WrapperPriority};
@@ -2061,6 +2061,8 @@ async fn run_backend_coordinator(
                 (HesperConfig::default(), PathBuf::from("config.toml"))
             }
         };
+
+    engine.set_atmos_preferences(config.atmos_enabled, config.hdmi_passthrough_enabled);
 
     let initial_sink = tokio::task::spawn_blocking({
         let eng = Arc::clone(&engine);
@@ -9551,10 +9553,12 @@ async fn start_track_session(
                         track.title
                     )))
                     .await;
-                let resolved = resolve_online_track_plan(
+                let allow_atmos = engine.atmos_enabled();
+                let resolved = resolve_online_track_plan_with_options(
                     &effective_adam_id,
                     storefront,
                     true,
+                    allow_atmos,
                     http,
                     amp_client.map(|a| a.as_ref()),
                     wrapper,
@@ -9586,7 +9590,25 @@ async fn start_track_session(
                     } => format!("Lossless ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
                     OnlineQualityTier::Aac256Fallback => "AAC 256 kbps Fallback".to_string(),
                     OnlineQualityTier::DolbyAtmosEac3 { channels } => {
-                        format!("Dolby Atmos E-AC-3 JOC ({channels}ch)")
+                        let orender_ready = am_audio::OrenderDiscovery::probe().is_ready();
+                        let route_state = engine.evaluate_atmos_route(
+                            am_core::StreamMediaKind::DolbyAtmosEac3Joc,
+                            48_000,
+                            engine.hdmi_passthrough_enabled(),
+                            orender_ready,
+                        );
+                        match route_state {
+                            am_core::AudioFallbackState::PassthroughIec61937 => {
+                                format!("Dolby Atmos ({channels}ch · HDMI IEC 61937)")
+                            }
+                            am_core::AudioFallbackState::AtmosSubprocessOrender => {
+                                format!("Dolby Atmos ({channels}ch · Omniphony)")
+                            }
+                            am_core::AudioFallbackState::CoreEac3PcmFallback { .. } => {
+                                format!("Dolby Atmos ({channels}ch · 5.1 Core PCM Fallback)")
+                            }
+                            _ => format!("Dolby Atmos E-AC-3 JOC ({channels}ch)"),
+                        }
                     }
                 };
                 let _ = ui_tx
