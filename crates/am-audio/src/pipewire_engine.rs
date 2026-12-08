@@ -2381,12 +2381,8 @@ impl LocalPlaybackEngine {
             let next_chunk = if let Some((samples, offset, frames)) = pending_samples.take() {
                 Ok(Some((samples, offset, frames)))
             } else {
-                read_next_playback_chunk(
-                    decoder.as_mut(),
-                    &mut atmos_pipe,
-                    info.channels as usize,
-                )
-                .map(|opt| opt.map(|chunk| (chunk.samples_s32, 0usize, chunk.frames as u64)))
+                read_next_playback_chunk(decoder.as_mut(), &mut atmos_pipe, info.channels as usize)
+                    .map(|opt| opt.map(|chunk| (chunk.samples_s32, 0usize, chunk.frames as u64)))
             };
 
             match next_chunk {
