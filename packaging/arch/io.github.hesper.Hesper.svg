@@ -1,27 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FA2D48"/>
-      <stop offset="55%" stop-color="#C81D4E"/>
-      <stop offset="100%" stop-color="#2B1438"/>
+    <!-- 4A: Authentic Apple Music pure vertical gradient (no milky sheen, no muddy dark bottom) -->
+    <linearGradient id="r4a-bg" x1="64" y1="8" x2="64" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB5C74"/>
+      <stop offset="100%" stop-color="#FA233B"/>
     </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="32%" r="60%">
-      <stop offset="0%" stop-color="#FF9FB0" stop-opacity="0.45"/>
-      <stop offset="100%" stop-color="#FF9FB0" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="wave" x1="28" y1="36" x2="100" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#FFD8DF"/>
-    </linearGradient>
+    <filter id="r4a-shadow" x="16" y="18" width="96" height="96" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="#9E0B22" flood-opacity="0.28"/>
+    </filter>
   </defs>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#glow)"/>
-  <rect x="8.75" y="8.75" width="110.5" height="110.5" rx="27.25" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5"/>
-  <!-- Hesper evening-star sparkle -->
-  <path d="M90 26L92.4 33.6L100 36L92.4 38.4L90 46L87.6 38.4L80 36L87.6 33.6L90 26Z" fill="#FFF3F5"/>
-  <!-- Native lossless waveform bars -->
-  <rect x="30" y="56" width="10" height="32" rx="5" fill="url(#wave)" opacity="0.88"/>
-  <rect x="47" y="42" width="10" height="54" rx="5" fill="url(#wave)"/>
-  <rect x="64" y="34" width="10" height="64" rx="5" fill="url(#wave)"/>
-  <rect x="81" y="50" width="10" height="40" rx="5" fill="url(#wave)" opacity="0.92"/>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#r4a-bg)"/>
+  <rect x="9" y="9" width="110" height="110" rx="27" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1.5"/>
+
+  <path d="M29.5 47A38 38 0 0 1 81 29.5" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" opacity="0.90"/>
+  <path d="M98.5 81A38 38 0 0 1 47 98.5" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" opacity="0.90"/>
+  <path d="M38.5 76.5A27.5 27.5 0 0 1 51.5 38.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" opacity="0.48"/>
+  <path d="M89.5 51.5A27.5 27.5 0 0 1 76.5 89.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" opacity="0.48"/>
+
+  <g filter="url(#r4a-shadow)">
+    <path d="M64 23C66.4 46.5 73 56.5 105 64C73 71.5 66.4 81.5 64 105C61.6 81.5 55 71.5 23 64C55 56.5 61.6 46.5 64 23Z" fill="#FFFFFF"/>
+  </g>
+  <path d="M64 53L69.5 64L64 75L58.5 64L64 53Z" fill="#FA233B"/>
 </svg>
