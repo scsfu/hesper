@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Hesper
+GenericName=Apple Music Client
+Comment=Native Linux Apple Music desktop client with Bit-Perfect PipeWire audio
+Exec=hesper
+Icon=io.github.hesper.Hesper
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;GTK;
+Keywords=Apple Music;Lossless;Hi-Res;ALAC;Dolby Atmos;PipeWire;
+StartupNotify=true
+StartupWMClass=io.github.hesper.Hesper
+DBusActivatable=false

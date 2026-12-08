@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <!-- 4A: Authentic Apple Music pure vertical gradient (no milky sheen, no muddy dark bottom) -->
+    <linearGradient id="r4a-bg" x1="64" y1="8" x2="64" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB5C74"/>
+      <stop offset="100%" stop-color="#FA233B"/>
+    </linearGradient>
+    <filter id="r4a-shadow" x="16" y="18" width="96" height="96" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="#9E0B22" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#r4a-bg)"/>
+  <rect x="9" y="9" width="110" height="110" rx="27" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1.5"/>
+
+  <path d="M29.5 47A38 38 0 0 1 81 29.5" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" opacity="0.90"/>
+  <path d="M98.5 81A38 38 0 0 1 47 98.5" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" opacity="0.90"/>
+  <path d="M38.5 76.5A27.5 27.5 0 0 1 51.5 38.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" opacity="0.48"/>
+  <path d="M89.5 51.5A27.5 27.5 0 0 1 76.5 89.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" opacity="0.48"/>
+
+  <g filter="url(#r4a-shadow)">
+    <path d="M64 23C66.4 46.5 73 56.5 105 64C73 71.5 66.4 81.5 64 105C61.6 81.5 55 71.5 23 64C55 56.5 61.6 46.5 64 23Z" fill="#FFFFFF"/>
+  </g>
+  <path d="M64 53L69.5 64L64 75L58.5 64L64 53Z" fill="#FA233B"/>
+</svg>
