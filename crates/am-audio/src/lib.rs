@@ -7,10 +7,14 @@ pub mod pipewire_engine;
 pub mod rate_switch;
 
 pub use atmos_ipc::{
-    IEC61937_EAC3_BURST_BYTES, IEC61937_EAC3_CARRIER_HZ, Iec61937Packer, OrenderDiscovery,
-    OrenderSubprocess, f32_to_s32le,
+    AtmosPacketPipeline, AtmosPipelineMode, AtmosPumpOutput, IEC61937_EAC3_BURST_BYTES,
+    IEC61937_EAC3_CARRIER_HZ, Iec61937Packer, OrenderDiscovery, OrenderSubprocess,
+    badge_for_atmos_fallback, f32_to_s32le, iec61937_burst_to_s32le_slots,
 };
-pub use decoder::{AudioDecoder, AudioStreamInfo, DecodedPcmChunk, DecoderError, FfmpegDecoder};
+pub use decoder::{
+    AudioDecoder, AudioStreamInfo, DecodedPcmChunk, DecoderError, EncodedAudioPacket,
+    FfmpegDecoder,
+};
 pub use pipewire_engine::{
     DecoderTrackSource, InteractiveTrackControl, LocalPlaybackEngine, OpenDecoderFn,
     PlayLocalOutcome, TrackEndReason, TrackPlaybackReport,

@@ -5,6 +5,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use am_core::{AudioFallbackEvent, AudioFallbackState, BitPerfectBadge, NonBitPerfectReason};
+
 /// 环境变量覆盖 `orender` 可执行文件路径。
 pub const ENV_HESPER_ORENDER_BIN: &str = "HESPER_ORENDER_BIN";
 /// 环境变量覆盖 `harletty-bridge` 可执行文件路径。
@@ -209,6 +211,218 @@ impl Iec61937Packer {
     }
 }
 
+/// 将 IEC 61937 16-bit LE 突发块映射为 32-bit 槽位序列（高 16 位承载字序），供环形缓冲统一传输。
+pub fn iec61937_burst_to_s32le_slots(burst: &[u8], out: &mut Vec<i32>) {
+    out.clear();
+    out.reserve(burst.len() / 2);
+    for pair in burst.as_chunks::<2>().0 {
+        let word = u16::from_le_bytes(*pair);
+        out.push(((word as i16) as i32) << 16);
+    }
+}
+
+/// 将 `AudioFallbackState` 确定性映射为 M3 UI 状态徽章。
+pub fn badge_for_atmos_fallback(state: &AudioFallbackState) -> BitPerfectBadge {
+    match state {
+        AudioFallbackState::PassthroughIec61937 => BitPerfectBadge::PassthroughIec61937 {
+            carrier_hz: IEC61937_EAC3_CARRIER_HZ,
+        },
+        AudioFallbackState::AtmosSubprocessOrender => BitPerfectBadge::AtmosRendered {
+            renderer: "Omniphony orender".to_string(),
+        },
+        AudioFallbackState::CoreEac3PcmFallback { .. } => BitPerfectBadge::NonBitPerfect {
+            track_hz: 48_000,
+            output_hz: 48_000,
+            reason: NonBitPerfectReason::AtmosDownmixed,
+        },
+        AudioFallbackState::DetectingCapabilities | AudioFallbackState::HiResPcmDirect { .. } => {
+            BitPerfectBadge::Inactive
+        }
+    }
+}
+
+/// M3 Atmos 数据包泵出结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtmosPumpOutput {
+    /// 已封装为 6144 字节 IEC 61937 E-AC-3 突发块（直通至 HDMI Sink）。
+    Iec61937Burst(Vec<u8>),
+    /// 已由 `orender` 子进程渲染为 48 kHz `S32LE` PCM 交错样本。
+    RenderedPcmS32(Vec<i32>),
+    /// 需交由 FFmpeg 5.1 Core 软解回退路径处理。
+    FallbackToFfmpegCore { reason: String },
+}
+
+/// M3 运行时管线活动模式。
+pub enum AtmosPipelineMode {
+    HdmiIec61937,
+    OrenderSubprocess(Box<OrenderSubprocess>),
+    CoreEac3PcmFallback { reason: String },
+}
+
+/// 统一管理 E-AC-3 JOC 分流、Pause Bursts 保活与子进程异常显式回退的运行期管线。
+pub struct AtmosPacketPipeline {
+    state: AudioFallbackState,
+    mode: AtmosPipelineMode,
+    raw_read_buf: Vec<u8>,
+}
+
+impl AtmosPacketPipeline {
+    /// 根据已裁决的 `AudioFallbackState` 初始化运行期管线；若 `orender` 启动失败则显式回退至 5.1 Core。
+    pub fn from_route_state(
+        state: AudioFallbackState,
+        discovery: &OrenderDiscovery,
+        orender_args: &[&str],
+    ) -> Self {
+        match state {
+            AudioFallbackState::PassthroughIec61937 => Self {
+                state: AudioFallbackState::PassthroughIec61937,
+                mode: AtmosPipelineMode::HdmiIec61937,
+                raw_read_buf: Vec::new(),
+            },
+            AudioFallbackState::AtmosSubprocessOrender => {
+                if let Some(bin) = discovery.orender_path.as_deref() {
+                    match OrenderSubprocess::spawn(bin, orender_args) {
+                        Ok(proc) => Self {
+                            state: AudioFallbackState::AtmosSubprocessOrender,
+                            mode: AtmosPipelineMode::OrenderSubprocess(Box::new(proc)),
+                            raw_read_buf: vec![0u8; 32 * 1024],
+                        },
+                        Err(reason) => {
+                            let next = AudioFallbackState::AtmosSubprocessOrender.transition(
+                                AudioFallbackEvent::OrenderSubprocessFailed {
+                                    reason: reason.clone(),
+                                },
+                            );
+                            Self {
+                                state: next,
+                                mode: AtmosPipelineMode::CoreEac3PcmFallback { reason },
+                                raw_read_buf: Vec::new(),
+                            }
+                        }
+                    }
+                } else {
+                    let reason = "orender 可执行文件缺失，回退 E-AC-3 5.1 Core PCM".to_string();
+                    let next = AudioFallbackState::AtmosSubprocessOrender.transition(
+                        AudioFallbackEvent::OrenderSubprocessFailed {
+                            reason: reason.clone(),
+                        },
+                    );
+                    Self {
+                        state: next,
+                        mode: AtmosPipelineMode::CoreEac3PcmFallback { reason },
+                        raw_read_buf: Vec::new(),
+                    }
+                }
+            }
+            AudioFallbackState::CoreEac3PcmFallback { ref reason } => Self {
+                mode: AtmosPipelineMode::CoreEac3PcmFallback {
+                    reason: reason.clone(),
+                },
+                state,
+                raw_read_buf: Vec::new(),
+            },
+            other => {
+                let reason = format!("非 Atmos 路由状态 ({other:?})，使用 5.1 Core PCM 回退");
+                Self {
+                    state: AudioFallbackState::CoreEac3PcmFallback {
+                        reason: reason.clone(),
+                    },
+                    mode: AtmosPipelineMode::CoreEac3PcmFallback { reason },
+                    raw_read_buf: Vec::new(),
+                }
+            }
+        }
+    }
+
+    pub fn state(&self) -> &AudioFallbackState {
+        &self.state
+    }
+
+    pub fn badge(&self) -> BitPerfectBadge {
+        badge_for_atmos_fallback(&self.state)
+    }
+
+    /// 处理单帧原始 E-AC-3 JOC 负载；若子进程异常退出，原地显式转移至 `CoreEac3PcmFallback`。
+    pub fn process_eac3_frame(&mut self, payload: &[u8]) -> AtmosPumpOutput {
+        match &mut self.mode {
+            AtmosPipelineMode::HdmiIec61937 => match Iec61937Packer::pack_eac3_burst(payload) {
+                Ok(burst) => AtmosPumpOutput::Iec61937Burst(burst),
+                Err(reason) => {
+                    self.state = AudioFallbackState::CoreEac3PcmFallback {
+                        reason: reason.clone(),
+                    };
+                    self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
+                        reason: reason.clone(),
+                    };
+                    AtmosPumpOutput::FallbackToFfmpegCore { reason }
+                }
+            },
+            AtmosPipelineMode::OrenderSubprocess(proc) => {
+                if let Some(exit_reason) = proc.check_exited() {
+                    self.state = self
+                        .state
+                        .transition(AudioFallbackEvent::OrenderSubprocessFailed {
+                            reason: exit_reason.clone(),
+                        });
+                    self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
+                        reason: exit_reason.clone(),
+                    };
+                    return AtmosPumpOutput::FallbackToFfmpegCore {
+                        reason: exit_reason,
+                    };
+                }
+                if let Err(reason) = proc.write_eac3_frame(payload) {
+                    self.state = self
+                        .state
+                        .transition(AudioFallbackEvent::OrenderSubprocessFailed {
+                            reason: reason.clone(),
+                        });
+                    self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
+                        reason: reason.clone(),
+                    };
+                    return AtmosPumpOutput::FallbackToFfmpegCore { reason };
+                }
+                let mut pcm = Vec::new();
+                match proc.read_rendered_s32le(&mut self.raw_read_buf, &mut pcm) {
+                    Ok(_) => AtmosPumpOutput::RenderedPcmS32(pcm),
+                    Err(reason) => {
+                        self.state = self
+                            .state
+                            .transition(AudioFallbackEvent::OrenderSubprocessFailed {
+                                reason: reason.clone(),
+                            });
+                        self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
+                            reason: reason.clone(),
+                        };
+                        AtmosPumpOutput::FallbackToFfmpegCore { reason }
+                    }
+                }
+            }
+            AtmosPipelineMode::CoreEac3PcmFallback { reason } => {
+                AtmosPumpOutput::FallbackToFfmpegCore {
+                    reason: reason.clone(),
+                }
+            }
+        }
+    }
+
+    /// 暂停/空闲期生成 IEC 61937 Pause Burst（仅 HDMI 直通模式返回 `Some`，防止功放掉锁爆音）。
+    pub fn pause_keepalive_burst(&self) -> Option<Vec<u8>> {
+        matches!(self.mode, AtmosPipelineMode::HdmiIec61937)
+            .then(Iec61937Packer::build_pause_burst)
+    }
+
+    /// HDMI 直通设备热拔出时显式触发降级转移。
+    pub fn handle_passthrough_device_lost(&mut self, discovery: &OrenderDiscovery) {
+        let next = self
+            .state
+            .transition(AudioFallbackEvent::PassthroughDeviceLost {
+                orender_available: discovery.is_ready(),
+            });
+        *self = Self::from_route_state(next, discovery, &[]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +453,47 @@ mod tests {
         assert_eq!(pause.len(), IEC61937_EAC3_BURST_BYTES);
         assert_eq!(u16::from_le_bytes([pause[4], pause[5]]), IEC61937_PC_PAUSE);
         assert_eq!(u16::from_le_bytes([pause[6], pause[7]]), 0);
+    }
+
+    #[test]
+    fn iec61937_burst_packs_into_s32le_slots_and_pipeline_falls_back_cleanly() {
+        let discovery = OrenderDiscovery {
+            orender_path: None,
+            harletty_bridge_path: None,
+        };
+        let mut pipe = AtmosPacketPipeline::from_route_state(
+            AudioFallbackState::PassthroughIec61937,
+            &discovery,
+            &[],
+        );
+        assert_eq!(
+            pipe.badge(),
+            BitPerfectBadge::PassthroughIec61937 {
+                carrier_hz: IEC61937_EAC3_CARRIER_HZ
+            }
+        );
+        let out = pipe.process_eac3_frame(&[0x0B, 0x77, 0xAA, 0xBB]);
+        let AtmosPumpOutput::Iec61937Burst(burst) = out else {
+            panic!("expected IEC 61937 burst");
+        };
+        let mut slots = Vec::new();
+        iec61937_burst_to_s32le_slots(&burst, &mut slots);
+        assert_eq!(slots.len(), IEC61937_EAC3_BURST_BYTES / 2);
+        assert!(pipe.pause_keepalive_burst().is_some());
+
+        pipe.handle_passthrough_device_lost(&discovery);
+        assert!(matches!(
+            pipe.state(),
+            AudioFallbackState::CoreEac3PcmFallback { .. }
+        ));
+        assert!(pipe.pause_keepalive_burst().is_none());
+        assert_eq!(
+            pipe.badge(),
+            BitPerfectBadge::NonBitPerfect {
+                track_hz: 48_000,
+                output_hz: 48_000,
+                reason: NonBitPerfectReason::AtmosDownmixed,
+            }
+        );
     }
 }

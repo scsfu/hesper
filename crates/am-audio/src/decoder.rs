@@ -36,6 +36,22 @@ pub struct AudioStreamInfo {
     pub sample_format_name: String,
 }
 
+impl AudioStreamInfo {
+    /// 判断当前音频流是否为 E-AC-3 / Dolby Atmos 码流（严格区分于 ALAC/FLAC/AAC）。
+    pub fn is_eac3_codec(&self) -> bool {
+        let lower = self.codec_name.to_ascii_lowercase();
+        lower == "eac3" || lower.contains("ec-3") || lower.contains("eac3")
+    }
+}
+
+/// M3：未经过 FFmpeg 软解的原始解复用音频包（用于 E-AC-3 JOC 喂入 `orender` 或 HDMI IEC 61937 直通封装）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedAudioPacket {
+    pub data: Vec<u8>,
+    pub pts_ms: u64,
+    pub duration_ms: u64,
+}
+
 /// 解码输出的交错 `S32LE` PCM 块（低 16 位由 16-bit 左移扩位，24/32-bit 原位无损直传）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedPcmChunk {
@@ -322,6 +338,64 @@ impl FfmpegDecoder {
             }
             Err(ffmpeg_next::Error::Eof) => Ok(None),
             Err(err) => Err(map_ffmpeg_err(err, &self.cancel)),
+        }
+    }
+
+    /// M3：按包零软解读取原始解复用音频帧（保留 `pending_packet` 与取消令牌语义）。
+    pub fn read_next_encoded_packet(&mut self) -> Result<Option<EncodedAudioPacket>, DecoderError> {
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(DecoderError::Cancelled);
+            }
+
+            let packet = if let Some(pkt) = self.pending_packet.take() {
+                pkt
+            } else {
+                let mut pkt = Packet::empty();
+                match pkt.read(&mut self.input) {
+                    Ok(()) => pkt,
+                    Err(ffmpeg_next::Error::Eof) => return Ok(None),
+                    Err(err) => return Err(map_ffmpeg_err(err, &self.cancel)),
+                }
+            };
+
+            if packet.stream() != self.stream_index {
+                continue;
+            }
+            let Some(raw) = packet.data() else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+
+            let pts_ms = packet
+                .pts()
+                .or_else(|| packet.dts())
+                .and_then(|ts| {
+                    if self.time_base_num > 0 && self.time_base_den > 0 {
+                        let ms = (ts as i128) * (self.time_base_num as i128) * 1_000
+                            / (self.time_base_den as i128);
+                        u64::try_from(ms.max(0)).ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(self.last_pts_ms);
+            let duration_ms = if self.time_base_num > 0 && self.time_base_den > 0 {
+                let dur = packet.duration().max(0) as i128;
+                let ms = dur * (self.time_base_num as i128) * 1_000 / (self.time_base_den as i128);
+                u64::try_from(ms.max(0)).unwrap_or(0)
+            } else {
+                0
+            };
+            self.last_pts_ms = pts_ms.saturating_add(duration_ms);
+
+            return Ok(Some(EncodedAudioPacket {
+                data: raw.to_vec(),
+                pts_ms,
+                duration_ms,
+            }));
         }
     }
 }
