@@ -82,8 +82,8 @@ pub fn decode_f32le_bytes_to_s32le(raw_f32le: &[u8], out: &mut Vec<i32>) {
     let count = raw_f32le.len() / 4;
     out.clear();
     out.reserve(count);
-    for chunk in raw_f32le.chunks_exact(4) {
-        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for chunk in raw_f32le.as_chunks::<4>().0 {
+        let f = f32::from_le_bytes(*chunk);
         out.push(f32_to_s32le(f));
     }
 }

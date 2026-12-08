@@ -45,7 +45,7 @@ pub enum OnlineQualityTier {
     Aac256Fallback,
     /// M3：Dolby Atmos（E-AC-3 JOC 48 kHz）空间音频变体。
     DolbyAtmosEac3 {
-        channels: u8,
+        channels: u16,
     },
 }
 

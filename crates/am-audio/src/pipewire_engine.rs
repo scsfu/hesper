@@ -2986,10 +2986,8 @@ fn detect_iec958_eac3_from_enum_pod(pod: &spa::pod::Pod) -> bool {
                     spa::utils::ChoiceEnum::Enum {
                         default,
                         alternatives,
-                    } => {
-                        if default.0 == target || alternatives.iter().any(|id| id.0 == target) {
-                            return true;
-                        }
+                    } if default.0 == target || alternatives.iter().any(|id| id.0 == target) => {
+                        return true;
                     }
                     _ => {}
                 },
