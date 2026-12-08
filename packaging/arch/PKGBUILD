@@ -1,0 +1,70 @@
+# Maintainer: scsfu <https://github.com/scsfu/hesper>
+pkgname=hesper-git
+pkgver=0.1.0.r0.ga06d240
+pkgrel=1
+pkgdesc="Native Linux Apple Music desktop client in Rust + GTK4/libadwaita with Bit-Perfect PipeWire audio"
+arch=('x86_64' 'aarch64')
+url="https://github.com/scsfu/hesper"
+license=('GPL-3.0-or-later')
+depends=(
+  'gtk4'
+  'libadwaita'
+  'pipewire'
+  'ffmpeg'
+  'glib2'
+  'hicolor-icon-theme'
+)
+makedepends=(
+  'git'
+  'cargo'
+  'clang'
+  'pkgconf'
+  'blueprint-compiler'
+  'glib2-devel'
+)
+optdepends=(
+  'orender: Omniphony Dolby Atmos (E-AC-3 JOC) binaural/multichannel rendering (M3)'
+)
+provides=('hesper')
+conflicts=('hesper')
+source=(
+  "git+https://github.com/scsfu/hesper.git"
+  "io.github.hesper.Hesper.desktop"
+  "io.github.hesper.Hesper.svg"
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+pkgver() {
+  cd "$srcdir/hesper"
+  printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$srcdir/hesper"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$srcdir/hesper"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --all-features
+}
+
+check() {
+  cd "$srcdir/hesper"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace --all-features
+}
+
+package() {
+  cd "$srcdir/hesper"
+  install -Dm755 "target/release/hesper" "$pkgdir/usr/bin/hesper"
+  install -Dm644 "$srcdir/io.github.hesper.Hesper.desktop" \
+    "$pkgdir/usr/share/applications/io.github.hesper.Hesper.desktop"
+  install -Dm644 "$srcdir/io.github.hesper.Hesper.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.hesper.Hesper.svg"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
