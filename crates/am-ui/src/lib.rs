@@ -3,6 +3,7 @@
 pub mod artwork;
 pub mod badges;
 pub mod dialogs;
+pub mod i18n_ui;
 pub mod lyrics_page;
 pub mod palette;
 pub mod player_bar;
@@ -26,6 +27,7 @@ pub use dialogs::{
     WrapperHealthState, WrapperUrlError, clamp_offset_ms, present_badge_details_dialog,
     present_clock_mismatch_dialog, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
+pub use i18n_ui::apply_widget_tree_translations;
 pub use lyrics_page::{
     CONTROLS_IDLE_HIDE_DELAY_MS, ControlsRevealState, FullscreenLayoutMetrics, HesperLyricsPage,
     RevealTimerAction, STAR_FILLED_BADGE_ICON, STAR_OUTLINE_ICON, TrackMenuAction,

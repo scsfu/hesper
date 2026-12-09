@@ -143,6 +143,18 @@ template $HesperSettingsPage: Adw.Bin {
       title: "Appearance &amp; Compositor Blur";
       description: "Window-level ext-background-effect-v1 region declaration respects Hyprland blur settings.";
 
+      Adw.ComboRow language_row {
+        title: "Language";
+        subtitle: "Follow system locale (LANG / LC_ALL) or override interface language";
+        model: Gtk.StringList {
+          strings [
+            "Follow System",
+            "English",
+            "简体中文"
+          ]
+        };
+      }
+
       Adw.SwitchRow opaque_window_row {
         title: "Translucent Window &amp; Compositor Blur";
         subtitle: "Enable translucent surface and Wayland/Hyprland ext-background-effect-v1 blur (off by default)";

@@ -682,6 +682,8 @@ mod settings_imp {
         #[template_child]
         pub offset_plus_btn: TemplateChild<gtk::Button>,
         #[template_child]
+        pub language_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
         pub opaque_window_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub idle_inhibit_row: TemplateChild<adw::SwitchRow>,
@@ -919,6 +921,16 @@ impl HesperSettingsPage {
         });
 
         let page_weak = self.downgrade();
+        imp.language_row.connect_selected_notify(move |row| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                let lang = am_core::AppLanguage::from_index(row.selected());
+                page.emit_action(UiAction::SetLanguage(lang));
+            }
+        });
+
+        let page_weak = self.downgrade();
         imp.opaque_window_row.connect_active_notify(move |row| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
@@ -995,6 +1007,17 @@ impl HesperSettingsPage {
         }
         let prev = imp.suppress_signals.replace(true);
         imp.strict_bit_perfect_row.set_active(strict);
+        imp.suppress_signals.set(prev);
+    }
+
+    pub fn set_language(&self, lang: am_core::AppLanguage) {
+        let imp = self.imp();
+        let target = lang.to_index();
+        if imp.language_row.selected() == target {
+            return;
+        }
+        let prev = imp.suppress_signals.replace(true);
+        imp.language_row.set_selected(target);
         imp.suppress_signals.set(prev);
     }
 

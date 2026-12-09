@@ -393,6 +393,7 @@ enum BackendAction {
         mode: OutputRouteMode,
     },
     SetIdleInhibitEnabled(bool),
+    SetLanguage(am_core::AppLanguage),
     RefreshCacheStats,
     ClearDiskCache,
     RotateDeviceId,
@@ -559,8 +560,10 @@ enum UiUpdate {
         controls: PlaybackControlState,
         lyrics_blend_plus_lighter: bool,
         lyrics_show_translations: bool,
+        language: am_core::AppLanguage,
     },
     IdleInhibitEnabled(bool),
+    Language(am_core::AppLanguage),
     LyricsBlendPlusLighter(bool),
     LyricsShowTranslations(bool),
     CacheCleared,
@@ -1283,6 +1286,10 @@ fn wire_glib_event_loops(
                     inhib_act.borrow_mut().set_enabled(&win, enabled);
                     let _ = backend_act.try_send(BackendAction::SetIdleInhibitEnabled(enabled));
                 }
+                UiAction::SetLanguage(lang) => {
+                    win.set_language(lang);
+                    let _ = backend_act.try_send(BackendAction::SetLanguage(lang));
+                }
                 UiAction::RefreshCacheStats => {
                     let _ = backend_act.try_send(BackendAction::RefreshCacheStats);
                 }
@@ -1773,6 +1780,7 @@ fn wire_glib_event_loops(
                     controls,
                     lyrics_blend_plus_lighter,
                     lyrics_show_translations,
+                    language,
                 } => {
                     win.player_bar().bind_snapshot(&PlaybackSnapshot {
                         strict_bit_perfect: strict,
@@ -1784,12 +1792,16 @@ fn wire_glib_event_loops(
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);
                     win.set_lyrics_blend_plus_lighter(lyrics_blend_plus_lighter);
                     win.set_lyrics_show_translations(lyrics_show_translations);
+                    win.set_language(language);
                     win.set_signed_in(signed_in);
                     win.restore_startup_page(SidebarPage::from_persist_key(&startup_page_key));
                 }
                 UiUpdate::IdleInhibitEnabled(enabled) => {
                     win.set_idle_inhibit_enabled(enabled);
                     inhib_upd.borrow_mut().set_enabled(&win, enabled);
+                }
+                UiUpdate::Language(lang) => {
+                    win.set_language(lang);
                 }
                 UiUpdate::LyricsBlendPlusLighter(enabled) => {
                     win.set_lyrics_blend_plus_lighter(enabled);
@@ -2142,6 +2154,7 @@ async fn run_backend_coordinator(
             controls,
             lyrics_blend_plus_lighter: config.lyrics_blend_plus_lighter,
             lyrics_show_translations: config.lyrics_show_translations,
+            language: config.language,
         })
         .await;
     let _ = mpris_upd_tx
@@ -6166,6 +6179,12 @@ async fn run_backend_coordinator(
                         config.idle_inhibit_enabled = enabled;
                         persist_config_async(&config, &config_path);
                         let _ = ui_tx.send(UiUpdate::IdleInhibitEnabled(enabled)).await;
+                    }
+                    BackendAction::SetLanguage(lang) => {
+                        config.language = lang;
+                        am_core::set_active_language(lang);
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx.send(UiUpdate::Language(lang)).await;
                     }
                     BackendAction::RefreshCacheStats => {
                         push_cache_summary(cache_store.as_ref(), &ui_tx).await;
