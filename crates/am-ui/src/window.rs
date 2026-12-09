@@ -599,6 +599,8 @@ pub enum UiAction {
     },
     SetWindowOpaque(bool),
     SetIdleInhibitEnabled(bool),
+    SetAtmosEnabled(bool),
+    SetHdmiPassthroughEnabled(bool),
     RefreshCacheStats,
     ClearDiskCache,
     RotateDeviceId,
@@ -854,6 +856,10 @@ impl fmt::Debug for UiAction {
             Self::SetWindowOpaque(v) => f.debug_tuple("SetWindowOpaque").field(v).finish(),
             Self::SetIdleInhibitEnabled(v) => {
                 f.debug_tuple("SetIdleInhibitEnabled").field(v).finish()
+            }
+            Self::SetAtmosEnabled(v) => f.debug_tuple("SetAtmosEnabled").field(v).finish(),
+            Self::SetHdmiPassthroughEnabled(v) => {
+                f.debug_tuple("SetHdmiPassthroughEnabled").field(v).finish()
             }
             Self::RefreshCacheStats => f.write_str("RefreshCacheStats"),
             Self::ClearDiskCache => f.write_str("ClearDiskCache"),
@@ -4504,6 +4510,18 @@ impl HesperWindow {
     /// 同步 Wayland `zwp_idle_inhibit_manager_v1` 防休眠开关。
     pub fn set_idle_inhibit_enabled(&self, enabled: bool) {
         self.imp().settings_page.set_idle_inhibit_enabled(enabled);
+    }
+
+    /// M3：同步 Dolby Atmos（E-AC-3 JOC）偏好开关。
+    pub fn set_atmos_enabled(&self, enabled: bool) {
+        self.imp().settings_page.set_atmos_enabled(enabled);
+    }
+
+    /// M3：同步 HDMI IEC 61937 直通开关。
+    pub fn set_hdmi_passthrough_enabled(&self, enabled: bool) {
+        self.imp()
+            .settings_page
+            .set_hdmi_passthrough_enabled(enabled);
     }
 
     /// 更新设置面板的磁盘缓存体积与可清理状态。

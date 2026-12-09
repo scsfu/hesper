@@ -660,6 +660,10 @@ mod settings_imp {
         #[template_child]
         pub strict_bit_perfect_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub atmos_enabled_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub hdmi_passthrough_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub hires_conf_row: TemplateChild<adw::ActionRow>,
         #[template_child]
         pub copy_hires_conf_btn: TemplateChild<gtk::Button>,
@@ -832,6 +836,24 @@ impl HesperSettingsPage {
             });
 
         let page_weak = self.downgrade();
+        imp.atmos_enabled_row.connect_active_notify(move |row| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetAtmosEnabled(row.is_active()));
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.hdmi_passthrough_row.connect_active_notify(move |row| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetHdmiPassthroughEnabled(row.is_active()));
+            }
+        });
+
+        let page_weak = self.downgrade();
         imp.copy_hires_conf_btn.connect_clicked(move |_| {
             if let Some(page) = page_weak.upgrade() {
                 let guide = format_hires_pipewire_guide();
@@ -995,6 +1017,26 @@ impl HesperSettingsPage {
         }
         let prev = imp.suppress_signals.replace(true);
         imp.strict_bit_perfect_row.set_active(strict);
+        imp.suppress_signals.set(prev);
+    }
+
+    pub fn set_atmos_enabled(&self, enabled: bool) {
+        let imp = self.imp();
+        if imp.atmos_enabled_row.is_active() == enabled {
+            return;
+        }
+        let prev = imp.suppress_signals.replace(true);
+        imp.atmos_enabled_row.set_active(enabled);
+        imp.suppress_signals.set(prev);
+    }
+
+    pub fn set_hdmi_passthrough_enabled(&self, enabled: bool) {
+        let imp = self.imp();
+        if imp.hdmi_passthrough_row.is_active() == enabled {
+            return;
+        }
+        let prev = imp.suppress_signals.replace(true);
+        imp.hdmi_passthrough_row.set_active(enabled);
         imp.suppress_signals.set(prev);
     }
 

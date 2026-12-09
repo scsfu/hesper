@@ -42,6 +42,16 @@ template $HesperSettingsPage: Adw.Bin {
         subtitle: "Lock software volume to 100% and stop immediately on clock mismatch";
       }
 
+      Adw.SwitchRow atmos_enabled_row {
+        title: "Dolby Atmos (E-AC-3 JOC)";
+        subtitle: "Prefer Spatial Audio via Omniphony orender or 5.1 Core PCM fallback (isolated from ALAC)";
+      }
+
+      Adw.SwitchRow hdmi_passthrough_row {
+        title: "HDMI IEC 61937 Passthrough";
+        subtitle: "Bitstream E-AC-3 to compatible HDMI sinks (locks software volume to 100%)";
+      }
+
       Adw.ActionRow hires_conf_row {
         title: "PipeWire Hi-Res Config";
         subtitle: "~/.config/pipewire/pipewire.conf.d/99-hesper-hires.conf";
