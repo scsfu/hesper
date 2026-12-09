@@ -563,6 +563,7 @@ enum UiUpdate {
         lyrics_show_translations: bool,
         atmos_enabled: bool,
         hdmi_passthrough_enabled: bool,
+        atmos_software_available: bool,
     },
     IdleInhibitEnabled(bool),
     AtmosPreferences {
@@ -1791,6 +1792,7 @@ fn wire_glib_event_loops(
                     lyrics_show_translations,
                     atmos_enabled,
                     hdmi_passthrough_enabled,
+                    atmos_software_available,
                 } => {
                     win.player_bar().bind_snapshot(&PlaybackSnapshot {
                         strict_bit_perfect: strict,
@@ -1802,6 +1804,7 @@ fn wire_glib_event_loops(
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);
                     win.set_lyrics_blend_plus_lighter(lyrics_blend_plus_lighter);
                     win.set_lyrics_show_translations(lyrics_show_translations);
+                    win.set_atmos_software_available(atmos_software_available);
                     win.set_atmos_enabled(atmos_enabled);
                     win.set_hdmi_passthrough_enabled(hdmi_passthrough_enabled);
                     win.set_signed_in(signed_in);
@@ -2173,6 +2176,7 @@ async fn run_backend_coordinator(
             lyrics_show_translations: config.lyrics_show_translations,
             atmos_enabled: config.atmos_enabled,
             hdmi_passthrough_enabled: config.hdmi_passthrough_enabled,
+            atmos_software_available: am_audio::OrenderDiscovery::probe().is_ready(),
         })
         .await;
     let _ = mpris_upd_tx
@@ -9610,7 +9614,9 @@ async fn start_track_session(
                         track.title
                     )))
                     .await;
-                let allow_atmos = engine.atmos_enabled();
+                let orender_ready = am_audio::OrenderDiscovery::probe().is_ready();
+                let allow_atmos =
+                    (engine.atmos_enabled() && orender_ready) || engine.hdmi_passthrough_enabled();
                 let resolved = resolve_online_track_plan_with_options(
                     &effective_adam_id,
                     storefront,
