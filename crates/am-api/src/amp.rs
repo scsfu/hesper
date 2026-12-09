@@ -4883,7 +4883,9 @@ pub fn select_best_audio_variant_for_priority(
     match priority {
         am_core::AudioQualityPriority::HiResLossless => select_best_pcm_variant(variants, true),
         am_core::AudioQualityPriority::Lossless48k => select_best_pcm_variant(variants, false),
-        am_core::AudioQualityPriority::DolbyAtmos => select_best_audio_variant(variants, true, true),
+        am_core::AudioQualityPriority::DolbyAtmos => {
+            select_best_audio_variant(variants, true, true)
+        }
         am_core::AudioQualityPriority::HighQualityAac => variants
             .iter()
             .find(|v| {
