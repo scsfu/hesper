@@ -599,6 +599,8 @@ pub enum UiAction {
     },
     SetWindowOpaque(bool),
     SetIdleInhibitEnabled(bool),
+    SetAudioQualityPriority(am_core::AudioQualityPriority),
+    SetHdmiPassthroughEnabled(bool),
     RefreshCacheStats,
     ClearDiskCache,
     RotateDeviceId,
@@ -854,6 +856,12 @@ impl fmt::Debug for UiAction {
             Self::SetWindowOpaque(v) => f.debug_tuple("SetWindowOpaque").field(v).finish(),
             Self::SetIdleInhibitEnabled(v) => {
                 f.debug_tuple("SetIdleInhibitEnabled").field(v).finish()
+            }
+            Self::SetAudioQualityPriority(v) => {
+                f.debug_tuple("SetAudioQualityPriority").field(v).finish()
+            }
+            Self::SetHdmiPassthroughEnabled(v) => {
+                f.debug_tuple("SetHdmiPassthroughEnabled").field(v).finish()
             }
             Self::RefreshCacheStats => f.write_str("RefreshCacheStats"),
             Self::ClearDiskCache => f.write_str("ClearDiskCache"),
@@ -4504,6 +4512,27 @@ impl HesperWindow {
     /// 同步 Wayland `zwp_idle_inhibit_manager_v1` 防休眠开关。
     pub fn set_idle_inhibit_enabled(&self, enabled: bool) {
         self.imp().settings_page.set_idle_inhibit_enabled(enabled);
+    }
+
+    /// 同步在线音质优先级下拉框。
+    pub fn set_audio_quality_priority(&self, priority: am_core::AudioQualityPriority) {
+        self.imp()
+            .settings_page
+            .set_audio_quality_priority(priority);
+    }
+
+    /// 更新设置页 Atmos 渲染器可用状态提示。
+    pub fn set_atmos_renderer_hint(&self, orender_ready: bool) {
+        self.imp()
+            .settings_page
+            .set_atmos_renderer_hint(orender_ready);
+    }
+
+    /// M3：同步 HDMI IEC 61937 直通开关。
+    pub fn set_hdmi_passthrough_enabled(&self, enabled: bool) {
+        self.imp()
+            .settings_page
+            .set_hdmi_passthrough_enabled(enabled);
     }
 
     /// 更新设置面板的磁盘缓存体积与可清理状态。

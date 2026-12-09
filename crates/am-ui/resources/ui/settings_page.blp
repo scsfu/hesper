@@ -42,6 +42,24 @@ template $HesperSettingsPage: Adw.Bin {
         subtitle: "Lock software volume to 100% and stop immediately on clock mismatch";
       }
 
+      Adw.ComboRow audio_quality_row {
+        title: "Audio Quality Priority";
+        subtitle: "Select preferred streaming codec and sample-rate ceiling";
+        model: Gtk.StringList {
+          strings [
+            "Hi-Res Lossless (ALAC ≤192 kHz)",
+            "Lossless (ALAC ≤48 kHz)",
+            "Dolby Atmos (E-AC-3 JOC)",
+            "High Quality (AAC 256 kbps)"
+          ]
+        };
+      }
+
+      Adw.SwitchRow hdmi_passthrough_row {
+        title: "HDMI IEC 61937 Passthrough";
+        subtitle: "Bitstream E-AC-3 to compatible HDMI sinks when Dolby Atmos priority is selected";
+      }
+
       Adw.ActionRow hires_conf_row {
         title: "PipeWire Hi-Res Config";
         subtitle: "~/.config/pipewire/pipewire.conf.d/99-hesper-hires.conf";
@@ -90,7 +108,8 @@ template $HesperSettingsPage: Adw.Bin {
       }
 
       Adw.ComboRow offset_mode_row {
-        title: "Output Route Mode";
+        title: "Calibration Route Mode";
+        subtitle: "Select which output route's lyrics sync offset to edit";
         model: Gtk.StringList {
           strings [
             "PCM Bit-Perfect",

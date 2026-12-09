@@ -4872,6 +4872,51 @@ pub fn select_best_pcm_variant(
         })
 }
 
+/// 按用户选定的 `AudioQualityPriority` 选择最佳 HLS 音频变体。
+pub fn select_best_audio_variant_for_priority(
+    variants: &[HlsAudioVariant],
+    priority: am_core::AudioQualityPriority,
+) -> Option<&HlsAudioVariant> {
+    match priority {
+        am_core::AudioQualityPriority::HiResLossless => select_best_pcm_variant(variants, true),
+        am_core::AudioQualityPriority::Lossless48k => select_best_pcm_variant(variants, false),
+        am_core::AudioQualityPriority::DolbyAtmos => {
+            select_best_audio_variant(variants, true, true)
+        }
+        am_core::AudioQualityPriority::HighQualityAac => variants
+            .iter()
+            .find(|v| {
+                v.codec_kind == AudioCodecKind::Aac256
+                    && !is_downmix_or_binaural(&v.group_id.to_ascii_lowercase(), "")
+            })
+            .or_else(|| {
+                variants
+                    .iter()
+                    .find(|v| v.codec_kind == AudioCodecKind::Aac256)
+            })
+            .or_else(|| select_best_pcm_variant(variants, false)),
+    }
+}
+
+/// M3 音轨选择器：
+/// - `allow_atmos == false` 时严格委托给 `select_best_pcm_variant`（零行为回归）；
+/// - `allow_atmos == true` 时优先匹配 `AudioCodecKind::AtmosEac3`（优先多声道 / 高码率），无 Atmos 时回退 PCM/AAC。
+pub fn select_best_audio_variant(
+    variants: &[HlsAudioVariant],
+    prefer_hires: bool,
+    allow_atmos: bool,
+) -> Option<&HlsAudioVariant> {
+    if allow_atmos
+        && let Some(atmos) = variants
+            .iter()
+            .filter(|v| v.codec_kind == AudioCodecKind::AtmosEac3)
+            .max_by_key(|v| (v.channels, v.sample_rate_hz))
+    {
+        return Some(atmos);
+    }
+    select_best_pcm_variant(variants, prefer_hires)
+}
+
 /// 生成未配置/未启动 `Wrapper v2` 时的用户引导说明（禁止绕过 DRM 或引入 Widevine L3）。
 pub fn wrapper_v2_onboarding_guide(wrapper_url: &str, song: Option<&CatalogSong>) -> String {
     let traits = song
@@ -5062,6 +5107,13 @@ mod tests {
             parse_enhanced_hls_master(aac_only_master, "https://cdn.example.com/m.m3u8");
         let chosen = select_best_pcm_variant(&fallback_vars, true).expect("aac fallback");
         assert_eq!(chosen.codec_kind, AudioCodecKind::Aac256);
+
+        // M3 select_best_audio_variant：开启 allow_atmos 选 Atmos，关闭严格走 PCM
+        let atmos = select_best_audio_variant(&vars, true, true).expect("atmos enabled");
+        assert_eq!(atmos.codec_kind, AudioCodecKind::AtmosEac3);
+        let pcm_only = select_best_audio_variant(&vars, true, false).expect("atmos disabled");
+        assert_eq!(pcm_only.codec_kind, AudioCodecKind::Alac);
+        assert_eq!(pcm_only.sample_rate_hz, 192_000);
     }
 
     #[test]

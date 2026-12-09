@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::amp::{
     AmpClient, AudioCodecKind, CatalogSong, HlsAudioVariant, attr_value, parse_enhanced_hls_master,
-    parse_m3u8_attr_list, select_best_pcm_variant,
+    parse_m3u8_attr_list, select_best_audio_variant, select_best_audio_variant_for_priority,
 };
 use crate::auth::{AuthSessionManager, SecretStorage};
 use crate::decrypt::{
@@ -43,6 +43,10 @@ pub enum OnlineQualityTier {
     },
     /// 无 ALAC 资源的旧曲目自动回退至 Enhanced HLS AAC 256 kbps（复用同一套 FairPlay 解密链路）。
     Aac256Fallback,
+    /// M3：Dolby Atmos（E-AC-3 JOC 48 kHz）空间音频变体。
+    DolbyAtmosEac3 {
+        channels: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,6 +314,82 @@ pub async fn resolve_online_track_plan<S: SecretStorage>(
     wrapper: &WrapperClient,
     priority: WrapperPriority,
 ) -> Result<ResolvedOnlineTrackPlan, StreamError> {
+    resolve_online_track_plan_with_options(
+        adam_id,
+        storefront,
+        prefer_hires,
+        false,
+        http,
+        amp,
+        wrapper,
+        priority,
+    )
+    .await
+}
+
+/// 按 `AudioQualityPriority` 解析在线曲目流媒体方案。
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_online_track_plan_with_priority<S: SecretStorage>(
+    adam_id: &str,
+    storefront: &str,
+    quality_priority: am_core::AudioQualityPriority,
+    http: &Client,
+    amp: Option<&AmpClient<S>>,
+    wrapper: &WrapperClient,
+    priority: WrapperPriority,
+) -> Result<ResolvedOnlineTrackPlan, StreamError> {
+    resolve_online_track_plan_inner(
+        adam_id,
+        storefront,
+        Some(quality_priority),
+        true,
+        false,
+        http,
+        amp,
+        wrapper,
+        priority,
+    )
+    .await
+}
+
+/// 支持 M3 `allow_atmos` 开关的在线曲目解析入口。
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_online_track_plan_with_options<S: SecretStorage>(
+    adam_id: &str,
+    storefront: &str,
+    prefer_hires: bool,
+    allow_atmos: bool,
+    http: &Client,
+    amp: Option<&AmpClient<S>>,
+    wrapper: &WrapperClient,
+    priority: WrapperPriority,
+) -> Result<ResolvedOnlineTrackPlan, StreamError> {
+    resolve_online_track_plan_inner(
+        adam_id,
+        storefront,
+        None,
+        prefer_hires,
+        allow_atmos,
+        http,
+        amp,
+        wrapper,
+        priority,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_online_track_plan_inner<S: SecretStorage>(
+    adam_id: &str,
+    storefront: &str,
+    quality_priority: Option<am_core::AudioQualityPriority>,
+    prefer_hires: bool,
+    allow_atmos: bool,
+    http: &Client,
+    amp: Option<&AmpClient<S>>,
+    wrapper: &WrapperClient,
+    priority: WrapperPriority,
+) -> Result<ResolvedOnlineTrackPlan, StreamError> {
     let t0 = Instant::now();
     let pb = wrapper.get_playback(adam_id, priority).await?;
     let t1_playback_ms = t0.elapsed().as_millis() as u64;
@@ -339,9 +419,12 @@ pub async fn resolve_online_track_plan<S: SecretStorage>(
         .text()
         .await?;
     let variants = parse_enhanced_hls_master(&master_m3u8, &master_url);
-    let chosen = select_best_pcm_variant(&variants, prefer_hires)
-        .ok_or(StreamError::NoSupportedVariant)?
-        .clone();
+    let chosen = match quality_priority {
+        Some(q) => select_best_audio_variant_for_priority(&variants, q),
+        None => select_best_audio_variant(&variants, prefer_hires, allow_atmos),
+    }
+    .ok_or(StreamError::NoSupportedVariant)?
+    .clone();
 
     let quality_tier = match chosen.codec_kind {
         AudioCodecKind::Alac if chosen.sample_rate_hz > 48_000 => OnlineQualityTier::HiResAlac {
@@ -353,7 +436,10 @@ pub async fn resolve_online_track_plan<S: SecretStorage>(
             bit_depth: chosen.bit_depth,
         },
         AudioCodecKind::Aac256 => OnlineQualityTier::Aac256Fallback,
-        AudioCodecKind::AtmosEac3 | AudioCodecKind::Unknown => {
+        AudioCodecKind::AtmosEac3 => OnlineQualityTier::DolbyAtmosEac3 {
+            channels: chosen.channels.max(6),
+        },
+        AudioCodecKind::Unknown => {
             return Err(StreamError::NoSupportedVariant);
         }
     };
