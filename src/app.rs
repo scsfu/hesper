@@ -25,7 +25,7 @@ use am_api::auth::{
 #[cfg(feature = "online")]
 use am_api::stream::{
     OnlineFragmentReader, OnlineQualityTier, PrefetchCoordinator, ResolvedOnlineTrackPlan,
-    locate_segment_for_ms, resolve_online_track_plan_with_options,
+    locate_segment_for_ms, resolve_online_track_plan_with_priority,
 };
 #[cfg(feature = "online")]
 use am_api::wrapper::{LoginOutcome, TwoFactorChallengeHandle, WrapperClient, WrapperPriority};
@@ -393,7 +393,7 @@ enum BackendAction {
         mode: OutputRouteMode,
     },
     SetIdleInhibitEnabled(bool),
-    SetAtmosEnabled(bool),
+    SetAudioQualityPriority(am_core::AudioQualityPriority),
     SetHdmiPassthroughEnabled(bool),
     RefreshCacheStats,
     ClearDiskCache,
@@ -561,13 +561,13 @@ enum UiUpdate {
         controls: PlaybackControlState,
         lyrics_blend_plus_lighter: bool,
         lyrics_show_translations: bool,
-        atmos_enabled: bool,
+        audio_quality_priority: am_core::AudioQualityPriority,
         hdmi_passthrough_enabled: bool,
-        atmos_software_available: bool,
+        orender_ready: bool,
     },
     IdleInhibitEnabled(bool),
     AtmosPreferences {
-        atmos_enabled: bool,
+        audio_quality_priority: am_core::AudioQualityPriority,
         hdmi_passthrough_enabled: bool,
     },
     LyricsBlendPlusLighter(bool),
@@ -1292,9 +1292,9 @@ fn wire_glib_event_loops(
                     inhib_act.borrow_mut().set_enabled(&win, enabled);
                     let _ = backend_act.try_send(BackendAction::SetIdleInhibitEnabled(enabled));
                 }
-                UiAction::SetAtmosEnabled(enabled) => {
-                    win.set_atmos_enabled(enabled);
-                    let _ = backend_act.try_send(BackendAction::SetAtmosEnabled(enabled));
+                UiAction::SetAudioQualityPriority(priority) => {
+                    win.set_audio_quality_priority(priority);
+                    let _ = backend_act.try_send(BackendAction::SetAudioQualityPriority(priority));
                 }
                 UiAction::SetHdmiPassthroughEnabled(enabled) => {
                     win.set_hdmi_passthrough_enabled(enabled);
@@ -1790,9 +1790,9 @@ fn wire_glib_event_loops(
                     controls,
                     lyrics_blend_plus_lighter,
                     lyrics_show_translations,
-                    atmos_enabled,
+                    audio_quality_priority,
                     hdmi_passthrough_enabled,
-                    atmos_software_available,
+                    orender_ready,
                 } => {
                     win.player_bar().bind_snapshot(&PlaybackSnapshot {
                         strict_bit_perfect: strict,
@@ -1804,8 +1804,8 @@ fn wire_glib_event_loops(
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);
                     win.set_lyrics_blend_plus_lighter(lyrics_blend_plus_lighter);
                     win.set_lyrics_show_translations(lyrics_show_translations);
-                    win.set_atmos_software_available(atmos_software_available);
-                    win.set_atmos_enabled(atmos_enabled);
+                    win.set_atmos_renderer_hint(orender_ready);
+                    win.set_audio_quality_priority(audio_quality_priority);
                     win.set_hdmi_passthrough_enabled(hdmi_passthrough_enabled);
                     win.set_signed_in(signed_in);
                     win.restore_startup_page(SidebarPage::from_persist_key(&startup_page_key));
@@ -1815,10 +1815,10 @@ fn wire_glib_event_loops(
                     inhib_upd.borrow_mut().set_enabled(&win, enabled);
                 }
                 UiUpdate::AtmosPreferences {
-                    atmos_enabled,
+                    audio_quality_priority,
                     hdmi_passthrough_enabled,
                 } => {
-                    win.set_atmos_enabled(atmos_enabled);
+                    win.set_audio_quality_priority(audio_quality_priority);
                     win.set_hdmi_passthrough_enabled(hdmi_passthrough_enabled);
                 }
                 UiUpdate::LyricsBlendPlusLighter(enabled) => {
@@ -2092,7 +2092,7 @@ async fn run_backend_coordinator(
             }
         };
 
-    engine.set_atmos_preferences(config.atmos_enabled, config.hdmi_passthrough_enabled);
+    engine.set_audio_preferences(config.audio_quality_priority, config.hdmi_passthrough_enabled);
 
     let initial_sink = tokio::task::spawn_blocking({
         let eng = Arc::clone(&engine);
@@ -2174,9 +2174,9 @@ async fn run_backend_coordinator(
             controls,
             lyrics_blend_plus_lighter: config.lyrics_blend_plus_lighter,
             lyrics_show_translations: config.lyrics_show_translations,
-            atmos_enabled: config.atmos_enabled,
+            audio_quality_priority: config.audio_quality_priority,
             hdmi_passthrough_enabled: config.hdmi_passthrough_enabled,
-            atmos_software_available: am_audio::OrenderDiscovery::probe().is_ready(),
+            orender_ready: am_audio::OrenderDiscovery::probe().is_ready(),
         })
         .await;
     let _ = mpris_upd_tx
@@ -6202,30 +6202,30 @@ async fn run_backend_coordinator(
                         persist_config_async(&config, &config_path);
                         let _ = ui_tx.send(UiUpdate::IdleInhibitEnabled(enabled)).await;
                     }
-                    BackendAction::SetAtmosEnabled(enabled) => {
-                        config.atmos_enabled = enabled;
-                        engine.set_atmos_preferences(
-                            config.atmos_enabled,
+                    BackendAction::SetAudioQualityPriority(priority) => {
+                        config.audio_quality_priority = priority;
+                        engine.set_audio_preferences(
+                            config.audio_quality_priority,
                             config.hdmi_passthrough_enabled,
                         );
                         persist_config_async(&config, &config_path);
                         let _ = ui_tx
                             .send(UiUpdate::AtmosPreferences {
-                                atmos_enabled: config.atmos_enabled,
+                                audio_quality_priority: config.audio_quality_priority,
                                 hdmi_passthrough_enabled: config.hdmi_passthrough_enabled,
                             })
                             .await;
                     }
                     BackendAction::SetHdmiPassthroughEnabled(enabled) => {
                         config.hdmi_passthrough_enabled = enabled;
-                        engine.set_atmos_preferences(
-                            config.atmos_enabled,
+                        engine.set_audio_preferences(
+                            config.audio_quality_priority,
                             config.hdmi_passthrough_enabled,
                         );
                         persist_config_async(&config, &config_path);
                         let _ = ui_tx
                             .send(UiUpdate::AtmosPreferences {
-                                atmos_enabled: config.atmos_enabled,
+                                audio_quality_priority: config.audio_quality_priority,
                                 hdmi_passthrough_enabled: config.hdmi_passthrough_enabled,
                             })
                             .await;
@@ -9614,14 +9614,11 @@ async fn start_track_session(
                         track.title
                     )))
                     .await;
-                let orender_ready = am_audio::OrenderDiscovery::probe().is_ready();
-                let allow_atmos =
-                    (engine.atmos_enabled() && orender_ready) || engine.hdmi_passthrough_enabled();
-                let resolved = resolve_online_track_plan_with_options(
+                let quality_priority = engine.audio_quality_priority();
+                let resolved = resolve_online_track_plan_with_priority(
                     &effective_adam_id,
                     storefront,
-                    true,
-                    allow_atmos,
+                    quality_priority,
                     http,
                     amp_client.map(|a| a.as_ref()),
                     wrapper,
@@ -9654,10 +9651,13 @@ async fn start_track_session(
                     OnlineQualityTier::Aac256Fallback => "AAC 256 kbps Fallback".to_string(),
                     OnlineQualityTier::DolbyAtmosEac3 { channels } => {
                         let orender_ready = am_audio::OrenderDiscovery::probe().is_ready();
+                        let allow_passthrough = engine.hdmi_passthrough_enabled()
+                            && engine.audio_quality_priority()
+                                == am_core::AudioQualityPriority::DolbyAtmos;
                         let route_state = engine.evaluate_atmos_route(
                             am_core::StreamMediaKind::DolbyAtmosEac3Joc,
                             48_000,
-                            engine.hdmi_passthrough_enabled(),
+                            allow_passthrough,
                             orender_ready,
                         );
                         match route_state {
@@ -10620,22 +10620,41 @@ async fn probe_wrapper_health(
 
     match client.info().await {
         Ok(info) => {
-            let session = client
-                .session_status(WrapperPriority::P0Realtime)
-                .await
-                .ok();
-            let (state, session_authenticated, two_factor_active, challenge_id, detail) =
-                classify_wrapper_session(session.as_ref());
-            WrapperHealth {
-                url: raw_url.to_string(),
-                state,
-                session_authenticated,
-                version: Some(info.version),
-                protocol_version: Some(info.protocol_version),
-                profile: info.profile,
-                detail: detail.to_string(),
-                two_factor_active,
-                challenge_id,
+            let mut session_res = client.session_status(WrapperPriority::P0Realtime).await;
+            if session_res.is_err() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                session_res = client.session_status(WrapperPriority::P0Realtime).await;
+            }
+            match session_res {
+                Ok(session) => {
+                    let (state, session_authenticated, two_factor_active, challenge_id, detail) =
+                        classify_wrapper_session(Some(&session));
+                    WrapperHealth {
+                        url: raw_url.to_string(),
+                        state,
+                        session_authenticated,
+                        version: Some(info.version),
+                        protocol_version: Some(info.protocol_version),
+                        profile: info.profile,
+                        detail: detail.to_string(),
+                        two_factor_active,
+                        challenge_id,
+                    }
+                }
+                Err(e) => {
+                    warn!("Wrapper v2 会话状态探测瞬态失败（不误判为未登录）: {e}");
+                    WrapperHealth {
+                        url: raw_url.to_string(),
+                        state: WrapperHealthState::Error,
+                        session_authenticated: false,
+                        version: Some(info.version),
+                        protocol_version: Some(info.protocol_version),
+                        profile: info.profile,
+                        detail: format!("Session probe busy/error ({e})"),
+                        two_factor_active: false,
+                        challenge_id: None,
+                    }
+                }
             }
         }
         Err(e) => WrapperHealth {
