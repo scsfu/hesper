@@ -54,11 +54,7 @@ impl AppLanguage {
                 let lc_all = std::env::var("LC_ALL").ok();
                 let lc_messages = std::env::var("LC_MESSAGES").ok();
                 let lang = std::env::var("LANG").ok();
-                resolve_from_env(
-                    lc_all.as_deref(),
-                    lc_messages.as_deref(),
-                    lang.as_deref(),
-                )
+                resolve_from_env(lc_all.as_deref(), lc_messages.as_deref(), lang.as_deref())
             }
         }
     }
@@ -299,7 +295,10 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Close Playlist Drawer (Esc)", "关闭待播抽屉（Esc）"),
     ("Shuffle: Off", "随机播放：关"),
     ("Repeat: Off", "循环播放：关"),
-    ("Repeat: Off (click for Repeat All)", "循环播放：关（点击切换列表循环）"),
+    (
+        "Repeat: Off (click for Repeat All)",
+        "循环播放：关（点击切换列表循环）",
+    ),
     ("Repeat", "循环"),
     ("∞ Autoplay: Off", "∞ 自动播放：关"),
     ("Autoplay", "自动播放"),
@@ -316,7 +315,10 @@ pub const CATALOG: &[(&str, &str)] = &[
     ),
     ("Open / Close Fullscreen Lyrics", "打开 / 关闭全屏歌词"),
     ("Not Playing", "未在播放"),
-    ("Select a track or import cookies", "选择一首歌曲或导入 Cookie"),
+    (
+        "Select a track or import cookies",
+        "选择一首歌曲或导入 Cookie",
+    ),
     ("Select a track to play", "选择一首歌曲开始播放"),
     ("Previous Track", "上一首"),
     ("Play / Pause", "播放 / 暂停"),
@@ -334,7 +336,10 @@ pub const CATALOG: &[(&str, &str)] = &[
         "Lock 100% volume & halt on clock mismatch",
         "锁定 100% 软件音量，时钟不匹配时立即停止",
     ),
-    ("PipeWire Clock & Hi-Res Guide…", "PipeWire 时钟与 Hi-Res 配置指南…"),
+    (
+        "PipeWire Clock & Hi-Res Guide…",
+        "PipeWire 时钟与 Hi-Res 配置指南…",
+    ),
     ("Volume 100% (scroll to adjust)", "音量 100%（滚轮调节）"),
     (
         "Volume 100% (click for slider, scroll to adjust)",
@@ -356,9 +361,15 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Reset lyrics offset to 0ms", "将歌词偏移重置为 0ms"),
     ("Advance lyrics by 10ms", "将歌词提前 10ms"),
     ("Background Blend", "背景融合"),
-    ("Plus-Lighter style over fluid canvas", "流光背景叠加 Plus-Lighter 混合效果"),
+    (
+        "Plus-Lighter style over fluid canvas",
+        "流光背景叠加 Plus-Lighter 混合效果",
+    ),
     ("Show Translations", "显示翻译"),
-    ("Display translated & romanized lines", "显示歌词翻译与音译行"),
+    (
+        "Display translated & romanized lines",
+        "显示歌词翻译与音译行",
+    ),
     ("More Track Actions", "更多曲目操作"),
     ("Add to Library", "添加到资料库"),
     ("Add to Playlist…", "添加到播放列表…"),
@@ -417,7 +428,10 @@ pub const CATALOG: &[(&str, &str)] = &[
         "Follow system locale (LANG / LC_ALL) or override interface language",
         "跟随系统区域设置（LANG / LC_ALL）或手动指定界面语言",
     ),
-    ("Translucent Window & Compositor Blur", "半透明窗口与合成器模糊"),
+    (
+        "Translucent Window & Compositor Blur",
+        "半透明窗口与合成器模糊",
+    ),
     (
         "Enable translucent surface and Wayland/Hyprland ext-background-effect-v1 blur (off by default)",
         "启用半透明表面及 Wayland/Hyprland 背景模糊（默认关闭）",
@@ -473,7 +487,10 @@ pub const CATALOG: &[(&str, &str)] = &[
     ),
     ("Choose File…", "选择文件…"),
     ("Paste Netscape Cookie Text", "粘贴 Netscape Cookie 文本"),
-    ("Paste cookies.txt contents directly", "直接粘贴 cookies.txt 内容"),
+    (
+        "Paste cookies.txt contents directly",
+        "直接粘贴 cookies.txt 内容",
+    ),
     ("Import Cookie Text", "导入 Cookie 文本"),
     ("Manual media-user-token", "手动输入 media-user-token"),
     ("Save", "保存"),
@@ -506,7 +523,10 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Challenge Actions", "验证操作"),
     ("Cancel", "取消"),
     ("Submit 2FA", "提交验证码"),
-    ("Preview-Only & Wrapper v2 Setup Guide", "试听模式与 Wrapper v2 配置指南"),
+    (
+        "Preview-Only & Wrapper v2 Setup Guide",
+        "试听模式与 Wrapper v2 配置指南",
+    ),
     (
         "How to enable full Lossless & Hi-Res playback",
         "如何启用完整无损与 Hi-Res 播放",
@@ -525,7 +545,11 @@ mod tests {
     #[test]
     fn resolves_system_locale_with_posix_precedence() {
         assert_eq!(
-            resolve_from_env(Some("zh_CN.UTF-8"), Some("en_US.UTF-8"), Some("en_US.UTF-8")),
+            resolve_from_env(
+                Some("zh_CN.UTF-8"),
+                Some("en_US.UTF-8"),
+                Some("en_US.UTF-8")
+            ),
             ResolvedLanguage::ZhCn
         );
         assert_eq!(
@@ -537,7 +561,11 @@ mod tests {
             ResolvedLanguage::ZhCn
         );
         assert_eq!(
-            resolve_from_env(Some("en_US.UTF-8"), Some("zh_CN.UTF-8"), Some("zh_CN.UTF-8")),
+            resolve_from_env(
+                Some("en_US.UTF-8"),
+                Some("zh_CN.UTF-8"),
+                Some("zh_CN.UTF-8")
+            ),
             ResolvedLanguage::En
         );
         assert_eq!(resolve_from_env(None, None, None), ResolvedLanguage::En);
