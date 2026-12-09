@@ -11,6 +11,7 @@ use directories::ProjectDirs;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::AppLanguage;
 use crate::offset::LyricsOffsetStore;
 use crate::queue::{PlaybackControlState, RepeatMode};
 
@@ -90,6 +91,8 @@ pub struct HesperConfig {
     pub lyrics_blend_plus_lighter: bool,
     /// 全屏歌词页是否显示翻译/音译行（默认开启）。
     pub lyrics_show_translations: bool,
+    /// 界面语言偏好（默认跟随系统区域设置，可覆盖为英文或简体中文）。
+    pub language: AppLanguage,
 }
 
 impl std::fmt::Debug for HesperConfig {
@@ -111,6 +114,7 @@ impl std::fmt::Debug for HesperConfig {
             .field("last_page", &self.last_page)
             .field("lyrics_blend_plus_lighter", &self.lyrics_blend_plus_lighter)
             .field("lyrics_show_translations", &self.lyrics_show_translations)
+            .field("language", &self.language)
             .finish()
     }
 }
@@ -135,6 +139,7 @@ impl Default for HesperConfig {
             last_page: None,
             lyrics_blend_plus_lighter: default_true(),
             lyrics_show_translations: default_true(),
+            language: AppLanguage::System,
         }
     }
 }
