@@ -857,7 +857,9 @@ impl fmt::Debug for UiAction {
             Self::SetIdleInhibitEnabled(v) => {
                 f.debug_tuple("SetIdleInhibitEnabled").field(v).finish()
             }
-            Self::SetAudioQualityPriority(v) => f.debug_tuple("SetAudioQualityPriority").field(v).finish(),
+            Self::SetAudioQualityPriority(v) => {
+                f.debug_tuple("SetAudioQualityPriority").field(v).finish()
+            }
             Self::SetHdmiPassthroughEnabled(v) => {
                 f.debug_tuple("SetHdmiPassthroughEnabled").field(v).finish()
             }
@@ -4514,7 +4516,9 @@ impl HesperWindow {
 
     /// 同步在线音质优先级下拉框。
     pub fn set_audio_quality_priority(&self, priority: am_core::AudioQualityPriority) {
-        self.imp().settings_page.set_audio_quality_priority(priority);
+        self.imp()
+            .settings_page
+            .set_audio_quality_priority(priority);
     }
 
     /// 更新设置页 Atmos 渲染器可用状态提示。

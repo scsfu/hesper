@@ -2092,7 +2092,10 @@ async fn run_backend_coordinator(
             }
         };
 
-    engine.set_audio_preferences(config.audio_quality_priority, config.hdmi_passthrough_enabled);
+    engine.set_audio_preferences(
+        config.audio_quality_priority,
+        config.hdmi_passthrough_enabled,
+    );
 
     let initial_sink = tokio::task::spawn_blocking({
         let eng = Arc::clone(&engine);

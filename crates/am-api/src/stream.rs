@@ -423,8 +423,8 @@ async fn resolve_online_track_plan_inner<S: SecretStorage>(
         Some(q) => select_best_audio_variant_for_priority(&variants, q),
         None => select_best_audio_variant(&variants, prefer_hires, allow_atmos),
     }
-        .ok_or(StreamError::NoSupportedVariant)?
-        .clone();
+    .ok_or(StreamError::NoSupportedVariant)?
+    .clone();
 
     let quality_tier = match chosen.codec_kind {
         AudioCodecKind::Alac if chosen.sample_rate_hz > 48_000 => OnlineQualityTier::HiResAlac {

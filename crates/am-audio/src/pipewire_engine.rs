@@ -1254,7 +1254,9 @@ impl LocalPlaybackEngine {
             min_publish_generation: Arc::new(AtomicU64::new(0)),
             active_owner_id,
             interactive: std::sync::Mutex::new(InteractiveAudioState::default()),
-            audio_quality_priority: AtomicU8::new(am_core::AudioQualityPriority::HiResLossless.as_u8()),
+            audio_quality_priority: AtomicU8::new(
+                am_core::AudioQualityPriority::HiResLossless.as_u8(),
+            ),
             hdmi_passthrough_enabled: AtomicBool::new(false),
         })
     }

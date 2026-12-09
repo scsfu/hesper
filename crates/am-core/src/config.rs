@@ -566,7 +566,10 @@ strict_bit_perfect = true
 volume = 0.85
 "#;
         let cfg: HesperConfig = toml::from_str(legacy).expect("legacy config must deserialize");
-        assert_eq!(cfg.audio_quality_priority, AudioQualityPriority::HiResLossless);
+        assert_eq!(
+            cfg.audio_quality_priority,
+            AudioQualityPriority::HiResLossless
+        );
         assert!(!cfg.hdmi_passthrough_enabled);
         assert_eq!(cfg.atmos_route_mode, OutputRouteMode::AtmosBinaural);
     }
