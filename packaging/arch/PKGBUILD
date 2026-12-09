@@ -23,8 +23,8 @@ makedepends=(
   'glib2-devel'
 )
 optdepends=(
-  'orender: Omniphony Dolby Atmos (E-AC-3 JOC) binaural/multichannel rendering (M3)'
-  'harletty-bridge: E-AC-3 JOC / Dolby Atmos decoder bridge plugin for orender (M3)'
+  'orender: Omniphony Dolby Atmos (E-AC-3 JOC) binaural/multichannel rendering'
+  'harletty-bridge: E-AC-3 JOC / Dolby Atmos decoder bridge plugin for orender'
 )
 provides=('hesper')
 conflicts=('hesper')
