@@ -1228,7 +1228,7 @@ pub struct LocalPlaybackEngine {
     /// 单调递增的活动流会话所有权代号：防止被取消的旧播放线程延迟退出时误杀新会话流或回写 `Idle`。
     active_owner_id: Arc<AtomicU64>,
     interactive: std::sync::Mutex<InteractiveAudioState>,
-    audio_quality_priority: AtomicU8,
+    audio_quality_priority: std::sync::atomic::AtomicU8,
     hdmi_passthrough_enabled: AtomicBool,
 }
 
@@ -1254,7 +1254,7 @@ impl LocalPlaybackEngine {
             min_publish_generation: Arc::new(AtomicU64::new(0)),
             active_owner_id,
             interactive: std::sync::Mutex::new(InteractiveAudioState::default()),
-            audio_quality_priority: AtomicU8::new(
+            audio_quality_priority: std::sync::atomic::AtomicU8::new(
                 am_core::AudioQualityPriority::HiResLossless.as_u8(),
             ),
             hdmi_passthrough_enabled: AtomicBool::new(false),
