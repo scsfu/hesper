@@ -47,7 +47,7 @@ jobs:
             gtk4 libadwaita pipewire ffmpeg blueprint-compiler glib2 glib2-devel
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
