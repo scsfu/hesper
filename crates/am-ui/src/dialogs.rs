@@ -660,7 +660,7 @@ mod settings_imp {
         #[template_child]
         pub strict_bit_perfect_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
-        pub atmos_enabled_row: TemplateChild<adw::SwitchRow>,
+        pub audio_quality_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub hdmi_passthrough_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
@@ -836,11 +836,12 @@ impl HesperSettingsPage {
             });
 
         let page_weak = self.downgrade();
-        imp.atmos_enabled_row.connect_active_notify(move |row| {
+        imp.audio_quality_row.connect_selected_notify(move |row| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
             {
-                page.emit_action(UiAction::SetAtmosEnabled(row.is_active()));
+                let priority = am_core::AudioQualityPriority::from_index(row.selected());
+                page.emit_action(UiAction::SetAudioQualityPriority(priority));
             }
         });
 
@@ -1020,18 +1021,24 @@ impl HesperSettingsPage {
         imp.suppress_signals.set(prev);
     }
 
-    pub fn set_atmos_enabled(&self, enabled: bool) {
+    pub fn set_audio_quality_priority(&self, priority: am_core::AudioQualityPriority) {
         let imp = self.imp();
-        if imp.atmos_enabled_row.is_active() == enabled {
+        let target = priority.to_index();
+        if imp.audio_quality_row.selected() == target {
             return;
         }
         let prev = imp.suppress_signals.replace(true);
-        imp.atmos_enabled_row.set_active(enabled);
+        imp.audio_quality_row.set_selected(target);
         imp.suppress_signals.set(prev);
     }
 
-    pub fn set_atmos_software_available(&self, available: bool) {
-        self.imp().atmos_enabled_row.set_visible(available);
+    pub fn set_atmos_renderer_hint(&self, orender_ready: bool) {
+        let subtitle = if orender_ready {
+            "Atmos renderer: Omniphony orender ready (or HDMI passthrough when enabled)"
+        } else {
+            "Atmos renderer: 5.1 Core PCM fallback (orender not installed)"
+        };
+        self.imp().audio_quality_row.set_subtitle(subtitle);
     }
 
     pub fn set_hdmi_passthrough_enabled(&self, enabled: bool) {

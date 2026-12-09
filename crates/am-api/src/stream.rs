@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::amp::{
     AmpClient, AudioCodecKind, CatalogSong, HlsAudioVariant, attr_value, parse_enhanced_hls_master,
-    parse_m3u8_attr_list, select_best_audio_variant,
+    parse_m3u8_attr_list, select_best_audio_variant, select_best_audio_variant_for_priority,
 };
 use crate::auth::{AuthSessionManager, SecretStorage};
 use crate::decrypt::{
@@ -327,11 +327,62 @@ pub async fn resolve_online_track_plan<S: SecretStorage>(
     .await
 }
 
+/// 按 `AudioQualityPriority` 解析在线曲目流媒体方案。
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_online_track_plan_with_priority<S: SecretStorage>(
+    adam_id: &str,
+    storefront: &str,
+    quality_priority: am_core::AudioQualityPriority,
+    http: &Client,
+    amp: Option<&AmpClient<S>>,
+    wrapper: &WrapperClient,
+    priority: WrapperPriority,
+) -> Result<ResolvedOnlineTrackPlan, StreamError> {
+    resolve_online_track_plan_inner(
+        adam_id,
+        storefront,
+        Some(quality_priority),
+        true,
+        false,
+        http,
+        amp,
+        wrapper,
+        priority,
+    )
+    .await
+}
+
 /// 支持 M3 `allow_atmos` 开关的在线曲目解析入口。
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_online_track_plan_with_options<S: SecretStorage>(
     adam_id: &str,
     storefront: &str,
+    prefer_hires: bool,
+    allow_atmos: bool,
+    http: &Client,
+    amp: Option<&AmpClient<S>>,
+    wrapper: &WrapperClient,
+    priority: WrapperPriority,
+) -> Result<ResolvedOnlineTrackPlan, StreamError> {
+    resolve_online_track_plan_inner(
+        adam_id,
+        storefront,
+        None,
+        prefer_hires,
+        allow_atmos,
+        http,
+        amp,
+        wrapper,
+        priority,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_online_track_plan_inner<S: SecretStorage>(
+    adam_id: &str,
+    storefront: &str,
+    quality_priority: Option<am_core::AudioQualityPriority>,
     prefer_hires: bool,
     allow_atmos: bool,
     http: &Client,
@@ -368,7 +419,10 @@ pub async fn resolve_online_track_plan_with_options<S: SecretStorage>(
         .text()
         .await?;
     let variants = parse_enhanced_hls_master(&master_m3u8, &master_url);
-    let chosen = select_best_audio_variant(&variants, prefer_hires, allow_atmos)
+    let chosen = match quality_priority {
+        Some(q) => select_best_audio_variant_for_priority(&variants, q),
+        None => select_best_audio_variant(&variants, prefer_hires, allow_atmos),
+    }
         .ok_or(StreamError::NoSupportedVariant)?
         .clone();
 

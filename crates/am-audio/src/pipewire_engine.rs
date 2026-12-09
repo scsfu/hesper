@@ -1228,7 +1228,7 @@ pub struct LocalPlaybackEngine {
     /// 单调递增的活动流会话所有权代号：防止被取消的旧播放线程延迟退出时误杀新会话流或回写 `Idle`。
     active_owner_id: Arc<AtomicU64>,
     interactive: std::sync::Mutex<InteractiveAudioState>,
-    atmos_enabled: AtomicBool,
+    audio_quality_priority: AtomicU8,
     hdmi_passthrough_enabled: AtomicBool,
 }
 
@@ -1254,20 +1254,25 @@ impl LocalPlaybackEngine {
             min_publish_generation: Arc::new(AtomicU64::new(0)),
             active_owner_id,
             interactive: std::sync::Mutex::new(InteractiveAudioState::default()),
-            atmos_enabled: AtomicBool::new(false),
+            audio_quality_priority: AtomicU8::new(am_core::AudioQualityPriority::HiResLossless.as_u8()),
             hdmi_passthrough_enabled: AtomicBool::new(false),
         })
     }
 
     /// M3：同步运行期 Atmos 与 HDMI IEC 61937 直通偏好开关。
-    pub fn set_atmos_preferences(&self, atmos_enabled: bool, hdmi_passthrough_enabled: bool) {
-        self.atmos_enabled.store(atmos_enabled, Ordering::Release);
+    pub fn set_audio_preferences(
+        &self,
+        quality_priority: am_core::AudioQualityPriority,
+        hdmi_passthrough_enabled: bool,
+    ) {
+        self.audio_quality_priority
+            .store(quality_priority.as_u8(), Ordering::Release);
         self.hdmi_passthrough_enabled
             .store(hdmi_passthrough_enabled, Ordering::Release);
     }
 
-    pub fn atmos_enabled(&self) -> bool {
-        self.atmos_enabled.load(Ordering::Acquire)
+    pub fn audio_quality_priority(&self) -> am_core::AudioQualityPriority {
+        am_core::AudioQualityPriority::from_u8(self.audio_quality_priority.load(Ordering::Acquire))
     }
 
     pub fn hdmi_passthrough_enabled(&self) -> bool {

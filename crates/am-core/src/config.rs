@@ -60,6 +60,49 @@ pub fn normalize_last_page_key(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// 在线流媒体音质优先级（控制 `Wrapper v2` 解密路径下的选流偏好）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioQualityPriority {
+    /// 优先最高原生采样率 Hi-Res ALAC（≤192 kHz），无则标准 ALAC，再兜底 AAC 256。
+    #[default]
+    HiResLossless,
+    /// 优先标准无损 ALAC（≤48 kHz），避免频繁切换高采样率硬件时钟。
+    Lossless48k,
+    /// 优先 Dolby Atmos（E-AC-3 JOC），无 Atmos 时回退 Hi-Res / 标准 ALAC / AAC 256。
+    DolbyAtmos,
+    /// 优先 AAC 256 kbps（省流/弱网模式）。
+    HighQualityAac,
+}
+
+impl AudioQualityPriority {
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::HiResLossless => 0,
+            Self::Lossless48k => 1,
+            Self::DolbyAtmos => 2,
+            Self::HighQualityAac => 3,
+        }
+    }
+
+    pub const fn from_index(idx: u32) -> Self {
+        match idx {
+            1 => Self::Lossless48k,
+            2 => Self::DolbyAtmos,
+            3 => Self::HighQualityAac,
+            _ => Self::HiResLossless,
+        }
+    }
+
+    pub const fn from_u8(val: u8) -> Self {
+        Self::from_index(val as u32)
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self.to_index() as u8
+    }
+}
+
 /// 持久化在 `$XDG_CONFIG_HOME/hesper/config.toml` 的应用配置。
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -90,8 +133,8 @@ pub struct HesperConfig {
     pub lyrics_blend_plus_lighter: bool,
     /// 全屏歌词页是否显示翻译/音译行（默认开启）。
     pub lyrics_show_translations: bool,
-    /// M3：是否允许选择 Dolby Atmos（E-AC-3 JOC）音轨（默认关闭，严格隔离 ALAC 链路）。
-    pub atmos_enabled: bool,
+    /// 在线流媒体音质优先级（默认 Hi-Res Lossless，选 `DolbyAtmos` 时启用 E-AC-3 JOC）。
+    pub audio_quality_priority: AudioQualityPriority,
     /// M3：是否允许在支持的 Sink 上启用 HDMI IEC 61937 E-AC-3 直通（默认关闭）。
     pub hdmi_passthrough_enabled: bool,
     /// M3：Atmos 渲染偏好模式（默认双耳渲染，可切换多声道或直通）。
@@ -117,7 +160,7 @@ impl std::fmt::Debug for HesperConfig {
             .field("last_page", &self.last_page)
             .field("lyrics_blend_plus_lighter", &self.lyrics_blend_plus_lighter)
             .field("lyrics_show_translations", &self.lyrics_show_translations)
-            .field("atmos_enabled", &self.atmos_enabled)
+            .field("audio_quality_priority", &self.audio_quality_priority)
             .field("hdmi_passthrough_enabled", &self.hdmi_passthrough_enabled)
             .field("atmos_route_mode", &self.atmos_route_mode)
             .finish()
@@ -144,7 +187,7 @@ impl Default for HesperConfig {
             last_page: None,
             lyrics_blend_plus_lighter: default_true(),
             lyrics_show_translations: default_true(),
-            atmos_enabled: false,
+            audio_quality_priority: AudioQualityPriority::HiResLossless,
             hdmi_passthrough_enabled: false,
             atmos_route_mode: OutputRouteMode::AtmosBinaural,
         }
@@ -523,7 +566,7 @@ strict_bit_perfect = true
 volume = 0.85
 "#;
         let cfg: HesperConfig = toml::from_str(legacy).expect("legacy config must deserialize");
-        assert!(!cfg.atmos_enabled);
+        assert_eq!(cfg.audio_quality_priority, AudioQualityPriority::HiResLossless);
         assert!(!cfg.hdmi_passthrough_enabled);
         assert_eq!(cfg.atmos_route_mode, OutputRouteMode::AtmosBinaural);
     }

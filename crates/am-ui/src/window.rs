@@ -599,7 +599,7 @@ pub enum UiAction {
     },
     SetWindowOpaque(bool),
     SetIdleInhibitEnabled(bool),
-    SetAtmosEnabled(bool),
+    SetAudioQualityPriority(am_core::AudioQualityPriority),
     SetHdmiPassthroughEnabled(bool),
     RefreshCacheStats,
     ClearDiskCache,
@@ -857,7 +857,7 @@ impl fmt::Debug for UiAction {
             Self::SetIdleInhibitEnabled(v) => {
                 f.debug_tuple("SetIdleInhibitEnabled").field(v).finish()
             }
-            Self::SetAtmosEnabled(v) => f.debug_tuple("SetAtmosEnabled").field(v).finish(),
+            Self::SetAudioQualityPriority(v) => f.debug_tuple("SetAudioQualityPriority").field(v).finish(),
             Self::SetHdmiPassthroughEnabled(v) => {
                 f.debug_tuple("SetHdmiPassthroughEnabled").field(v).finish()
             }
@@ -4512,16 +4512,16 @@ impl HesperWindow {
         self.imp().settings_page.set_idle_inhibit_enabled(enabled);
     }
 
-    /// M3：同步 Dolby Atmos（E-AC-3 JOC）偏好开关。
-    pub fn set_atmos_enabled(&self, enabled: bool) {
-        self.imp().settings_page.set_atmos_enabled(enabled);
+    /// 同步在线音质优先级下拉框。
+    pub fn set_audio_quality_priority(&self, priority: am_core::AudioQualityPriority) {
+        self.imp().settings_page.set_audio_quality_priority(priority);
     }
 
-    /// M3：仅在检测到 `orender` 可用时显示 Dolby Atmos 软解开关（HDMI 直通不受影响）。
-    pub fn set_atmos_software_available(&self, available: bool) {
+    /// 更新设置页 Atmos 渲染器可用状态提示。
+    pub fn set_atmos_renderer_hint(&self, orender_ready: bool) {
         self.imp()
             .settings_page
-            .set_atmos_software_available(available);
+            .set_atmos_renderer_hint(orender_ready);
     }
 
     /// M3：同步 HDMI IEC 61937 直通开关。

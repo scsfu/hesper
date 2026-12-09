@@ -4875,6 +4875,30 @@ pub fn select_best_pcm_variant(
 /// M3 音轨选择器：
 /// - `allow_atmos == false` 时严格委托给 `select_best_pcm_variant`（零行为回归）；
 /// - `allow_atmos == true` 时优先匹配 `AudioCodecKind::AtmosEac3`（优先多声道 / 高码率），无 Atmos 时回退 PCM/AAC。
+/// 按用户选定的 `AudioQualityPriority` 选择最佳 HLS 音频变体。
+pub fn select_best_audio_variant_for_priority(
+    variants: &[HlsAudioVariant],
+    priority: am_core::AudioQualityPriority,
+) -> Option<&HlsAudioVariant> {
+    match priority {
+        am_core::AudioQualityPriority::HiResLossless => select_best_pcm_variant(variants, true),
+        am_core::AudioQualityPriority::Lossless48k => select_best_pcm_variant(variants, false),
+        am_core::AudioQualityPriority::DolbyAtmos => select_best_audio_variant(variants, true, true),
+        am_core::AudioQualityPriority::HighQualityAac => variants
+            .iter()
+            .find(|v| {
+                v.codec_kind == AudioCodecKind::Aac256
+                    && !is_downmix_or_binaural(&v.group_id.to_ascii_lowercase(), "")
+            })
+            .or_else(|| {
+                variants
+                    .iter()
+                    .find(|v| v.codec_kind == AudioCodecKind::Aac256)
+            })
+            .or_else(|| select_best_pcm_variant(variants, false)),
+    }
+}
+
 pub fn select_best_audio_variant(
     variants: &[HlsAudioVariant],
     prefer_hires: bool,
