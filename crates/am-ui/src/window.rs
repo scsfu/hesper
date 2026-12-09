@@ -4517,6 +4517,13 @@ impl HesperWindow {
         self.imp().settings_page.set_atmos_enabled(enabled);
     }
 
+    /// M3：仅在检测到 `orender` 可用时显示 Dolby Atmos 软解开关（HDMI 直通不受影响）。
+    pub fn set_atmos_software_available(&self, available: bool) {
+        self.imp()
+            .settings_page
+            .set_atmos_software_available(available);
+    }
+
     /// M3：同步 HDMI IEC 61937 直通开关。
     pub fn set_hdmi_passthrough_enabled(&self, enabled: bool) {
         self.imp()

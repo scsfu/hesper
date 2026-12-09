@@ -1030,6 +1030,10 @@ impl HesperSettingsPage {
         imp.suppress_signals.set(prev);
     }
 
+    pub fn set_atmos_software_available(&self, available: bool) {
+        self.imp().atmos_enabled_row.set_visible(available);
+    }
+
     pub fn set_hdmi_passthrough_enabled(&self, enabled: bool) {
         let imp = self.imp();
         if imp.hdmi_passthrough_row.is_active() == enabled {
