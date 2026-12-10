@@ -3,36 +3,120 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.github/ci/**'
+      - '.github/workflows/ci-image.yml'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.github/ci/**'
+      - '.github/workflows/ci-image.yml'
+  workflow_run:
+    # 新镜像推送成功后立刻在 main 上预热 Cargo 缓存，消除时间差竞态
+    workflows: ['Build CI Image']
+    types: [completed]
+    branches: [main]
+  schedule:
+    # 每周四 04:17 UTC 保活缓存（配合周一镜像构建，最大间隔 4 天 < 7 天）
+    - cron: '17 4 * * 4'
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
 
 jobs:
-  check:
+  fmt:
+    name: Format
+    if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_run' }}
     runs-on: ubuntu-latest
-    container:
-      image: archlinux:latest
+    timeout-minutes: 5
     steps:
-      - name: Install Arch Linux build dependencies
-        run: |
-          pacman -Syu --noconfirm --needed \
-            base-devel git rust pkgconf clang \
-            gtk4 libadwaita pipewire ffmpeg blueprint-compiler glib2 glib2-devel
-
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Check formatting
         run: cargo fmt --all --check
 
+  check:
+    name: Clippy & Test (Arch Linux)
+    if: >-
+      (github.event_name != 'schedule' || github.repository == 'scsfu/hesper') &&
+      (github.event_name != 'workflow_run' || (github.repository == 'scsfu/hesper' && github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/scsfu/hesper/ci:latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_BUILD_WARNINGS: deny
+      RUST_BACKTRACE: short
+    steps:
+      - name: Read prebuilt toolchain & ABI fingerprint
+        id: deps
+        run: |
+          set -euo pipefail
+          in_group=0
+          begin_group() { echo "::group::$1"; in_group=1; }
+          end_group() { [ "$in_group" -eq 1 ] && echo "::endgroup::"; in_group=0; }
+          trap end_group EXIT
+
+          begin_group "Toolchain & prebuilt ABI fingerprint"
+          rustc -vV
+          cargo -V
+          cargo nextest --version
+          clang --version
+          blueprint-compiler --version
+          abi_hash=$(< /etc/hesper-ci-abi.hash)
+          printf 'ABI fingerprint (%s):\n' "$abi_hash"
+          cat /etc/hesper-ci-abi.txt
+          echo "abi-hash=${abi_hash}" >> "$GITHUB_OUTPUT"
+          end_group
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: arch-rust-v2
+          key: abi-${{ steps.deps.outputs.abi-hash }}
+          cache-bin: false
+
       - name: Clippy (all features)
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features --keep-going
 
       - name: Clippy (gui feature only)
-        run: cargo clippy --locked --no-default-features --features gui --all-targets -- -D warnings
+        run: cargo clippy --locked -p hesper --no-default-features --features gui --all-targets --keep-going
 
-      - name: Run workspace tests
-        run: cargo test --locked --workspace --all-features
+      - name: Run workspace tests (nextest)
+        run: cargo nextest run --profile ci --locked --workspace --all-features
+
+      - name: Run workspace doctests
+        run: cargo test --locked --workspace --all-features --doc
