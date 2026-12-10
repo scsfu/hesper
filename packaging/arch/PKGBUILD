@@ -1,4 +1,4 @@
-# Maintainer: scsfu <https://github.com/scsfu/hesper>
+# Maintainer: scsfu <69097922+scsfu@users.noreply.github.com>
 _pkgname=hesper
 pkgname=${_pkgname}-git
 pkgver=r4.g4e1257c
@@ -9,6 +9,7 @@ url='https://github.com/scsfu/hesper'
 license=('GPL-3.0-or-later')
 depends=(
   'glibc'
+  'libgcc'
   'glib2'
   'gtk4'
   'libadwaita'
@@ -29,6 +30,7 @@ optdepends=(
 )
 provides=("$_pkgname")
 conflicts=("$_pkgname")
+options=('!lto')
 source=("git+${url}.git")
 b2sums=('SKIP')
 
