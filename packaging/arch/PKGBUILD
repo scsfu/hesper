@@ -1,7 +1,7 @@
 # Maintainer: scsfu <69097922+scsfu@users.noreply.github.com>
 _pkgname=hesper
 pkgname=${_pkgname}-git
-pkgver=r4.g4e1257c
+pkgver=r81.g4e1257c
 pkgrel=1
 pkgdesc='Native Apple Music client in Rust + GTK4/libadwaita with PipeWire audio'
 arch=('x86_64')
@@ -29,7 +29,7 @@ optdepends=(
   'orender: Omniphony Dolby Atmos (E-AC-3 JOC) binaural/multichannel rendering'
   'harletty-bridge: E-AC-3 JOC / Dolby Atmos decoder bridge plugin for orender'
 )
-provides=("$_pkgname=$pkgver")
+provides=("${_pkgname}=${pkgver}")
 conflicts=("$_pkgname")
 options=('!lto')
 source=("$_pkgname::git+${url}.git")
