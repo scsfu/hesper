@@ -4,7 +4,7 @@ pkgname=${_pkgname}-git
 pkgver=r4.g4e1257c
 pkgrel=1
 pkgdesc='Native Apple Music client in Rust + GTK4/libadwaita with PipeWire audio'
-arch=('x86_64' 'aarch64')
+arch=('x86_64')
 url='https://github.com/scsfu/hesper'
 license=('GPL-3.0-or-later')
 depends=(
@@ -16,6 +16,7 @@ depends=(
   'libpipewire'
   'ffmpeg'
   'hicolor-icon-theme'
+  'org.freedesktop.secrets'
 )
 makedepends=(
   'git'
@@ -28,10 +29,10 @@ optdepends=(
   'orender: Omniphony Dolby Atmos (E-AC-3 JOC) binaural/multichannel rendering'
   'harletty-bridge: E-AC-3 JOC / Dolby Atmos decoder bridge plugin for orender'
 )
-provides=("$_pkgname")
+provides=("$_pkgname=$pkgver")
 conflicts=("$_pkgname")
 options=('!lto')
-source=("git+${url}.git")
+source=("$_pkgname::git+${url}.git")
 b2sums=('SKIP')
 
 pkgver() {
