@@ -13,7 +13,7 @@ depends=(
   'glib2'
   'gtk4'
   'libadwaita'
-  'libpipewire'
+  'pipewire'
   'ffmpeg'
   'hicolor-icon-theme'
   'org.freedesktop.secrets'
@@ -30,7 +30,7 @@ optdepends=(
   'harletty-bridge: E-AC-3 JOC / Dolby Atmos decoder bridge plugin for orender'
 )
 provides=("${_pkgname}=${pkgver}")
-conflicts=("$_pkgname")
+conflicts=("${_pkgname}")
 options=('!lto')
 source=("$_pkgname::git+${url}.git")
 b2sums=('SKIP')
