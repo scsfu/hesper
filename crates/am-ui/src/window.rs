@@ -6501,7 +6501,7 @@ mod tests {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let app = adw::Application::builder()
-                .application_id("io.github.hesper.HesperTintTest")
+                .application_id("io.github.scsfu.HesperTintTest")
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
                 .build();
             app.register(None::<&gio::Cancellable>).unwrap();
@@ -6610,7 +6610,7 @@ mod tests {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let app = adw::Application::builder()
-                .application_id("io.github.hesper.HesperSidebarTest")
+                .application_id("io.github.scsfu.HesperSidebarTest")
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
                 .build();
             app.register(None::<&gio::Cancellable>).unwrap();
@@ -6649,7 +6649,7 @@ mod tests {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let app = adw::Application::builder()
-                .application_id("io.github.hesper.HesperTrackMenuTest")
+                .application_id("io.github.scsfu.HesperTrackMenuTest")
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
                 .build();
             app.register(None::<&gio::Cancellable>).unwrap();
@@ -6856,7 +6856,7 @@ mod tests {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let app = adw::Application::builder()
-                .application_id("io.github.hesper.HesperCollectionTest")
+                .application_id("io.github.scsfu.HesperCollectionTest")
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
                 .build();
             app.register(None::<&gio::Cancellable>).unwrap();
@@ -7065,7 +7065,7 @@ mod tests {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let app = adw::Application::builder()
-                .application_id("io.github.hesper.HesperPlayerBarTest")
+                .application_id("io.github.scsfu.HesperPlayerBarTest")
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
                 .build();
             app.register(None::<&gio::Cancellable>).unwrap();
@@ -7120,7 +7120,7 @@ mod tests {
     fn check_window_and_dialogs_mount_contract_and_bindings() {
         crate::init_resources();
         let app = adw::Application::builder()
-            .application_id("io.github.hesper.HesperTest")
+            .application_id("io.github.scsfu.HesperTest")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
             .build();
 

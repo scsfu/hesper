@@ -94,7 +94,7 @@ impl MprisRoot {
 
     #[zbus(property)]
     async fn desktop_entry(&self) -> String {
-        "io.github.hesper.Hesper".to_string()
+        "io.github.scsfu.Hesper".to_string()
     }
 
     #[zbus(property)]

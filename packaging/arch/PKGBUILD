@@ -73,7 +73,7 @@ package() {
   cd "${pkgname%-git}"
   install -Dm0755 -t "${pkgdir}/usr/bin/" "target/release/${pkgname%-git}"
   install -Dm0644 -t "${pkgdir}/usr/share/applications/" \
-    "packaging/arch/io.github.hesper.Hesper.desktop"
+    "data/io.github.scsfu.Hesper.desktop"
   install -Dm0644 -t "${pkgdir}/usr/share/icons/hicolor/scalable/apps/" \
-    "packaging/arch/io.github.hesper.Hesper.svg"
+    "data/io.github.scsfu.Hesper.svg"
 }

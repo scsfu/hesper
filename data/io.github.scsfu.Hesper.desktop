@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Hesper
+GenericName=Music Player
+GenericName[zh_CN]=音乐播放器
+Comment=Listen to Apple Music
+Comment[zh_CN]=聆听 Apple Music
+Exec=hesper
+Icon=io.github.scsfu.Hesper
+Terminal=false
+Categories=AudioVideo;Audio;Player;GTK;
+Keywords=Apple Music;Lossless;Hi-Res;ALAC;Dolby Atmos;PipeWire;
+Keywords[zh_CN]=Apple Music;无损;高解析度;ALAC;杜比全景声;PipeWire;音乐;
+StartupNotify=true
+SingleMainWindow=true

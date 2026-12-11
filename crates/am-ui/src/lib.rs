@@ -58,7 +58,7 @@ pub use window::{
 };
 
 pub const RESOURCE_PREFIX: &str = "/io/github/hesper/Hesper";
-pub const APP_ID: &str = "io.github.hesper.Hesper";
+pub const APP_ID: &str = "io.github.scsfu.Hesper";
 
 static RESOURCE_INIT: Once = Once::new();
 
