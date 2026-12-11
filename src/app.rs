@@ -9654,9 +9654,7 @@ async fn start_track_session(
                     OnlineQualityTier::Aac256Fallback => "AAC 256 kbps Fallback".to_string(),
                     OnlineQualityTier::DolbyAtmosEac3 { channels } => {
                         let orender_ready = am_audio::OrenderDiscovery::probe().is_ready();
-                        let allow_passthrough = engine.hdmi_passthrough_enabled()
-                            && engine.audio_quality_priority()
-                                == am_core::AudioQualityPriority::DolbyAtmos;
+                        let allow_passthrough = engine.effective_hdmi_passthrough_enabled();
                         let route_state = engine.evaluate_atmos_route(
                             am_core::StreamMediaKind::DolbyAtmosEac3Joc,
                             48_000,
@@ -10574,6 +10572,26 @@ fn classify_wrapper_session(
 }
 
 #[cfg(feature = "online")]
+const WRAPPER_SESSION_PROBE_MAX_ATTEMPTS: usize = 2;
+#[cfg(feature = "online")]
+const WRAPPER_SESSION_PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+#[cfg(feature = "online")]
+const WRAPPER_SESSION_PROBE_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+#[cfg(feature = "online")]
+fn is_transient_wrapper_session_error(err: &am_api::wrapper::WrapperError) -> bool {
+    matches!(
+        err,
+        am_api::wrapper::WrapperError::WorkerBusy
+            | am_api::wrapper::WrapperError::Http(_)
+            | am_api::wrapper::WrapperError::ApiStatus {
+                status: 500..=599,
+                ..
+            }
+    )
+}
+
+#[cfg(feature = "online")]
 async fn probe_wrapper_health(
     http: Option<&HttpClient>,
     raw_url: &str,
@@ -10596,18 +10614,27 @@ async fn probe_wrapper_health(
         };
     }
 
-    let client = match WrapperClient::new(raw_url, http_client.clone()) {
-        Ok(c) => {
-            *client_slot = Some(c.clone());
-            c
-        }
-        Err(e) => {
-            return WrapperHealth {
-                url: raw_url.to_string(),
-                state: WrapperHealthState::Error,
-                detail: e.to_string(),
-                ..WrapperHealth::default()
-            };
+    let existing_matches = client_slot.as_ref().is_some_and(|existing| {
+        am_api::wrapper::validate_loopback_url(raw_url)
+            .map(|parsed| existing.base_url() == &parsed)
+            .unwrap_or(false)
+    });
+    let client = if existing_matches {
+        client_slot.as_ref().expect("checked").clone()
+    } else {
+        match WrapperClient::new(raw_url, http_client.clone()) {
+            Ok(c) => {
+                *client_slot = Some(c.clone());
+                c
+            }
+            Err(e) => {
+                return WrapperHealth {
+                    url: raw_url.to_string(),
+                    state: WrapperHealthState::Error,
+                    detail: e.to_string(),
+                    ..WrapperHealth::default()
+                };
+            }
         }
     };
 
@@ -10623,13 +10650,41 @@ async fn probe_wrapper_health(
 
     match client.info().await {
         Ok(info) => {
-            let mut session_res = client.session_status(WrapperPriority::P0Realtime).await;
-            if session_res.is_err() {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                session_res = client.session_status(WrapperPriority::P0Realtime).await;
+            let mut last_err = String::new();
+            let mut session_ok = None;
+            for attempt in 0..WRAPPER_SESSION_PROBE_MAX_ATTEMPTS {
+                match tokio::time::timeout(
+                    WRAPPER_SESSION_PROBE_ATTEMPT_TIMEOUT,
+                    client.session_status(WrapperPriority::P0Realtime),
+                )
+                .await
+                {
+                    Ok(Ok(session)) => {
+                        session_ok = Some(session);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        let transient = is_transient_wrapper_session_error(&e);
+                        last_err = e.to_string();
+                        if !transient || attempt + 1 >= WRAPPER_SESSION_PROBE_MAX_ATTEMPTS {
+                            break;
+                        }
+                        tokio::time::sleep(WRAPPER_SESSION_PROBE_RETRY_DELAY).await;
+                    }
+                    Err(_) => {
+                        last_err = format!(
+                            "timed out after {}s",
+                            WRAPPER_SESSION_PROBE_ATTEMPT_TIMEOUT.as_secs()
+                        );
+                        if attempt + 1 >= WRAPPER_SESSION_PROBE_MAX_ATTEMPTS {
+                            break;
+                        }
+                        tokio::time::sleep(WRAPPER_SESSION_PROBE_RETRY_DELAY).await;
+                    }
+                }
             }
-            match session_res {
-                Ok(session) => {
+            match session_ok {
+                Some(session) => {
                     let (state, session_authenticated, two_factor_active, challenge_id, detail) =
                         classify_wrapper_session(Some(&session));
                     WrapperHealth {
@@ -10644,8 +10699,8 @@ async fn probe_wrapper_health(
                         challenge_id,
                     }
                 }
-                Err(e) => {
-                    warn!("Wrapper v2 会话状态探测瞬态失败（不误判为未登录）: {e}");
+                None => {
+                    warn!("Wrapper v2 会话状态探测瞬态失败（不误判为未登录）: {last_err}");
                     WrapperHealth {
                         url: raw_url.to_string(),
                         state: WrapperHealthState::Error,
@@ -10653,7 +10708,7 @@ async fn probe_wrapper_health(
                         version: Some(info.version),
                         protocol_version: Some(info.protocol_version),
                         profile: info.profile,
-                        detail: format!("Session probe busy/error ({e})"),
+                        detail: format!("Session probe busy/error ({last_err})"),
                         two_factor_active: false,
                         challenge_id: None,
                     }
@@ -10732,6 +10787,32 @@ mod wrapper_state_tests {
         assert_eq!(state, WrapperHealthState::Unauthenticated);
         assert!(!authed);
         assert_eq!(detail, "Online — Not signed in");
+    }
+
+    #[test]
+    fn transient_wrapper_session_probe_retry_classification_is_bounded() {
+        use am_api::wrapper::WrapperError;
+
+        assert_eq!(WRAPPER_SESSION_PROBE_MAX_ATTEMPTS, 2);
+        assert!(is_transient_wrapper_session_error(&WrapperError::WorkerBusy));
+        assert!(is_transient_wrapper_session_error(
+            &WrapperError::ApiStatus {
+                status: 503,
+                body: "busy".to_string(),
+            }
+        ));
+        assert!(!is_transient_wrapper_session_error(
+            &WrapperError::ApiStatus {
+                status: 401,
+                body: "unauthorized".to_string(),
+            }
+        ));
+        assert!(!is_transient_wrapper_session_error(&WrapperError::Parse(
+            "bad json".to_string()
+        )));
+        assert!(!is_transient_wrapper_session_error(
+            &WrapperError::NonLoopbackUrl("http://example.com".to_string())
+        ));
     }
 }
 

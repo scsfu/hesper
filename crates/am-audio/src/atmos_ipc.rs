@@ -3,7 +3,11 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use am_core::{AudioFallbackEvent, AudioFallbackState, BitPerfectBadge, NonBitPerfectReason};
 
@@ -23,6 +27,13 @@ pub const IEC61937_PC_PAUSE: u16 = 0x0003;
 pub const IEC61937_EAC3_BURST_BYTES: usize = 6144;
 /// E-AC-3 48 kHz 基准对应的 4x IEC 61937 载波采样率。
 pub const IEC61937_EAC3_CARRIER_HZ: u32 = 192_000;
+
+/// 单次 `orender` IPC 写入或读取等待上限，防止子进程卡死阻塞音频线程。
+const ORENDER_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// `orender` 取消令牌轮询间隔。
+const ORENDER_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(15);
+/// `orender` 通道有界容量，避免内存无界增长同时防止读写互锁。
+const ORENDER_PIPE_QUEUE_DEPTH: usize = 16;
 
 /// Omniphony 外部组件探测结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,17 +57,38 @@ impl OrenderDiscovery {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn find_binary(env_key: &str, default_name: &str) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var(env_key) {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
         }
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(default_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -90,11 +122,65 @@ pub fn decode_f32le_bytes_to_s32le(raw_f32le: &[u8], out: &mut Vec<i32>) {
     }
 }
 
-/// 受控生命周期的 `orender` 独立子进程句柄（Drop 时确保 kill + wait 防止僵尸进程）。
+/// 流式 `F32LE -> S32LE` 字节分帧解码器：保留跨次 `read()` 的 0..3 字节残余，杜绝采样错位。
+#[derive(Default)]
+struct F32LeStreamDecoder {
+    rem: [u8; 4],
+    rem_len: usize,
+}
+
+impl F32LeStreamDecoder {
+    fn decode_chunk(&mut self, incoming: &[u8], out: &mut Vec<i32>) {
+        out.clear();
+        if incoming.is_empty() {
+            return;
+        }
+        let total = self.rem_len + incoming.len();
+        out.reserve(total / 4);
+
+        let mut slice = incoming;
+        if self.rem_len > 0 {
+            let need = 4 - self.rem_len;
+            if slice.len() < need {
+                self.rem[self.rem_len..self.rem_len + slice.len()].copy_from_slice(slice);
+                self.rem_len += slice.len();
+                return;
+            }
+            self.rem[self.rem_len..4].copy_from_slice(&slice[..need]);
+            out.push(f32_to_s32le(f32::from_le_bytes(self.rem)));
+            self.rem_len = 0;
+            slice = &slice[need..];
+        }
+
+        let (chunks, tail) = slice.as_chunks::<4>();
+        for chunk in chunks {
+            out.push(f32_to_s32le(f32::from_le_bytes(*chunk)));
+        }
+        if !tail.is_empty() {
+            self.rem[..tail.len()].copy_from_slice(tail);
+            self.rem_len = tail.len();
+        }
+    }
+}
+
+/// `orender` IPC 交互错误类型（明确区分用户切歌取消与子进程故障）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrenderIoError {
+    Cancelled,
+    Failed(String),
+}
+
+/// 受控生命周期的 `orender` 独立子进程句柄：
+/// - 独立 stdin 写线程与 stdout 读线程通过有界通道隔离，避免读写管道互锁与音频线程阻塞；
+/// - 支持取消令牌中断与超时保护；
+/// - `shutdown()` / `Drop` 时主动关闭管道、`kill` + `wait` 回收子进程并 join 后台线程，防止僵尸进程与句柄泄漏。
 pub struct OrenderSubprocess {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
+    child: Mutex<Option<Child>>,
+    stdin_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    stdin_err: Arc<Mutex<Option<String>>>,
+    stdin_thread: Option<JoinHandle<()>>,
+    stdout_rx: mpsc::Receiver<Result<Vec<i32>, String>>,
+    stdout_thread: Option<JoinHandle<()>>,
 }
 
 impl OrenderSubprocess {
@@ -108,57 +194,268 @@ impl OrenderSubprocess {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 orender 子进程失败 ({}): {e}", orender_bin.display()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "无法获取 orender stdin 管道".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "无法获取 orender stdout 管道".to_string())?;
+        let Some(mut stdin) = child.stdin.take() else {
+            reap_child(&mut child);
+            return Err("无法获取 orender stdin 管道".to_string());
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            drop(stdin);
+            reap_child(&mut child);
+            return Err("无法获取 orender stdout 管道".to_string());
+        };
+
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Vec<u8>>(ORENDER_PIPE_QUEUE_DEPTH);
+        let stdin_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stdin_err_worker = Arc::clone(&stdin_err);
+        let stdin_thread = std::thread::Builder::new()
+            .name("hesper-orender-in".to_string())
+            .spawn(move || {
+                while let Ok(frame) = stdin_rx.recv() {
+                    if let Err(e) = stdin.write_all(&frame) {
+                        if let Ok(mut guard) = stdin_err_worker.lock() {
+                            *guard = Some(format!("写入 orender stdin 失败: {e}"));
+                        }
+                        break;
+                    }
+                }
+                drop(stdin);
+            })
+            .map_err(|e| {
+                reap_child(&mut child);
+                format!("启动 orender stdin 线程失败: {e}")
+            })?;
+
+        let (stdout_tx, stdout_rx) =
+            mpsc::sync_channel::<Result<Vec<i32>, String>>(ORENDER_PIPE_QUEUE_DEPTH);
+        let stdout_thread = match std::thread::Builder::new()
+            .name("hesper-orender-out".to_string())
+            .spawn(move || {
+                let mut raw_buf = vec![0u8; 32 * 1024];
+                let mut decoder = F32LeStreamDecoder::default();
+                loop {
+                    match stdout.read(&mut raw_buf) {
+                        Ok(0) => {
+                            let _ = stdout_tx
+                                .send(Err("orender stdout EOF（子进程已关闭输出）".to_string()));
+                            break;
+                        }
+                        Ok(n) => {
+                            let mut samples = Vec::new();
+                            decoder.decode_chunk(&raw_buf[..n], &mut samples);
+                            if !samples.is_empty() && stdout_tx.send(Ok(samples)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            let _ = stdout_tx.send(Err(format!("读取 orender stdout 失败: {e}")));
+                            break;
+                        }
+                    }
+                }
+                drop(stdout);
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                drop(stdin_tx);
+                reap_child(&mut child);
+                let _ = stdin_thread.join();
+                return Err(format!("启动 orender stdout 线程失败: {e}"));
+            }
+        };
+
         Ok(Self {
-            child,
-            stdin,
-            stdout,
+            child: Mutex::new(Some(child)),
+            stdin_tx: Some(stdin_tx),
+            stdin_err,
+            stdin_thread: Some(stdin_thread),
+            stdout_rx,
+            stdout_thread: Some(stdout_thread),
         })
     }
 
-    /// 喂入一帧 E-AC-3 JOC 码流。
-    pub fn write_eac3_frame(&mut self, frame: &[u8]) -> Result<(), String> {
-        self.stdin
-            .write_all(frame)
-            .map_err(|e| format!("写入 orender stdin 失败: {e}"))
+    /// 喂入一帧 E-AC-3 JOC 码流（可响应取消令牌且具备超时上限）。
+    pub fn write_eac3_frame_cancellable(
+        &mut self,
+        frame: &[u8],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), OrenderIoError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(OrenderIoError::Cancelled);
+        }
+        if let Some(reason) = self.take_stdin_error() {
+            return Err(OrenderIoError::Failed(reason));
+        }
+        if let Some(exit_reason) = self.check_exited() {
+            return Err(OrenderIoError::Failed(exit_reason));
+        }
+        let Some(tx) = self.stdin_tx.as_ref() else {
+            return Err(OrenderIoError::Failed(
+                "orender stdin 通道已关闭".to_string(),
+            ));
+        };
+
+        let mut payload = frame.to_vec();
+        let deadline = Instant::now() + ORENDER_IO_TIMEOUT;
+        loop {
+            match tx.try_send(payload) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    let reason = self
+                        .take_stdin_error()
+                        .or_else(|| self.check_exited())
+                        .unwrap_or_else(|| "orender stdin 写入线程已断开".to_string());
+                    return Err(OrenderIoError::Failed(reason));
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    payload = returned;
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err(OrenderIoError::Cancelled);
+                    }
+                    if let Some(exit_reason) = self.check_exited() {
+                        return Err(OrenderIoError::Failed(exit_reason));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(OrenderIoError::Failed(
+                            "写入 orender stdin 超时（子进程可能已卡死）".to_string(),
+                        ));
+                    }
+                    std::thread::sleep(ORENDER_CANCEL_POLL_INTERVAL);
+                }
+            }
+        }
     }
 
-    /// 读取渲染后的 `F32LE` PCM 并转换为 `S32LE`。
+    /// 兼容旧调用方的同步写入包装。
+    pub fn write_eac3_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        self.write_eac3_frame_cancellable(frame, None)
+            .map_err(|e| match e {
+                OrenderIoError::Cancelled => "orender 写入已取消".to_string(),
+                OrenderIoError::Failed(msg) => msg,
+            })
+    }
+
+    /// 读取渲染后的 `S32LE` PCM（支持取消令牌与超时上限，避免音频线程无限阻塞）。
+    pub fn read_rendered_s32le_cancellable(
+        &mut self,
+        out: &mut Vec<i32>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize, OrenderIoError> {
+        out.clear();
+        let deadline = Instant::now() + ORENDER_IO_TIMEOUT;
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(OrenderIoError::Cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(OrenderIoError::Failed(
+                    "读取 orender stdout 超时（子进程无响应）".to_string(),
+                ));
+            }
+            let wait = remaining.min(ORENDER_CANCEL_POLL_INTERVAL);
+            match self.stdout_rx.recv_timeout(wait) {
+                Ok(Ok(mut chunk)) => {
+                    out.append(&mut chunk);
+                    // 非阻塞收集同一批次已就绪的后续样本，降低通道滞留
+                    while let Ok(Ok(mut extra)) = self.stdout_rx.try_recv() {
+                        out.append(&mut extra);
+                    }
+                    return Ok(out.len());
+                }
+                Ok(Err(reason)) => return Err(OrenderIoError::Failed(reason)),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(exit_reason) = self.check_exited() {
+                        // 子进程退出后尝试排空可能已到达通道的最后错误/数据
+                        if let Ok(Ok(mut last)) = self.stdout_rx.try_recv()
+                            && !last.is_empty()
+                        {
+                            out.append(&mut last);
+                            return Ok(out.len());
+                        }
+                        return Err(OrenderIoError::Failed(exit_reason));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let reason = self
+                        .check_exited()
+                        .unwrap_or_else(|| "orender stdout 读线程已断开".to_string());
+                    return Err(OrenderIoError::Failed(reason));
+                }
+            }
+        }
+    }
+
+    /// 兼容旧调用方的同步读取包装。
     pub fn read_rendered_s32le(
         &mut self,
-        raw_buf: &mut [u8],
+        _raw_buf: &mut [u8],
         out: &mut Vec<i32>,
     ) -> Result<usize, String> {
-        let n = self
-            .stdout
-            .read(raw_buf)
-            .map_err(|e| format!("读取 orender stdout 失败: {e}"))?;
-        let aligned = n - (n % 4);
-        decode_f32le_bytes_to_s32le(&raw_buf[..aligned], out);
-        Ok(out.len())
+        self.read_rendered_s32le_cancellable(out, None)
+            .map_err(|e| match e {
+                OrenderIoError::Cancelled => "orender 读取已取消".to_string(),
+                OrenderIoError::Failed(msg) => msg,
+            })
     }
 
     /// 非阻塞检查子进程是否已异常退出。
-    pub fn check_exited(&mut self) -> Option<String> {
-        match self.child.try_wait() {
-            Ok(Some(status)) => Some(format!("orender 子进程已退出: {status}")),
+    pub fn check_exited(&self) -> Option<String> {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let child = guard.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                *guard = None;
+                Some(format!("orender 子进程已退出: {status}"))
+            }
             Ok(None) => None,
             Err(e) => Some(format!("查询 orender 子进程状态失败: {e}")),
+        }
+    }
+
+    /// 主动终止并回收 `orender` 子进程及配套 I/O 线程（幂等）。
+    pub fn shutdown(&mut self) {
+        // 先关闭 stdin 发送端，释放写入管道
+        drop(self.stdin_tx.take());
+        // 终止并回收子进程，使阻塞在 stdin/stdout 上的管道立即以 EPIPE/EOF 返回
+        if let Some(mut child) = self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            reap_child(&mut child);
+        }
+        // 回收读写线程，确保退出前零线程/FD 泄漏
+        if let Some(handle) = self.stdin_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn take_stdin_error(&self) -> Option<String> {
+        self.stdin_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+fn reap_child(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
 
 impl Drop for OrenderSubprocess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.shutdown();
     }
 }
 
@@ -250,6 +547,8 @@ pub enum AtmosPumpOutput {
     RenderedPcmS32(Vec<i32>),
     /// 需交由 FFmpeg 5.1 Core 软解回退路径处理。
     FallbackToFfmpegCore { reason: String },
+    /// 当前播放任务已被取消（切歌 / 停止 / 退出）。
+    Cancelled,
 }
 
 /// M3 运行时管线活动模式。
@@ -263,7 +562,6 @@ pub enum AtmosPipelineMode {
 pub struct AtmosPacketPipeline {
     state: AudioFallbackState,
     mode: AtmosPipelineMode,
-    raw_read_buf: Vec<u8>,
 }
 
 impl AtmosPacketPipeline {
@@ -277,7 +575,6 @@ impl AtmosPacketPipeline {
             AudioFallbackState::PassthroughIec61937 => Self {
                 state: AudioFallbackState::PassthroughIec61937,
                 mode: AtmosPipelineMode::HdmiIec61937,
-                raw_read_buf: Vec::new(),
             },
             AudioFallbackState::AtmosSubprocessOrender => {
                 if let Some(bin) = discovery.orender_path.as_deref() {
@@ -285,7 +582,6 @@ impl AtmosPacketPipeline {
                         Ok(proc) => Self {
                             state: AudioFallbackState::AtmosSubprocessOrender,
                             mode: AtmosPipelineMode::OrenderSubprocess(Box::new(proc)),
-                            raw_read_buf: vec![0u8; 32 * 1024],
                         },
                         Err(reason) => {
                             let next = AudioFallbackState::AtmosSubprocessOrender.transition(
@@ -296,7 +592,6 @@ impl AtmosPacketPipeline {
                             Self {
                                 state: next,
                                 mode: AtmosPipelineMode::CoreEac3PcmFallback { reason },
-                                raw_read_buf: Vec::new(),
                             }
                         }
                     }
@@ -310,7 +605,6 @@ impl AtmosPacketPipeline {
                     Self {
                         state: next,
                         mode: AtmosPipelineMode::CoreEac3PcmFallback { reason },
-                        raw_read_buf: Vec::new(),
                     }
                 }
             }
@@ -319,7 +613,6 @@ impl AtmosPacketPipeline {
                     reason: reason.clone(),
                 },
                 state,
-                raw_read_buf: Vec::new(),
             },
             other => {
                 let reason = format!("非 Atmos 路由状态 ({other:?})，使用 5.1 Core PCM 回退");
@@ -328,7 +621,6 @@ impl AtmosPacketPipeline {
                         reason: reason.clone(),
                     },
                     mode: AtmosPipelineMode::CoreEac3PcmFallback { reason },
-                    raw_read_buf: Vec::new(),
                 }
             }
         }
@@ -342,8 +634,22 @@ impl AtmosPacketPipeline {
         badge_for_atmos_fallback(&self.state)
     }
 
-    /// 处理单帧原始 E-AC-3 JOC 负载；若子进程异常退出，原地显式转移至 `CoreEac3PcmFallback`。
-    pub fn process_eac3_frame(&mut self, payload: &[u8]) -> AtmosPumpOutput {
+    /// 显式关闭内部子进程（例如切歌或应用退出时提前释放）。
+    pub fn shutdown(&mut self) {
+        if let AtmosPipelineMode::OrenderSubprocess(proc) = &mut self.mode {
+            proc.shutdown();
+        }
+    }
+
+    /// 处理单帧原始 E-AC-3 JOC 负载（支持取消令牌）；若子进程异常退出或超时，立即回收并转移至 `CoreEac3PcmFallback`。
+    pub fn process_eac3_frame_cancellable(
+        &mut self,
+        payload: &[u8],
+        cancel: Option<&AtomicBool>,
+    ) -> AtmosPumpOutput {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return AtmosPumpOutput::Cancelled;
+        }
         match &mut self.mode {
             AtmosPipelineMode::HdmiIec61937 => match Iec61937Packer::pack_eac3_burst(payload) {
                 Ok(burst) => AtmosPumpOutput::Iec61937Burst(burst),
@@ -359,40 +665,20 @@ impl AtmosPacketPipeline {
             },
             AtmosPipelineMode::OrenderSubprocess(proc) => {
                 if let Some(exit_reason) = proc.check_exited() {
-                    let ev = AudioFallbackEvent::OrenderSubprocessFailed {
-                        reason: exit_reason.clone(),
-                    };
-                    self.state = self.state.transition(ev);
-                    self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
-                        reason: exit_reason.clone(),
-                    };
-                    return AtmosPumpOutput::FallbackToFfmpegCore {
-                        reason: exit_reason,
-                    };
+                    return self.transition_orender_failure(exit_reason);
                 }
-                if let Err(reason) = proc.write_eac3_frame(payload) {
-                    let ev = AudioFallbackEvent::OrenderSubprocessFailed {
-                        reason: reason.clone(),
-                    };
-                    self.state = self.state.transition(ev);
-                    self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
-                        reason: reason.clone(),
-                    };
-                    return AtmosPumpOutput::FallbackToFfmpegCore { reason };
+                match proc.write_eac3_frame_cancellable(payload, cancel) {
+                    Ok(()) => {}
+                    Err(OrenderIoError::Cancelled) => return AtmosPumpOutput::Cancelled,
+                    Err(OrenderIoError::Failed(reason)) => {
+                        return self.transition_orender_failure(reason);
+                    }
                 }
                 let mut pcm = Vec::new();
-                match proc.read_rendered_s32le(&mut self.raw_read_buf, &mut pcm) {
+                match proc.read_rendered_s32le_cancellable(&mut pcm, cancel) {
                     Ok(_) => AtmosPumpOutput::RenderedPcmS32(pcm),
-                    Err(reason) => {
-                        let ev = AudioFallbackEvent::OrenderSubprocessFailed {
-                            reason: reason.clone(),
-                        };
-                        self.state = self.state.transition(ev);
-                        self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
-                            reason: reason.clone(),
-                        };
-                        AtmosPumpOutput::FallbackToFfmpegCore { reason }
-                    }
+                    Err(OrenderIoError::Cancelled) => AtmosPumpOutput::Cancelled,
+                    Err(OrenderIoError::Failed(reason)) => self.transition_orender_failure(reason),
                 }
             }
             AtmosPipelineMode::CoreEac3PcmFallback { reason } => {
@@ -401,6 +687,23 @@ impl AtmosPacketPipeline {
                 }
             }
         }
+    }
+
+    /// 处理单帧原始 E-AC-3 JOC 负载（无取消令牌包装）。
+    pub fn process_eac3_frame(&mut self, payload: &[u8]) -> AtmosPumpOutput {
+        self.process_eac3_frame_cancellable(payload, None)
+    }
+
+    fn transition_orender_failure(&mut self, reason: String) -> AtmosPumpOutput {
+        let ev = AudioFallbackEvent::OrenderSubprocessFailed {
+            reason: reason.clone(),
+        };
+        self.state = self.state.transition(ev);
+        // 替换 mode 会立即 Drop 原 OrenderSubprocess，触发 kill + wait + join
+        self.mode = AtmosPipelineMode::CoreEac3PcmFallback {
+            reason: reason.clone(),
+        };
+        AtmosPumpOutput::FallbackToFfmpegCore { reason }
     }
 
     /// 暂停/空闲期生成 IEC 61937 Pause Burst（仅 HDMI 直通模式返回 `Some`，防止功放掉锁爆音）。
@@ -429,6 +732,28 @@ mod tests {
         assert_eq!(f32_to_s32le(1.5), i32::MAX);
         assert_eq!(f32_to_s32le(-1.5), i32::MIN);
         assert_eq!(f32_to_s32le(f32::NAN), 0);
+    }
+
+    #[test]
+    fn f32le_stream_decoder_preserves_unaligned_pipe_boundaries() {
+        let samples_in = [0.25f32, -0.5f32, 0.75f32];
+        let mut raw = Vec::new();
+        for s in samples_in {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let mut dec = F32LeStreamDecoder::default();
+        let mut out = Vec::new();
+        let mut collected = Vec::new();
+
+        // 故意按 3 + 2 + 5 + 2 字节拆分模拟非对齐管道读取
+        for chunk in [&raw[0..3], &raw[3..5], &raw[5..10], &raw[10..12]] {
+            dec.decode_chunk(chunk, &mut out);
+            collected.extend_from_slice(&out);
+        }
+
+        let expected: Vec<i32> = samples_in.into_iter().map(f32_to_s32le).collect();
+        assert_eq!(collected, expected);
     }
 
     #[test]
@@ -490,6 +815,80 @@ mod tests {
                 output_hz: 48_000,
                 reason: NonBitPerfectReason::AtmosDownmixed,
             }
+        );
+    }
+
+    #[test]
+    fn orender_spawn_failure_falls_back_to_core_pcm() {
+        let discovery = OrenderDiscovery {
+            orender_path: Some(PathBuf::from("/nonexistent/hesper-missing-orender-bin")),
+            harletty_bridge_path: None,
+        };
+        let pipe = AtmosPacketPipeline::from_route_state(
+            AudioFallbackState::AtmosSubprocessOrender,
+            &discovery,
+            &[],
+        );
+        assert!(matches!(
+            pipe.state(),
+            AudioFallbackState::CoreEac3PcmFallback { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orender_eof_and_abnormal_exit_trigger_fallback_without_zombie() {
+        let discovery = OrenderDiscovery {
+            orender_path: Some(PathBuf::from("/bin/false")),
+            harletty_bridge_path: None,
+        };
+        let mut pipe = AtmosPacketPipeline::from_route_state(
+            AudioFallbackState::AtmosSubprocessOrender,
+            &discovery,
+            &[],
+        );
+        let out = pipe.process_eac3_frame(&[0x0B, 0x77, 0x00, 0x00]);
+        assert!(matches!(out, AtmosPumpOutput::FallbackToFfmpegCore { .. }));
+        assert!(matches!(
+            pipe.state(),
+            AudioFallbackState::CoreEac3PcmFallback { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orender_cancel_interrupts_stalled_subprocess_promptly_and_reaps() {
+        let discovery = OrenderDiscovery {
+            orender_path: Some(PathBuf::from("/bin/sleep")),
+            harletty_bridge_path: None,
+        };
+        let mut pipe = AtmosPacketPipeline::from_route_state(
+            AudioFallbackState::AtmosSubprocessOrender,
+            &discovery,
+            &["30"],
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let out = pipe.process_eac3_frame_cancellable(&[0x0B, 0x77, 0x11, 0x22], Some(&cancel));
+        let elapsed = started.elapsed();
+        flipper.join().expect("flipper join");
+
+        assert_eq!(out, AtmosPumpOutput::Cancelled);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancel should interrupt stalled orender promptly, took {elapsed:?}"
+        );
+        // Drop 时必须立刻 kill + wait，不阻塞等待 sleep 30 结束
+        let drop_start = Instant::now();
+        drop(pipe);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(500),
+            "dropping orender pipeline must reap child promptly"
         );
     }
 }
