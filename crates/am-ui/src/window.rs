@@ -1431,6 +1431,7 @@ mod imp {
         pub suppress_drawer_sync: Cell<bool>,
         pub suppress_mode_sync: Cell<bool>,
         pub suppress_page_persist: Cell<bool>,
+        pub applying_language: Cell<bool>,
         pub playback_controls: Cell<PlaybackControlState>,
         pub queue_source_header: RefCell<Option<String>>,
         pub active_drawer_tab: Cell<DrawerTab>,
@@ -1701,6 +1702,7 @@ mod imp {
                 suppress_drawer_sync: Cell::new(false),
                 suppress_mode_sync: Cell::new(false),
                 suppress_page_persist: Cell::new(false),
+                applying_language: Cell::new(false),
                 playback_controls: Cell::new(PlaybackControlState::default()),
                 queue_source_header: RefCell::new(None),
                 active_drawer_tab: Cell::new(DrawerTab::UpNext),
@@ -4539,12 +4541,19 @@ impl HesperWindow {
 
     /// 同步设置页语言选择器并实时更新整棵 GTK4 控件树的界面文案。
     pub fn set_language(&self, lang: am_core::AppLanguage) {
-        let resolved = am_core::set_active_language(lang);
-        self.imp().settings_page.set_language(lang);
-        crate::i18n_ui::apply_widget_tree_translations(self, resolved);
-        if let Some(account_page) = self.imp().settings_page.account_page() {
-            crate::i18n_ui::apply_widget_tree_translations(account_page, resolved);
+        let imp = self.imp();
+        if imp.applying_language.replace(true) {
+            return;
         }
+        let resolved = am_core::set_active_language(lang);
+        imp.settings_page.set_language(lang);
+        imp.settings_page.with_signals_suppressed(|| {
+            crate::i18n_ui::apply_widget_tree_translations(self, resolved);
+            if let Some(account_page) = imp.settings_page.account_page() {
+                crate::i18n_ui::apply_widget_tree_translations(account_page, resolved);
+            }
+        });
+        imp.applying_language.set(false);
     }
 
     /// 更新设置面板的磁盘缓存体积与可清理状态。

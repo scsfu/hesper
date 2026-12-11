@@ -61,6 +61,8 @@ impl AppLanguage {
 }
 
 /// 按 POSIX 优先级（`LC_ALL` > `LC_MESSAGES` > `LANG`）解析系统语言。
+///
+/// 空值或纯空白将被跳过继续检查下一优先级；`C` / `C.UTF-8` / `POSIX` 及其他非中文或非常规标签一律回退至英文。
 pub fn resolve_from_env(
     lc_all: Option<&str>,
     lc_messages: Option<&str>,
@@ -73,9 +75,18 @@ pub fn resolve_from_env(
         .find(|v| !v.is_empty());
 
     match raw {
-        Some(v) if v.to_ascii_lowercase().starts_with("zh") => ResolvedLanguage::ZhCn,
+        Some(v) if is_chinese_locale_tag(v) => ResolvedLanguage::ZhCn,
         _ => ResolvedLanguage::En,
     }
+}
+
+fn is_chinese_locale_tag(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower == "zh"
+        || lower.starts_with("zh_")
+        || lower.starts_with("zh-")
+        || lower.starts_with("zh.")
+        || lower.starts_with("zh@")
 }
 
 static ACTIVE_LANG: AtomicU8 = AtomicU8::new(ResolvedLanguage::En as u8);
@@ -401,6 +412,31 @@ pub const CATALOG: &[(&str, &str)] = &[
         "Lock software volume to 100% and stop immediately on clock mismatch",
         "锁定软件音量为 100%，硬件时钟不匹配时立即停止播放",
     ),
+    ("Audio Quality Priority", "音质优先级"),
+    (
+        "Select preferred streaming codec and sample-rate ceiling",
+        "选择优先使用的流媒体编码与采样率上限",
+    ),
+    (
+        "Atmos renderer: Omniphony orender ready (or HDMI passthrough when enabled)",
+        "全景声渲染器：Omniphony orender 已就绪（启用时也可走 HDMI 直通）",
+    ),
+    (
+        "Atmos renderer: 5.1 Core PCM fallback (orender not installed)",
+        "全景声渲染器：5.1 Core PCM 回退（未安装 orender）",
+    ),
+    (
+        "Hi-Res Lossless (ALAC ≤192 kHz)",
+        "高解析度无损（ALAC ≤192 kHz）",
+    ),
+    ("Lossless (ALAC ≤48 kHz)", "无损（ALAC ≤48 kHz）"),
+    ("Dolby Atmos (E-AC-3 JOC)", "杜比全景声（E-AC-3 JOC）"),
+    ("High Quality (AAC 256 kbps)", "高品质（AAC 256 kbps）"),
+    ("HDMI IEC 61937 Passthrough", "HDMI IEC 61937 直通"),
+    (
+        "Bitstream E-AC-3 to compatible HDMI sinks when Dolby Atmos priority is selected",
+        "选择杜比全景声优先级时，将 E-AC-3 源码直通至兼容的 HDMI 输出设备",
+    ),
     ("PipeWire Hi-Res Config", "PipeWire Hi-Res 配置"),
     ("Copy Config", "复制配置"),
     ("Guide", "指南"),
@@ -412,6 +448,16 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Active Output Sink", "当前输出设备"),
     ("Default PipeWire Sink", "默认 PipeWire 输出设备"),
     ("Output Route Mode", "输出路由模式"),
+    ("Calibration Route Mode", "校准路由模式"),
+    (
+        "Select which output route's lyrics sync offset to edit",
+        "选择要编辑歌词同步偏移的输出路由",
+    ),
+    ("PCM Bit-Perfect", "PCM 位精确"),
+    ("PCM Standard", "PCM 标准"),
+    ("Atmos Binaural", "全景声双耳渲染"),
+    ("Atmos Multichannel", "全景声多声道"),
+    ("HDMI Passthrough", "HDMI 直通"),
     ("Calibration Offset (ms)", "校准偏移（ms）"),
     (
         "Adjust synchronization between audio output and TTML lyrics",
@@ -428,6 +474,7 @@ pub const CATALOG: &[(&str, &str)] = &[
         "Follow system locale (LANG / LC_ALL) or override interface language",
         "跟随系统区域设置（LANG / LC_ALL）或手动指定界面语言",
     ),
+    ("Follow System", "跟随系统"),
     (
         "Translucent Window & Compositor Blur",
         "半透明窗口与合成器模糊",
@@ -561,6 +608,18 @@ mod tests {
             ResolvedLanguage::ZhCn
         );
         assert_eq!(
+            resolve_from_env(Some("   "), Some(""), Some("ZH.UTF-8")),
+            ResolvedLanguage::ZhCn
+        );
+        assert_eq!(
+            resolve_from_env(None, None, Some("zh")),
+            ResolvedLanguage::ZhCn
+        );
+        assert_eq!(
+            resolve_from_env(None, None, Some("zh@pinyin")),
+            ResolvedLanguage::ZhCn
+        );
+        assert_eq!(
             resolve_from_env(
                 Some("en_US.UTF-8"),
                 Some("zh_CN.UTF-8"),
@@ -568,7 +627,88 @@ mod tests {
             ),
             ResolvedLanguage::En
         );
+        // C.UTF-8 / C / POSIX 必须覆盖更低优先级的 LANG=zh_CN.UTF-8 并回退英文
+        assert_eq!(
+            resolve_from_env(Some("C.UTF-8"), None, Some("zh_CN.UTF-8")),
+            ResolvedLanguage::En
+        );
+        assert_eq!(
+            resolve_from_env(None, Some("C"), Some("zh_CN.UTF-8")),
+            ResolvedLanguage::En
+        );
+        assert_eq!(
+            resolve_from_env(None, None, Some("POSIX")),
+            ResolvedLanguage::En
+        );
+        // 空值、纯空白、非常规值与非合法 zh 前缀均安全回退英文
         assert_eq!(resolve_from_env(None, None, None), ResolvedLanguage::En);
+        assert_eq!(
+            resolve_from_env(Some(""), Some("  "), Some("")),
+            ResolvedLanguage::En
+        );
+        assert_eq!(
+            resolve_from_env(None, None, Some("zhao_US.UTF-8")),
+            ResolvedLanguage::En
+        );
+        assert_eq!(
+            resolve_from_env(None, None, Some("invalid???locale")),
+            ResolvedLanguage::En
+        );
+    }
+
+    #[test]
+    fn catalog_has_unique_bidirectional_entries_including_m3_settings() {
+        let mut seen_en = std::collections::HashSet::new();
+        let mut seen_zh = std::collections::HashSet::new();
+        for &(en, zh) in CATALOG {
+            assert!(!en.is_empty(), "empty English key in CATALOG");
+            assert!(!zh.is_empty(), "empty Chinese value in CATALOG for `{en}`");
+            assert!(
+                seen_en.insert(en),
+                "duplicate English key `{en}` in CATALOG"
+            );
+            assert!(
+                seen_zh.insert(zh),
+                "duplicate Chinese value `{zh}` in CATALOG (key `{en}`)"
+            );
+            assert_eq!(
+                translate_ui_text(en, ResolvedLanguage::ZhCn),
+                Some(zh),
+                "en -> zh lookup failed for `{en}`"
+            );
+            assert_eq!(
+                translate_ui_text(zh, ResolvedLanguage::En),
+                Some(en),
+                "zh -> en lookup failed for `{zh}`"
+            );
+        }
+
+        for m3_key in [
+            "Audio Quality Priority",
+            "Select preferred streaming codec and sample-rate ceiling",
+            "Atmos renderer: Omniphony orender ready (or HDMI passthrough when enabled)",
+            "Atmos renderer: 5.1 Core PCM fallback (orender not installed)",
+            "Hi-Res Lossless (ALAC ≤192 kHz)",
+            "Lossless (ALAC ≤48 kHz)",
+            "Dolby Atmos (E-AC-3 JOC)",
+            "High Quality (AAC 256 kbps)",
+            "HDMI IEC 61937 Passthrough",
+            "Bitstream E-AC-3 to compatible HDMI sinks when Dolby Atmos priority is selected",
+            "Calibration Route Mode",
+            "Select which output route's lyrics sync offset to edit",
+            "PCM Bit-Perfect",
+            "PCM Standard",
+            "Atmos Binaural",
+            "Atmos Multichannel",
+            "HDMI Passthrough",
+            "Follow System",
+        ] {
+            let zh = translate_ui_text(m3_key, ResolvedLanguage::ZhCn).unwrap_or_else(|| {
+                panic!("missing zh_CN translation for M3/settings key `{m3_key}`")
+            });
+            assert_ne!(zh, m3_key);
+            assert_eq!(translate_ui_text(zh, ResolvedLanguage::En), Some(m3_key));
+        }
     }
 
     #[test]

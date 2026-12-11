@@ -647,7 +647,7 @@ impl HesperAccountPage {
     }
 }
 
-mod settings_imp {
+pub(crate) mod settings_imp {
     use super::*;
 
     #[derive(Default, CompositeTemplate)]
@@ -765,6 +765,12 @@ impl HesperSettingsPage {
 
     pub fn account_page(&self) -> Option<&HesperAccountPage> {
         self.imp().account_page.get()
+    }
+
+    pub(crate) fn with_signals_suppressed<F: FnOnce()>(&self, f: F) {
+        let prev = self.imp().suppress_signals.replace(true);
+        f();
+        self.imp().suppress_signals.set(prev);
     }
 
     pub fn open_account_subpage(&self) {
@@ -1046,9 +1052,11 @@ impl HesperSettingsPage {
 
     pub fn set_atmos_renderer_hint(&self, orender_ready: bool) {
         let subtitle = if orender_ready {
-            "Atmos renderer: Omniphony orender ready (or HDMI passthrough when enabled)"
+            am_core::tr(
+                "Atmos renderer: Omniphony orender ready (or HDMI passthrough when enabled)",
+            )
         } else {
-            "Atmos renderer: 5.1 Core PCM fallback (orender not installed)"
+            am_core::tr("Atmos renderer: 5.1 Core PCM fallback (orender not installed)")
         };
         self.imp().audio_quality_row.set_subtitle(subtitle);
     }

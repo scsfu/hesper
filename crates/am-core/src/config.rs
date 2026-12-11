@@ -577,5 +577,6 @@ volume = 0.85
         );
         assert!(!cfg.hdmi_passthrough_enabled);
         assert_eq!(cfg.atmos_route_mode, OutputRouteMode::AtmosBinaural);
+        assert_eq!(cfg.language, AppLanguage::System);
     }
 }
