@@ -142,7 +142,7 @@ mod imp {
     use super::*;
 
     #[derive(CompositeTemplate)]
-    #[template(resource = "/io/github/hesper/Hesper/ui/player_bar.ui")]
+    #[template(resource = "/io/github/scsfu/Hesper/ui/player_bar.ui")]
     pub struct HesperPlayerBar {
         #[template_child]
         pub main_row_box: TemplateChild<gtk::CenterBox>,

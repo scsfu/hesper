@@ -625,7 +625,7 @@ pub fn sanitize_mpris_track_path(track_id: &str) -> String {
     if suffix.is_empty() {
         suffix = "none".to_string();
     }
-    format!("/io/github/hesper/Hesper/track/{suffix}")
+    format!("/io/github/scsfu/Hesper/track/{suffix}")
 }
 
 fn file_path_to_uri(path: &Path) -> Option<String> {
@@ -702,7 +702,7 @@ mod tests {
     fn sanitizes_track_id_to_valid_dbus_object_path_and_builds_metadata() {
         let path = sanitize_mpris_track_path("pl.u-123/abc?x=1");
         assert!(OwnedObjectPath::try_from(path.clone()).is_ok());
-        assert_eq!(path, "/io/github/hesper/Hesper/track/pl_u_123_abc_x_1");
+        assert_eq!(path, "/io/github/scsfu/Hesper/track/pl_u_123_abc_x_1");
 
         let empty_path = sanitize_mpris_track_path("");
         assert!(OwnedObjectPath::try_from(empty_path).is_ok());

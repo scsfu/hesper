@@ -57,7 +57,7 @@ pub use window::{
     SidebarPlaylistItem, TrackListItem, TrackRowMetadata, UiAction, build_plain_toast,
 };
 
-pub const RESOURCE_PREFIX: &str = "/io/github/hesper/Hesper";
+pub const RESOURCE_PREFIX: &str = "/io/github/scsfu/Hesper";
 pub const APP_ID: &str = "io.github.scsfu.Hesper";
 
 static RESOURCE_INIT: Once = Once::new();
@@ -70,15 +70,15 @@ pub fn init_resources() {
     });
 }
 
-/// 加载 `/io/github/hesper/Hesper/style.css` 与内置符号图标路径到默认显示设备（在 `activate` 阶段调用）。
+/// 加载 `/io/github/scsfu/Hesper/style.css` 与内置符号图标路径到默认显示设备（在 `activate` 阶段调用）。
 pub fn load_base_stylesheet() {
     init_resources();
     if let Some(display) = gdk::Display::default() {
         let icon_theme = gtk4::IconTheme::for_display(&display);
-        icon_theme.add_resource_path("/io/github/hesper/Hesper/icons");
+        icon_theme.add_resource_path("/io/github/scsfu/Hesper/icons");
 
         let provider = gtk4::CssProvider::new();
-        provider.load_from_resource("/io/github/hesper/Hesper/style.css");
+        provider.load_from_resource("/io/github/scsfu/Hesper/style.css");
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
@@ -127,16 +127,16 @@ mod tests {
     fn gresource_bundle_contains_all_blueprint_templates_and_css() {
         init_resources();
         let expected_paths = [
-            "/io/github/hesper/Hesper/ui/window.ui",
-            "/io/github/hesper/Hesper/ui/player_bar.ui",
-            "/io/github/hesper/Hesper/ui/lyrics_page.ui",
-            "/io/github/hesper/Hesper/ui/account_page.ui",
-            "/io/github/hesper/Hesper/ui/settings_page.ui",
-            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
-            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-autoplay-symbolic.svg",
-            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
-            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
-            "/io/github/hesper/Hesper/style.css",
+            "/io/github/scsfu/Hesper/ui/window.ui",
+            "/io/github/scsfu/Hesper/ui/player_bar.ui",
+            "/io/github/scsfu/Hesper/ui/lyrics_page.ui",
+            "/io/github/scsfu/Hesper/ui/account_page.ui",
+            "/io/github/scsfu/Hesper/ui/settings_page.ui",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-autoplay-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
+            "/io/github/scsfu/Hesper/style.css",
         ];
 
         for path in expected_paths {
@@ -146,8 +146,8 @@ mod tests {
         }
 
         for path in [
-            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
-            "/io/github/hesper/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
         ] {
             let svg_bytes = gio::resources_lookup_data(path, gio::ResourceLookupFlags::NONE)
                 .expect("lookup star svg");
@@ -160,7 +160,7 @@ mod tests {
 
         // 校验 style.css 严守三类模糊边界：窗口级声明 backdrop-filter，内部悬浮栏禁止 backdrop-filter
         let css_bytes = gio::resources_lookup_data(
-            "/io/github/hesper/Hesper/style.css",
+            "/io/github/scsfu/Hesper/style.css",
             gio::ResourceLookupFlags::NONE,
         )
         .expect("lookup style.css");
@@ -206,7 +206,7 @@ mod tests {
 
         // 校验 window.ui 与 lyrics_page.ui 契约：官方三大分组侧边栏 + 零音乐视频 + 艺人详情 + 集合 Shuffle + 严禁外套 GtkScrolledWindow 包裹 lyrics_slot
         let win_ui_bytes = gio::resources_lookup_data(
-            "/io/github/hesper/Hesper/ui/window.ui",
+            "/io/github/scsfu/Hesper/ui/window.ui",
             gio::ResourceLookupFlags::NONE,
         )
         .expect("lookup window.ui");
@@ -246,7 +246,7 @@ mod tests {
         assert!(win_ui.contains("AdwBreakpoint"));
 
         let lyrics_ui_bytes = gio::resources_lookup_data(
-            "/io/github/hesper/Hesper/ui/lyrics_page.ui",
+            "/io/github/scsfu/Hesper/ui/lyrics_page.ui",
             gio::ResourceLookupFlags::NONE,
         )
         .expect("lookup lyrics_page.ui");
@@ -277,7 +277,7 @@ mod tests {
         assert!(lyrics_ui.contains("HesperArtworkFrame"));
 
         let player_ui_bytes = gio::resources_lookup_data(
-            "/io/github/hesper/Hesper/ui/player_bar.ui",
+            "/io/github/scsfu/Hesper/ui/player_bar.ui",
             gio::ResourceLookupFlags::NONE,
         )
         .expect("lookup player_bar.ui");
@@ -290,7 +290,7 @@ mod tests {
         assert!(!player_ui.contains("max-width-chars"));
 
         let settings_ui_bytes = gio::resources_lookup_data(
-            "/io/github/hesper/Hesper/ui/settings_page.ui",
+            "/io/github/scsfu/Hesper/ui/settings_page.ui",
             gio::ResourceLookupFlags::NONE,
         )
         .expect("lookup settings_page.ui");

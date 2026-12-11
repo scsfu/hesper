@@ -974,7 +974,7 @@ mod imp {
     use super::*;
 
     #[derive(CompositeTemplate)]
-    #[template(resource = "/io/github/hesper/Hesper/ui/window.ui")]
+    #[template(resource = "/io/github/scsfu/Hesper/ui/window.ui")]
     pub struct HesperWindow {
         #[template_child]
         pub narrow_breakpoint: TemplateChild<adw::Breakpoint>,
@@ -7459,7 +7459,7 @@ mod tests {
                         .map(|f| f.uri().to_string())
                         .unwrap_or_default();
                     assert!(
-                        uri.starts_with("resource:///io/github/hesper/Hesper/icons/"),
+                        uri.starts_with("resource:///io/github/scsfu/Hesper/icons/"),
                         "star icon `{name}` must resolve from embedded GResource, got `{uri}`"
                     );
                 }

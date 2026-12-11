@@ -307,7 +307,7 @@ mod account_imp {
     use super::*;
 
     #[derive(Default, CompositeTemplate)]
-    #[template(resource = "/io/github/hesper/Hesper/ui/account_page.ui")]
+    #[template(resource = "/io/github/scsfu/Hesper/ui/account_page.ui")]
     pub struct HesperAccountPage {
         #[template_child]
         pub account_status_row: TemplateChild<adw::ActionRow>,
@@ -651,7 +651,7 @@ mod settings_imp {
     use super::*;
 
     #[derive(Default, CompositeTemplate)]
-    #[template(resource = "/io/github/hesper/Hesper/ui/settings_page.ui")]
+    #[template(resource = "/io/github/scsfu/Hesper/ui/settings_page.ui")]
     pub struct HesperSettingsPage {
         #[template_child]
         pub settings_nav_view: TemplateChild<adw::NavigationView>,
