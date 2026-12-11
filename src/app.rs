@@ -395,6 +395,7 @@ enum BackendAction {
     SetIdleInhibitEnabled(bool),
     SetAudioQualityPriority(am_core::AudioQualityPriority),
     SetHdmiPassthroughEnabled(bool),
+    SetLanguage(am_core::AppLanguage),
     RefreshCacheStats,
     ClearDiskCache,
     RotateDeviceId,
@@ -564,12 +565,14 @@ enum UiUpdate {
         audio_quality_priority: am_core::AudioQualityPriority,
         hdmi_passthrough_enabled: bool,
         orender_ready: bool,
+        language: am_core::AppLanguage,
     },
     IdleInhibitEnabled(bool),
     AtmosPreferences {
         audio_quality_priority: am_core::AudioQualityPriority,
         hdmi_passthrough_enabled: bool,
     },
+    Language(am_core::AppLanguage),
     LyricsBlendPlusLighter(bool),
     LyricsShowTranslations(bool),
     CacheCleared,
@@ -1300,6 +1303,10 @@ fn wire_glib_event_loops(
                     win.set_hdmi_passthrough_enabled(enabled);
                     let _ = backend_act.try_send(BackendAction::SetHdmiPassthroughEnabled(enabled));
                 }
+                UiAction::SetLanguage(lang) => {
+                    win.set_language(lang);
+                    let _ = backend_act.try_send(BackendAction::SetLanguage(lang));
+                }
                 UiAction::RefreshCacheStats => {
                     let _ = backend_act.try_send(BackendAction::RefreshCacheStats);
                 }
@@ -1793,6 +1800,7 @@ fn wire_glib_event_loops(
                     audio_quality_priority,
                     hdmi_passthrough_enabled,
                     orender_ready,
+                    language,
                 } => {
                     win.player_bar().bind_snapshot(&PlaybackSnapshot {
                         strict_bit_perfect: strict,
@@ -1807,6 +1815,7 @@ fn wire_glib_event_loops(
                     win.set_atmos_renderer_hint(orender_ready);
                     win.set_audio_quality_priority(audio_quality_priority);
                     win.set_hdmi_passthrough_enabled(hdmi_passthrough_enabled);
+                    win.set_language(language);
                     win.set_signed_in(signed_in);
                     win.restore_startup_page(SidebarPage::from_persist_key(&startup_page_key));
                 }
@@ -1820,6 +1829,9 @@ fn wire_glib_event_loops(
                 } => {
                     win.set_audio_quality_priority(audio_quality_priority);
                     win.set_hdmi_passthrough_enabled(hdmi_passthrough_enabled);
+                }
+                UiUpdate::Language(lang) => {
+                    win.set_language(lang);
                 }
                 UiUpdate::LyricsBlendPlusLighter(enabled) => {
                     win.set_lyrics_blend_plus_lighter(enabled);
@@ -2180,6 +2192,7 @@ async fn run_backend_coordinator(
             audio_quality_priority: config.audio_quality_priority,
             hdmi_passthrough_enabled: config.hdmi_passthrough_enabled,
             orender_ready: am_audio::OrenderDiscovery::probe().is_ready(),
+            language: config.language,
         })
         .await;
     let _ = mpris_upd_tx
@@ -6232,6 +6245,12 @@ async fn run_backend_coordinator(
                                 hdmi_passthrough_enabled: config.hdmi_passthrough_enabled,
                             })
                             .await;
+                    }
+                    BackendAction::SetLanguage(lang) => {
+                        config.language = lang;
+                        am_core::set_active_language(lang);
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx.send(UiUpdate::Language(lang)).await;
                     }
                     BackendAction::RefreshCacheStats => {
                         push_cache_summary(cache_store.as_ref(), &ui_tx).await;

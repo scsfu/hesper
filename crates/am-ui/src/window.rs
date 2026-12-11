@@ -601,6 +601,7 @@ pub enum UiAction {
     SetIdleInhibitEnabled(bool),
     SetAudioQualityPriority(am_core::AudioQualityPriority),
     SetHdmiPassthroughEnabled(bool),
+    SetLanguage(am_core::AppLanguage),
     RefreshCacheStats,
     ClearDiskCache,
     RotateDeviceId,
@@ -863,6 +864,7 @@ impl fmt::Debug for UiAction {
             Self::SetHdmiPassthroughEnabled(v) => {
                 f.debug_tuple("SetHdmiPassthroughEnabled").field(v).finish()
             }
+            Self::SetLanguage(v) => f.debug_tuple("SetLanguage").field(v).finish(),
             Self::RefreshCacheStats => f.write_str("RefreshCacheStats"),
             Self::ClearDiskCache => f.write_str("ClearDiskCache"),
             Self::RotateDeviceId => f.write_str("RotateDeviceId"),
@@ -4533,6 +4535,16 @@ impl HesperWindow {
         self.imp()
             .settings_page
             .set_hdmi_passthrough_enabled(enabled);
+    }
+
+    /// 同步设置页语言选择器并实时更新整棵 GTK4 控件树的界面文案。
+    pub fn set_language(&self, lang: am_core::AppLanguage) {
+        let resolved = am_core::set_active_language(lang);
+        self.imp().settings_page.set_language(lang);
+        crate::i18n_ui::apply_widget_tree_translations(self, resolved);
+        if let Some(account_page) = self.imp().settings_page.account_page() {
+            crate::i18n_ui::apply_widget_tree_translations(account_page, resolved);
+        }
     }
 
     /// 更新设置面板的磁盘缓存体积与可清理状态。

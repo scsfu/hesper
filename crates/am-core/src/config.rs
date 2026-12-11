@@ -11,6 +11,7 @@ use directories::ProjectDirs;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::AppLanguage;
 use crate::offset::{LyricsOffsetStore, OutputRouteMode};
 use crate::queue::{PlaybackControlState, RepeatMode};
 
@@ -139,6 +140,8 @@ pub struct HesperConfig {
     pub hdmi_passthrough_enabled: bool,
     /// M3：Atmos 渲染偏好模式（默认双耳渲染，可切换多声道或直通）。
     pub atmos_route_mode: OutputRouteMode,
+    /// 界面语言偏好（默认跟随系统区域设置，可覆盖为英文或简体中文）。
+    pub language: AppLanguage,
 }
 
 impl std::fmt::Debug for HesperConfig {
@@ -163,6 +166,7 @@ impl std::fmt::Debug for HesperConfig {
             .field("audio_quality_priority", &self.audio_quality_priority)
             .field("hdmi_passthrough_enabled", &self.hdmi_passthrough_enabled)
             .field("atmos_route_mode", &self.atmos_route_mode)
+            .field("language", &self.language)
             .finish()
     }
 }
@@ -190,6 +194,7 @@ impl Default for HesperConfig {
             audio_quality_priority: AudioQualityPriority::HiResLossless,
             hdmi_passthrough_enabled: false,
             atmos_route_mode: OutputRouteMode::AtmosBinaural,
+            language: AppLanguage::System,
         }
     }
 }
