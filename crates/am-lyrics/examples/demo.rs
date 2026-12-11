@@ -411,7 +411,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     let app = gtk::Application::builder()
-        .application_id("io.github.hesper.LyricsDemo")
+        .application_id("io.github.scsfu.LyricsDemo")
         .build();
 
     let speed = args.speed.clamp(0.1, 8.0);

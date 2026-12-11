@@ -214,7 +214,7 @@ mod tests {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let app = adw::Application::builder()
-                .application_id("io.github.hesper.HesperLibraryArtistsTest")
+                .application_id("io.github.scsfu.HesperLibraryArtistsTest")
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
                 .build();
             app.register(None::<&gio::Cancellable>).unwrap();

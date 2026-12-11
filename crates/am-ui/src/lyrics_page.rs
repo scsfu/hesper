@@ -33,7 +33,7 @@ const COMPACT_COVER_SIDE: i32 = 92;
 // GTK blur radius (about twice the CSS sigma).
 const MAX_LYRICS_DEFOCUS_RADIUS: f64 = 12.0;
 
-/// 未喜爱空心圆角五角星内置符号图标名称（registered via `/io/github/hesper/Hesper/icons`）。
+/// 未喜爱空心圆角五角星内置符号图标名称（registered via `/io/github/scsfu/Hesper/icons`）。
 pub const STAR_OUTLINE_ICON: &str = "hesper-star-outline-symbolic";
 /// 已喜爱实心圆底镂空五角星内置符号图标名称。
 pub const STAR_FILLED_BADGE_ICON: &str = "hesper-star-filled-badge-symbolic";
@@ -750,7 +750,7 @@ mod imp {
     use super::*;
 
     #[derive(CompositeTemplate)]
-    #[template(resource = "/io/github/hesper/Hesper/ui/lyrics_page.ui")]
+    #[template(resource = "/io/github/scsfu/Hesper/ui/lyrics_page.ui")]
     pub struct HesperLyricsPage {
         #[template_child]
         pub root_overlay: TemplateChild<gtk::Overlay>,
