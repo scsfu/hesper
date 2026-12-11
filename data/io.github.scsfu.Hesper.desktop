@@ -10,6 +10,6 @@ Icon=io.github.scsfu.Hesper
 Terminal=false
 Categories=AudioVideo;Audio;Player;GTK;
 Keywords=Apple Music;Lossless;Hi-Res;ALAC;Dolby Atmos;PipeWire;
-Keywords[zh_CN]=Apple Music;苹果音乐;无损;Hi-Res;高解析度;ALAC;杜比全景声;PipeWire;
+Keywords[zh_CN]=Apple Music;苹果音乐;Lossless;无损;Hi-Res;高解析度;ALAC;Dolby Atmos;杜比全景声;PipeWire;
 StartupNotify=true
 SingleMainWindow=true
