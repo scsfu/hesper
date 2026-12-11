@@ -418,12 +418,7 @@ impl OrenderSubprocess {
         // 先关闭 stdin 发送端，释放写入管道
         drop(self.stdin_tx.take());
         // 终止并回收子进程，使阻塞在 stdin/stdout 上的管道立即以 EPIPE/EOF 返回
-        if let Some(mut child) = self
-            .child
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             reap_child(&mut child);
         }
         // 回收读写线程，确保退出前零线程/FD 泄漏

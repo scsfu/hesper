@@ -1746,8 +1746,7 @@ impl LocalPlaybackEngine {
                     current_volume = ctrl.volume();
                     force_stream_reconnect = true;
                     if let Ok(Some(chunk)) = prefill_res {
-                        pending_samples =
-                            Some((chunk.samples_s32, 0usize, chunk.frames as u64));
+                        pending_samples = Some((chunk.samples_s32, 0usize, chunk.frames as u64));
                     }
                     break;
                 }
@@ -2083,10 +2082,8 @@ impl LocalPlaybackEngine {
                             {
                                 let discovery = OrenderDiscovery::probe();
                                 pipe.handle_passthrough_device_lost(&discovery);
-                                use_iec958_passthrough = matches!(
-                                    pipe.state(),
-                                    AudioFallbackState::PassthroughIec61937
-                                );
+                                use_iec958_passthrough =
+                                    matches!(pipe.state(), AudioFallbackState::PassthroughIec61937);
                                 stream_rate_hz = if use_iec958_passthrough {
                                     crate::atmos_ipc::IEC61937_EAC3_CARRIER_HZ
                                 } else {
@@ -2434,12 +2431,14 @@ impl LocalPlaybackEngine {
                         s.volume = current_volume;
                         s.strict_bit_perfect = current_strict;
                         s.badge = updated_verdict.badge.clone();
-                        s.route_mode =
-                            if matches!(updated_verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
-                                OutputRouteMode::PcmBitPerfect
-                            } else {
-                                OutputRouteMode::PcmStandard
-                            };
+                        s.route_mode = if matches!(
+                            updated_verdict.badge,
+                            BitPerfectBadge::BitPerfect { .. }
+                        ) {
+                            OutputRouteMode::PcmBitPerfect
+                        } else {
+                            OutputRouteMode::PcmStandard
+                        };
                     }) {
                         return Ok(TrackEndReason::Cancelled);
                     }

@@ -10813,7 +10813,9 @@ mod wrapper_state_tests {
         use am_api::wrapper::WrapperError;
 
         assert_eq!(WRAPPER_SESSION_PROBE_MAX_ATTEMPTS, 2);
-        assert!(is_transient_wrapper_session_error(&WrapperError::WorkerBusy));
+        assert!(is_transient_wrapper_session_error(
+            &WrapperError::WorkerBusy
+        ));
         assert!(is_transient_wrapper_session_error(
             &WrapperError::ApiStatus {
                 status: 503,
