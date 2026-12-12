@@ -33,7 +33,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::atmos_ipc::{
-    AtmosPacketPipeline, AtmosPumpOutput, OrenderDiscovery, iec61937_burst_to_s32le_slots,
+    AtmosPacketPipeline, AtmosPumpOutput, OrenderDiscovery, build_orender_launch_plan,
+    iec61937_burst_to_s32le_slots,
 };
 use crate::decoder::{AudioDecoder, DecodedPcmChunk, DecoderError, FfmpegDecoder};
 use crate::ffi_pw::{build_iec958_eac3_format_pod, build_s32le_format_pod, stream_get_nsec};
@@ -551,6 +552,7 @@ fn run_pipewire_loop(
 
                         let st_info = Rc::clone(&reg_state_cb);
                         let st_param = Rc::clone(&reg_state_cb);
+                        let topo_param = Arc::clone(&topo_global);
                         let listener = node
                             .add_listener_local()
                             .info(move |info| {
@@ -580,8 +582,11 @@ fn run_pipewire_loop(
                                         pod,
                                         &mut bound.info.supported_rates,
                                     );
-                                    if detect_iec958_eac3_from_enum_pod(pod) {
+                                    if detect_iec958_eac3_from_enum_pod(pod)
+                                        && !bound.info.supports_iec958_eac3
+                                    {
                                         bound.info.supports_iec958_eac3 = true;
+                                        topo_param.fetch_add(1, Ordering::Release);
                                     }
                                 }
                             })
@@ -1231,6 +1236,7 @@ pub struct LocalPlaybackEngine {
     interactive: std::sync::Mutex<InteractiveAudioState>,
     audio_quality_priority: std::sync::atomic::AtomicU8,
     hdmi_passthrough_enabled: AtomicBool,
+    atmos_output_mode: std::sync::atomic::AtomicU8,
 }
 
 impl LocalPlaybackEngine {
@@ -1259,6 +1265,9 @@ impl LocalPlaybackEngine {
                 am_core::AudioQualityPriority::HiResLossless.as_u8(),
             ),
             hdmi_passthrough_enabled: AtomicBool::new(false),
+            atmos_output_mode: std::sync::atomic::AtomicU8::new(
+                am_core::AtmosOutputMode::Binaural.as_u8(),
+            ),
         })
     }
 
@@ -1280,6 +1289,16 @@ impl LocalPlaybackEngine {
 
     pub fn hdmi_passthrough_enabled(&self) -> bool {
         self.hdmi_passthrough_enabled.load(Ordering::Acquire)
+    }
+
+    /// M3：设置杜比全景声 `orender` 输出模式（耳机双耳或 12 套扬声器预设）。
+    pub fn set_atmos_output_mode(&self, mode: am_core::AtmosOutputMode) {
+        self.atmos_output_mode
+            .store(mode.as_u8(), Ordering::Release);
+    }
+
+    pub fn atmos_output_mode(&self) -> am_core::AtmosOutputMode {
+        am_core::AtmosOutputMode::from_u8(self.atmos_output_mode.load(Ordering::Acquire))
     }
 
     /// 仅在启用 HDMI 直通且音质优先级为 Dolby Atmos 时允许协商 IEC 61937 直通。
@@ -1494,6 +1513,18 @@ impl LocalPlaybackEngine {
         ctrl: Arc<InteractiveTrackControl>,
         supports_in_place_seek: bool,
     ) -> Result<TrackEndReason, PlaybackError> {
+        self.play_interactive_source_with_start(source, ctrl, supports_in_place_seek, || {})
+    }
+
+    /// Run `on_started` on the playback worker once audio has been queued and the clock verified.
+    pub fn play_interactive_source_with_start(
+        &self,
+        source: DecoderTrackSource,
+        ctrl: Arc<InteractiveTrackControl>,
+        supports_in_place_seek: bool,
+        on_started: impl FnOnce(),
+    ) -> Result<TrackEndReason, PlaybackError> {
+        let mut on_started = Some(on_started);
         let t5_start = Instant::now();
         let decode_cancel = ctrl.cancel_token();
         if ctrl.is_cancelled() || decode_cancel.load(Ordering::Acquire) {
@@ -1559,19 +1590,26 @@ impl LocalPlaybackEngine {
         }
         let my_owner = self.active_owner_id.fetch_add(1, Ordering::SeqCst) + 1;
 
+        let mut orender_output_channels: Option<u16> = None;
         let mut atmos_pipe = if info.is_eac3_codec() {
             let discovery = OrenderDiscovery::probe();
             let route_state = self.evaluate_atmos_route(
                 StreamMediaKind::DolbyAtmosEac3Joc,
                 48_000,
-                self.effective_hdmi_passthrough_enabled(),
+                self.hdmi_passthrough_enabled(),
                 discovery.is_ready(),
             );
-            Some(AtmosPacketPipeline::from_route_state(
-                route_state,
-                &discovery,
-                &[],
-            ))
+            let launch_plan =
+                build_orender_launch_plan(self.atmos_output_mode(), &discovery, None, None).ok();
+            let arg_refs: Vec<&str> = launch_plan
+                .as_ref()
+                .map(|plan| plan.args.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let pipe = AtmosPacketPipeline::from_route_state(route_state, &discovery, &arg_refs);
+            if matches!(pipe.state(), AudioFallbackState::AtmosSubprocessOrender) {
+                orender_output_channels = launch_plan.map(|p| p.output_channels);
+            }
+            Some(pipe)
         } else {
             None
         };
@@ -1579,7 +1617,7 @@ impl LocalPlaybackEngine {
             atmos_pipe.as_ref().map(AtmosPacketPipeline::state),
             Some(AudioFallbackState::PassthroughIec61937)
         );
-        // IEC 61937 E-AC-3 载波固定使用 192 kHz / 2ch 容器；常规 PCM / Atmos 软解保持源流参数。
+        // IEC 61937 E-AC-3 载波固定使用 192 kHz / 2ch 容器；orender 子进程使用目标输出模式声道数；常规 PCM / 回退保持源流参数。
         let mut stream_rate_hz = if use_iec958_passthrough {
             crate::atmos_ipc::IEC61937_EAC3_CARRIER_HZ
         } else {
@@ -1587,6 +1625,8 @@ impl LocalPlaybackEngine {
         };
         let mut stream_channels: u16 = if use_iec958_passthrough {
             2
+        } else if let Some(ch) = orender_output_channels {
+            ch
         } else {
             info.channels
         };
@@ -1712,6 +1752,7 @@ impl LocalPlaybackEngine {
         drop(prev_state);
 
         // 非 Strict 新开流场景下在等流收敛前先预填首批 PCM，消除首个 PipeWire process() 静音缓冲帧
+        let frames_before_prefill = total_pushed_frames;
         let mut pre_eof = false;
         let mut force_stream_reconnect = false;
         let mut pending_samples: Option<(Vec<i32>, usize, u64)> = None;
@@ -1956,6 +1997,14 @@ impl LocalPlaybackEngine {
         let mut last_topology_version = telemetry.topology_version;
         let mut last_sink_name = telemetry.active_sink_name.clone();
         let mut last_hotplug_check = Instant::now();
+        if !needs_clock_verify
+            && total_pushed_frames > frames_before_prefill
+            && !ctrl.is_cancelled()
+            && self.is_active_owner(my_owner)
+            && let Some(started) = on_started.take()
+        {
+            started();
+        }
         if pre_eof {
             if let Ok(mut st) = self.interactive.lock() {
                 if !self.is_active_owner(my_owner) {
@@ -2081,7 +2130,20 @@ impl LocalPlaybackEngine {
                                 && !check_tele.supports_iec958_eac3
                             {
                                 let discovery = OrenderDiscovery::probe();
-                                pipe.handle_passthrough_device_lost(&discovery);
+                                let launch_plan = build_orender_launch_plan(
+                                    self.atmos_output_mode(),
+                                    &discovery,
+                                    None,
+                                    None,
+                                )
+                                .ok();
+                                let arg_refs: Vec<&str> = launch_plan
+                                    .as_ref()
+                                    .map(|plan| plan.args.iter().map(String::as_str).collect())
+                                    .unwrap_or_default();
+                                pipe.handle_passthrough_device_lost_with_args(
+                                    &discovery, &arg_refs,
+                                );
                                 use_iec958_passthrough =
                                     matches!(pipe.state(), AudioFallbackState::PassthroughIec61937);
                                 stream_rate_hz = if use_iec958_passthrough {
@@ -2091,6 +2153,13 @@ impl LocalPlaybackEngine {
                                 };
                                 stream_channels = if use_iec958_passthrough {
                                     2
+                                } else if matches!(
+                                    pipe.state(),
+                                    AudioFallbackState::AtmosSubprocessOrender
+                                ) {
+                                    launch_plan
+                                        .map(|p| p.output_channels)
+                                        .unwrap_or_else(|| self.atmos_output_mode().channel_count())
                                 } else {
                                     info.channels
                                 };
@@ -2599,6 +2668,13 @@ impl LocalPlaybackEngine {
                     ) {
                         PushChunkOutcome::Completed => {
                             total_pushed_frames = total_pushed_frames.saturating_add(frames);
+                            if frames > 0
+                                && !ctrl.is_cancelled()
+                                && self.is_active_owner(my_owner)
+                                && let Some(started) = on_started.take()
+                            {
+                                started();
+                            }
                         }
                         PushChunkOutcome::TopologyChanged(written_rel)
                         | PushChunkOutcome::Paused(written_rel) => {

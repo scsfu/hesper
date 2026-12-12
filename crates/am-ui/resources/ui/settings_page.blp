@@ -13,6 +13,15 @@ template $HesperSettingsPage: Adw.Bin {
       child: Adw.PreferencesPage settings_page {
         title: "Preferences";
         icon-name: "emblem-system-symbolic";
+        styles ["hesper-settings-preferences-page"]
+
+        Adw.PreferencesGroup settings_heading_group {
+          Gtk.Label settings_heading_label {
+            label: "Settings";
+            xalign: 0.0;
+            styles ["title-2", "hesper-settings-page-title", "hesper-page-title"]
+          }
+        }
 
         Adw.PreferencesGroup account_group {
           title: "Account &amp; Wrapper";
@@ -45,25 +54,104 @@ template $HesperSettingsPage: Adw.Bin {
       Adw.ComboRow audio_quality_row {
         title: "Audio Quality Priority";
         subtitle: "Select preferred streaming codec and sample-rate ceiling";
+        selected: 1;
         model: Gtk.StringList {
           strings [
-            "Hi-Res Lossless (ALAC ≤192 kHz)",
-            "Lossless (ALAC ≤48 kHz)",
             "Dolby Atmos (E-AC-3 JOC)",
-            "High Quality (AAC 256 kbps)"
+            "Hi-Res Lossless",
+            "Lossless",
+            "AAC"
           ]
         };
       }
 
-      Adw.SwitchRow hdmi_passthrough_row {
-        title: "HDMI IEC 61937 Passthrough";
-        subtitle: "Bitstream E-AC-3 to compatible HDMI sinks when Dolby Atmos priority is selected";
+      Adw.ComboRow atmos_output_mode_row {
+        title: "Dolby Atmos Output Mode";
+        subtitle: "Select headphone binaural rendering or Omniphony speaker preset";
+        sensitive: false;
+        selected: 0;
+        model: Gtk.StringList {
+          strings [
+            "Headphones (Binaural)",
+            "2.0 Stereo Speakers",
+            "2.1 Stereo + Subwoofer",
+            "4.0 Quad Speakers",
+            "4.1 Quad + Subwoofer",
+            "5.0 Surround Speakers",
+            "5.1 Surround Speakers",
+            "6.1 Surround Speakers",
+            "7.1 Surround Speakers",
+            "5.1.2 Atmos Speakers",
+            "7.1.2 Atmos Speakers",
+            "7.1.4 Atmos Speakers",
+            "9.1.6 Atmos Speakers"
+          ]
+        };
       }
 
-      Adw.ActionRow hires_conf_row {
+      Adw.ActionRow custom_hrtf_row {
+        title: "Custom HRTF (.sofa)";
+        subtitle: "Default: orender built-in binaural (KEMAR)";
+        sensitive: false;
+        use-markup: false;
+        visible: true;
+
+        [suffix]
+        Gtk.Box {
+          orientation: horizontal;
+          spacing: 6;
+          valign: center;
+
+          Gtk.Button choose_hrtf_btn {
+            label: "Choose…";
+            focus-on-click: false;
+          }
+
+          Gtk.Button reset_hrtf_btn {
+            label: "Reset Default";
+            focus-on-click: false;
+            sensitive: false;
+          }
+        }
+      }
+
+      Adw.ActionRow custom_speaker_layout_row {
+        title: "Custom Speaker Layout (.yaml)";
+        subtitle: "Default: standard preset";
+        sensitive: false;
+        use-markup: false;
+        visible: false;
+
+        [suffix]
+        Gtk.Box {
+          orientation: horizontal;
+          spacing: 6;
+          valign: center;
+
+          Gtk.Button choose_speaker_layout_btn {
+            label: "Choose…";
+            focus-on-click: false;
+          }
+
+          Gtk.Button reset_speaker_layout_btn {
+            label: "Reset Default";
+            focus-on-click: false;
+            sensitive: false;
+          }
+        }
+      }
+
+      Adw.SwitchRow hdmi_passthrough_row {
+        title: "HDMI IEC 61937 Passthrough";
+        subtitle: "No IEC 61937 E-AC-3 compatible HDMI output device detected";
+        sensitive: false;
+      }
+
+      Adw.ExpanderRow hires_conf_row {
         title: "PipeWire Hi-Res Config";
         subtitle: "~/.config/pipewire/pipewire.conf.d/99-hesper-hires.conf";
         use-markup: false;
+        expanded: false;
 
         [suffix]
         Gtk.Box {
@@ -79,21 +167,21 @@ template $HesperSettingsPage: Adw.Bin {
             label: "Guide";
           }
         }
-      }
 
-      Adw.ActionRow {
-        activatable: false;
+        Adw.ActionRow {
+          activatable: false;
 
-        child: Gtk.Label hires_conf_preview_label {
-          wrap: true;
-          selectable: true;
-          xalign: 0.0;
-          margin-top: 8;
-          margin-bottom: 8;
-          margin-start: 12;
-          margin-end: 12;
-          styles ["hesper-code-preview"]
-        };
+          child: Gtk.Label hires_conf_preview_label {
+            wrap: true;
+            selectable: true;
+            xalign: 0.0;
+            margin-top: 8;
+            margin-bottom: 8;
+            margin-start: 12;
+            margin-end: 12;
+            styles ["hesper-code-preview"]
+          };
+        }
       }
     }
 
@@ -103,22 +191,8 @@ template $HesperSettingsPage: Adw.Bin {
 
       Adw.ActionRow offset_sink_row {
         title: "Active Output Sink";
-        subtitle: "Default PipeWire Sink";
+        subtitle: "Default PipeWire Sink · PCM Standard";
         use-markup: false;
-      }
-
-      Adw.ComboRow offset_mode_row {
-        title: "Calibration Route Mode";
-        subtitle: "Select which output route's lyrics sync offset to edit";
-        model: Gtk.StringList {
-          strings [
-            "PCM Bit-Perfect",
-            "PCM Standard",
-            "Atmos Binaural",
-            "Atmos Multichannel",
-            "HDMI Passthrough"
-          ]
-        };
       }
 
       Adw.SpinRow offset_spin_row {
@@ -159,8 +233,8 @@ template $HesperSettingsPage: Adw.Bin {
     }
 
     Adw.PreferencesGroup appearance_group {
-      title: "Appearance &amp; Compositor Blur";
-      description: "Window-level ext-background-effect-v1 region declaration respects Hyprland blur settings.";
+      title: "Appearance";
+      description: "Interface language and dynamic color scheme.";
 
       Adw.ComboRow language_row {
         title: "Language";
@@ -172,11 +246,6 @@ template $HesperSettingsPage: Adw.Bin {
             "简体中文"
           ]
         };
-      }
-
-      Adw.SwitchRow opaque_window_row {
-        title: "Translucent Window &amp; Compositor Blur";
-        subtitle: "Enable translucent surface and Wayland/Hyprland ext-background-effect-v1 blur (off by default)";
       }
     }
 

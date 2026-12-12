@@ -4,8 +4,8 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use am_core::{
-    AudioClockReader, BitPerfectBadge, PlaybackControlState, PlaybackError, PlaybackSnapshot,
-    PlaybackState, RepeatMode,
+    AudioClockReader, AudioQualityPriority, BitPerfectBadge, PlaybackControlState, PlaybackError,
+    PlaybackSnapshot, PlaybackState, RepeatMode,
 };
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
@@ -17,6 +17,32 @@ use crate::badges::{
 };
 use crate::seek::{SeekScaleController, SmoothClockSampler};
 use crate::window::UiAction;
+
+/// 底部音质弹窗中当前播放曲目的单个音质档位选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackQualityOption {
+    pub tier: AudioQualityPriority,
+    pub available: bool,
+    pub active: bool,
+    pub detail: Option<String>,
+}
+
+/// 底部音质弹窗中当前播放曲目的临时音质切换状态（绝不修改全局设置）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackQualityState {
+    pub track_id: String,
+    pub switching: bool,
+    pub options: Vec<TrackQualityOption>,
+}
+
+fn quality_tier_label(tier: AudioQualityPriority) -> &'static str {
+    match tier {
+        AudioQualityPriority::DolbyAtmos => am_core::tr("Dolby Atmos"),
+        AudioQualityPriority::HiResLossless => am_core::tr("Hi-Res Lossless"),
+        AudioQualityPriority::Lossless48k => am_core::tr("Lossless"),
+        AudioQualityPriority::HighQualityAac => "AAC",
+    }
+}
 
 /// 格式化毫秒为 `M:SS` 或 `H:MM:SS`。
 pub fn format_duration_ms(ms: u64) -> String {
@@ -40,17 +66,21 @@ pub fn repeat_mode_icon_name(repeat: RepeatMode) -> &'static str {
 
 pub fn repeat_mode_tooltip(repeat: RepeatMode) -> &'static str {
     match repeat {
-        RepeatMode::Off => "Repeat: Off (click for Repeat All)",
-        RepeatMode::All => "Repeat: All (click for Repeat One)",
-        RepeatMode::One => "Repeat: One (click to turn Off)",
+        RepeatMode::Off => am_core::tr("Repeat: Off (click for Repeat All)"),
+        RepeatMode::All => am_core::tr("Repeat: All (click for Repeat One)"),
+        RepeatMode::One => am_core::tr("Repeat: One (click to turn Off)"),
     }
 }
 
 pub fn shuffle_tooltip(enabled: bool) -> &'static str {
+    shuffle_tooltip_for(enabled, am_core::active_language())
+}
+
+fn shuffle_tooltip_for(enabled: bool, lang: am_core::ResolvedLanguage) -> &'static str {
     if enabled {
-        "Shuffle: On"
+        am_core::tr_for(lang, "Shuffle: On")
     } else {
-        "Shuffle: Off"
+        am_core::tr_for(lang, "Shuffle: Off")
     }
 }
 
@@ -197,9 +227,15 @@ mod imp {
         #[template_child]
         pub quality_explanation_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub strict_switch: TemplateChild<gtk::Switch>,
+        pub quality_switcher_sep: TemplateChild<gtk::Separator>,
         #[template_child]
-        pub badge_button: TemplateChild<gtk::Button>,
+        pub quality_switcher_section: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub quality_switcher_heading: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub quality_options_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub strict_switch: TemplateChild<gtk::Switch>,
         #[template_child]
         pub volume_menu_button: TemplateChild<gtk::MenuButton>,
         #[template_child]
@@ -227,6 +263,9 @@ mod imp {
         pub duration_ms: Cell<u64>,
         pub has_valid_clock_sample: Cell<bool>,
         pub seek_tick_id: RefCell<Option<gtk::TickCallbackId>>,
+        pub last_badge: RefCell<BitPerfectBadge>,
+        pub last_error: RefCell<Option<PlaybackError>>,
+        pub track_quality_state: RefCell<Option<TrackQualityState>>,
     }
 
     impl Default for HesperPlayerBar {
@@ -258,8 +297,11 @@ mod imp {
                 badge_label: Default::default(),
                 quality_headline_label: Default::default(),
                 quality_explanation_label: Default::default(),
+                quality_switcher_sep: Default::default(),
+                quality_switcher_section: Default::default(),
+                quality_switcher_heading: Default::default(),
+                quality_options_box: Default::default(),
                 strict_switch: Default::default(),
-                badge_button: Default::default(),
                 volume_menu_button: Default::default(),
                 volume_box: Default::default(),
                 mute_button: Default::default(),
@@ -279,6 +321,9 @@ mod imp {
                 duration_ms: Cell::new(0),
                 has_valid_clock_sample: Cell::new(false),
                 seek_tick_id: RefCell::new(None),
+                last_badge: RefCell::new(BitPerfectBadge::Inactive),
+                last_error: RefCell::new(None),
+                track_quality_state: RefCell::new(None),
             }
         }
     }
@@ -494,13 +539,6 @@ impl HesperPlayerBar {
             }
         });
 
-        let pop_weak = imp.quality_popover.downgrade();
-        imp.badge_button.connect_clicked(move |_| {
-            if let Some(pop) = pop_weak.upgrade() {
-                pop.popdown();
-            }
-        });
-
         let bar_weak = self.downgrade();
         imp.volume_scale.connect_value_changed(move |scale| {
             if let Some(bar) = bar_weak.upgrade() {
@@ -580,19 +618,29 @@ impl HesperPlayerBar {
             imp.mute_button.set_icon_name("audio-volume-high-symbolic");
             imp.volume_menu_button
                 .set_icon_name("audio-volume-high-symbolic");
-            imp.mute_button
-                .set_tooltip_text(Some("Volume locked at 100% (Strict Bit-Perfect)"));
-            imp.volume_menu_button
-                .set_tooltip_text(Some("Volume locked at 100% (Strict Bit-Perfect)"));
+            imp.mute_button.set_tooltip_text(Some(am_core::tr(
+                "Volume locked at 100% (Strict Bit-Perfect)",
+            )));
+            imp.volume_menu_button.set_tooltip_text(Some(am_core::tr(
+                "Volume locked at 100% (Strict Bit-Perfect)",
+            )));
         } else {
             let icon = volume_icon_name(volume);
             imp.mute_button.set_icon_name(icon);
             imp.volume_menu_button.set_icon_name(icon);
-            imp.mute_button
-                .set_tooltip_text(Some(&format!("Volume {pct}% (click to mute)")));
-            imp.volume_menu_button.set_tooltip_text(Some(&format!(
-                "Volume {pct}% (click for slider, scroll to adjust)"
-            )));
+            let zh = am_core::active_language() == am_core::ResolvedLanguage::ZhCn;
+            let mute_tip = if zh {
+                format!("音量 {pct}%（点击静音）")
+            } else {
+                format!("Volume {pct}% (click to mute)")
+            };
+            let menu_tip = if zh {
+                format!("音量 {pct}%（点击展开滑块，滚轮调节）")
+            } else {
+                format!("Volume {pct}% (click for slider, scroll to adjust)")
+            };
+            imp.mute_button.set_tooltip_text(Some(&mute_tip));
+            imp.volume_menu_button.set_tooltip_text(Some(&menu_tip));
         }
     }
 
@@ -619,6 +667,8 @@ impl HesperPlayerBar {
 
     /// 绑定实时 `BitPerfectBadge`。
     pub fn set_badge(&self, badge: &BitPerfectBadge) {
+        *self.imp().last_badge.borrow_mut() = badge.clone();
+        *self.imp().last_error.borrow_mut() = None;
         let details = describe_badge(badge);
         let compact = format_compact_badge_label(badge, None);
         self.apply_badge_details(&details, &compact);
@@ -626,9 +676,132 @@ impl HesperPlayerBar {
 
     /// 在 `PlaybackState::Error` 时展示红色错误徽章（包括 `ClockMismatch`）。
     pub fn set_playback_error_badge(&self, err: &PlaybackError) {
+        *self.imp().last_error.borrow_mut() = Some(err.clone());
         let details = describe_playback_error(err);
         let compact = format_compact_badge_label(&BitPerfectBadge::Inactive, Some(err));
         self.apply_badge_details(&details, &compact);
+    }
+
+    /// 语言切换后刷新底栏动态音频状态、未播占位与悬浮提示。
+    pub fn refresh_dynamic_translations(&self) {
+        let imp = self.imp();
+        if let Some(err) = imp.last_error.borrow().clone() {
+            let details = describe_playback_error(&err);
+            let compact = format_compact_badge_label(&BitPerfectBadge::Inactive, Some(&err));
+            self.apply_badge_details(&details, &compact);
+        } else {
+            let badge = imp.last_badge.borrow().clone();
+            let details = describe_badge(&badge);
+            let compact = format_compact_badge_label(&badge, None);
+            self.apply_badge_details(&details, &compact);
+        }
+        if imp.current_track_id.borrow().is_none() {
+            imp.track_title_label.set_label(am_core::tr("Not Playing"));
+            imp.track_subtitle_label
+                .set_label(am_core::tr("Select a track or import cookies"));
+        }
+        let controls = imp.controls.get();
+        imp.shuffle_button
+            .set_tooltip_text(Some(shuffle_tooltip(controls.shuffle)));
+        imp.repeat_button
+            .set_tooltip_text(Some(repeat_mode_tooltip(controls.repeat)));
+        let vol = imp.volume_adjustment.value() as f32;
+        self.update_volume_visuals(vol, self.is_volume_locked());
+        self.render_track_quality_switcher();
+    }
+
+    /// 更新底部音质弹窗中的「当前曲目临时音质切换」列表（传 `None` 时隐藏切换区块）。
+    pub fn set_track_quality_state(&self, state: Option<&TrackQualityState>) {
+        *self.imp().track_quality_state.borrow_mut() = state.cloned();
+        self.render_track_quality_switcher();
+    }
+
+    fn render_track_quality_switcher(&self) {
+        let imp = self.imp();
+        while let Some(child) = imp.quality_options_box.first_child() {
+            imp.quality_options_box.remove(&child);
+        }
+        let state = imp.track_quality_state.borrow().clone();
+        let Some(state) = state.filter(|s| !s.options.is_empty()) else {
+            imp.quality_switcher_sep.set_visible(false);
+            imp.quality_switcher_section.set_visible(false);
+            return;
+        };
+
+        imp.quality_switcher_heading
+            .set_label(am_core::tr("Current Track Quality"));
+        imp.quality_switcher_sep.set_visible(true);
+        imp.quality_switcher_section.set_visible(true);
+
+        for opt in &state.options {
+            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row_box.set_valign(gtk::Align::Center);
+            row_box.set_hexpand(true);
+
+            let title_lbl = gtk::Label::builder()
+                .label(quality_tier_label(opt.tier))
+                .xalign(0.0)
+                .hexpand(true)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            title_lbl.add_css_class("hesper-quality-option-title");
+            row_box.append(&title_lbl);
+
+            let detail = if !opt.available {
+                Some(am_core::tr("Unavailable"))
+            } else if state.switching && opt.active {
+                Some(am_core::tr("Switching…"))
+            } else {
+                opt.detail.as_deref()
+            };
+            if let Some(detail) = detail {
+                let detail_lbl = gtk::Label::builder()
+                    .label(detail)
+                    .xalign(1.0)
+                    .single_line_mode(true)
+                    .build();
+                detail_lbl.add_css_class("caption");
+                detail_lbl.add_css_class("hesper-quality-option-detail");
+                row_box.append(&detail_lbl);
+            }
+
+            // Keep the same checkmark slot on every row so the details align.
+            let check = gtk::Image::from_icon_name("object-select-symbolic");
+            check.set_pixel_size(14);
+            check.set_valign(gtk::Align::Center);
+            check.set_opacity(if opt.active { 1.0 } else { 0.0 });
+            row_box.append(&check);
+
+            let btn = gtk::Button::builder()
+                .child(&row_box)
+                .focus_on_click(false)
+                .sensitive(opt.available && !state.switching)
+                .build();
+            btn.add_css_class("flat");
+            btn.add_css_class("hesper-quality-option-btn");
+            if opt.active {
+                btn.add_css_class("is-active");
+            }
+            if !opt.available {
+                btn.add_css_class("is-unavailable");
+            }
+
+            if opt.available && !opt.active {
+                let tier = opt.tier;
+                let bar_weak = self.downgrade();
+                let pop_weak = imp.quality_popover.downgrade();
+                btn.connect_clicked(move |_| {
+                    if let Some(pop) = pop_weak.upgrade() {
+                        pop.popdown();
+                    }
+                    if let Some(bar) = bar_weak.upgrade() {
+                        bar.emit_action(UiAction::SwitchCurrentTrackQuality(tier));
+                    }
+                });
+            }
+            imp.quality_options_box.append(&btn);
+        }
     }
 
     fn apply_badge_details(&self, details: &BadgeDetails, compact_label: &str) {
@@ -650,6 +823,14 @@ impl HesperPlayerBar {
             .add_css_class(quality_btn_css_class(details.tone));
 
         imp.badge_label.set_label(compact_label);
+        if label_contains_cjk(compact_label) {
+            imp.badge_label
+                .remove_css_class("hesper-quality-label-latin");
+            imp.badge_label.add_css_class("hesper-quality-label-cjk");
+        } else {
+            imp.badge_label.remove_css_class("hesper-quality-label-cjk");
+            imp.badge_label.add_css_class("hesper-quality-label-latin");
+        }
         imp.quality_headline_label.set_label(&details.headline);
         imp.quality_explanation_label
             .set_label(&details.explanation);
@@ -686,9 +867,9 @@ impl HesperPlayerBar {
             imp.seek_controller
                 .sync_duration_label_if_changed(&imp.duration_label, track.duration_ms);
         } else {
-            imp.track_title_label.set_label("Not Playing");
+            imp.track_title_label.set_label(am_core::tr("Not Playing"));
             imp.track_subtitle_label
-                .set_label("Select a track or import cookies");
+                .set_label(am_core::tr("Select a track or import cookies"));
             imp.duration_ms.set(0);
             imp.has_valid_clock_sample.set(false);
             imp.seek_controller.set_duration_ms(0);
@@ -799,24 +980,25 @@ impl HesperPlayerBar {
 
     /// 窄屏（半屏平铺）紧凑模式切换：收起次级右栏控件与外侧模式键，保持封面+歌名宽裕且居中播放键不偏心。
     pub fn set_compact(&self, compact: bool) {
-        self.set_layout(compact, !compact);
+        self.set_layout(compact, !compact, !compact);
     }
 
-    pub(crate) fn set_layout(&self, compact: bool, show_time: bool) {
+    pub(crate) fn set_layout(&self, compact: bool, show_quality: bool, show_time: bool) {
         let imp = self.imp();
         if compact {
             self.add_css_class("is-compact");
         } else {
             self.remove_css_class("is-compact");
         }
-        imp.volume_scale.set_visible(!compact);
-        imp.volume_menu_button.set_visible(!compact);
+        // 音量按钮与队列按钮在所有窗口宽度下均保持可见；窄窗（< 800px）优先折叠 `• Audio` 徽标与时长。
+        imp.volume_scale.set_visible(true);
+        imp.volume_menu_button.set_visible(true);
         imp.time_display_box.set_visible(show_time);
-        imp.quality_menu_button.set_visible(!compact);
+        imp.quality_menu_button.set_visible(show_quality);
         imp.shuffle_button.set_visible(!compact);
         imp.repeat_button.set_visible(!compact);
 
-        let margin = if compact { 10 } else { 16 };
+        let margin = 24;
         imp.main_row_box.set_margin_start(margin);
         imp.main_row_box.set_margin_end(margin);
         imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
@@ -833,8 +1015,12 @@ impl HesperPlayerBar {
             .set_size_request(play_btn_px, play_btn_px);
     }
 
-    pub fn badge_button(&self) -> &gtk::Button {
-        &self.imp().badge_button
+    pub fn quality_options_box(&self) -> &gtk::Box {
+        &self.imp().quality_options_box
+    }
+
+    pub fn quality_switcher_section(&self) -> &gtk::Box {
+        &self.imp().quality_switcher_section
     }
 
     pub fn play_pause_button(&self) -> &gtk::Button {
@@ -906,6 +1092,20 @@ impl HesperPlayerBar {
     }
 }
 
+fn label_contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{3000}'..='\u{303F}'
+                | '\u{3040}'..='\u{30FF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{4E00}'..='\u{9FFF}'
+                | '\u{AC00}'..='\u{D7AF}'
+                | '\u{F900}'..='\u{FAFF}'
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,8 +1127,22 @@ mod tests {
 
     #[test]
     fn maps_shuffle_and_repeat_independently() {
-        assert_eq!(shuffle_tooltip(true), "Shuffle: On");
-        assert_eq!(shuffle_tooltip(false), "Shuffle: Off");
+        assert_eq!(
+            shuffle_tooltip_for(true, am_core::ResolvedLanguage::En),
+            "Shuffle: On"
+        );
+        assert_eq!(
+            shuffle_tooltip_for(false, am_core::ResolvedLanguage::En),
+            "Shuffle: Off"
+        );
+        assert_eq!(
+            shuffle_tooltip_for(true, am_core::ResolvedLanguage::ZhCn),
+            "随机播放：开"
+        );
+        assert_eq!(
+            shuffle_tooltip_for(false, am_core::ResolvedLanguage::ZhCn),
+            "随机播放：关"
+        );
         for repeat in [RepeatMode::Off, RepeatMode::All, RepeatMode::One] {
             assert!(!repeat_mode_icon_name(repeat).is_empty());
             assert!(!repeat_mode_tooltip(repeat).is_empty());
@@ -949,5 +1163,98 @@ mod tests {
         assert_eq!(volume_icon_name(0.2), "audio-volume-low-symbolic");
         assert_eq!(volume_icon_name(0.5), "audio-volume-medium-symbolic");
         assert_eq!(volume_icon_name(0.9), "audio-volume-high-symbolic");
+    }
+
+    #[test]
+    fn quality_popover_keeps_long_status_and_single_line_options_compact() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let bar = HesperPlayerBar::new();
+            bar.set_track_quality_state(Some(&TrackQualityState {
+                options: vec![TrackQualityOption {
+                    tier: AudioQualityPriority::HiResLossless,
+                    available: true,
+                    active: true,
+                    detail: Some("24-bit / 192 kHz".into()),
+                }],
+                ..Default::default()
+            }));
+            let imp = bar.imp();
+            imp.quality_explanation_label.set_label(&"x".repeat(210));
+            let surface = imp.quality_popover.first_child().unwrap();
+            let (_, width, _, _) = surface.measure(gtk::Orientation::Horizontal, -1);
+            assert!((300..=320).contains(&width), "popover width is {width}px");
+
+            let row = imp
+                .quality_options_box
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+                .child()
+                .and_downcast::<gtk::Box>()
+                .unwrap();
+            let title = row.first_child().and_downcast::<gtk::Label>().unwrap();
+            let detail = title.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            assert!(title.is_single_line_mode());
+            assert!(detail.is_single_line_mode());
+            assert_eq!(title.xalign(), 0.0);
+            assert_eq!(detail.label(), "24-bit / 192 kHz");
+        });
+    }
+
+    #[test]
+    fn quality_badge_distinguishes_cjk_and_latin_baseline_classes() {
+        assert!(label_contains_cjk("音频"));
+        assert!(label_contains_cjk("无损"));
+        assert!(!label_contains_cjk("Audio"));
+        assert!(!label_contains_cjk("24/48"));
+        assert!(!label_contains_cjk("Hi-Res"));
+
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let bar = HesperPlayerBar::new();
+            let prev_lang = am_core::active_language();
+
+            am_core::set_active_language(am_core::AppLanguage::ZhCn);
+            bar.set_badge(&BitPerfectBadge::Inactive);
+            assert!(
+                bar.imp()
+                    .badge_label
+                    .has_css_class("hesper-quality-label-cjk")
+            );
+            assert!(
+                !bar.imp()
+                    .badge_label
+                    .has_css_class("hesper-quality-label-latin")
+            );
+
+            bar.set_badge(&BitPerfectBadge::BitPerfect {
+                bit_depth: 24,
+                rate_hz: 48_000,
+            });
+            assert!(
+                bar.imp()
+                    .badge_label
+                    .has_css_class("hesper-quality-label-latin")
+            );
+            assert!(
+                !bar.imp()
+                    .badge_label
+                    .has_css_class("hesper-quality-label-cjk")
+            );
+
+            am_core::set_active_language(am_core::AppLanguage::En);
+            bar.set_badge(&BitPerfectBadge::Inactive);
+            assert!(
+                bar.imp()
+                    .badge_label
+                    .has_css_class("hesper-quality-label-latin")
+            );
+
+            am_core::set_active_language(match prev_lang {
+                am_core::ResolvedLanguage::ZhCn => am_core::AppLanguage::ZhCn,
+                am_core::ResolvedLanguage::En => am_core::AppLanguage::En,
+            });
+        });
     }
 }

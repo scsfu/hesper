@@ -295,10 +295,53 @@ pub struct ResolvedOnlineTrackPlan {
     pub adam_id: String,
     pub song: Option<CatalogSong>,
     pub variant: HlsAudioVariant,
+    /// Master playlist 解析出的全部可用音频变体（用于底部弹窗的当前曲目临时音质切换器）。
+    pub available_variants: Vec<HlsAudioVariant>,
     pub quality_tier: OnlineQualityTier,
     pub playlist: ParsedMediaPlaylist,
     pub init_raw: Vec<u8>,
     pub init_ctx: CmafInitContext,
+}
+
+impl ResolvedOnlineTrackPlan {
+    /// 返回当前已选中的音质档位。
+    pub fn active_quality_priority(&self) -> am_core::AudioQualityPriority {
+        match self.quality_tier {
+            OnlineQualityTier::DolbyAtmosEac3 { .. } => am_core::AudioQualityPriority::DolbyAtmos,
+            OnlineQualityTier::HiResAlac { .. } => am_core::AudioQualityPriority::HiResLossless,
+            OnlineQualityTier::LosslessAlac { .. } => am_core::AudioQualityPriority::Lossless48k,
+            OnlineQualityTier::Aac256Fallback => am_core::AudioQualityPriority::HighQualityAac,
+        }
+    }
+
+    /// 检查当前曲目在 HLS Master Playlist 中是否存在目标音质档位的原生流。
+    pub fn best_variant_for_tier(
+        &self,
+        tier: am_core::AudioQualityPriority,
+    ) -> Option<&HlsAudioVariant> {
+        let pool: &[HlsAudioVariant] = if self.available_variants.is_empty() {
+            std::slice::from_ref(&self.variant)
+        } else {
+            &self.available_variants
+        };
+        match tier {
+            am_core::AudioQualityPriority::DolbyAtmos => pool
+                .iter()
+                .filter(|v| v.codec_kind == AudioCodecKind::AtmosEac3)
+                .max_by_key(|v| (v.channels, v.sample_rate_hz)),
+            am_core::AudioQualityPriority::HiResLossless => pool
+                .iter()
+                .filter(|v| v.codec_kind == AudioCodecKind::Alac && v.sample_rate_hz > 48_000)
+                .max_by_key(|v| (v.sample_rate_hz, v.bit_depth)),
+            am_core::AudioQualityPriority::Lossless48k => pool
+                .iter()
+                .filter(|v| v.codec_kind == AudioCodecKind::Alac && v.sample_rate_hz <= 48_000)
+                .max_by_key(|v| (v.sample_rate_hz, v.bit_depth)),
+            am_core::AudioQualityPriority::HighQualityAac => {
+                pool.iter().find(|v| v.codec_kind == AudioCodecKind::Aac256)
+            }
+        }
+    }
 }
 
 /// 解析在线曲目下载/播放方案：
@@ -391,7 +434,19 @@ async fn resolve_online_track_plan_inner<S: SecretStorage>(
     priority: WrapperPriority,
 ) -> Result<ResolvedOnlineTrackPlan, StreamError> {
     let t0 = Instant::now();
-    let pb = wrapper.get_playback(adam_id, priority).await?;
+    let pb = match wrapper.get_playback(adam_id, priority).await {
+        Ok(pb) => pb,
+        Err(err) if err.is_recoverable_session_error() => {
+            tracing::warn!(
+                adam_id,
+                error = %err,
+                "Wrapper v2 /playback 返回认证/租约异常，尝试 /session/restore 后重试一次"
+            );
+            wrapper.restore_session(WrapperPriority::P0Realtime).await?;
+            wrapper.get_playback(adam_id, priority).await?
+        }
+        Err(err) => return Err(StreamError::Wrapper(err)),
+    };
     let t1_playback_ms = t0.elapsed().as_millis() as u64;
 
     let mut song = None;
@@ -484,6 +539,7 @@ async fn resolve_online_track_plan_inner<S: SecretStorage>(
         adam_id: adam_id.to_string(),
         song,
         variant: chosen,
+        available_variants: variants,
         quality_tier,
         playlist,
         init_raw,
@@ -662,10 +718,11 @@ pub async fn decrypt_fragment_with_lease_recovery_cancellable(
                             *cached_temari.lock().await = Some(ctx.clone());
                             Some(ctx)
                         }
-                        Err(WrapperError::PlaybackLeaseUnavailable(_)) if attempt == 0 => {
+                        Err(ref err) if err.is_recoverable_session_error() && attempt == 0 => {
                             tracing::warn!(
                                 adam_id,
-                                "Wrapper v2 租约失效，尝试 /session/restore 后重取上下文"
+                                error = %err,
+                                "Wrapper v2 租约或会话失效，尝试 /session/restore 后重取上下文"
                             );
                             let restore_res = match cancel.as_deref() {
                                 Some(tok) => tokio::select! {
@@ -806,7 +863,7 @@ const PREFETCH_PLAN_TTL: Duration = Duration::from_secs(10 * 60);
 const PREFETCH_PLAN_MAX_ENTRIES: usize = 8;
 const PREFETCH_TEMARI_MAX_ENTRIES: usize = 16;
 
-type PlanCacheMap = HashMap<(String, bool), (Instant, Arc<ResolvedOnlineTrackPlan>)>;
+type PlanCacheMap = HashMap<(String, u8), (Instant, Arc<ResolvedOnlineTrackPlan>)>;
 type TemariCacheMap = HashMap<(String, String), (Instant, TemariTrackContext)>;
 
 /// 协调主播放流 CDN 读取优先让行 (`awaitPlaybackIdle`)、256 MiB 缓冲上限、方案/Temari/明文分片缓存及 P1/P2 预取隔离。
@@ -846,13 +903,26 @@ impl PrefetchCoordinator {
         adam_id: &str,
         prefer_hires: bool,
     ) -> Option<Arc<ResolvedOnlineTrackPlan>> {
+        let priority = if prefer_hires {
+            am_core::AudioQualityPriority::HiResLossless
+        } else {
+            am_core::AudioQualityPriority::Lossless48k
+        };
+        self.cached_plan_for_priority(adam_id, priority).await
+    }
+
+    pub async fn cached_plan_for_priority(
+        &self,
+        adam_id: &str,
+        quality_priority: am_core::AudioQualityPriority,
+    ) -> Option<Arc<ResolvedOnlineTrackPlan>> {
         let mut guard = self.plan_cache.lock().await;
-        let key = (adam_id.to_string(), prefer_hires);
+        let key = (adam_id.to_string(), quality_priority.as_u8());
         if let Some((stored_at, plan)) = guard.get(&key) {
             if stored_at.elapsed() < PREFETCH_PLAN_TTL {
                 tracing::debug!(
                     adam_id,
-                    prefer_hires,
+                    ?quality_priority,
                     plan_cache_hit = true,
                     "[timing] PrefetchCoordinator cached_plan hit (0ms)"
                 );
@@ -869,6 +939,20 @@ impl PrefetchCoordinator {
         prefer_hires: bool,
         plan: Arc<ResolvedOnlineTrackPlan>,
     ) {
+        let priority = if prefer_hires {
+            am_core::AudioQualityPriority::HiResLossless
+        } else {
+            am_core::AudioQualityPriority::Lossless48k
+        };
+        self.store_plan_for_priority(adam_id, priority, plan).await;
+    }
+
+    pub async fn store_plan_for_priority(
+        &self,
+        adam_id: &str,
+        quality_priority: am_core::AudioQualityPriority,
+        plan: Arc<ResolvedOnlineTrackPlan>,
+    ) {
         let mut guard = self.plan_cache.lock().await;
         guard.retain(|_, (t, _)| t.elapsed() < PREFETCH_PLAN_TTL);
         while guard.len() >= PREFETCH_PLAN_MAX_ENTRIES {
@@ -882,7 +966,10 @@ impl PrefetchCoordinator {
                 break;
             }
         }
-        guard.insert((adam_id.to_string(), prefer_hires), (Instant::now(), plan));
+        guard.insert(
+            (adam_id.to_string(), quality_priority.as_u8()),
+            (Instant::now(), plan),
+        );
     }
 
     pub async fn invalidate_plan(&self, adam_id: &str) {
@@ -2077,6 +2164,7 @@ seg.m4a
                 channels: 2,
                 uri: format!("{base}/media.m3u8"),
             },
+            available_variants: Vec::new(),
             quality_tier: OnlineQualityTier::LosslessAlac {
                 sample_rate_hz: 44_100,
                 bit_depth: 16,
@@ -2313,6 +2401,7 @@ seg.m4a
                 channels: 2,
                 uri: format!("{base}/media.m3u8"),
             },
+            available_variants: Vec::new(),
             quality_tier: OnlineQualityTier::LosslessAlac {
                 sample_rate_hz: 44_100,
                 bit_depth: 16,
@@ -2457,6 +2546,7 @@ seg.m4a
                 channels: 2,
                 uri: format!("{http_base}/media.m3u8"),
             },
+            available_variants: Vec::new(),
             quality_tier: OnlineQualityTier::LosslessAlac {
                 sample_rate_hz: 44_100,
                 bit_depth: 16,
@@ -2849,6 +2939,7 @@ seg.m4a
                 channels: 2,
                 uri: format!("{base}/media.m3u8"),
             },
+            available_variants: Vec::new(),
             quality_tier: OnlineQualityTier::LosslessAlac {
                 sample_rate_hz: 44_100,
                 bit_depth: 16,
@@ -2943,5 +3034,135 @@ seg.m4a
             .await
             .expect("join seek pass");
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_track_plan_self_heals_playback_403_via_session_restore() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let restored = Arc::new(AtomicBool::new(false));
+        let playback_calls = Arc::new(AtomicUsize::new(0));
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+
+        let make_box = |kind: [u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(&kind);
+            out.extend_from_slice(payload);
+            out
+        };
+        let mut mvhd_payload = vec![0u8; 100];
+        mvhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let ftyp = make_box(*b"ftyp", b"isom\0\0\0\x01isommp41");
+        let moov = make_box(*b"moov", &make_box(*b"mvhd", &mvhd_payload));
+        let mut init_bytes = Vec::new();
+        init_bytes.extend_from_slice(&ftyp);
+        init_bytes.extend_from_slice(&moov);
+        let master_m3u8 = format!(
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-alac-stereo-44100-16\",NAME=\"Lossless\",URI=\"{base_url}/media.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS=\"alac\",AUDIO=\"audio-alac-stereo-44100-16\"\n{base_url}/media.m3u8\n"
+        );
+        let media_m3u8 = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MAP:URI=\"{base_url}/init.mp4\"\n#EXTINF:5.0,\n{base_url}/seg0.m4s\n#EXT-X-ENDLIST\n"
+        );
+
+        let restored_s = Arc::clone(&restored);
+        let playback_calls_s = Arc::clone(&playback_calls);
+        let restore_calls_s = Arc::clone(&restore_calls);
+        let base_url_s = base_url.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let restored_c = Arc::clone(&restored_s);
+                let pb_c = Arc::clone(&playback_calls_s);
+                let rs_c = Arc::clone(&restore_calls_s);
+                let init_c = init_bytes.clone();
+                let master_c = master_m3u8.clone();
+                let media_c = media_m3u8.clone();
+                let base_c = base_url_s.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+
+                    let (status, ct, body): (u16, &str, Vec<u8>) = if method == "GET"
+                        && path.starts_with("/playback")
+                    {
+                        pb_c.fetch_add(1, Ordering::SeqCst);
+                        if !restored_c.load(Ordering::SeqCst) {
+                            (
+                                403,
+                                "application/json",
+                                br#"{"error":{"code":"authentication_required","retryable":false,"restart_required":false}}"#.to_vec(),
+                            )
+                        } else {
+                            (
+                                200,
+                                "application/json",
+                                format!(r#"{{"enhanced_hls_url":"{base_c}/master.m3u8"}}"#)
+                                    .into_bytes(),
+                            )
+                        }
+                    } else if method == "POST" && path == "/session/restore" {
+                        rs_c.fetch_add(1, Ordering::SeqCst);
+                        restored_c.store(true, Ordering::SeqCst);
+                        (
+                            200,
+                            "application/json",
+                            br#"{"operations":0,"state":"authenticated","storefront":"us"}"#
+                                .to_vec(),
+                        )
+                    } else if method == "GET" && path == "/master.m3u8" {
+                        (200, "application/vnd.apple.mpegurl", master_c.into_bytes())
+                    } else if method == "GET" && path == "/media.m3u8" {
+                        (200, "application/vnd.apple.mpegurl", media_c.into_bytes())
+                    } else if method == "GET" && path == "/init.mp4" {
+                        (200, "audio/mp4", init_c)
+                    } else {
+                        (404, "text/plain", b"not found".to_vec())
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let wrapper = WrapperClient::new(&base_url, http.clone()).expect("wrapper");
+        let plan = resolve_online_track_plan_with_priority::<crate::auth::KeyringStore>(
+            "12345",
+            "us",
+            am_core::AudioQualityPriority::Lossless48k,
+            &http,
+            None,
+            &wrapper,
+            WrapperPriority::P0Realtime,
+        )
+        .await
+        .expect("playback 403 must self-heal via POST /session/restore and retry");
+
+        server.abort();
+        assert_eq!(plan.adam_id, "12345");
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(playback_calls.load(Ordering::SeqCst), 2);
     }
 }

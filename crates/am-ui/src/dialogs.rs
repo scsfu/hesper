@@ -108,6 +108,14 @@ impl WrapperHealthState {
         matches!(self, Self::Unauthenticated | Self::SessionExpired)
     }
 
+    /// Account & Wrapper 页面是否展示「Restore Cached Session」快捷恢复按钮。
+    pub const fn shows_restore_session_action(self) -> bool {
+        matches!(
+            self,
+            Self::SessionExpired | Self::Unauthenticated | Self::Error
+        )
+    }
+
     /// 播放 30s 试听兜底时的明确 Toast 引导文案。
     pub const fn preview_playback_toast(self) -> &'static str {
         if self.is_reachable_unauthenticated() {
@@ -244,18 +252,189 @@ pub fn clamp_offset_ms(ms: i32) -> i32 {
     ms.clamp(OFFSET_MIN_MS, OFFSET_MAX_MS)
 }
 
-pub fn route_mode_to_index(mode: OutputRouteMode) -> u32 {
-    ALL_OUTPUT_ROUTE_MODES
-        .iter()
-        .position(|&m| m == mode)
-        .unwrap_or(1) as u32
+pub fn route_mode_display_label(mode: OutputRouteMode) -> &'static str {
+    route_mode_display_label_for(mode, am_core::active_language())
 }
 
-pub fn index_to_route_mode(index: u32) -> OutputRouteMode {
-    ALL_OUTPUT_ROUTE_MODES
-        .get(index as usize)
-        .copied()
-        .unwrap_or(OutputRouteMode::PcmStandard)
+fn route_mode_display_label_for(
+    mode: OutputRouteMode,
+    lang: am_core::ResolvedLanguage,
+) -> &'static str {
+    match mode {
+        OutputRouteMode::PcmBitPerfect => am_core::tr_for(lang, "PCM Bit-Perfect"),
+        OutputRouteMode::PcmStandard => am_core::tr_for(lang, "PCM Standard"),
+        OutputRouteMode::AtmosBinaural => am_core::tr_for(lang, "Atmos Binaural"),
+        OutputRouteMode::AtmosMultichannel => am_core::tr_for(lang, "Atmos Multichannel"),
+        OutputRouteMode::HdmiPassthrough => am_core::tr_for(lang, "HDMI Passthrough"),
+    }
+}
+
+/// 将账号认证状态与 Wrapper v2 健康状态格式化为自然可读的双语设置页副标题。
+pub fn format_settings_account_summary(auth: &AuthStatus, health: &WrapperHealth) -> String {
+    format_settings_account_summary_for(auth, health, am_core::active_language())
+}
+
+/// 按指定语言将账号认证状态与 Wrapper v2 健康状态格式化为自然可读的设置页副标题。
+pub fn format_settings_account_summary_for(
+    auth: &AuthStatus,
+    health: &WrapperHealth,
+    lang: am_core::ResolvedLanguage,
+) -> String {
+    let zh = lang == am_core::ResolvedLanguage::ZhCn;
+    let mut parts: Vec<String> = Vec::new();
+
+    match &auth.token_state {
+        AuthTokenState::Ready => {
+            if let Some(sf) = auth
+                .storefront
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format_storefront_label(sf, lang));
+            }
+            let sub_label = match auth.subscription_active {
+                Some(true) => {
+                    if zh {
+                        "已订阅"
+                    } else {
+                        "Active Subscription"
+                    }
+                }
+                Some(false) => {
+                    if zh {
+                        "未订阅"
+                    } else {
+                        "No Subscription"
+                    }
+                }
+                None => {
+                    if zh {
+                        "已登录"
+                    } else {
+                        "Signed In"
+                    }
+                }
+            };
+            parts.push(sub_label.to_string());
+        }
+        AuthTokenState::ReauthRequired { .. } => {
+            parts.push(if zh {
+                "会话已过期，需重新登录".to_string()
+            } else {
+                "Session expired · Re-sign-in required".to_string()
+            });
+        }
+        AuthTokenState::Unconfigured => {
+            parts.push(if zh {
+                "未登录（仅试听模式）".to_string()
+            } else {
+                "Not signed in (Preview only)".to_string()
+            });
+        }
+    }
+
+    let wrapper_label = match (health.state, health.session_authenticated) {
+        (WrapperHealthState::Online, _) | (_, true) => Some(if zh {
+            "Wrapper v2 已连接"
+        } else {
+            "Wrapper v2 Connected"
+        }),
+        (WrapperHealthState::Unauthenticated, false) => Some(if zh {
+            "Wrapper v2 未登录"
+        } else {
+            "Wrapper v2 Not Signed In"
+        }),
+        (WrapperHealthState::SessionExpired, false) => Some(if zh {
+            "Wrapper v2 会话已过期"
+        } else {
+            "Wrapper v2 Session Expired"
+        }),
+        (WrapperHealthState::Checking, false) => Some(if zh {
+            "Wrapper v2 检测中…"
+        } else {
+            "Wrapper v2 Checking…"
+        }),
+        (WrapperHealthState::Incompatible, false) => Some(if zh {
+            "Wrapper v2 协议不兼容"
+        } else {
+            "Wrapper v2 Incompatible"
+        }),
+        (WrapperHealthState::Offline, false) => Some(if zh {
+            "Wrapper v2 离线"
+        } else {
+            "Wrapper v2 Offline"
+        }),
+        (WrapperHealthState::Error, false) => Some(if zh {
+            "Wrapper v2 连接异常"
+        } else {
+            "Wrapper v2 Error"
+        }),
+        (WrapperHealthState::Unconfigured | WrapperHealthState::Unknown, false) => None,
+    };
+    if let Some(label) = wrapper_label {
+        parts.push(label.to_string());
+    }
+
+    parts.join(" · ")
+}
+
+fn format_storefront_label(code: &str, lang: am_core::ResolvedLanguage) -> String {
+    let lower = code.trim().to_ascii_lowercase();
+    if lang == am_core::ResolvedLanguage::ZhCn {
+        match lower.as_str() {
+            "cn" => "中国大陆区".to_string(),
+            "us" => "美国区".to_string(),
+            "jp" => "日本区".to_string(),
+            "hk" => "中国香港区".to_string(),
+            "tw" => "中国台湾区".to_string(),
+            "gb" | "uk" => "英国区".to_string(),
+            "kr" => "韩国区".to_string(),
+            "sg" => "新加坡区".to_string(),
+            "au" => "澳大利亚区".to_string(),
+            "ca" => "加拿大区".to_string(),
+            "de" => "德国区".to_string(),
+            "fr" => "法国区".to_string(),
+            _ => format!("{} 区", code.trim().to_ascii_uppercase()),
+        }
+    } else {
+        match lower.as_str() {
+            "cn" => "China Mainland".to_string(),
+            "us" => "United States".to_string(),
+            "jp" => "Japan".to_string(),
+            "hk" => "Hong Kong".to_string(),
+            "tw" => "Taiwan".to_string(),
+            "gb" | "uk" => "United Kingdom".to_string(),
+            "kr" => "South Korea".to_string(),
+            "sg" => "Singapore".to_string(),
+            "au" => "Australia".to_string(),
+            "ca" => "Canada".to_string(),
+            "de" => "Germany".to_string(),
+            "fr" => "France".to_string(),
+            _ => code.trim().to_ascii_uppercase(),
+        }
+    }
+}
+
+pub fn format_offset_sink_subtitle(sink_node_name: &str, mode: OutputRouteMode) -> String {
+    format_offset_sink_subtitle_for(sink_node_name, mode, am_core::active_language())
+}
+
+fn format_offset_sink_subtitle_for(
+    sink_node_name: &str,
+    mode: OutputRouteMode,
+    lang: am_core::ResolvedLanguage,
+) -> String {
+    let trimmed = sink_node_name.trim();
+    let sink_label = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        am_core::tr_for(lang, "Default PipeWire Sink")
+    } else {
+        trimmed
+    };
+    format!(
+        "{sink_label} · {}",
+        route_mode_display_label_for(mode, lang)
+    )
 }
 
 /// Wrapper v2 回环 URL 校验错误。
@@ -303,12 +482,14 @@ pub fn validate_wrapper_loopback_url(raw: &str) -> Result<Url, WrapperUrlError> 
     Ok(parsed)
 }
 
-mod account_imp {
+pub(crate) mod account_imp {
     use super::*;
 
     #[derive(Default, CompositeTemplate)]
     #[template(resource = "/io/github/scsfu/Hesper/ui/account_page.ui")]
     pub struct HesperAccountPage {
+        #[template_child]
+        pub account_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
         pub account_status_row: TemplateChild<adw::ActionRow>,
         #[template_child]
@@ -331,6 +512,8 @@ mod account_imp {
         pub wrapper_check_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub wrapper_health_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub wrapper_restore_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub wrapper_apple_id_entry: TemplateChild<adw::EntryRow>,
         #[template_child]
@@ -399,6 +582,17 @@ impl HesperAccountPage {
 
     pub fn set_action_sender(&self, action_tx: async_channel::Sender<UiAction>) {
         *self.imp().action_tx.borrow_mut() = Some(action_tx);
+    }
+
+    pub fn scroll_offset(&self) -> f64 {
+        self.imp().account_scroll.vadjustment().value().max(0.0)
+    }
+
+    pub fn connect_scroll_changed(&self, callback: impl Fn() + 'static) {
+        self.imp()
+            .account_scroll
+            .vadjustment()
+            .connect_value_changed(move |_| callback());
     }
 
     fn emit_action(&self, action: UiAction) {
@@ -488,6 +682,17 @@ impl HesperAccountPage {
                 let canonical = valid_url.as_str().trim_end_matches('/').to_string();
                 page.emit_action(UiAction::SaveWrapperUrl(canonical.clone()));
                 page.emit_action(UiAction::CheckWrapperHealth(canonical));
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.wrapper_restore_btn.connect_clicked(move |_| {
+            if let Some(page) = page_weak.upgrade()
+                && let Ok(valid_url) = page.validate_current_wrapper_url()
+            {
+                let canonical = valid_url.as_str().trim_end_matches('/').to_string();
+                page.emit_action(UiAction::SaveWrapperUrl(canonical.clone()));
+                page.emit_action(UiAction::RestoreWrapperSession(canonical));
             }
         });
 
@@ -637,6 +842,8 @@ impl HesperAccountPage {
             parts.push(format!("proto={proto}"));
         }
         imp.wrapper_health_row.set_subtitle(&parts.join(" · "));
+        imp.wrapper_restore_btn
+            .set_visible(health.state.shows_restore_session_action() && !health.two_factor_active);
         imp.preview_banner_row
             .set_subtitle(health.state.preview_status_banner());
         let was_visible = imp.two_factor_group.is_visible();
@@ -656,15 +863,33 @@ pub(crate) mod settings_imp {
         #[template_child]
         pub settings_nav_view: TemplateChild<adw::NavigationView>,
         #[template_child]
+        pub settings_page: TemplateChild<adw::PreferencesPage>,
+        #[template_child]
+        pub settings_heading_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub account_wrapper_row: TemplateChild<adw::ActionRow>,
         #[template_child]
         pub strict_bit_perfect_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub audio_quality_row: TemplateChild<adw::ComboRow>,
         #[template_child]
+        pub atmos_output_mode_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub custom_hrtf_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub choose_hrtf_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub reset_hrtf_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub custom_speaker_layout_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub choose_speaker_layout_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub reset_speaker_layout_btn: TemplateChild<gtk::Button>,
+        #[template_child]
         pub hdmi_passthrough_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
-        pub hires_conf_row: TemplateChild<adw::ActionRow>,
+        pub hires_conf_row: TemplateChild<adw::ExpanderRow>,
         #[template_child]
         pub copy_hires_conf_btn: TemplateChild<gtk::Button>,
         #[template_child]
@@ -673,8 +898,6 @@ pub(crate) mod settings_imp {
         pub hires_conf_preview_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub offset_sink_row: TemplateChild<adw::ActionRow>,
-        #[template_child]
-        pub offset_mode_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub offset_spin_row: TemplateChild<adw::SpinRow>,
         #[template_child]
@@ -687,8 +910,6 @@ pub(crate) mod settings_imp {
         pub offset_plus_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub language_row: TemplateChild<adw::ComboRow>,
-        #[template_child]
-        pub opaque_window_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub idle_inhibit_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
@@ -706,6 +927,11 @@ pub(crate) mod settings_imp {
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub offset_state: RefCell<OffsetState>,
         pub suppress_signals: Cell<bool>,
+        pub hdmi_passthrough_supported: Cell<bool>,
+        pub orender_ready: Cell<Option<bool>>,
+        pub atmos_output_mode: Cell<am_core::AtmosOutputMode>,
+        pub custom_hrtf_name: RefCell<Option<String>>,
+        pub custom_speaker_layout_name: RefCell<Option<String>>,
     }
 
     #[glib::object_subclass]
@@ -732,8 +958,13 @@ pub(crate) mod settings_imp {
 
             let guide = format_hires_pipewire_guide();
             self.hires_conf_row.set_subtitle(guide.conf_path);
+            self.hires_conf_row.set_expanded(false);
             self.hires_conf_preview_label
                 .set_label(guide.conf_content.trim_end());
+            if let Some(clamp) = find_descendant_clamp(self.settings_page.upcast_ref()) {
+                clamp.set_maximum_size(760);
+                clamp.set_tightening_threshold(560);
+            }
             self.obj().wire_signals();
         }
     }
@@ -805,6 +1036,39 @@ impl HesperSettingsPage {
             .connect_visible_page_notify(move |_| callback());
     }
 
+    fn root_scrolled_window(&self) -> Option<gtk::ScrolledWindow> {
+        let mut child = self.imp().settings_page.first_child();
+        while let Some(w) = child {
+            if let Ok(sw) = w.clone().downcast::<gtk::ScrolledWindow>() {
+                return Some(sw);
+            }
+            child = w.next_sibling();
+        }
+        None
+    }
+
+    pub fn active_scroll_offset(&self) -> f64 {
+        if self.is_account_subpage_visible() {
+            self.imp()
+                .account_page
+                .get()
+                .map_or(0.0, HesperAccountPage::scroll_offset)
+        } else {
+            self.root_scrolled_window()
+                .map_or(0.0, |sw| sw.vadjustment().value().max(0.0))
+        }
+    }
+
+    pub(crate) fn connect_scroll_changed(&self, callback: impl Fn() + Clone + 'static) {
+        if let Some(sw) = self.root_scrolled_window() {
+            let cb = callback.clone();
+            sw.vadjustment().connect_value_changed(move |_| cb());
+        }
+        if let Some(account_page) = self.imp().account_page.get() {
+            account_page.connect_scroll_changed(callback);
+        }
+    }
+
     pub fn apply_auth_status(&self, status: &AuthStatus) {
         if let Some(account_page) = self.imp().account_page.get() {
             account_page.apply_auth_status(status);
@@ -854,6 +1118,93 @@ impl HesperSettingsPage {
         });
 
         let page_weak = self.downgrade();
+        imp.atmos_output_mode_row
+            .connect_selected_notify(move |row| {
+                if let Some(page) = page_weak.upgrade()
+                    && !page.imp().suppress_signals.get()
+                {
+                    let mode = am_core::AtmosOutputMode::from_index(row.selected());
+                    page.imp().atmos_output_mode.set(mode);
+                    page.sync_atmos_customization_rows();
+                    page.emit_action(UiAction::SetAtmosOutputMode(mode));
+                }
+            });
+
+        let page_weak = self.downgrade();
+        imp.choose_hrtf_btn.connect_clicked(move |_| {
+            let Some(page) = page_weak.upgrade() else {
+                return;
+            };
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("SOFA HRTF (*.sofa)"));
+            filter.add_pattern("*.sofa");
+            filter.add_pattern("*.SOFA");
+            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            let dialog = gtk::FileDialog::builder()
+                .title(am_core::tr("Custom HRTF (.sofa)"))
+                .filters(&filters)
+                .default_filter(&filter)
+                .modal(true)
+                .build();
+            let parent = page.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+            let page_weak_cb = page.downgrade();
+            dialog.open(parent.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                    && let Some(page) = page_weak_cb.upgrade()
+                {
+                    page.emit_action(UiAction::ImportCustomHrtf(path));
+                }
+            });
+        });
+
+        let page_weak = self.downgrade();
+        imp.reset_hrtf_btn.connect_clicked(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                page.emit_action(UiAction::ResetCustomHrtf);
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.choose_speaker_layout_btn.connect_clicked(move |_| {
+            let Some(page) = page_weak.upgrade() else {
+                return;
+            };
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("Speaker Layout (*.yaml, *.yml)"));
+            filter.add_pattern("*.yaml");
+            filter.add_pattern("*.yml");
+            filter.add_pattern("*.YAML");
+            filter.add_pattern("*.YML");
+            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            let dialog = gtk::FileDialog::builder()
+                .title(am_core::tr("Custom Speaker Layout (.yaml)"))
+                .filters(&filters)
+                .default_filter(&filter)
+                .modal(true)
+                .build();
+            let parent = page.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+            let page_weak_cb = page.downgrade();
+            dialog.open(parent.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                    && let Some(page) = page_weak_cb.upgrade()
+                {
+                    page.emit_action(UiAction::ImportCustomSpeakerLayout(path));
+                }
+            });
+        });
+
+        let page_weak = self.downgrade();
+        imp.reset_speaker_layout_btn.connect_clicked(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                page.emit_action(UiAction::ResetCustomSpeakerLayout);
+            }
+        });
+
+        let page_weak = self.downgrade();
         imp.hdmi_passthrough_row.connect_active_notify(move |row| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
@@ -880,29 +1231,6 @@ impl HesperSettingsPage {
         imp.open_hires_guide_btn.connect_clicked(move |_| {
             if let Some(page) = page_weak.upgrade() {
                 page.emit_action(UiAction::OpenHiresGuide);
-            }
-        });
-
-        let page_weak = self.downgrade();
-        imp.offset_mode_row.connect_selected_notify(move |row| {
-            if let Some(page) = page_weak.upgrade()
-                && !page.imp().suppress_signals.get()
-            {
-                let mode = index_to_route_mode(row.selected());
-                let (sink_node_name, offset_ms) = {
-                    let mut st = page.imp().offset_state.borrow_mut();
-                    let resolved = st.set_route_mode(mode);
-                    (st.sink_node_name.clone(), resolved)
-                };
-                let prev = page.imp().suppress_signals.replace(true);
-                page.imp().offset_spin_row.set_value(f64::from(offset_ms));
-                page.imp().suppress_signals.set(prev);
-                page.emit_action(UiAction::SelectOffsetRouteMode { mode });
-                page.emit_action(UiAction::SetLyricsOffset {
-                    sink_node_name,
-                    mode,
-                    offset_ms,
-                });
             }
         });
 
@@ -960,15 +1288,6 @@ impl HesperSettingsPage {
         });
 
         let page_weak = self.downgrade();
-        imp.opaque_window_row.connect_active_notify(move |row| {
-            if let Some(page) = page_weak.upgrade()
-                && !page.imp().suppress_signals.get()
-            {
-                page.emit_action(UiAction::SetWindowOpaque(!row.is_active()));
-            }
-        });
-
-        let page_weak = self.downgrade();
         imp.idle_inhibit_row.connect_active_notify(move |row| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
@@ -997,6 +1316,18 @@ impl HesperSettingsPage {
         if row.subtitle().as_deref() != Some(summary) {
             row.set_subtitle(summary);
         }
+    }
+
+    pub fn hires_conf_row(&self) -> &adw::ExpanderRow {
+        &self.imp().hires_conf_row
+    }
+
+    pub fn settings_heading_label(&self) -> &gtk::Label {
+        &self.imp().settings_heading_label
+    }
+
+    pub fn settings_clamp_max_width(&self) -> Option<i32> {
+        find_descendant_clamp(self.imp().settings_page.upcast_ref()).map(|c| c.maximum_size())
     }
 
     fn commit_offset_ms(&self, offset_ms: i32) {
@@ -1051,14 +1382,112 @@ impl HesperSettingsPage {
     }
 
     pub fn set_atmos_renderer_hint(&self, orender_ready: bool) {
-        let subtitle = if orender_ready {
-            am_core::tr(
-                "Atmos renderer: Omniphony orender ready (or HDMI passthrough when enabled)",
-            )
-        } else {
-            am_core::tr("Atmos renderer: 5.1 Core PCM fallback (orender not installed)")
+        self.imp().orender_ready.set(Some(orender_ready));
+        self.sync_atmos_customization_rows();
+    }
+
+    /// 同步杜比全景声输出模式、自定义 `.sofa` HRTF 与自定义 `.yaml` 扬声器布局的可见性、副标题及「恢复默认」常驻按钮敏感态。
+    pub fn set_atmos_output_config(
+        &self,
+        mode: am_core::AtmosOutputMode,
+        custom_hrtf_name: Option<&str>,
+        custom_speaker_layout_name: Option<&str>,
+    ) {
+        let imp = self.imp();
+        imp.atmos_output_mode.set(mode);
+        *imp.custom_hrtf_name.borrow_mut() = custom_hrtf_name.map(str::to_owned);
+        *imp.custom_speaker_layout_name.borrow_mut() =
+            custom_speaker_layout_name.map(str::to_owned);
+
+        let target = mode.to_index();
+        if imp.atmos_output_mode_row.selected() != target {
+            let prev = imp.suppress_signals.replace(true);
+            imp.atmos_output_mode_row.set_selected(target);
+            imp.suppress_signals.set(prev);
+        }
+        self.sync_atmos_customization_rows();
+    }
+
+    fn sync_atmos_customization_rows(&self) {
+        let imp = self.imp();
+        let mode = imp.atmos_output_mode.get();
+        let is_binaural = mode.is_binaural();
+        imp.custom_hrtf_row.set_visible(is_binaural);
+        imp.custom_speaker_layout_row.set_visible(!is_binaural);
+
+        let ready = imp.orender_ready.get();
+        let rows: [&adw::ActionRow; 3] = [
+            imp.atmos_output_mode_row.upcast_ref(),
+            &imp.custom_hrtf_row,
+            &imp.custom_speaker_layout_row,
+        ];
+        for row in rows {
+            row.set_sensitive(ready == Some(true));
+        }
+        if let Some(ready) = ready {
+            imp.audio_quality_row.set_subtitle(if ready {
+                am_core::tr(
+                    "Atmos renderer: Omniphony orender ready (or HDMI passthrough when enabled)",
+                )
+            } else {
+                am_core::tr("Atmos renderer: 5.1 Core PCM fallback (orender not installed)")
+            });
+            if !ready {
+                let fallback = am_core::tr("orender not installed, using 5.1 Core PCM fallback");
+                for row in rows {
+                    row.set_subtitle(fallback);
+                }
+                return;
+            }
+        }
+        imp.atmos_output_mode_row.set_subtitle(am_core::tr(
+            "Select headphone binaural rendering or Omniphony speaker preset",
+        ));
+        let zh = am_core::active_language() == am_core::ResolvedLanguage::ZhCn;
+
+        let hrtf_name = imp.custom_hrtf_name.borrow().clone();
+        let has_custom_hrtf = hrtf_name.is_some();
+        imp.reset_hrtf_btn.set_visible(true);
+        imp.reset_hrtf_btn.set_sensitive(has_custom_hrtf);
+        let hrtf_subtitle = match hrtf_name {
+            Some(name) => {
+                if zh {
+                    format!("已导入：{name}")
+                } else {
+                    format!("Custom: {name}")
+                }
+            }
+            None => am_core::tr("Default: orender built-in binaural (KEMAR)").to_owned(),
         };
-        self.imp().audio_quality_row.set_subtitle(subtitle);
+        if imp.custom_hrtf_row.subtitle().as_deref() != Some(hrtf_subtitle.as_str()) {
+            imp.custom_hrtf_row.set_subtitle(&hrtf_subtitle);
+        }
+
+        let layout_name = imp.custom_speaker_layout_name.borrow().clone();
+        let has_custom_layout = layout_name.is_some();
+        imp.reset_speaker_layout_btn.set_visible(true);
+        imp.reset_speaker_layout_btn
+            .set_sensitive(has_custom_layout);
+        let preset_key = mode.layout_key().unwrap_or("5.1");
+        let layout_subtitle = match layout_name {
+            Some(name) => {
+                if zh {
+                    format!("已导入：{name}")
+                } else {
+                    format!("Custom: {name}")
+                }
+            }
+            None => {
+                if zh {
+                    format!("默认：{preset_key} 标准预设")
+                } else {
+                    format!("Default: {preset_key} standard preset")
+                }
+            }
+        };
+        if imp.custom_speaker_layout_row.subtitle().as_deref() != Some(layout_subtitle.as_str()) {
+            imp.custom_speaker_layout_row.set_subtitle(&layout_subtitle);
+        }
     }
 
     pub fn set_hdmi_passthrough_enabled(&self, enabled: bool) {
@@ -1071,6 +1500,38 @@ impl HesperSettingsPage {
         imp.suppress_signals.set(prev);
     }
 
+    /// 结合实时 PipeWire Sink 探测结果控制 HDMI IEC 61937 直通开关的可用态与副标题。
+    pub fn set_hdmi_passthrough_supported(&self, supported: bool) {
+        let imp = self.imp();
+        imp.hdmi_passthrough_supported.set(supported);
+        imp.hdmi_passthrough_row.set_sensitive(supported);
+        let subtitle = if supported {
+            am_core::tr(
+                "Bitstream E-AC-3 to compatible HDMI sinks when Dolby Atmos priority is selected",
+            )
+        } else {
+            am_core::tr("No IEC 61937 E-AC-3 compatible HDMI output device detected")
+        };
+        if imp.hdmi_passthrough_row.subtitle().as_deref() != Some(subtitle) {
+            imp.hdmi_passthrough_row.set_subtitle(subtitle);
+        }
+    }
+
+    /// 语言热切换后刷新包含动态拼接文案的设置行（当前输出设备 + 自动识别路由、HDMI 直通提示、Atmos 渲染器提示）。
+    pub fn refresh_dynamic_translations(&self) {
+        let imp = self.imp();
+        let (sink_name, mode) = {
+            let st = imp.offset_state.borrow();
+            (st.sink_node_name.clone(), st.route_mode)
+        };
+        let sink_subtitle = format_offset_sink_subtitle(&sink_name, mode);
+        if imp.offset_sink_row.subtitle().as_deref() != Some(sink_subtitle.as_str()) {
+            imp.offset_sink_row.set_subtitle(&sink_subtitle);
+        }
+        self.set_hdmi_passthrough_supported(imp.hdmi_passthrough_supported.get());
+        self.sync_atmos_customization_rows();
+    }
+
     pub fn set_language(&self, lang: am_core::AppLanguage) {
         let imp = self.imp();
         let target = lang.to_index();
@@ -1079,17 +1540,6 @@ impl HesperSettingsPage {
         }
         let prev = imp.suppress_signals.replace(true);
         imp.language_row.set_selected(target);
-        imp.suppress_signals.set(prev);
-    }
-
-    pub fn set_opaque_window(&self, opaque: bool) {
-        let imp = self.imp();
-        let target = !opaque;
-        if imp.opaque_window_row.is_active() == target {
-            return;
-        }
-        let prev = imp.suppress_signals.replace(true);
-        imp.opaque_window_row.set_active(target);
         imp.suppress_signals.set(prev);
     }
 
@@ -1130,17 +1580,9 @@ impl HesperSettingsPage {
         *imp.offset_state.borrow_mut() = state.clone();
 
         let prev = imp.suppress_signals.replace(true);
-        let sink_label = if state.sink_node_name.trim().is_empty() {
-            "Default PipeWire Sink"
-        } else {
-            state.sink_node_name.as_str()
-        };
-        if imp.offset_sink_row.subtitle().as_deref() != Some(sink_label) {
-            imp.offset_sink_row.set_subtitle(sink_label);
-        }
-        let target_idx = route_mode_to_index(state.route_mode);
-        if imp.offset_mode_row.selected() != target_idx {
-            imp.offset_mode_row.set_selected(target_idx);
+        let sink_label = format_offset_sink_subtitle(&state.sink_node_name, state.route_mode);
+        if imp.offset_sink_row.subtitle().as_deref() != Some(sink_label.as_str()) {
+            imp.offset_sink_row.set_subtitle(&sink_label);
         }
         let target_val = f64::from(clamp_offset_ms(state.offset_ms));
         if (imp.offset_spin_row.value() - target_val).abs() > f64::EPSILON {
@@ -1271,6 +1713,20 @@ fn present_badge_details_alert(
     dialog.present(Some(parent));
 }
 
+fn find_descendant_clamp(widget: &gtk::Widget) -> Option<adw::Clamp> {
+    if let Some(clamp) = widget.downcast_ref::<adw::Clamp>() {
+        return Some(clamp.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(found) = find_descendant_clamp(&current) {
+            return Some(found);
+        }
+        child = current.next_sibling();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,11 +1800,31 @@ mod tests {
     }
 
     #[test]
-    fn route_mode_index_roundtrips() {
-        for mode in ALL_OUTPUT_ROUTE_MODES {
-            let idx = route_mode_to_index(mode);
-            assert_eq!(index_to_route_mode(idx), mode);
-        }
+    fn offset_sink_subtitle_includes_auto_detected_route_mode() {
+        assert_eq!(
+            format_offset_sink_subtitle_for(
+                "default",
+                OutputRouteMode::PcmBitPerfect,
+                am_core::ResolvedLanguage::En,
+            ),
+            "Default PipeWire Sink · PCM Bit-Perfect"
+        );
+        assert_eq!(
+            format_offset_sink_subtitle_for(
+                "alsa_output.usb-dac",
+                OutputRouteMode::HdmiPassthrough,
+                am_core::ResolvedLanguage::En,
+            ),
+            "alsa_output.usb-dac · HDMI Passthrough"
+        );
+        assert_eq!(
+            format_offset_sink_subtitle_for(
+                "",
+                OutputRouteMode::PcmStandard,
+                am_core::ResolvedLanguage::ZhCn,
+            ),
+            "默认 PipeWire 输出设备 · PCM 标准"
+        );
     }
 
     #[test]
@@ -1403,6 +1879,66 @@ mod tests {
             WrapperHealthState::Offline
                 .preview_status_banner()
                 .contains("start Wrapper v2")
+        );
+
+        for st in [
+            WrapperHealthState::SessionExpired,
+            WrapperHealthState::Unauthenticated,
+            WrapperHealthState::Error,
+        ] {
+            assert!(st.shows_restore_session_action());
+        }
+        for st in [
+            WrapperHealthState::Online,
+            WrapperHealthState::Offline,
+            WrapperHealthState::Checking,
+            WrapperHealthState::Incompatible,
+            WrapperHealthState::Unconfigured,
+            WrapperHealthState::Unknown,
+        ] {
+            assert!(!st.shows_restore_session_action());
+        }
+    }
+
+    #[test]
+    fn formats_settings_account_summary_in_natural_bilingual_copy() {
+        let auth = AuthStatus {
+            storefront: Some("cn".to_string()),
+            subscription_active: Some(true),
+            has_developer_token: true,
+            has_media_user_token: true,
+            token_state: AuthTokenState::Ready,
+            preview_only: false,
+            device_id_preview: "dev".to_string(),
+            status_summary: "cn · sub=true".to_string(),
+        };
+        let health = WrapperHealth {
+            state: WrapperHealthState::Online,
+            session_authenticated: true,
+            detail: "Online — Authenticated".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_settings_account_summary_for(&auth, &health, am_core::ResolvedLanguage::ZhCn),
+            "中国大陆区 · 已订阅 · Wrapper v2 已连接"
+        );
+        assert_eq!(
+            format_settings_account_summary_for(&auth, &health, am_core::ResolvedLanguage::En),
+            "China Mainland · Active Subscription · Wrapper v2 Connected"
+        );
+
+        let offline = WrapperHealth {
+            state: WrapperHealthState::Offline,
+            session_authenticated: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_settings_account_summary_for(
+                &AuthStatus::default(),
+                &offline,
+                am_core::ResolvedLanguage::ZhCn,
+            ),
+            "未登录（仅试听模式） · Wrapper v2 离线"
         );
     }
 }

@@ -112,6 +112,22 @@ fn translate_single_widget(widget: &gtk::Widget, lang: ResolvedLanguage) {
         }
     }
 
+    if let Some(row) = widget.downcast_ref::<adw::ExpanderRow>() {
+        let subtitle = row.subtitle();
+        if !subtitle.is_empty() {
+            let next = if row.uses_markup() {
+                translate_ui_markup(subtitle.as_str(), lang)
+            } else {
+                translate_ui_text(subtitle.as_str(), lang).map(str::to_string)
+            };
+            if let Some(next) = next
+                && subtitle.as_str() != next
+            {
+                row.set_subtitle(&next);
+            }
+        }
+    }
+
     if let Some(combo) = widget.downcast_ref::<adw::ComboRow>() {
         translate_combo_row_model(combo, lang);
     }
@@ -125,11 +141,21 @@ fn translate_single_widget(widget: &gtk::Widget, lang: ResolvedLanguage) {
     }
 
     if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        let col_name = label.widget_name();
+        let col_text = crate::window::track_table_header_text(col_name.as_str(), lang);
+        if !col_text.is_empty() {
+            if label.label().as_str() != col_text {
+                label.set_label(col_text);
+            }
+            return;
+        }
         let text = label.label();
         let next = if label.uses_markup() {
             translate_ui_markup(text.as_str(), lang)
         } else {
-            translate_ui_text(text.as_str(), lang).map(str::to_string)
+            translate_ui_text(text.as_str(), lang)
+                .map(str::to_string)
+                .or_else(|| am_core::translate_count_text(text.as_str(), lang))
         };
         if let Some(next) = next
             && text.as_str() != next
@@ -203,24 +229,83 @@ mod tests {
             let page = HesperSettingsPage::new(tx);
             page.set_audio_quality_priority(am_core::AudioQualityPriority::DolbyAtmos);
             page.set_atmos_renderer_hint(false);
+            page.set_atmos_output_config(am_core::AtmosOutputMode::Binaural, None, None);
             page.set_hdmi_passthrough_enabled(true);
+            page.set_hdmi_passthrough_supported(false);
+            page.apply_offset_state(&crate::OffsetState::default());
             page.set_language(am_core::AppLanguage::ZhCn);
 
             // 切到简体中文（外层 suppress_signals 确保 ComboRow splice 不触发误报信号或 RefCell 重入）
+            let account_page = page.account_page().expect("account_page").clone();
+            account_page.apply_wrapper_health(&crate::WrapperHealth {
+                state: crate::WrapperHealthState::SessionExpired,
+                ..crate::WrapperHealth::default()
+            });
+            assert!(account_page.imp().wrapper_restore_btn.is_visible());
+
+            am_core::set_active_language(am_core::AppLanguage::ZhCn);
             page.with_signals_suppressed(|| {
                 apply_widget_tree_translations(&page, ResolvedLanguage::ZhCn);
+                apply_widget_tree_translations(&account_page, ResolvedLanguage::ZhCn);
+                page.refresh_dynamic_translations();
             });
             let imp = page.imp();
+            assert_eq!(
+                account_page.imp().wrapper_restore_btn.label().as_deref(),
+                Some("恢复缓存会话")
+            );
             assert_eq!(imp.audio_quality_row.title().as_str(), "音质优先级");
             assert_eq!(
                 imp.audio_quality_row.subtitle().as_deref(),
                 Some("全景声渲染器：5.1 Core PCM 回退（未安装 orender）")
             );
+            let atmos_rows: [&adw::ActionRow; 3] = [
+                imp.atmos_output_mode_row.upcast_ref(),
+                &imp.custom_hrtf_row,
+                &imp.custom_speaker_layout_row,
+            ];
+            for row in atmos_rows {
+                assert!(!row.is_sensitive());
+                assert_eq!(
+                    row.subtitle().as_deref(),
+                    Some("未安装 orender，当前使用 5.1 Core PCM 回退")
+                );
+            }
+            assert!(!imp.choose_hrtf_btn.is_sensitive());
+            page.set_atmos_renderer_hint(true);
+            assert!(atmos_rows.iter().all(|row| row.is_sensitive()));
+            assert_eq!(
+                imp.atmos_output_mode_row.subtitle().as_deref(),
+                Some("选择耳机双耳渲染或 Omniphony 扬声器预设")
+            );
+            assert_eq!(
+                imp.custom_hrtf_row.subtitle().as_deref(),
+                Some("默认：orender 内置双耳模式 (KEMAR)")
+            );
+            page.set_atmos_renderer_hint(false);
+            page.set_atmos_output_config(
+                am_core::AtmosOutputMode::Speakers7_1_4,
+                None,
+                Some("living_room.yaml"),
+            );
+            assert!(!imp.choose_speaker_layout_btn.is_sensitive());
+            assert_eq!(
+                imp.custom_speaker_layout_row.subtitle().as_deref(),
+                Some("未安装 orender，当前使用 5.1 Core PCM 回退")
+            );
             assert_eq!(
                 imp.hdmi_passthrough_row.title().as_str(),
                 "HDMI IEC 61937 直通"
             );
-            assert_eq!(imp.offset_mode_row.title().as_str(), "校准路由模式");
+            assert!(!imp.hdmi_passthrough_row.is_sensitive());
+            assert_eq!(
+                imp.hdmi_passthrough_row.subtitle().as_deref(),
+                Some("未检测到支持 IEC 61937 E-AC-3 直通的 HDMI 输出设备")
+            );
+            assert_eq!(
+                imp.offset_sink_row.subtitle().as_deref(),
+                Some("默认 PipeWire 输出设备 · PCM 标准")
+            );
             assert_eq!(
                 imp.audio_quality_row.selected(),
                 am_core::AudioQualityPriority::DolbyAtmos.to_index()
@@ -231,8 +316,29 @@ mod tests {
                 .and_then(|m| m.downcast::<gtk::StringList>().ok())
                 .expect("audio_quality_row StringList");
             assert_eq!(
-                quality_list.string(2).as_deref(),
-                Some("杜比全景声（E-AC-3 JOC）")
+                quality_list.string(0).as_deref(),
+                Some("杜比全景声 (E-AC-3 JOC)")
+            );
+            assert_eq!(quality_list.string(1).as_deref(), Some("Hi-Res 无损"));
+            assert_eq!(quality_list.string(2).as_deref(), Some("无损"));
+            assert_eq!(quality_list.string(3).as_deref(), Some("AAC"));
+            let atmos_mode_list = imp
+                .atmos_output_mode_row
+                .model()
+                .and_then(|m| m.downcast::<gtk::StringList>().ok())
+                .expect("atmos_output_mode_row StringList");
+            assert_eq!(atmos_mode_list.n_items(), 13);
+            assert_eq!(
+                atmos_mode_list.string(0).as_deref(),
+                Some("耳机（双耳渲染）")
+            );
+            assert_eq!(
+                atmos_mode_list.string(11).as_deref(),
+                Some("7.1.4 全景声音箱")
+            );
+            assert_eq!(
+                atmos_mode_list.string(12).as_deref(),
+                Some("9.1.6 全景声音箱")
             );
             let lang_list = imp
                 .language_row
@@ -244,9 +350,38 @@ mod tests {
             assert_eq!(lang_list.string(2).as_deref(), Some("简体中文"));
 
             // 切回英文，所有文案与下拉项必须可逆还原
+            am_core::set_active_language(am_core::AppLanguage::En);
             page.with_signals_suppressed(|| {
                 apply_widget_tree_translations(&page, ResolvedLanguage::En);
+                apply_widget_tree_translations(&account_page, ResolvedLanguage::En);
+                page.refresh_dynamic_translations();
             });
+            assert_eq!(
+                imp.offset_sink_row.subtitle().as_deref(),
+                Some("Default PipeWire Sink · PCM Standard")
+            );
+            assert_eq!(
+                imp.hdmi_passthrough_row.subtitle().as_deref(),
+                Some("No IEC 61937 E-AC-3 compatible HDMI output device detected")
+            );
+            page.set_hdmi_passthrough_supported(true);
+            assert!(imp.hdmi_passthrough_row.is_sensitive());
+            assert_eq!(
+                imp.hdmi_passthrough_row.subtitle().as_deref(),
+                Some(
+                    "Bitstream E-AC-3 to compatible HDMI sinks when Dolby Atmos priority is selected"
+                )
+            );
+            assert_eq!(
+                account_page.imp().wrapper_restore_btn.label().as_deref(),
+                Some("Restore Cached Session")
+            );
+            account_page.apply_wrapper_health(&crate::WrapperHealth {
+                state: crate::WrapperHealthState::Online,
+                session_authenticated: true,
+                ..crate::WrapperHealth::default()
+            });
+            assert!(!account_page.imp().wrapper_restore_btn.is_visible());
             assert_eq!(
                 imp.audio_quality_row.title().as_str(),
                 "Audio Quality Priority"
@@ -255,10 +390,39 @@ mod tests {
                 imp.audio_quality_row.subtitle().as_deref(),
                 Some("Atmos renderer: 5.1 Core PCM fallback (orender not installed)")
             );
+            for row in atmos_rows {
+                assert!(!row.is_sensitive());
+                assert_eq!(
+                    row.subtitle().as_deref(),
+                    Some("orender not installed, using 5.1 Core PCM fallback")
+                );
+            }
+            page.set_atmos_renderer_hint(true);
+            assert!(imp.reset_speaker_layout_btn.is_sensitive());
             assert_eq!(
-                quality_list.string(2).as_deref(),
+                imp.custom_speaker_layout_row.subtitle().as_deref(),
+                Some("Custom: living_room.yaml")
+            );
+            assert_eq!(
+                imp.custom_hrtf_row.subtitle().as_deref(),
+                Some("Default: orender built-in binaural (KEMAR)")
+            );
+            page.set_atmos_output_config(
+                am_core::AtmosOutputMode::Binaural,
+                Some("custom_hrtf.sofa"),
+                None,
+            );
+            assert_eq!(
+                imp.custom_hrtf_row.subtitle().as_deref(),
+                Some("Custom: custom_hrtf.sofa")
+            );
+            assert_eq!(
+                quality_list.string(0).as_deref(),
                 Some("Dolby Atmos (E-AC-3 JOC)")
             );
+            assert_eq!(quality_list.string(1).as_deref(), Some("Hi-Res Lossless"));
+            assert_eq!(quality_list.string(2).as_deref(), Some("Lossless"));
+            assert_eq!(quality_list.string(3).as_deref(), Some("AAC"));
             assert_eq!(lang_list.string(0).as_deref(), Some("Follow System"));
             assert_eq!(
                 imp.audio_quality_row.selected(),

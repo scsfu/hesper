@@ -49,7 +49,7 @@ pub fn normalize_persisted_page_key(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// 详情歌单（包括旧配置中的喜爱歌曲）统一返回歌单总览。
+/// 详情歌单（包括旧配置中的喜爱歌曲）统一返回歌单总览；设置页不参与上次浏览页持久化。
 pub fn normalize_last_page_key(raw: &str) -> Option<&'static str> {
     let raw = raw.trim();
     if raw.eq_ignore_ascii_case("playlist_detail") {
@@ -57,39 +57,47 @@ pub fn normalize_last_page_key(raw: &str) -> Option<&'static str> {
     }
     match normalize_persisted_page_key(raw) {
         Some("playlists_favorites") => Some("playlists_all"),
+        Some("settings") => None,
         page => page,
     }
 }
 
-/// 在线流媒体音质优先级（控制 `Wrapper v2` 解密路径下的选流偏好）。
+/// 在线流媒体音质优先级（控制 `Wrapper v2` 解密路径下的选流偏好，按音质从高到低排列）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioQualityPriority {
-    /// 优先最高原生采样率 Hi-Res ALAC（≤192 kHz），无则标准 ALAC，再兜底 AAC 256。
+    /// 优先 Dolby Atmos（E-AC-3 JOC），无 Atmos 时回退 Hi-Res / 标准 ALAC / AAC 256。
+    DolbyAtmos,
+    /// 优先最高原生采样率 Hi-Res ALAC（≤192 kHz），无则标准 ALAC，再兜底 AAC 256（默认）。
     #[default]
     HiResLossless,
     /// 优先标准无损 ALAC（≤48 kHz），避免频繁切换高采样率硬件时钟。
     Lossless48k,
-    /// 优先 Dolby Atmos（E-AC-3 JOC），无 Atmos 时回退 Hi-Res / 标准 ALAC / AAC 256。
-    DolbyAtmos,
     /// 优先 AAC 256 kbps（省流/弱网模式）。
     HighQualityAac,
 }
 
 impl AudioQualityPriority {
+    pub const ALL: [Self; 4] = [
+        Self::DolbyAtmos,
+        Self::HiResLossless,
+        Self::Lossless48k,
+        Self::HighQualityAac,
+    ];
+
     pub const fn to_index(self) -> u32 {
         match self {
-            Self::HiResLossless => 0,
-            Self::Lossless48k => 1,
-            Self::DolbyAtmos => 2,
+            Self::DolbyAtmos => 0,
+            Self::HiResLossless => 1,
+            Self::Lossless48k => 2,
             Self::HighQualityAac => 3,
         }
     }
 
     pub const fn from_index(idx: u32) -> Self {
         match idx {
-            1 => Self::Lossless48k,
-            2 => Self::DolbyAtmos,
+            0 => Self::DolbyAtmos,
+            2 => Self::Lossless48k,
             3 => Self::HighQualityAac,
             _ => Self::HiResLossless,
         }
@@ -101,6 +109,149 @@ impl AudioQualityPriority {
 
     pub const fn as_u8(self) -> u8 {
         self.to_index() as u8
+    }
+}
+
+/// 杜比全景声 `orender` 输出模式（覆盖耳机双耳渲染与 Omniphony 官方全部 12 套扬声器预设，按声道数从小到大排列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtmosOutputMode {
+    /// 耳机双耳渲染（默认）。
+    #[default]
+    Binaural,
+    /// 2.0 立体声音箱（2ch）。
+    Speakers2_0,
+    /// 2.1 立体声 + 低音炮（3ch）。
+    Speakers2_1,
+    /// 4.0 四声道（4ch）。
+    Speakers4_0,
+    /// 4.1 四声道 + 低音炮（5ch）。
+    Speakers4_1,
+    /// 5.0 环绕音箱（5ch）。
+    Speakers5_0,
+    /// 5.1 环绕音箱（6ch）。
+    Speakers5_1,
+    /// 6.1 环绕音箱（7ch）。
+    Speakers6_1,
+    /// 7.1 环绕音箱（8ch）。
+    Speakers7_1,
+    /// 5.1.2 全景声音箱（8ch）。
+    Speakers5_1_2,
+    /// 7.1.2 全景声音箱（10ch）。
+    Speakers7_1_2,
+    /// 7.1.4 全景声音箱（12ch）。
+    Speakers7_1_4,
+    /// 9.1.6 全景声音箱（16ch）。
+    Speakers9_1_6,
+}
+
+impl AtmosOutputMode {
+    pub const ALL: [Self; 13] = [
+        Self::Binaural,
+        Self::Speakers2_0,
+        Self::Speakers2_1,
+        Self::Speakers4_0,
+        Self::Speakers4_1,
+        Self::Speakers5_0,
+        Self::Speakers5_1,
+        Self::Speakers6_1,
+        Self::Speakers7_1,
+        Self::Speakers5_1_2,
+        Self::Speakers7_1_2,
+        Self::Speakers7_1_4,
+        Self::Speakers9_1_6,
+    ];
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::Binaural => 0,
+            Self::Speakers2_0 => 1,
+            Self::Speakers2_1 => 2,
+            Self::Speakers4_0 => 3,
+            Self::Speakers4_1 => 4,
+            Self::Speakers5_0 => 5,
+            Self::Speakers5_1 => 6,
+            Self::Speakers6_1 => 7,
+            Self::Speakers7_1 => 8,
+            Self::Speakers5_1_2 => 9,
+            Self::Speakers7_1_2 => 10,
+            Self::Speakers7_1_4 => 11,
+            Self::Speakers9_1_6 => 12,
+        }
+    }
+
+    pub const fn from_index(idx: u32) -> Self {
+        match idx {
+            1 => Self::Speakers2_0,
+            2 => Self::Speakers2_1,
+            3 => Self::Speakers4_0,
+            4 => Self::Speakers4_1,
+            5 => Self::Speakers5_0,
+            6 => Self::Speakers5_1,
+            7 => Self::Speakers6_1,
+            8 => Self::Speakers7_1,
+            9 => Self::Speakers5_1_2,
+            10 => Self::Speakers7_1_2,
+            11 => Self::Speakers7_1_4,
+            12 => Self::Speakers9_1_6,
+            _ => Self::Binaural,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self.to_index() as u8
+    }
+
+    pub const fn from_u8(val: u8) -> Self {
+        Self::from_index(val as u32)
+    }
+
+    pub const fn is_binaural(self) -> bool {
+        matches!(self, Self::Binaural)
+    }
+
+    /// 对应 Omniphony 官方布局文件名键（如 `"7.1.4"`），耳机双耳模式返回 `None`。
+    pub const fn layout_key(self) -> Option<&'static str> {
+        match self {
+            Self::Binaural => None,
+            Self::Speakers2_0 => Some("2.0"),
+            Self::Speakers2_1 => Some("2.1"),
+            Self::Speakers4_0 => Some("4.0"),
+            Self::Speakers4_1 => Some("4.1"),
+            Self::Speakers5_0 => Some("5.0"),
+            Self::Speakers5_1 => Some("5.1"),
+            Self::Speakers6_1 => Some("6.1"),
+            Self::Speakers7_1 => Some("7.1"),
+            Self::Speakers5_1_2 => Some("5.1.2"),
+            Self::Speakers7_1_2 => Some("7.1.2"),
+            Self::Speakers7_1_4 => Some("7.1.4"),
+            Self::Speakers9_1_6 => Some("9.1.6"),
+        }
+    }
+
+    /// 输出 PCM 声道数。
+    pub const fn channel_count(self) -> u16 {
+        match self {
+            Self::Binaural | Self::Speakers2_0 => 2,
+            Self::Speakers2_1 => 3,
+            Self::Speakers4_0 => 4,
+            Self::Speakers4_1 | Self::Speakers5_0 => 5,
+            Self::Speakers5_1 => 6,
+            Self::Speakers6_1 => 7,
+            Self::Speakers7_1 | Self::Speakers5_1_2 => 8,
+            Self::Speakers7_1_2 => 10,
+            Self::Speakers7_1_4 => 12,
+            Self::Speakers9_1_6 => 16,
+        }
+    }
+
+    /// 映射至歌词偏移校准使用的 [`OutputRouteMode`]。
+    pub const fn to_output_route_mode(self) -> OutputRouteMode {
+        if self.is_binaural() {
+            OutputRouteMode::AtmosBinaural
+        } else {
+            OutputRouteMode::AtmosMultichannel
+        }
     }
 }
 
@@ -140,8 +291,20 @@ pub struct HesperConfig {
     pub hdmi_passthrough_enabled: bool,
     /// M3：Atmos 渲染偏好模式（默认双耳渲染，可切换多声道或直通）。
     pub atmos_route_mode: OutputRouteMode,
+    /// M3：杜比全景声 `orender` 输出模式（耳机双耳或 12 套官方扬声器预设）。
+    pub atmos_output_mode: AtmosOutputMode,
+    /// M3：用户导入自定义 HRTF (`.sofa`) 的原始文件名（托管副本存放在 `$XDG_DATA_HOME/hesper/hrtf/custom.sofa`）。
+    pub custom_hrtf_name: Option<String>,
+    /// M3：用户导入自定义扬声器布局 (`.yaml`) 的原始文件名（托管副本存放在 `$XDG_DATA_HOME/hesper/layouts/custom.yaml`）。
+    pub custom_speaker_layout_name: Option<String>,
     /// 界面语言偏好（默认跟随系统区域设置，可覆盖为英文或简体中文）。
     pub language: AppLanguage,
+    /// 用户在侧边栏与全部播放列表中置顶的播放列表 ID 列表。
+    pub pinned_playlist_ids: Vec<String>,
+    /// 用户在资料库艺人列表中置顶的艺人 ID 列表。
+    pub pinned_artist_ids: Vec<String>,
+    /// 用户在资料库专辑列表中置顶的专辑 ID 列表。
+    pub pinned_album_ids: Vec<String>,
 }
 
 impl std::fmt::Debug for HesperConfig {
@@ -166,7 +329,16 @@ impl std::fmt::Debug for HesperConfig {
             .field("audio_quality_priority", &self.audio_quality_priority)
             .field("hdmi_passthrough_enabled", &self.hdmi_passthrough_enabled)
             .field("atmos_route_mode", &self.atmos_route_mode)
+            .field("atmos_output_mode", &self.atmos_output_mode)
+            .field("custom_hrtf_name", &self.custom_hrtf_name)
+            .field(
+                "custom_speaker_layout_name",
+                &self.custom_speaker_layout_name,
+            )
             .field("language", &self.language)
+            .field("pinned_playlist_ids", &self.pinned_playlist_ids)
+            .field("pinned_artist_ids", &self.pinned_artist_ids)
+            .field("pinned_album_ids", &self.pinned_album_ids)
             .finish()
     }
 }
@@ -194,18 +366,33 @@ impl Default for HesperConfig {
             audio_quality_priority: AudioQualityPriority::HiResLossless,
             hdmi_passthrough_enabled: false,
             atmos_route_mode: OutputRouteMode::AtmosBinaural,
+            atmos_output_mode: AtmosOutputMode::Binaural,
+            custom_hrtf_name: None,
+            custom_speaker_layout_name: None,
             language: AppLanguage::System,
+            pinned_playlist_ids: Vec::new(),
+            pinned_artist_ids: Vec::new(),
+            pinned_album_ids: Vec::new(),
         }
     }
 }
 
 impl HesperConfig {
-    /// 按登录态解析启动页面键：若 `last_page` 为 `None` 或非法，已登录默认 `"home"`，未登录默认 `"new"`。
+    /// 按登录态解析启动页面键：若 `last_page` 为设置页则兜底跳转 `"home"`；若为 `None` 或非法，已登录默认 `"home"`，未登录默认 `"new"`。
     pub fn resolve_startup_page_key(&self, signed_in: bool) -> &'static str {
-        self.last_page
-            .as_deref()
-            .and_then(normalize_last_page_key)
-            .unwrap_or(if signed_in { "home" } else { "new" })
+        match self.last_page.as_deref() {
+            Some(raw) if normalize_persisted_page_key(raw) == Some("settings") => "home",
+            Some(raw) => {
+                normalize_last_page_key(raw).unwrap_or(if signed_in { "home" } else { "new" })
+            }
+            None => {
+                if signed_in {
+                    "home"
+                } else {
+                    "new"
+                }
+            }
+        }
     }
 
     /// 读取持久化三独立播控状态。
@@ -229,6 +416,62 @@ impl HesperConfig {
             std::io::Error::new(std::io::ErrorKind::NotFound, "无法解析 XDG 配置目录")
         })?;
         Ok(dirs.config_dir().join("config.toml"))
+    }
+
+    /// 解析标准 XDG 数据目录：`$XDG_DATA_HOME/hesper`。
+    pub fn default_data_dir() -> Result<PathBuf, std::io::Error> {
+        let dirs = ProjectDirs::from("io", "hesper", "hesper").ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "无法解析 XDG 数据目录")
+        })?;
+        Ok(dirs.data_dir().to_path_buf())
+    }
+
+    /// 解析标准 XDG 缓存目录：`$XDG_CACHE_HOME/hesper`。
+    pub fn default_cache_dir() -> Result<PathBuf, std::io::Error> {
+        let dirs = ProjectDirs::from("io", "hesper", "hesper").ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "无法解析 XDG 缓存目录")
+        })?;
+        Ok(dirs.cache_dir().to_path_buf())
+    }
+
+    /// 托管自定义 HRTF 副本路径：`$XDG_DATA_HOME/hesper/hrtf/custom.sofa`。
+    pub fn managed_custom_hrtf_path() -> Result<PathBuf, std::io::Error> {
+        Ok(Self::default_data_dir()?.join("hrtf").join("custom.sofa"))
+    }
+
+    /// 托管自定义扬声器布局副本路径：`$XDG_DATA_HOME/hesper/layouts/custom.yaml`。
+    pub fn managed_custom_speaker_layout_path() -> Result<PathBuf, std::io::Error> {
+        Ok(Self::default_data_dir()?
+            .join("layouts")
+            .join("custom.yaml"))
+    }
+
+    /// 将用户所选文件以单副本形式原子覆盖拷贝到托管路径（绝不修改或删除用户原文件）。
+    pub fn copy_managed_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+        let bytes = fs::read(src)?;
+        if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = dst
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("hesper");
+        let tmp = dst.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        if let Err(err) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, dst)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 删除托管副本文件（不存在时静默成功）。
+    pub fn remove_managed_file(dst: &Path) -> std::io::Result<()> {
+        match fs::remove_file(dst) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// 加载或初始化默认路径配置文件（首次创建以 `0600` 权限落盘并生成随机 `device_id`）。
@@ -362,10 +605,13 @@ mod tests {
             "library_songs",
             "library_made_for_you",
             "playlists_all",
-            "settings",
         ] {
             assert_eq!(normalize_last_page_key(page), Some(page));
         }
+        assert_eq!(normalize_last_page_key("settings"), None);
+        config.last_page = Some("settings".into());
+        assert_eq!(config.resolve_startup_page_key(true), "home");
+        assert_eq!(config.resolve_startup_page_key(false), "home");
     }
 
     #[test]
@@ -577,6 +823,84 @@ volume = 0.85
         );
         assert!(!cfg.hdmi_passthrough_enabled);
         assert_eq!(cfg.atmos_route_mode, OutputRouteMode::AtmosBinaural);
+        assert_eq!(cfg.atmos_output_mode, AtmosOutputMode::Binaural);
+        assert_eq!(cfg.custom_hrtf_name, None);
+        assert_eq!(cfg.custom_speaker_layout_name, None);
         assert_eq!(cfg.language, AppLanguage::System);
+    }
+
+    #[test]
+    fn audio_quality_priority_order_and_legacy_toml_compat() {
+        assert_eq!(
+            AudioQualityPriority::default(),
+            AudioQualityPriority::HiResLossless
+        );
+        assert_eq!(AudioQualityPriority::DolbyAtmos.to_index(), 0);
+        assert_eq!(AudioQualityPriority::HiResLossless.to_index(), 1);
+        assert_eq!(AudioQualityPriority::Lossless48k.to_index(), 2);
+        assert_eq!(AudioQualityPriority::HighQualityAac.to_index(), 3);
+        for (idx, p) in AudioQualityPriority::ALL.into_iter().enumerate() {
+            assert_eq!(p.to_index(), idx as u32);
+            assert_eq!(AudioQualityPriority::from_index(idx as u32), p);
+        }
+        assert_eq!(
+            AudioQualityPriority::from_index(99),
+            AudioQualityPriority::HiResLossless
+        );
+
+        for (raw, expected) in [
+            ("dolby_atmos", AudioQualityPriority::DolbyAtmos),
+            ("hi_res_lossless", AudioQualityPriority::HiResLossless),
+            ("lossless48k", AudioQualityPriority::Lossless48k),
+            ("high_quality_aac", AudioQualityPriority::HighQualityAac),
+        ] {
+            let toml_str = format!("audio_quality_priority = \"{raw}\"\n");
+            let cfg: HesperConfig = toml::from_str(&toml_str).expect("deserialize priority");
+            assert_eq!(cfg.audio_quality_priority, expected);
+        }
+    }
+
+    #[test]
+    fn atmos_output_mode_roundtrips_all_13_presets_and_managed_copy_isolates_source() {
+        assert_eq!(AtmosOutputMode::default(), AtmosOutputMode::Binaural);
+        assert_eq!(AtmosOutputMode::ALL.len(), 13);
+        let expected_channels = [2, 2, 3, 4, 5, 5, 6, 7, 8, 8, 10, 12, 16];
+        for (idx, (mode, ch)) in AtmosOutputMode::ALL
+            .into_iter()
+            .zip(expected_channels)
+            .enumerate()
+        {
+            assert_eq!(mode.to_index(), idx as u32);
+            assert_eq!(AtmosOutputMode::from_index(idx as u32), mode);
+            assert_eq!(mode.channel_count(), ch);
+            assert_eq!(mode.is_binaural(), idx == 0);
+            assert_eq!(mode.layout_key().is_none(), idx == 0);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "hesper-managed-copy-{}-{}",
+            std::process::id(),
+            generate_random_device_id()
+        ));
+        let src = dir.join("user_original.sofa");
+        let dst = dir.join("managed").join("custom.sofa");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(&src, b"SOFA_BINARY_DATA_V1").expect("write src");
+
+        HesperConfig::copy_managed_file(&src, &dst).expect("copy managed");
+        assert_eq!(fs::read(&dst).expect("read dst"), b"SOFA_BINARY_DATA_V1");
+        // 删除原文件后托管副本仍完好无损
+        fs::remove_file(&src).expect("remove src");
+        assert_eq!(
+            fs::read(&dst).expect("read dst after src deleted"),
+            b"SOFA_BINARY_DATA_V1"
+        );
+
+        HesperConfig::remove_managed_file(&dst).expect("remove managed");
+        assert!(!dst.exists());
+        // 幂等删除不报错
+        HesperConfig::remove_managed_file(&dst).expect("idempotent remove");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

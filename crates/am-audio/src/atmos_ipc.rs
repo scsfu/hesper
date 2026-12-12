@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use am_core::{AudioFallbackEvent, AudioFallbackState, BitPerfectBadge, NonBitPerfectReason};
+use am_core::{
+    AtmosOutputMode, AudioFallbackEvent, AudioFallbackState, BitPerfectBadge, HesperConfig,
+    NonBitPerfectReason,
+};
 
 /// 环境变量覆盖 `orender` 可执行文件路径。
 pub const ENV_HESPER_ORENDER_BIN: &str = "HESPER_ORENDER_BIN";
@@ -34,6 +37,380 @@ const ORENDER_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const ORENDER_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(15);
 /// `orender` 通道有界容量，避免内存无界增长同时防止读写互锁。
 const ORENDER_PIPE_QUEUE_DEPTH: usize = 16;
+
+/// Omniphony 官方 `coord_mode: "cartesian"` 扬声器坐标条目。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpeakerCoordSpec {
+    pub name: &'static str,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub spatialize: bool,
+}
+
+impl SpeakerCoordSpec {
+    const fn spk(name: &'static str, x: f32, y: f32, z: f32) -> Self {
+        Self {
+            name,
+            x,
+            y,
+            z,
+            spatialize: true,
+        }
+    }
+
+    const fn lfe(x: f32, y: f32, z: f32) -> Self {
+        Self {
+            name: "LFE",
+            x,
+            y,
+            z,
+            spatialize: false,
+        }
+    }
+}
+
+const PRESET_2_0: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+];
+
+const PRESET_2_1: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::lfe(0.0, 1.0, 0.0),
+];
+
+const PRESET_4_0: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("BL", -1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("BR", 1.0, -1.0, 0.0),
+];
+
+const PRESET_4_1: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::lfe(0.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("BL", -1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("BR", 1.0, -1.0, 0.0),
+];
+
+const PRESET_5_0: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("C", 0.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("BL", -1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("BR", 1.0, -1.0, 0.0),
+];
+
+const PRESET_5_1: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("C", 0.0, 1.0, 0.0),
+    SpeakerCoordSpec::lfe(1.0, 1.0, -0.5),
+    SpeakerCoordSpec::spk("BL", -1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("BR", 1.0, -1.0, 0.0),
+];
+
+const PRESET_6_1: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("C", 0.0, 1.0, 0.0),
+    SpeakerCoordSpec::lfe(1.0, 1.0, -0.5),
+    SpeakerCoordSpec::spk("SL", -1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("SR", 1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("RC", 0.0, -1.0, 0.0),
+];
+
+const PRESET_7_1: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("C", 0.0, 1.0, 0.0),
+    SpeakerCoordSpec::lfe(1.0, 1.0, -0.5),
+    SpeakerCoordSpec::spk("SL", -1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("SR", 1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("BL", -1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("BR", 1.0, -1.0, 0.0),
+];
+
+const PRESET_5_1_2: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("C", 0.0, 1.0, 0.0),
+    SpeakerCoordSpec::lfe(1.0, 1.0, -0.5),
+    SpeakerCoordSpec::spk("BL", -1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("BR", 1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("TFL", -1.0, 1.0, 1.0),
+    SpeakerCoordSpec::spk("TFR", 1.0, 1.0, 1.0),
+];
+
+const PRESET_7_1_2: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("C", 0.0, 1.0, 0.0),
+    SpeakerCoordSpec::lfe(1.0, 1.0, -0.5),
+    SpeakerCoordSpec::spk("SL", -1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("SR", 1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("BL", -1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("BR", 1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("TFL", -1.0, 1.0, 1.0),
+    SpeakerCoordSpec::spk("TFR", 1.0, 1.0, 1.0),
+];
+
+const PRESET_7_1_4: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("C", 0.0, 1.0, 0.0),
+    SpeakerCoordSpec::lfe(1.0, 1.0, -1.0),
+    SpeakerCoordSpec::spk("BL", -1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("BR", 1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("SL", -1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("SR", 1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("TFL", -1.0, 1.0, 1.0),
+    SpeakerCoordSpec::spk("TFR", 1.0, 1.0, 1.0),
+    SpeakerCoordSpec::spk("TBL", -1.0, -1.0, 1.0),
+    SpeakerCoordSpec::spk("TBR", 1.0, -1.0, 1.0),
+];
+
+const PRESET_9_1_6: &[SpeakerCoordSpec] = &[
+    SpeakerCoordSpec::spk("FL", -1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("FR", 1.0, 1.0, 0.0),
+    SpeakerCoordSpec::spk("C", 0.0, 1.0, 0.0),
+    SpeakerCoordSpec::lfe(1.0, 1.0, -0.5),
+    SpeakerCoordSpec::spk("FWL", -1.0, 0.5, 0.0),
+    SpeakerCoordSpec::spk("FWR", 1.0, 0.5, 0.0),
+    SpeakerCoordSpec::spk("SL", -1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("SR", 1.0, 0.0, 0.0),
+    SpeakerCoordSpec::spk("BL", -1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("BR", 1.0, -1.0, 0.0),
+    SpeakerCoordSpec::spk("TFL", -1.0, 1.0, 1.0),
+    SpeakerCoordSpec::spk("TFR", 1.0, 1.0, 1.0),
+    SpeakerCoordSpec::spk("TSL", -1.0, 0.0, 1.0),
+    SpeakerCoordSpec::spk("TSR", 1.0, 0.0, 1.0),
+    SpeakerCoordSpec::spk("TBL", -1.0, -1.0, 1.0),
+    SpeakerCoordSpec::spk("TBR", 1.0, -1.0, 1.0),
+];
+
+/// 返回 `mgth/Omniphony` 官方 12 套扬声器笛卡尔布局预设（双耳模式返回 `None`）。
+pub fn builtin_speaker_preset(mode: AtmosOutputMode) -> Option<&'static [SpeakerCoordSpec]> {
+    match mode {
+        AtmosOutputMode::Binaural => None,
+        AtmosOutputMode::Speakers2_0 => Some(PRESET_2_0),
+        AtmosOutputMode::Speakers2_1 => Some(PRESET_2_1),
+        AtmosOutputMode::Speakers4_0 => Some(PRESET_4_0),
+        AtmosOutputMode::Speakers4_1 => Some(PRESET_4_1),
+        AtmosOutputMode::Speakers5_0 => Some(PRESET_5_0),
+        AtmosOutputMode::Speakers5_1 => Some(PRESET_5_1),
+        AtmosOutputMode::Speakers6_1 => Some(PRESET_6_1),
+        AtmosOutputMode::Speakers7_1 => Some(PRESET_7_1),
+        AtmosOutputMode::Speakers5_1_2 => Some(PRESET_5_1_2),
+        AtmosOutputMode::Speakers7_1_2 => Some(PRESET_7_1_2),
+        AtmosOutputMode::Speakers7_1_4 => Some(PRESET_7_1_4),
+        AtmosOutputMode::Speakers9_1_6 => Some(PRESET_9_1_6),
+    }
+}
+
+/// 将扬声器坐标表序列化为 `mgth/Omniphony` 官方 `coord_mode: "cartesian"` YAML 格式。
+pub fn format_omniphony_layout_yaml(specs: &[SpeakerCoordSpec]) -> String {
+    let mut out = String::from("radius_m: 1.0\nspeakers:\n");
+    for s in specs {
+        out.push_str(&format!(
+            "  - name: \"{}\"\n    coord_mode: \"cartesian\"\n    x: {:.1}\n    y: {:.1}\n    z: {:.1}\n    spatialize: {}\n",
+            s.name, s.x, s.y, s.z, s.spatialize
+        ));
+    }
+    out
+}
+
+/// 统计扬声器布局 YAML 中的声道条目数（解析 `- name:` 项）。
+pub fn count_yaml_layout_channels(yaml: &str) -> Option<u16> {
+    let count = yaml
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("- name:"))
+        .count();
+    u16::try_from(count).ok().filter(|&n| n > 0)
+}
+
+/// 查找系统或本地 `orender` 安装附带的官方扬声器布局文件 `<mode>.yaml`。
+pub fn find_system_speaker_layout(
+    mode: AtmosOutputMode,
+    orender_bin: Option<&Path>,
+) -> Option<PathBuf> {
+    let key = mode.layout_key()?;
+    let filename = format!("{key}.yaml");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(bin) = orender_bin
+        && let Some(bin_dir) = bin.parent()
+    {
+        candidates.push(bin_dir.join("layouts").join(&filename));
+        candidates.push(bin_dir.join("../share/omniphony/layouts").join(&filename));
+        candidates.push(bin_dir.join("../layouts").join(&filename));
+    }
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg_data.trim();
+        if !trimmed.is_empty() {
+            candidates.push(
+                PathBuf::from(trimmed)
+                    .join("omniphony/layouts")
+                    .join(&filename),
+            );
+        }
+    }
+    for sys_dir in [
+        "/usr/local/share/omniphony/layouts",
+        "/usr/share/omniphony/layouts",
+        "/usr/local/share/orender/layouts",
+        "/usr/share/orender/layouts",
+    ] {
+        candidates.push(Path::new(sys_dir).join(&filename));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// 解析目标扬声器模式的布局文件：
+/// 1. 若存在托管自定义布局 `$XDG_DATA_HOME/hesper/layouts/custom.yaml`，优先使用；
+/// 2. 否则查找系统/本地安装的 Omniphony 官方布局文件；
+/// 3. 若未找到，自动将内置官方 `coord_mode: "cartesian"` 布局写入 `$XDG_CACHE_HOME/hesper/layouts/<mode>.yaml`。
+pub fn resolve_or_materialize_speaker_layout(
+    mode: AtmosOutputMode,
+    orender_bin: Option<&Path>,
+    data_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let Some(key) = mode.layout_key() else {
+        return Err("双耳模式不使用扬声器布局 YAML".to_string());
+    };
+    if let Some(dir) = data_dir {
+        let custom = dir.join("layouts").join("custom.yaml");
+        if custom.is_file() {
+            return Ok(custom);
+        }
+    }
+    if let Some(system_layout) = find_system_speaker_layout(mode, orender_bin) {
+        return Ok(system_layout);
+    }
+    let specs =
+        builtin_speaker_preset(mode).ok_or_else(|| format!("未找到扬声器预设 {key} 的内置坐标"))?;
+    let yaml = format_omniphony_layout_yaml(specs);
+    let cache_root = match cache_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => HesperConfig::default_cache_dir()
+            .map_err(|e| format!("无法解析缓存目录以写入扬声器布局: {e}"))?,
+    };
+    let out_dir = cache_root.join("layouts");
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("创建扬声器布局缓存目录失败 ({}): {e}", out_dir.display()))?;
+    let out_path = out_dir.join(format!("{key}.yaml"));
+    if std::fs::read_to_string(&out_path).ok().as_deref() != Some(yaml.as_str()) {
+        std::fs::write(&out_path, yaml.as_bytes())
+            .map_err(|e| format!("写入内置扬声器布局失败 ({}): {e}", out_path.display()))?;
+    }
+    Ok(out_path)
+}
+
+/// 面向当前配置的 `orender` 启动参数与输出声道规划。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrenderLaunchPlan {
+    pub args: Vec<String>,
+    pub output_channels: u16,
+    pub resolved_hrtf: Option<PathBuf>,
+    pub resolved_layout: Option<PathBuf>,
+}
+
+fn escape_yaml_double_quoted(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn binaural_config_yaml(sofa: Option<&Path>) -> String {
+    let mut config = String::from("render:\n  binaural:\n    output_mode: binaural\n");
+    if let Some(sofa) = sofa {
+        config.push_str(&format!(
+            "    hrir_source: sofa\n    sofa_path: \"{}\"\n",
+            escape_yaml_double_quoted(&sofa.to_string_lossy())
+        ));
+    }
+    config
+}
+
+/// 根据 [`AtmosOutputMode`]、托管自定义 `.sofa` / `.yaml` 与 `orender` 内置双耳/官方布局生成启动参数。
+pub fn build_orender_launch_plan(
+    mode: AtmosOutputMode,
+    discovery: &OrenderDiscovery,
+    data_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<OrenderLaunchPlan, String> {
+    let default_data = if data_dir.is_none() {
+        HesperConfig::default_data_dir().ok()
+    } else {
+        None
+    };
+    let eff_data = data_dir.or(default_data.as_deref());
+    let default_cache = if cache_dir.is_none() {
+        HesperConfig::default_cache_dir().ok()
+    } else {
+        None
+    };
+    let eff_cache = cache_dir.or(default_cache.as_deref());
+
+    if mode.is_binaural() {
+        let resolved_hrtf = eff_data
+            .map(|d| d.join("hrtf").join("custom.sofa"))
+            .filter(|p| p.is_file());
+
+        let Some(cache_root) = eff_cache else {
+            return Ok(OrenderLaunchPlan {
+                args: Vec::new(),
+                output_channels: 2,
+                resolved_hrtf,
+                resolved_layout: None,
+            });
+        };
+        std::fs::create_dir_all(cache_root).map_err(|e| {
+            format!(
+                "创建 orender 配置缓存目录失败 ({}): {e}",
+                cache_root.display()
+            )
+        })?;
+        let cfg_path = cache_root.join("orender-binaural.yaml");
+        let cfg_yaml = binaural_config_yaml(resolved_hrtf.as_deref());
+        if std::fs::read_to_string(&cfg_path).ok().as_deref() != Some(cfg_yaml.as_str()) {
+            std::fs::write(&cfg_path, cfg_yaml.as_bytes())
+                .map_err(|e| format!("写入 orender 双耳配置失败 ({}): {e}", cfg_path.display()))?;
+        }
+        Ok(OrenderLaunchPlan {
+            args: vec![
+                "--config".to_string(),
+                cfg_path.to_string_lossy().into_owned(),
+            ],
+            output_channels: 2,
+            resolved_hrtf,
+            resolved_layout: None,
+        })
+    } else {
+        let layout_path = resolve_or_materialize_speaker_layout(
+            mode,
+            discovery.orender_path.as_deref(),
+            eff_data,
+            eff_cache,
+        )?;
+        let output_channels = std::fs::read_to_string(&layout_path)
+            .ok()
+            .and_then(|raw| count_yaml_layout_channels(&raw))
+            .unwrap_or_else(|| mode.channel_count());
+        Ok(OrenderLaunchPlan {
+            args: vec![
+                "--enable-vbap".to_string(),
+                "--speaker-layout".to_string(),
+                layout_path.to_string_lossy().into_owned(),
+            ],
+            output_channels,
+            resolved_hrtf: None,
+            resolved_layout: Some(layout_path),
+        })
+    }
+}
 
 /// Omniphony 外部组件探测结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -706,14 +1083,23 @@ impl AtmosPacketPipeline {
         matches!(self.mode, AtmosPipelineMode::HdmiIec61937).then(Iec61937Packer::build_pause_burst)
     }
 
-    /// HDMI 直通设备热拔出时显式触发降级转移。
-    pub fn handle_passthrough_device_lost(&mut self, discovery: &OrenderDiscovery) {
+    /// HDMI 直通设备热拔出时显式触发降级转移（带自定义 `orender` 启动参数）。
+    pub fn handle_passthrough_device_lost_with_args(
+        &mut self,
+        discovery: &OrenderDiscovery,
+        orender_args: &[&str],
+    ) {
         let next = self
             .state
             .transition(AudioFallbackEvent::PassthroughDeviceLost {
                 orender_available: discovery.is_ready(),
             });
-        *self = Self::from_route_state(next, discovery, &[]);
+        *self = Self::from_route_state(next, discovery, orender_args);
+    }
+
+    /// HDMI 直通设备热拔出时显式触发降级转移。
+    pub fn handle_passthrough_device_lost(&mut self, discovery: &OrenderDiscovery) {
+        self.handle_passthrough_device_lost_with_args(discovery, &[]);
     }
 }
 
@@ -885,5 +1271,153 @@ mod tests {
             drop_start.elapsed() < Duration::from_millis(500),
             "dropping orender pipeline must reap child promptly"
         );
+    }
+
+    #[test]
+    fn all_12_omniphony_speaker_presets_match_official_cartesian_spec() {
+        let speaker_modes: Vec<AtmosOutputMode> = AtmosOutputMode::ALL
+            .into_iter()
+            .filter(|m| !m.is_binaural())
+            .collect();
+        assert_eq!(speaker_modes.len(), 12);
+
+        for mode in speaker_modes {
+            let specs = builtin_speaker_preset(mode).expect("preset exists");
+            assert_eq!(
+                specs.len(),
+                usize::from(mode.channel_count()),
+                "preset {mode:?} channel count mismatch"
+            );
+            let yaml = format_omniphony_layout_yaml(specs);
+            assert!(yaml.contains("coord_mode: \"cartesian\""));
+            assert_eq!(
+                count_yaml_layout_channels(&yaml),
+                Some(mode.channel_count())
+            );
+            for s in specs {
+                if s.name == "LFE" {
+                    assert!(!s.spatialize, "LFE must have spatialize: false in {mode:?}");
+                } else {
+                    assert!(
+                        s.spatialize,
+                        "{} must have spatialize: true in {mode:?}",
+                        s.name
+                    );
+                }
+            }
+        }
+
+        // 核查 7.1.4 特殊顺序（BL/BR 在 SL/SR 之前，LFE z = -1.0）及 9.1.6 宽度声道 FWL/FWR
+        let p714 = builtin_speaker_preset(AtmosOutputMode::Speakers7_1_4).unwrap();
+        let names_714: Vec<&str> = p714.iter().map(|s| s.name).collect();
+        assert_eq!(
+            names_714,
+            vec![
+                "FL", "FR", "C", "LFE", "BL", "BR", "SL", "SR", "TFL", "TFR", "TBL", "TBR"
+            ]
+        );
+        assert_eq!(p714[3].z, -1.0);
+
+        let p916 = builtin_speaker_preset(AtmosOutputMode::Speakers9_1_6).unwrap();
+        let names_916: Vec<&str> = p916.iter().map(|s| s.name).collect();
+        assert_eq!(
+            names_916,
+            vec![
+                "FL", "FR", "C", "LFE", "FWL", "FWR", "SL", "SR", "BL", "BR", "TFL", "TFR", "TSL",
+                "TSR", "TBL", "TBR"
+            ]
+        );
+        assert_eq!(p916[4].y, 0.5);
+        assert_eq!(p916[5].y, 0.5);
+    }
+
+    #[test]
+    fn orender_launch_plan_resolves_binaural_sofa_and_vbap_speaker_layouts() {
+        let root = std::env::temp_dir().join(format!("hesper-orender-plan-{}", std::process::id()));
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let discovery = OrenderDiscovery {
+            orender_path: None,
+            harletty_bridge_path: None,
+        };
+
+        // 1. 默认双耳模式直接使用 orender 内置 HRIR (KEMAR)，不传自定义 SOFA。
+        assert_eq!(
+            binaural_config_yaml(None),
+            "render:\n  binaural:\n    output_mode: binaural\n"
+        );
+        let bin_default = build_orender_launch_plan(
+            AtmosOutputMode::Binaural,
+            &discovery,
+            Some(&data_dir),
+            Some(&cache_dir),
+        )
+        .expect("default binaural plan");
+        assert_eq!(bin_default.output_channels, 2);
+        assert_eq!(bin_default.resolved_hrtf, None);
+        assert_eq!(
+            bin_default.args.first().map(String::as_str),
+            Some("--config")
+        );
+        let cfg_text = std::fs::read_to_string(&bin_default.args[1]).unwrap();
+        assert!(cfg_text.contains("output_mode: binaural"));
+        assert!(!cfg_text.contains("hrir_source: sofa"));
+
+        // 2. 放入托管 custom.sofa：显式启用自定义 SOFA HRTF
+        let custom_sofa = data_dir.join("hrtf").join("custom.sofa");
+        std::fs::create_dir_all(custom_sofa.parent().unwrap()).unwrap();
+        std::fs::write(&custom_sofa, b"CUSTOM_SOFA").unwrap();
+        let bin_custom = build_orender_launch_plan(
+            AtmosOutputMode::Binaural,
+            &discovery,
+            Some(&data_dir),
+            Some(&cache_dir),
+        )
+        .expect("binaural custom plan");
+        assert_eq!(
+            bin_custom.resolved_hrtf.as_deref(),
+            Some(custom_sofa.as_path())
+        );
+        let cfg_text = std::fs::read_to_string(&bin_custom.args[1]).unwrap();
+        assert!(cfg_text.contains("hrir_source: sofa"));
+        assert!(cfg_text.contains("custom.sofa"));
+
+        // 4. 音箱模式 7.1.4：自动落盘缓存 YAML 并传递 --enable-vbap --speaker-layout
+        let spk_714 = build_orender_launch_plan(
+            AtmosOutputMode::Speakers7_1_4,
+            &discovery,
+            Some(&data_dir),
+            Some(&cache_dir),
+        )
+        .expect("7.1.4 speaker plan");
+        assert_eq!(spk_714.output_channels, 12);
+        assert_eq!(spk_714.args[0], "--enable-vbap");
+        assert_eq!(spk_714.args[1], "--speaker-layout");
+        assert!(spk_714.args[2].ends_with("layouts/7.1.4.yaml"));
+        let yaml_714 = std::fs::read_to_string(&spk_714.args[2]).unwrap();
+        assert!(yaml_714.contains("coord_mode: \"cartesian\""));
+
+        // 5. 托管 custom.yaml 覆盖内置预设
+        let custom_yaml = data_dir.join("layouts").join("custom.yaml");
+        std::fs::create_dir_all(custom_yaml.parent().unwrap()).unwrap();
+        std::fs::write(&custom_yaml, format_omniphony_layout_yaml(PRESET_5_1)).unwrap();
+        let spk_custom = build_orender_launch_plan(
+            AtmosOutputMode::Speakers7_1_4,
+            &discovery,
+            Some(&data_dir),
+            Some(&cache_dir),
+        )
+        .expect("custom speaker plan");
+        assert_eq!(
+            spk_custom.resolved_layout.as_deref(),
+            Some(custom_yaml.as_path())
+        );
+        assert_eq!(spk_custom.output_channels, 6);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

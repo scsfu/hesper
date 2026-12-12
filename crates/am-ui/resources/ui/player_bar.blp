@@ -9,12 +9,14 @@ template $HesperPlayerBar: Gtk.Box {
 
   Gtk.Overlay {
     hexpand: true;
+    vexpand: true;
 
     Gtk.CenterBox main_row_box {
       hexpand: true;
-      valign: center;
-      margin-start: 16;
-      margin-end: 16;
+      vexpand: true;
+      valign: fill;
+      margin-start: 24;
+      margin-end: 24;
       styles ["hesper-player-bar-row"]
 
       // 左栏：52×52 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
@@ -50,7 +52,7 @@ template $HesperPlayerBar: Gtk.Box {
               hexpand: true;
               halign: fill;
               valign: center;
-              spacing: 3;
+              spacing: 2;
 
               Gtk.Label track_title_label {
                 label: "Not Playing";
@@ -194,42 +196,85 @@ template $HesperPlayerBar: Gtk.Box {
 
             Gtk.Label badge_label {
               label: "Audio";
-              styles ["caption-heading", "numeric"]
+              valign: center;
+              styles ["caption-heading", "numeric", "hesper-quality-badge-label", "hesper-quality-label-latin"]
             }
           };
 
           popover: Gtk.Popover quality_popover {
-            has-arrow: true;
+            has-arrow: false;
+            position: top;
+            styles ["hesper-context-menu", "hesper-audio-popover"]
 
             child: Gtk.Box {
               orientation: vertical;
-              spacing: 10;
-              width-request: 300;
-              margin-top: 10;
-              margin-bottom: 10;
-              margin-start: 12;
-              margin-end: 12;
+              spacing: 6;
+              // 284 + 2 × (8px margin + 5px padding + 1px border) = 312px.
+              width-request: 284;
+              margin-top: 6;
+              margin-bottom: 6;
+              margin-start: 8;
+              margin-end: 8;
 
-              Gtk.Label quality_headline_label {
-                label: "Audio Output Idle";
-                xalign: 0.0;
-                wrap: true;
-                styles ["heading"]
+              Gtk.Box {
+                orientation: vertical;
+                spacing: 2;
+                margin-start: 8;
+                margin-end: 8;
+
+                Gtk.Label quality_headline_label {
+                  label: "Audio Output Idle";
+                  xalign: 0.0;
+                  wrap: true;
+                  wrap-mode: word_char;
+                  max-width-chars: 24;
+                  styles ["heading"]
+                }
+
+                Gtk.Label quality_explanation_label {
+                  label: "No active PipeWire stream is currently playing.";
+                  xalign: 0.0;
+                  wrap: true;
+                  wrap-mode: word_char;
+                  max-width-chars: 24;
+                  styles ["caption", "dim-label"]
+                }
               }
 
-              Gtk.Label quality_explanation_label {
-                label: "No active PipeWire stream is currently playing.";
-                xalign: 0.0;
-                wrap: true;
-                styles ["caption", "dim-label"]
+              Gtk.Separator quality_switcher_sep {
+                visible: false;
+                styles ["hesper-context-menu-sep"]
               }
 
-              Gtk.Separator {}
+              Gtk.Box quality_switcher_section {
+                orientation: vertical;
+                spacing: 4;
+                visible: false;
+
+                Gtk.Label quality_switcher_heading {
+                  label: "Current Track Quality";
+                  xalign: 0.0;
+                  margin-start: 8;
+                  margin-end: 8;
+                  styles ["caption-heading", "dim-label", "hesper-quality-section-title"]
+                }
+
+                Gtk.Box quality_options_box {
+                  orientation: vertical;
+                  spacing: 2;
+                }
+              }
+
+              Gtk.Separator {
+                styles ["hesper-context-menu-sep"]
+              }
 
               Gtk.Box {
                 orientation: horizontal;
-                spacing: 12;
+                spacing: 10;
                 valign: center;
+                margin-start: 8;
+                margin-end: 8;
 
                 Gtk.Box {
                   orientation: vertical;
@@ -246,6 +291,8 @@ template $HesperPlayerBar: Gtk.Box {
                     label: "Lock 100% volume & halt on clock mismatch";
                     xalign: 0.0;
                     wrap: true;
+                    wrap-mode: word_char;
+                    max-width-chars: 22;
                     styles ["caption", "dim-label"]
                   }
                 }
@@ -253,13 +300,6 @@ template $HesperPlayerBar: Gtk.Box {
                 Gtk.Switch strict_switch {
                   valign: center;
                 }
-              }
-
-              Gtk.Separator {}
-
-              Gtk.Button badge_button {
-                label: "PipeWire Clock & Hi-Res Guide…";
-                styles ["flat"]
               }
             };
           };
@@ -270,8 +310,8 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Volume 100% (scroll to adjust)";
           focus-on-click: false;
           valign: center;
-          width-request: 32;
-          height-request: 32;
+          width-request: 34;
+          height-request: 34;
           styles ["flat", "circular", "hesper-icon-button", "hesper-volume-trigger"]
 
           popover: Gtk.Popover volume_popover {
@@ -329,8 +369,8 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Up Next & Playback History";
           focus-on-click: false;
           valign: center;
-          width-request: 32;
-          height-request: 32;
+          width-request: 34;
+          height-request: 34;
           styles ["flat", "circular", "hesper-icon-button", "hesper-drawer-toggle"]
         }
       }

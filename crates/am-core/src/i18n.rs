@@ -149,6 +149,142 @@ pub fn translate_ui_text(current: &str, target: ResolvedLanguage) -> Option<&'st
     })
 }
 
+/// 通用可数对象的本地化计量单位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountUnit {
+    Songs,
+    Artists,
+    Albums,
+    Playlists,
+    Mixes,
+    Items,
+    Stations,
+    Shelves,
+}
+
+/// 按当前生效语言格式化简洁计数文案（如 `350 位艺人`、`728 张专辑`、`24 首歌曲`）。
+pub fn format_count(unit: CountUnit, count: usize) -> String {
+    format_count_for(unit, count, active_language())
+}
+
+/// 按指定语言格式化简洁计数文案。
+pub fn format_count_for(unit: CountUnit, count: usize, lang: ResolvedLanguage) -> String {
+    match (unit, lang) {
+        (CountUnit::Songs, ResolvedLanguage::En) => {
+            if count == 1 {
+                "1 song".to_owned()
+            } else {
+                format!("{count} songs")
+            }
+        }
+        (CountUnit::Songs, ResolvedLanguage::ZhCn) => format!("{count} 首歌曲"),
+        (CountUnit::Artists, ResolvedLanguage::En) => {
+            if count == 1 {
+                "1 artist".to_owned()
+            } else {
+                format!("{count} artists")
+            }
+        }
+        (CountUnit::Artists, ResolvedLanguage::ZhCn) => format!("{count} 位艺人"),
+        (CountUnit::Albums, ResolvedLanguage::En) => {
+            if count == 1 {
+                "1 album".to_owned()
+            } else {
+                format!("{count} albums")
+            }
+        }
+        (CountUnit::Albums, ResolvedLanguage::ZhCn) => format!("{count} 张专辑"),
+        (CountUnit::Playlists, ResolvedLanguage::En) => {
+            if count == 1 {
+                "1 playlist".to_owned()
+            } else {
+                format!("{count} playlists")
+            }
+        }
+        (CountUnit::Playlists, ResolvedLanguage::ZhCn) => format!("{count} 个播放列表"),
+        (CountUnit::Mixes, ResolvedLanguage::En) => {
+            if count == 1 {
+                "1 mix".to_owned()
+            } else {
+                format!("{count} mixes")
+            }
+        }
+        (CountUnit::Mixes, ResolvedLanguage::ZhCn) => format!("{count} 个专属歌单"),
+        (CountUnit::Items, ResolvedLanguage::En) => {
+            if count == 1 {
+                "1 item".to_owned()
+            } else {
+                format!("{count} items")
+            }
+        }
+        (CountUnit::Items, ResolvedLanguage::ZhCn) => format!("{count} 项内容"),
+        (CountUnit::Stations, ResolvedLanguage::En) => {
+            if count == 1 {
+                "1 station".to_owned()
+            } else {
+                format!("{count} stations")
+            }
+        }
+        (CountUnit::Stations, ResolvedLanguage::ZhCn) => format!("{count} 个电台"),
+        (CountUnit::Shelves, ResolvedLanguage::En) => {
+            if count == 1 {
+                "1 section".to_owned()
+            } else {
+                format!("{count} sections")
+            }
+        }
+        (CountUnit::Shelves, ResolvedLanguage::ZhCn) => format!("{count} 个栏目"),
+    }
+}
+
+/// 按当前生效语言格式化曲目数文案（`1 song` / `24 songs` ↔ `1 首歌曲` / `24 首歌曲`）。
+pub fn format_song_count(count: usize) -> String {
+    format_count(CountUnit::Songs, count)
+}
+
+/// 按指定语言格式化曲目数文案。
+pub fn format_song_count_for(count: usize, lang: ResolvedLanguage) -> String {
+    format_count_for(CountUnit::Songs, count, lang)
+}
+
+/// 双向翻译动态计数摘要（支持歌曲、艺人、专辑、播放列表、电台、栏目及带 ` · 时长` 后缀的摘要）。
+pub fn translate_count_text(current: &str, target: ResolvedLanguage) -> Option<String> {
+    let (prefix, suffix) = match current.split_once(" · ") {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (current, None),
+    };
+    const UNITS: &[(CountUnit, &[&str])] = &[
+        (CountUnit::Songs, &[" songs", " song", " 首歌曲"]),
+        (CountUnit::Artists, &[" artists", " artist", " 位艺人"]),
+        (CountUnit::Albums, &[" albums", " album", " 张专辑"]),
+        (
+            CountUnit::Playlists,
+            &[" playlists", " playlist", " 个播放列表"],
+        ),
+        (CountUnit::Mixes, &[" mixes", " mix", " 个专属歌单"]),
+        (CountUnit::Items, &[" items", " item", " 项内容"]),
+        (CountUnit::Stations, &[" stations", " station", " 个电台"]),
+        (CountUnit::Shelves, &[" sections", " section", " 个栏目"]),
+    ];
+    let (unit, count_str) = UNITS.iter().find_map(|&(unit, suffixes)| {
+        suffixes
+            .iter()
+            .find_map(|suf| prefix.strip_suffix(suf).map(|num| (unit, num)))
+    })?;
+    let count = count_str.parse::<usize>().ok()?;
+    let mut translated = format_count_for(unit, count, target);
+    if let Some(tail) = suffix {
+        translated.push_str(" · ");
+        translated.push_str(tail);
+    }
+    Some(translated)
+}
+
+/// 双向翻译动态曲目数摘要（保留既有公开契约，委托至 [`translate_count_text`]）。
+pub fn translate_song_count_text(current: &str, target: ResolvedLanguage) -> Option<String> {
+    translate_count_text(current, target)
+}
+
 /// Pango Markup 场景下的双向翻译（返回文本已按需转义 `&` 为 `&amp;`）。
 pub fn translate_ui_markup(current: &str, target: ResolvedLanguage) -> Option<String> {
     translate_ui_text(current, target).map(|s| s.replace('&', "&amp;"))
@@ -172,8 +308,29 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Favorite Songs", "喜爱的歌曲"),
     ("Settings", "设置"),
     ("Preferences", "偏好设置"),
-    ("Back to Sidebar", "返回侧边栏"),
+    ("Show Sidebar", "显示侧边栏"),
+    ("Back", "返回"),
+    ("Back to Settings", "返回设置"),
     ("Personal Library", "个人资料库"),
+    ("All Genres", "全部流派"),
+    ("Featured", "精选"),
+    ("On-Demand Radio", "点播电台"),
+    ("Library Playlist", "资料库播放列表"),
+    ("Retry Loading", "重新加载"),
+    ("Preview", "试听"),
+    ("Remove from Up Next", "从待播清单移除"),
+    ("Add to Up Next", "加入待播清单"),
+    ("Remove from History", "从播放历史移除"),
+    ("No Favorite Songs", "暂无喜爱的歌曲"),
+    (
+        "Mark songs with ★ to create and populate your Favorite Songs playlist.",
+        "点击星标 ★ 喜爱歌曲后，将自动创建并填充你的“喜爱的歌曲”播放列表。",
+    ),
+    (
+        "Sign in required to load personal library",
+        "登录后即可加载个人资料库",
+    ),
+    ("Could not load library", "无法加载个人资料库"),
     // Search / Browse / Empty States
     (
         "Search Apple Music catalog (songs, albums, playlists, artists)...",
@@ -210,6 +367,9 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Loading New music & charts...", "正在加载新歌与排行榜…"),
     ("Refresh New", "刷新新发现"),
     ("Top Songs", "热门歌曲"),
+    ("Loading top songs…", "正在加载热门歌曲…"),
+    ("Top songs could not be loaded.", "无法加载热门歌曲。"),
+    ("No top songs available.", "暂无热门歌曲。"),
     ("Top Albums", "热门专辑"),
     ("Top Playlists", "热门播放列表"),
     ("On-Demand Radio Unavailable", "点播电台暂不可用"),
@@ -242,6 +402,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Play Saved Albums", "播放已保存专辑"),
     ("Shuffle Saved Albums", "随机播放已保存专辑"),
     ("Favorite Artist", "喜爱艺人"),
+    ("Unfavorite Artist", "取消喜爱艺人"),
+    ("Loading track…", "正在缓冲曲目…"),
     ("No Saved Albums", "暂无已保存专辑"),
     (
         "No saved albums were returned for your library.",
@@ -342,6 +504,79 @@ pub const CATALOG: &[(&str, &str)] = &[
         "No active PipeWire stream is currently playing.",
         "当前没有正在播放的 PipeWire 音频流。",
     ),
+    (
+        "PipeWire driver clock matches the track sample rate with zero resampling and 100% unity software volume.",
+        "PipeWire 硬件驱动时钟与曲目采样率完全匹配，零重采样且软件音量锁定 100%。",
+    ),
+    (
+        "Encoded bitstream is passed directly to the AVR over IEC 61937 at unity volume.",
+        "编码码流以 100% 音量经 IEC 61937 直接直通输出至功放设备。",
+    ),
+    (
+        "Dolby Atmos E-AC-3 JOC stream is decoded and rendered through the isolated spatial subprocess.",
+        "杜比全景声 E-AC-3 JOC 音频流正通过独立隔离的空间音频子进程解码渲染。",
+    ),
+    ("Mismatch", "不匹配"),
+    ("Error", "错误"),
+    ("Vol", "音量"),
+    ("Auth Expired", "认证已过期"),
+    ("Apple Music Session Expired", "Apple Music 会话已过期"),
+    (
+        "Open Account & Wrapper settings to re-import cookies.txt or media-user-token.",
+        "请前往“账号与 Wrapper”重新导入 cookies.txt 或 media-user-token。",
+    ),
+    ("DRM / Wrapper Error", "DRM / Wrapper 错误"),
+    (
+        "FairPlay Decryption or Wrapper Error",
+        "FairPlay 解密或 Wrapper 错误",
+    ),
+    (
+        "Verify Wrapper v2 is running on 127.0.0.1 and complete any pending 2FA challenge.",
+        "请确认本地 127.0.0.1 上的 Wrapper v2 正常运行，并完成待处理的双重认证。",
+    ),
+    ("Audio Error", "音频错误"),
+    ("Audio Device or Decoder Error", "音频设备或解码器错误"),
+    (
+        "Check the active PipeWire output sink and retry playback.",
+        "请检查当前 PipeWire 输出设备后重试播放。",
+    ),
+    (
+        "Software volume is below 100%, so PipeWire/Hesper applies floating-point gain scaling.",
+        "软件音量低于 100%，PipeWire / Hesper 正在执行浮点增益缩放。",
+    ),
+    (
+        "Raise software volume to 100% or enable Strict Bit-Perfect mode to lock unity gain.",
+        "将软件音量调至 100%，或开启“严格位精确”模式以锁定单位增益。",
+    ),
+    (
+        "Pause or close other applications outputting to the same DAC so PipeWire can switch clock rates.",
+        "请暂停或关闭占用同一 DAC 的其他音频应用，以便 PipeWire 切换硬件时钟采样率。",
+    ),
+    (
+        "Select a Hi-Res capable USB/optical/HDMI DAC sink or disable Strict mode to allow resampling.",
+        "请选择支持 Hi-Res 的 USB / 光纤 / HDMI DAC 输出设备，或关闭严格模式以允许重采样。",
+    ),
+    (
+        "Dolby Atmos E-AC-3 JOC fell back to 5.1 Core / stereo PCM downmix.",
+        "杜比全景声 E-AC-3 JOC 已回退为 5.1 Core / 立体声 PCM 下混输出。",
+    ),
+    (
+        "Check spatial renderer configuration or disable Strict Bit-Perfect for Atmos fallback.",
+        "请检查空间音频渲染器配置，或关闭严格位精确模式以允许全景声回退输出。",
+    ),
+    ("Shuffle: On", "随机播放：开"),
+    (
+        "Repeat: All (click for Repeat One)",
+        "循环播放：列表循环（点击切换单曲循环）",
+    ),
+    (
+        "Repeat: One (click to turn Off)",
+        "循环播放：单曲循环（点击关闭循环）",
+    ),
+    (
+        "Volume locked at 100% (Strict Bit-Perfect)",
+        "音量已锁定为 100%（严格位精确模式）",
+    ),
     ("Strict Bit-Perfect", "严格位精确"),
     (
         "Lock 100% volume & halt on clock mismatch",
@@ -365,6 +600,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("No lyrics available for this track", "当前曲目暂无歌词"),
     ("Close Fullscreen Lyrics", "关闭全屏歌词"),
     ("Exit Fullscreen Lyrics (Esc)", "退出全屏歌词（Esc）"),
+    ("Enter Fullscreen", "进入全屏"),
+    ("Exit Fullscreen (Esc)", "退出全屏（Esc）"),
     ("Lyrics Settings & Offset Calibration", "歌词设置与延迟校准"),
     ("Lyrics Offset", "歌词偏移"),
     ("Delay lyrics by 10ms", "将歌词延后 10ms"),
@@ -382,16 +619,86 @@ pub const CATALOG: &[(&str, &str)] = &[
         "显示歌词翻译与音译行",
     ),
     ("More Track Actions", "更多曲目操作"),
+    ("More track actions", "更多操作"),
+    ("More Actions", "更多操作项"),
+    ("Play Next", "插播"),
+    ("Play Last", "最后播放"),
+    ("Play Later", "稍后播放"),
+    ("Add to Playlist", "添加到歌单"),
+    ("No playlists available", "暂无可用播放列表"),
+    ("‹  Track Actions", "‹  曲目操作"),
+    ("‹  Back", "‹  返回"),
+    ("Undo Favorite", "取消收藏"),
+    ("Remove from Library", "从资料库中删除"),
+    ("Go to Artist", "前往艺人"),
+    ("Go to Album", "前往专辑"),
+    ("Open Playlist", "打开播放列表"),
+    ("Pin Playlist", "置顶播放列表"),
+    ("Unpin Playlist", "取消置顶播放列表"),
     ("Add to Library", "添加到资料库"),
-    ("Add to Playlist…", "添加到播放列表…"),
-    ("Copy Link", "复制链接"),
+    ("Add to Playlist…", "添加到歌单…"),
+    ("Copy Link", "拷贝链接"),
     ("Track Info", "歌曲信息"),
     ("Create Station", "创建电台"),
     ("Sleep Timer", "定时关闭"),
-    ("Favorite", "喜爱"),
-    ("Favorite Track", "喜爱此歌曲"),
+    ("Favorite", "个人收藏"),
+    ("Favorite Track", "个人收藏此歌曲"),
     ("Suggest Less", "减少推荐"),
+    ("Undo Suggest Less", "取消减少推荐"),
     ("Idle", "空闲"),
+    ("Pinned playlist", "已置顶播放列表"),
+    ("Unpinned playlist", "已取消置顶播放列表"),
+    ("Pin Artist", "置顶艺人"),
+    ("Unpin Artist", "取消置顶艺人"),
+    ("Pinned artist", "已置顶艺人"),
+    ("Unpinned artist", "已取消置顶艺人"),
+    ("Pin Album", "置顶专辑"),
+    ("Unpin Album", "取消置顶专辑"),
+    ("Pinned album", "已置顶专辑"),
+    ("Unpinned album", "已取消置顶专辑"),
+    ("Added to Favorites", "已添加到喜爱"),
+    ("Removed from Favorites", "已取消喜爱"),
+    ("We’ll suggest less like this", "将会减少类似推荐"),
+    ("Sign in to rate items", "请先登录 Apple Music 账号后再评分"),
+    ("More Artist Actions", "更多艺人操作"),
+    ("Creating artist station…", "正在创建艺人电台…"),
+    ("Artist Station", "艺人电台"),
+    (
+        "Sign in to create stations",
+        "请先登录 Apple Music 账号后再创建电台",
+    ),
+    (
+        "No playable tracks found for this artist",
+        "未找到该艺人的可播放曲目",
+    ),
+    (
+        "Catalog artist unavailable for favorite",
+        "该艺人暂无曲库信息，无法收藏",
+    ),
+    (
+        "Sign in to favorite artists",
+        "请先登录 Apple Music 账号后再收藏艺人",
+    ),
+    (
+        "No public Apple Music artist link available",
+        "该艺人暂无可公开分享的 Apple Music 链接",
+    ),
+    (
+        "No public Apple Music station link available",
+        "该电台暂无可公开分享的 Apple Music 链接",
+    ),
+    ("No saved albums for this artist", "该艺人暂无已保存的专辑"),
+    ("Add to Queue", "加入待播队列"),
+    ("Close", "关闭"),
+    ("Added playlist to Library", "已将播放列表添加到资料库"),
+    ("Added album to Library", "已将专辑添加到资料库"),
+    ("Removed album from Library", "已从资料库中移除专辑"),
+    ("Copied Apple Music link", "已复制 Apple Music 链接"),
+    (
+        "This personal playlist has no public shareable Apple Music link",
+        "该个人播放列表暂无可公开分享的 Apple Music 链接",
+    ),
+    ("Queued tracks to play next", "已加入下一首播放"),
     // Settings Page
     (
         "Apple Music credentials and loopback Wrapper v2 FairPlay session.",
@@ -426,16 +733,56 @@ pub const CATALOG: &[(&str, &str)] = &[
         "全景声渲染器：5.1 Core PCM 回退（未安装 orender）",
     ),
     (
+        "orender not installed, using 5.1 Core PCM fallback",
+        "未安装 orender，当前使用 5.1 Core PCM 回退",
+    ),
+    (
+        "Default: orender built-in binaural (KEMAR)",
+        "默认：orender 内置双耳模式 (KEMAR)",
+    ),
+    (
         "Hi-Res Lossless (ALAC ≤192 kHz)",
         "高解析度无损（ALAC ≤192 kHz）",
     ),
     ("Lossless (ALAC ≤48 kHz)", "无损（ALAC ≤48 kHz）"),
-    ("Dolby Atmos (E-AC-3 JOC)", "杜比全景声（E-AC-3 JOC）"),
+    ("Dolby Atmos (E-AC-3 JOC)", "杜比全景声 (E-AC-3 JOC)"),
     ("High Quality (AAC 256 kbps)", "高品质（AAC 256 kbps）"),
+    ("Hi-Res Lossless", "Hi-Res 无损"),
+    ("Lossless", "无损"),
+    ("Dolby Atmos", "杜比全景声"),
+    ("Current Track Quality", "当前曲目音质"),
+    ("Unavailable", "不可用"),
+    ("Switching…", "切换中…"),
+    ("Dolby Atmos Output Mode", "杜比全景声输出模式"),
+    (
+        "Select headphone binaural rendering or Omniphony speaker preset",
+        "选择耳机双耳渲染或 Omniphony 扬声器预设",
+    ),
+    ("Headphones (Binaural)", "耳机（双耳渲染）"),
+    ("2.0 Stereo Speakers", "2.0 立体声音箱"),
+    ("2.1 Stereo + Subwoofer", "2.1 立体声 + 低音炮"),
+    ("4.0 Quad Speakers", "4.0 四声道"),
+    ("4.1 Quad + Subwoofer", "4.1 四声道 + 低音炮"),
+    ("5.0 Surround Speakers", "5.0 环绕音箱"),
+    ("5.1 Surround Speakers", "5.1 环绕音箱"),
+    ("6.1 Surround Speakers", "6.1 环绕音箱"),
+    ("7.1 Surround Speakers", "7.1 环绕音箱"),
+    ("5.1.2 Atmos Speakers", "5.1.2 全景声音箱"),
+    ("7.1.2 Atmos Speakers", "7.1.2 全景声音箱"),
+    ("7.1.4 Atmos Speakers", "7.1.4 全景声音箱"),
+    ("9.1.6 Atmos Speakers", "9.1.6 全景声音箱"),
+    ("Custom HRTF (.sofa)", "自定义 HRTF (.sofa)"),
+    ("Custom Speaker Layout (.yaml)", "自定义扬声器布局 (.yaml)"),
+    ("Choose…", "选择…"),
+    ("Reset Default", "恢复默认"),
     ("HDMI IEC 61937 Passthrough", "HDMI IEC 61937 直通"),
     (
         "Bitstream E-AC-3 to compatible HDMI sinks when Dolby Atmos priority is selected",
         "选择杜比全景声优先级时，将 E-AC-3 源码直通至兼容的 HDMI 输出设备",
+    ),
+    (
+        "No IEC 61937 E-AC-3 compatible HDMI output device detected",
+        "未检测到支持 IEC 61937 E-AC-3 直通的 HDMI 输出设备",
     ),
     ("PipeWire Hi-Res Config", "PipeWire Hi-Res 配置"),
     ("Copy Config", "复制配置"),
@@ -443,16 +790,10 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Lyrics Offset Calibration", "歌词延迟校准"),
     (
         "Stored per active output sink and route mode (-2000 to +2000 ms; positive advances lyrics).",
-        "按当前输出设备与路由模式分别保存（-2000 至 +2000 ms；正值提前歌词）。",
+        "按当前输出设备与自动识别的音频路由分别保存（-2000 至 +2000 ms；正值提前歌词）。",
     ),
     ("Active Output Sink", "当前输出设备"),
     ("Default PipeWire Sink", "默认 PipeWire 输出设备"),
-    ("Output Route Mode", "输出路由模式"),
-    ("Calibration Route Mode", "校准路由模式"),
-    (
-        "Select which output route's lyrics sync offset to edit",
-        "选择要编辑歌词同步偏移的输出路由",
-    ),
     ("PCM Bit-Perfect", "PCM 位精确"),
     ("PCM Standard", "PCM 标准"),
     ("Atmos Binaural", "全景声双耳渲染"),
@@ -464,10 +805,10 @@ pub const CATALOG: &[(&str, &str)] = &[
         "微调音频输出与 TTML 歌词的同步时间差",
     ),
     ("Quick Fine-Tuning", "快捷微调"),
-    ("Appearance & Compositor Blur", "外观与合成器模糊"),
+    ("Appearance", "外观"),
     (
-        "Window-level ext-background-effect-v1 region declaration respects Hyprland blur settings.",
-        "窗口级 ext-background-effect-v1 区域声明与界面语言设置，遵循 Hyprland 模糊配置。",
+        "Interface language and dynamic color scheme.",
+        "界面语言与动态专辑主题配色。",
     ),
     ("Language", "界面语言"),
     (
@@ -475,14 +816,6 @@ pub const CATALOG: &[(&str, &str)] = &[
         "跟随系统区域设置（LANG / LC_ALL）或手动指定界面语言",
     ),
     ("Follow System", "跟随系统"),
-    (
-        "Translucent Window & Compositor Blur",
-        "半透明窗口与合成器模糊",
-    ),
-    (
-        "Enable translucent surface and Wayland/Hyprland ext-background-effect-v1 blur (off by default)",
-        "启用半透明表面及 Wayland/Hyprland 背景模糊（默认关闭）",
-    ),
     ("Desktop Integration", "桌面集成"),
     (
         "MPRIS2 media controls and Wayland idle inhibition for hypridle.",
@@ -553,6 +886,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Save & Check", "保存并检测"),
     ("Health & Protocol", "健康状态与协议"),
     ("Not checked", "尚未检测"),
+    ("Restore Cached Session", "恢复缓存会话"),
     ("Apple ID", "Apple ID"),
     ("Password", "密码"),
     ("Wrapper v2 Session", "Wrapper v2 会话"),
@@ -691,23 +1025,85 @@ mod tests {
             "Hi-Res Lossless (ALAC ≤192 kHz)",
             "Lossless (ALAC ≤48 kHz)",
             "Dolby Atmos (E-AC-3 JOC)",
+            "Hi-Res Lossless",
+            "Lossless",
+            "Dolby Atmos",
+            "Current Track Quality",
+            "Unavailable",
+            "Dolby Atmos Output Mode",
+            "Headphones (Binaural)",
+            "2.0 Stereo Speakers",
+            "2.1 Stereo + Subwoofer",
+            "4.0 Quad Speakers",
+            "4.1 Quad + Subwoofer",
+            "5.0 Surround Speakers",
+            "5.1 Surround Speakers",
+            "6.1 Surround Speakers",
+            "7.1 Surround Speakers",
+            "5.1.2 Atmos Speakers",
+            "7.1.2 Atmos Speakers",
+            "7.1.4 Atmos Speakers",
+            "9.1.6 Atmos Speakers",
+            "Custom HRTF (.sofa)",
+            "Custom Speaker Layout (.yaml)",
+            "Choose…",
+            "Reset Default",
             "High Quality (AAC 256 kbps)",
             "HDMI IEC 61937 Passthrough",
             "Bitstream E-AC-3 to compatible HDMI sinks when Dolby Atmos priority is selected",
-            "Calibration Route Mode",
-            "Select which output route's lyrics sync offset to edit",
+            "No IEC 61937 E-AC-3 compatible HDMI output device detected",
             "PCM Bit-Perfect",
             "PCM Standard",
             "Atmos Binaural",
             "Atmos Multichannel",
             "HDMI Passthrough",
             "Follow System",
+            "Restore Cached Session",
         ] {
             let zh = translate_ui_text(m3_key, ResolvedLanguage::ZhCn).unwrap_or_else(|| {
                 panic!("missing zh_CN translation for M3/settings key `{m3_key}`")
             });
             assert_ne!(zh, m3_key);
             assert_eq!(translate_ui_text(zh, ResolvedLanguage::En), Some(m3_key));
+        }
+
+        for menu_key in [
+            "Play",
+            "Shuffle",
+            "Play Next",
+            "Play Last",
+            "Add to Playlist",
+            "Create Station",
+            "Favorite",
+            "Undo Favorite",
+            "Suggest Less",
+            "Add to Library",
+            "Remove from Library",
+            "Pin Playlist",
+            "Unpin Playlist",
+            "Pin Artist",
+            "Unpin Artist",
+            "Pin Album",
+            "Unpin Album",
+            "Pinned album",
+            "Unpinned album",
+            "Added to Favorites",
+            "Removed from Favorites",
+            "We’ll suggest less like this",
+            "Sign in to rate items",
+            "Go to Artist",
+            "Go to Album",
+            "Open Playlist",
+            "Track Info",
+            "Copy Link",
+            "More Artist Actions",
+            "Explicit",
+            "No public Apple Music station link available",
+        ] {
+            let zh = translate_ui_text(menu_key, ResolvedLanguage::ZhCn)
+                .unwrap_or_else(|| panic!("missing zh_CN translation for menu key `{menu_key}`"));
+            assert_ne!(zh, menu_key);
+            assert_eq!(translate_ui_text(zh, ResolvedLanguage::En), Some(menu_key));
         }
     }
 
@@ -731,6 +1127,41 @@ mod tests {
         );
         assert_eq!(
             translate_ui_text("Bohemian Rhapsody - Queen", ResolvedLanguage::ZhCn),
+            None
+        );
+    }
+
+    #[test]
+    fn formats_and_translates_song_counts_bidirectionally() {
+        assert_eq!(format_song_count_for(1, ResolvedLanguage::En), "1 song");
+        assert_eq!(format_song_count_for(24, ResolvedLanguage::En), "24 songs");
+        assert_eq!(format_song_count_for(1, ResolvedLanguage::ZhCn), "1 首歌曲");
+        assert_eq!(
+            format_song_count_for(24, ResolvedLanguage::ZhCn),
+            "24 首歌曲"
+        );
+        assert_eq!(
+            translate_song_count_text("24 songs", ResolvedLanguage::ZhCn).as_deref(),
+            Some("24 首歌曲")
+        );
+        assert_eq!(
+            translate_song_count_text("1 song", ResolvedLanguage::ZhCn).as_deref(),
+            Some("1 首歌曲")
+        );
+        assert_eq!(
+            translate_song_count_text("1 首歌曲", ResolvedLanguage::En).as_deref(),
+            Some("1 song")
+        );
+        assert_eq!(
+            translate_song_count_text("24 首歌曲 · 1:18:32", ResolvedLanguage::En).as_deref(),
+            Some("24 songs · 1:18:32")
+        );
+        assert_eq!(
+            translate_song_count_text("24 songs · 1:18:32", ResolvedLanguage::ZhCn).as_deref(),
+            Some("24 首歌曲 · 1:18:32")
+        );
+        assert_eq!(
+            translate_song_count_text("Not a song count", ResolvedLanguage::ZhCn),
             None
         );
     }

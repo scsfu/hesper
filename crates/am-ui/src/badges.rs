@@ -1,6 +1,9 @@
 //! Bit-Perfect / 硬件直通徽章表现层与 PipeWire Hi-Res 配置引导辅助模块。
 
-use am_core::{BitPerfectBadge, HiresPipewireConfigGuide, NonBitPerfectReason, PlaybackError};
+use am_core::{
+    BitPerfectBadge, HiresPipewireConfigGuide, NonBitPerfectReason, PlaybackError,
+    ResolvedLanguage, active_language, tr_for,
+};
 
 /// 徽章语义色调。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +61,15 @@ pub fn format_hires_pipewire_guide() -> HiresGuidePresentation {
 
 /// 将 `am-core` 的 [`BitPerfectBadge`] 映射为 UI 展示色调与文本。
 pub fn format_badge_presentation(badge: &BitPerfectBadge) -> (BadgeTone, String) {
-    let details = describe_badge(badge);
+    format_badge_presentation_for(badge, active_language())
+}
+
+/// 按指定语言将 `am-core` 的 [`BitPerfectBadge`] 映射为 UI 展示色调与文本。
+pub fn format_badge_presentation_for(
+    badge: &BitPerfectBadge,
+    lang: ResolvedLanguage,
+) -> (BadgeTone, String) {
+    let details = describe_badge_for(badge, lang);
     (details.tone, details.pill_text)
 }
 
@@ -67,10 +78,19 @@ pub fn format_compact_badge_label(
     badge: &BitPerfectBadge,
     playback_error: Option<&PlaybackError>,
 ) -> String {
+    format_compact_badge_label_for(badge, playback_error, active_language())
+}
+
+/// 按指定语言为底部播放栏紧凑状态芯片生成短文本标签。
+pub fn format_compact_badge_label_for(
+    badge: &BitPerfectBadge,
+    playback_error: Option<&PlaybackError>,
+    lang: ResolvedLanguage,
+) -> String {
     if let Some(err) = playback_error {
         return match err {
-            PlaybackError::ClockMismatch { .. } => "Mismatch".to_string(),
-            _ => "Error".to_string(),
+            PlaybackError::ClockMismatch { .. } => tr_for(lang, "Mismatch").to_string(),
+            _ => tr_for(lang, "Error").to_string(),
         };
     }
     match badge {
@@ -80,7 +100,7 @@ pub fn format_compact_badge_label(
         BitPerfectBadge::NonBitPerfect {
             reason: NonBitPerfectReason::SoftwareVolumeActive,
             ..
-        } => "Vol".to_string(),
+        } => tr_for(lang, "Vol").to_string(),
         BitPerfectBadge::NonBitPerfect {
             track_hz,
             output_hz,
@@ -90,20 +110,34 @@ pub fn format_compact_badge_label(
             format!("IEC {}k", format_khz(*carrier_hz))
         }
         BitPerfectBadge::AtmosRendered { .. } => "Atmos".to_string(),
-        BitPerfectBadge::Inactive => "Audio".to_string(),
+        BitPerfectBadge::Inactive => tr_for(lang, "Audio").to_string(),
     }
 }
 
 /// 生成包含可操作诊断与 PipeWire 指引建议的完整徽章描述。
 pub fn describe_badge(badge: &BitPerfectBadge) -> BadgeDetails {
+    describe_badge_for(badge, active_language())
+}
+
+/// 按指定语言生成包含可操作诊断与 PipeWire 指引建议的完整徽章描述。
+pub fn describe_badge_for(badge: &BitPerfectBadge, lang: ResolvedLanguage) -> BadgeDetails {
+    let zh = lang == ResolvedLanguage::ZhCn;
     match badge {
         BitPerfectBadge::BitPerfect { rate_hz, bit_depth } => {
             let rate_str = format_khz(*rate_hz);
             BadgeDetails {
                 tone: BadgeTone::Green,
-                pill_text: format!("Bit-Perfect · {bit_depth}bit / {rate_str} kHz"),
-                headline: format!("Bit-Perfect Direct Output ({bit_depth}-bit / {rate_str} kHz)"),
-                explanation: "PipeWire driver clock matches the track sample rate with zero resampling and 100% unity software volume.".to_string(),
+                pill_text: if zh {
+                    format!("位精确 · {bit_depth}bit / {rate_str} kHz")
+                } else {
+                    format!("Bit-Perfect · {bit_depth}bit / {rate_str} kHz")
+                },
+                headline: if zh {
+                    format!("位精确直出（{bit_depth}-bit / {rate_str} kHz）")
+                } else {
+                    format!("Bit-Perfect Direct Output ({bit_depth}-bit / {rate_str} kHz)")
+                },
+                explanation: tr_for(lang, "PipeWire driver clock matches the track sample rate with zero resampling and 100% unity software volume.").to_string(),
                 action_hint: None,
                 recommends_hires_guide: false,
             }
@@ -116,11 +150,19 @@ pub fn describe_badge(badge: &BitPerfectBadge) -> BadgeDetails {
             let track_str = format_khz(*track_hz);
             let output_str = format_khz(*output_hz);
             let (reason_tag, explanation, action_hint, recommends_hires_guide) =
-                describe_non_bit_perfect_reason(reason, *track_hz, *output_hz);
+                describe_non_bit_perfect_reason(reason, *track_hz, *output_hz, lang);
             BadgeDetails {
                 tone: BadgeTone::Yellow,
-                pill_text: format!("Non-Bit-Perfect ({track_str} -> {output_str} kHz · {reason_tag})"),
-                headline: format!("Non-Bit-Perfect Output ({track_str} -> {output_str} kHz)"),
+                pill_text: if zh {
+                    format!("非位精确（{track_str} → {output_str} kHz · {reason_tag}）")
+                } else {
+                    format!("Non-Bit-Perfect ({track_str} -> {output_str} kHz · {reason_tag})")
+                },
+                headline: if zh {
+                    format!("非位精确输出（{track_str} → {output_str} kHz）")
+                } else {
+                    format!("Non-Bit-Perfect Output ({track_str} -> {output_str} kHz)")
+                },
                 explanation,
                 action_hint: Some(action_hint),
                 recommends_hires_guide,
@@ -130,9 +172,17 @@ pub fn describe_badge(badge: &BitPerfectBadge) -> BadgeDetails {
             let rate_str = format_khz(*carrier_hz);
             BadgeDetails {
                 tone: BadgeTone::Green,
-                pill_text: format!("IEC61937 直通 · {rate_str} kHz"),
-                headline: format!("HDMI IEC 61937 Passthrough ({rate_str} kHz carrier)"),
-                explanation: "Encoded bitstream is passed directly to the AVR over IEC 61937 at unity volume.".to_string(),
+                pill_text: if zh {
+                    format!("IEC61937 直通 · {rate_str} kHz")
+                } else {
+                    format!("IEC 61937 Passthrough · {rate_str} kHz")
+                },
+                headline: if zh {
+                    format!("HDMI IEC 61937 源码直通（{rate_str} kHz 载波）")
+                } else {
+                    format!("HDMI IEC 61937 Passthrough ({rate_str} kHz carrier)")
+                },
+                explanation: tr_for(lang, "Encoded bitstream is passed directly to the AVR over IEC 61937 at unity volume.").to_string(),
                 action_hint: None,
                 recommends_hires_guide: false,
             }
@@ -140,16 +190,20 @@ pub fn describe_badge(badge: &BitPerfectBadge) -> BadgeDetails {
         BitPerfectBadge::AtmosRendered { renderer } => BadgeDetails {
             tone: BadgeTone::Green,
             pill_text: format!("Atmos · {renderer}"),
-            headline: format!("Spatial Audio Rendered via {renderer}"),
-            explanation: "Dolby Atmos E-AC-3 JOC stream is decoded and rendered through the isolated spatial subprocess.".to_string(),
+            headline: if zh {
+                format!("空间音频渲染（{renderer}）")
+            } else {
+                format!("Spatial Audio Rendered via {renderer}")
+            },
+            explanation: tr_for(lang, "Dolby Atmos E-AC-3 JOC stream is decoded and rendered through the isolated spatial subprocess.").to_string(),
             action_hint: None,
             recommends_hires_guide: false,
         },
         BitPerfectBadge::Inactive => BadgeDetails {
             tone: BadgeTone::Neutral,
-            pill_text: "Idle".to_string(),
-            headline: "Audio Output Idle".to_string(),
-            explanation: "No active PipeWire stream is currently playing.".to_string(),
+            pill_text: tr_for(lang, "Idle").to_string(),
+            headline: tr_for(lang, "Audio Output Idle").to_string(),
+            explanation: tr_for(lang, "No active PipeWire stream is currently playing.").to_string(),
             action_hint: None,
             recommends_hires_guide: false,
         },
@@ -162,16 +216,33 @@ pub fn describe_clock_mismatch(
     actual_hz: u32,
     reason: &NonBitPerfectReason,
 ) -> BadgeDetails {
+    describe_clock_mismatch_for(requested_hz, actual_hz, reason, active_language())
+}
+
+/// 按指定语言为 Strict 模式触发的 `ClockMismatch` 生成明确的红色错误状态展示。
+pub fn describe_clock_mismatch_for(
+    requested_hz: u32,
+    actual_hz: u32,
+    reason: &NonBitPerfectReason,
+    lang: ResolvedLanguage,
+) -> BadgeDetails {
+    let zh = lang == ResolvedLanguage::ZhCn;
     let req_str = format_khz(requested_hz);
     let act_str = format_khz(actual_hz);
     let (reason_tag, explanation, action_hint, recommends_hires_guide) =
-        describe_non_bit_perfect_reason(reason, requested_hz, actual_hz);
+        describe_non_bit_perfect_reason(reason, requested_hz, actual_hz, lang);
     BadgeDetails {
         tone: BadgeTone::Error,
-        pill_text: format!("Clock Mismatch · {req_str} -> {act_str} kHz ({reason_tag})"),
-        headline: format!(
-            "Strict Bit-Perfect Halted ({req_str} kHz requested, driver at {act_str} kHz)"
-        ),
+        pill_text: if zh {
+            format!("时钟不匹配 · {req_str} → {act_str} kHz（{reason_tag}）")
+        } else {
+            format!("Clock Mismatch · {req_str} -> {act_str} kHz ({reason_tag})")
+        },
+        headline: if zh {
+            format!("严格位精确已停止（请求 {req_str} kHz，硬件驱动当前 {act_str} kHz）")
+        } else {
+            format!("Strict Bit-Perfect Halted ({req_str} kHz requested, driver at {act_str} kHz)")
+        },
         explanation,
         action_hint: Some(action_hint),
         recommends_hires_guide,
@@ -180,41 +251,53 @@ pub fn describe_clock_mismatch(
 
 /// 将任意 [`PlaybackError`] 映射为徽章与错误详情展示。
 pub fn describe_playback_error(err: &PlaybackError) -> BadgeDetails {
+    describe_playback_error_for(err, active_language())
+}
+
+/// 按指定语言将任意 [`PlaybackError`] 映射为徽章与错误详情展示。
+pub fn describe_playback_error_for(err: &PlaybackError, lang: ResolvedLanguage) -> BadgeDetails {
     match err {
         PlaybackError::ClockMismatch {
             requested_hz,
             actual_hz,
             reason,
-        } => describe_clock_mismatch(*requested_hz, *actual_hz, reason),
+        } => describe_clock_mismatch_for(*requested_hz, *actual_hz, reason, lang),
         PlaybackError::AuthExpired(detail) => BadgeDetails {
             tone: BadgeTone::Error,
-            pill_text: "Auth Expired".to_string(),
-            headline: "Apple Music Session Expired".to_string(),
+            pill_text: tr_for(lang, "Auth Expired").to_string(),
+            headline: tr_for(lang, "Apple Music Session Expired").to_string(),
             explanation: detail.clone(),
             action_hint: Some(
-                "Open Account & Wrapper settings to re-import cookies.txt or media-user-token."
-                    .to_string(),
+                tr_for(
+                    lang,
+                    "Open Account & Wrapper settings to re-import cookies.txt or media-user-token.",
+                )
+                .to_string(),
             ),
             recommends_hires_guide: false,
         },
         PlaybackError::DrmFailure(detail) => BadgeDetails {
             tone: BadgeTone::Error,
-            pill_text: "DRM / Wrapper Error".to_string(),
-            headline: "FairPlay Decryption or Wrapper Error".to_string(),
+            pill_text: tr_for(lang, "DRM / Wrapper Error").to_string(),
+            headline: tr_for(lang, "FairPlay Decryption or Wrapper Error").to_string(),
             explanation: detail.clone(),
             action_hint: Some(
-                "Verify Wrapper v2 is running on 127.0.0.1 and complete any pending 2FA challenge."
-                    .to_string(),
+                tr_for(
+                    lang,
+                    "Verify Wrapper v2 is running on 127.0.0.1 and complete any pending 2FA challenge.",
+                )
+                .to_string(),
             ),
             recommends_hires_guide: false,
         },
         PlaybackError::AudioFailure(detail) => BadgeDetails {
             tone: BadgeTone::Error,
-            pill_text: "Audio Error".to_string(),
-            headline: "Audio Device or Decoder Error".to_string(),
+            pill_text: tr_for(lang, "Audio Error").to_string(),
+            headline: tr_for(lang, "Audio Device or Decoder Error").to_string(),
             explanation: detail.clone(),
             action_hint: Some(
-                "Check the active PipeWire output sink and retry playback.".to_string(),
+                tr_for(lang, "Check the active PipeWire output sink and retry playback.")
+                    .to_string(),
             ),
             recommends_hires_guide: false,
         },
@@ -225,52 +308,114 @@ fn describe_non_bit_perfect_reason(
     reason: &NonBitPerfectReason,
     track_hz: u32,
     output_hz: u32,
+    lang: ResolvedLanguage,
 ) -> (&'static str, String, String, bool) {
+    let zh = lang == ResolvedLanguage::ZhCn;
     let track_str = format_khz(track_hz);
     let output_str = format_khz(output_hz);
     match reason {
         NonBitPerfectReason::SoftwareVolumeActive => (
-            "SoftwareVolumeActive",
-            "Software volume is below 100%, so PipeWire/Hesper applies floating-point gain scaling."
-                .to_string(),
-            "Raise software volume to 100% or enable Strict Bit-Perfect mode to lock unity gain."
-                .to_string(),
+            if zh {
+                "软件音量缩放"
+            } else {
+                "SoftwareVolumeActive"
+            },
+            tr_for(
+                lang,
+                "Software volume is below 100%, so PipeWire/Hesper applies floating-point gain scaling.",
+            )
+            .to_string(),
+            tr_for(
+                lang,
+                "Raise software volume to 100% or enable Strict Bit-Perfect mode to lock unity gain.",
+            )
+            .to_string(),
             false,
         ),
         NonBitPerfectReason::AllowedRatesNotConfigured => (
-            "AllowedRatesNotConfigured",
-            format!(
-                "PipeWire default.clock.allowed-rates does not permit {track_str} kHz (driver locked at {output_str} kHz)."
-            ),
-            format!(
-                "Install {} with [ 44100 48000 88200 96000 176400 192000 ] and restart PipeWire.",
-                HiresPipewireConfigGuide::RELATIVE_CONF_PATH
-            ),
+            if zh {
+                "未配置允许采样率"
+            } else {
+                "AllowedRatesNotConfigured"
+            },
+            if zh {
+                format!(
+                    "PipeWire 的 default.clock.allowed-rates 未允许 {track_str} kHz（当前驱动锁定于 {output_str} kHz）。"
+                )
+            } else {
+                format!(
+                    "PipeWire default.clock.allowed-rates does not permit {track_str} kHz (driver locked at {output_str} kHz)."
+                )
+            },
+            if zh {
+                format!(
+                    "请配置 {} 加入 [ 44100 48000 88200 96000 176400 192000 ] 并重启 PipeWire。",
+                    HiresPipewireConfigGuide::RELATIVE_CONF_PATH
+                )
+            } else {
+                format!(
+                    "Install {} with [ 44100 48000 88200 96000 176400 192000 ] and restart PipeWire.",
+                    HiresPipewireConfigGuide::RELATIVE_CONF_PATH
+                )
+            },
             true,
         ),
         NonBitPerfectReason::ClockLockedByOtherStream => (
-            "ClockLockedByOtherStream",
-            format!(
-                "Another active audio stream (e.g., browser or desktop audio) is holding the hardware clock at {output_str} kHz instead of {track_str} kHz."
-            ),
-            "Pause or close other applications outputting to the same DAC so PipeWire can switch clock rates."
-                .to_string(),
+            if zh {
+                "时钟被其他音频流占用"
+            } else {
+                "ClockLockedByOtherStream"
+            },
+            if zh {
+                format!(
+                    "其他正在播放的音频流（如浏览器或桌面音频）正将硬件时钟锁定在 {output_str} kHz，无法切换至 {track_str} kHz。"
+                )
+            } else {
+                format!(
+                    "Another active audio stream (e.g., browser or desktop audio) is holding the hardware clock at {output_str} kHz instead of {track_str} kHz."
+                )
+            },
+            tr_for(
+                lang,
+                "Pause or close other applications outputting to the same DAC so PipeWire can switch clock rates.",
+            )
+            .to_string(),
             true,
         ),
         NonBitPerfectReason::SinkFormatUnsupported => (
-            "SinkFormatUnsupported",
-            format!(
-                "The selected output sink does not advertise native hardware support for {track_str} kHz (operating at {output_str} kHz)."
-            ),
-            "Select a Hi-Res capable USB/optical/HDMI DAC sink or disable Strict mode to allow resampling."
-                .to_string(),
+            if zh {
+                "输出设备不支持该采样率"
+            } else {
+                "SinkFormatUnsupported"
+            },
+            if zh {
+                format!(
+                    "当前输出设备未声明原生支持 {track_str} kHz（实际运行于 {output_str} kHz）。"
+                )
+            } else {
+                format!(
+                    "The selected output sink does not advertise native hardware support for {track_str} kHz (operating at {output_str} kHz)."
+                )
+            },
+            tr_for(
+                lang,
+                "Select a Hi-Res capable USB/optical/HDMI DAC sink or disable Strict mode to allow resampling.",
+            )
+            .to_string(),
             false,
         ),
         NonBitPerfectReason::AtmosDownmixed => (
-            "AtmosDownmixed",
-            "Dolby Atmos E-AC-3 JOC fell back to 5.1 Core / stereo PCM downmix.".to_string(),
-            "Check spatial renderer configuration or disable Strict Bit-Perfect for Atmos fallback."
-                .to_string(),
+            if zh { "全景声下混" } else { "AtmosDownmixed" },
+            tr_for(
+                lang,
+                "Dolby Atmos E-AC-3 JOC fell back to 5.1 Core / stereo PCM downmix.",
+            )
+            .to_string(),
+            tr_for(
+                lang,
+                "Check spatial renderer configuration or disable Strict Bit-Perfect for Atmos fallback.",
+            )
+            .to_string(),
             false,
         ),
     }
@@ -290,25 +435,31 @@ mod tests {
 
     #[test]
     fn formats_green_yellow_and_idle_badges() {
-        let (tone, text) = format_badge_presentation(&BitPerfectBadge::BitPerfect {
-            rate_hz: 96_000,
-            bit_depth: 24,
-        });
+        let (tone, text) = format_badge_presentation_for(
+            &BitPerfectBadge::BitPerfect {
+                rate_hz: 96_000,
+                bit_depth: 24,
+            },
+            ResolvedLanguage::En,
+        );
         assert_eq!(tone, BadgeTone::Green);
         assert!(text.contains("96 kHz"));
         assert!(text.contains("24bit"));
 
-        let (tone, text) = format_badge_presentation(&BitPerfectBadge::NonBitPerfect {
-            track_hz: 44_100,
-            output_hz: 48_000,
-            reason: NonBitPerfectReason::AllowedRatesNotConfigured,
-        });
+        let (tone, text) = format_badge_presentation_for(
+            &BitPerfectBadge::NonBitPerfect {
+                track_hz: 44_100,
+                output_hz: 48_000,
+                reason: NonBitPerfectReason::AllowedRatesNotConfigured,
+            },
+            ResolvedLanguage::En,
+        );
         assert_eq!(tone, BadgeTone::Yellow);
         assert!(text.contains("44.1 -> 48 kHz"));
         assert!(text.contains("AllowedRatesNotConfigured"));
 
         assert_eq!(
-            format_badge_presentation(&BitPerfectBadge::Inactive).0,
+            format_badge_presentation_for(&BitPerfectBadge::Inactive, ResolvedLanguage::En).0,
             BadgeTone::Neutral
         );
     }
@@ -336,11 +487,14 @@ mod tests {
         ];
 
         for (reason, expects_guide, expected_fragment) in cases {
-            let details = describe_badge(&BitPerfectBadge::NonBitPerfect {
-                track_hz: 192_000,
-                output_hz: 48_000,
-                reason: reason.clone(),
-            });
+            let details = describe_badge_for(
+                &BitPerfectBadge::NonBitPerfect {
+                    track_hz: 192_000,
+                    output_hz: 48_000,
+                    reason: reason.clone(),
+                },
+                ResolvedLanguage::En,
+            );
             assert_eq!(details.tone, BadgeTone::Yellow);
             assert_eq!(details.recommends_hires_guide, expects_guide);
             let combined = format!(
@@ -357,15 +511,21 @@ mod tests {
 
     #[test]
     fn describes_passthrough_atmos_and_strict_clock_mismatch_error() {
-        let passthrough = describe_badge(&BitPerfectBadge::PassthroughIec61937 {
-            carrier_hz: 192_000,
-        });
+        let passthrough = describe_badge_for(
+            &BitPerfectBadge::PassthroughIec61937 {
+                carrier_hz: 192_000,
+            },
+            ResolvedLanguage::En,
+        );
         assert_eq!(passthrough.tone, BadgeTone::Green);
         assert!(passthrough.pill_text.contains("192 kHz"));
 
-        let atmos = describe_badge(&BitPerfectBadge::AtmosRendered {
-            renderer: "orender".to_string(),
-        });
+        let atmos = describe_badge_for(
+            &BitPerfectBadge::AtmosRendered {
+                renderer: "orender".to_string(),
+            },
+            ResolvedLanguage::En,
+        );
         assert_eq!(atmos.tone, BadgeTone::Green);
         assert!(atmos.pill_text.contains("orender"));
 
@@ -374,7 +534,7 @@ mod tests {
             actual_hz: 48_000,
             reason: NonBitPerfectReason::AllowedRatesNotConfigured,
         };
-        let details = describe_playback_error(&err);
+        let details = describe_playback_error_for(&err, ResolvedLanguage::En);
         assert_eq!(details.tone, BadgeTone::Error);
         assert_eq!(details.tone.css_class(), Some("hesper-badge-error"));
         assert!(details.recommends_hires_guide);
@@ -405,51 +565,100 @@ mod tests {
     #[test]
     fn formats_compact_badge_labels() {
         assert_eq!(
-            format_compact_badge_label(&BitPerfectBadge::Inactive, None),
+            format_compact_badge_label_for(&BitPerfectBadge::Inactive, None, ResolvedLanguage::En),
             "Audio"
         );
         assert_eq!(
-            format_compact_badge_label(
+            format_compact_badge_label_for(
                 &BitPerfectBadge::BitPerfect {
                     rate_hz: 96_000,
                     bit_depth: 24
                 },
-                None
+                None,
+                ResolvedLanguage::En,
             ),
             "24/96"
         );
         assert_eq!(
-            format_compact_badge_label(
+            format_compact_badge_label_for(
                 &BitPerfectBadge::NonBitPerfect {
                     track_hz: 44_100,
                     output_hz: 48_000,
                     reason: NonBitPerfectReason::SoftwareVolumeActive,
                 },
-                None
+                None,
+                ResolvedLanguage::En,
             ),
             "Vol"
         );
         assert_eq!(
-            format_compact_badge_label(
+            format_compact_badge_label_for(
                 &BitPerfectBadge::NonBitPerfect {
                     track_hz: 44_100,
                     output_hz: 48_000,
                     reason: NonBitPerfectReason::AllowedRatesNotConfigured,
                 },
-                None
+                None,
+                ResolvedLanguage::En,
             ),
             "44.1→48"
         );
         assert_eq!(
-            format_compact_badge_label(
+            format_compact_badge_label_for(
                 &BitPerfectBadge::Inactive,
                 Some(&PlaybackError::ClockMismatch {
                     requested_hz: 96_000,
                     actual_hz: 48_000,
                     reason: NonBitPerfectReason::AllowedRatesNotConfigured,
-                })
+                }),
+                ResolvedLanguage::En,
             ),
             "Mismatch"
+        );
+    }
+
+    #[test]
+    fn describes_audio_output_states_in_simplified_chinese() {
+        let idle = describe_badge_for(&BitPerfectBadge::Inactive, ResolvedLanguage::ZhCn);
+        assert_eq!(idle.headline, "音频输出空闲");
+        assert_eq!(idle.explanation, "当前没有正在播放的 PipeWire 音频流。");
+        assert_eq!(
+            format_compact_badge_label_for(
+                &BitPerfectBadge::Inactive,
+                None,
+                ResolvedLanguage::ZhCn
+            ),
+            "音频"
+        );
+        let bp = describe_badge_for(
+            &BitPerfectBadge::BitPerfect {
+                rate_hz: 96_000,
+                bit_depth: 24,
+            },
+            ResolvedLanguage::ZhCn,
+        );
+        assert!(bp.headline.contains("位精确直出"));
+        assert!(bp.explanation.contains("PipeWire"));
+        let err = describe_playback_error_for(
+            &PlaybackError::ClockMismatch {
+                requested_hz: 96_000,
+                actual_hz: 48_000,
+                reason: NonBitPerfectReason::AllowedRatesNotConfigured,
+            },
+            ResolvedLanguage::ZhCn,
+        );
+        assert!(err.headline.contains("严格位精确已停止"));
+        assert_eq!(
+            format_compact_badge_label_for(
+                &BitPerfectBadge::Inactive,
+                Some(&PlaybackError::ClockMismatch {
+                    requested_hz: 96_000,
+                    actual_hz: 48_000,
+                    reason: NonBitPerfectReason::AllowedRatesNotConfigured,
+                }),
+                ResolvedLanguage::ZhCn,
+            ),
+            "不匹配"
         );
     }
 }

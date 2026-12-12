@@ -5,14 +5,15 @@ template $HesperAccountPage: Adw.NavigationPage {
   title: "Account & Wrapper v2";
   tag: "account";
 
-  child: Gtk.ScrolledWindow {
+  child: Gtk.ScrolledWindow account_scroll {
     hscrollbar-policy: never;
     vexpand: true;
     hexpand: true;
+    styles ["hesper-settings-surface"]
 
     Adw.Clamp {
-      maximum-size: 620;
-      margin-top: 16;
+      maximum-size: 760;
+      margin-top: 56;
       margin-bottom: 24;
       margin-start: 16;
       margin-end: 16;
@@ -120,6 +121,13 @@ template $HesperAccountPage: Adw.NavigationPage {
             title: "Health & Protocol";
             subtitle: "Not checked";
             use-markup: false;
+
+            [suffix]
+            Gtk.Button wrapper_restore_btn {
+              label: "Restore Cached Session";
+              valign: center;
+              visible: false;
+            }
           }
 
           Adw.EntryRow wrapper_apple_id_entry {

@@ -6,11 +6,19 @@
     <file preprocess="xml-stripblanks">ui/lyrics_page.ui</file>
     <file preprocess="xml-stripblanks">ui/account_page.ui</file>
     <file preprocess="xml-stripblanks">ui/settings_page.ui</file>
+    <file>icons/scalable/apps/io.github.scsfu.Hesper.svg</file>
     <file>icons/scalable/actions/hesper-lyrics-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-autoplay-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-star-outline-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-star-filled-badge-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-artist-star-outline-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-track-playing-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-explicit-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-link-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-station-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-play-next-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-play-last-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-suggest-less-symbolic.svg</file>
     <file>style.css</file>
   </gresource>
 </gresources>

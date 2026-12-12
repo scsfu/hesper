@@ -18,13 +18,14 @@ pub use clock::{
     compute_extrapolated_position,
 };
 pub use config::{
-    AudioQualityPriority, HesperConfig, HiresPipewireConfigGuide, normalize_last_page_key,
-    normalize_persisted_page_key,
+    AtmosOutputMode, AudioQualityPriority, HesperConfig, HiresPipewireConfigGuide,
+    normalize_last_page_key, normalize_persisted_page_key,
 };
 pub use fallback::{AudioFallbackEvent, AudioFallbackState, AudioRouteTarget, StreamMediaKind};
 pub use i18n::{
-    AppLanguage, ResolvedLanguage, active_language, set_active_language, tr, tr_for,
-    translate_ui_markup, translate_ui_text,
+    AppLanguage, CountUnit, ResolvedLanguage, active_language, format_count, format_count_for,
+    format_song_count, format_song_count_for, set_active_language, tr, tr_for,
+    translate_count_text, translate_song_count_text, translate_ui_markup, translate_ui_text,
 };
 pub use offset::{DeviceOffsetKey, LyricsOffsetStore, OutputRouteMode};
 pub use playback::{

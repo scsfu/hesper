@@ -3,6 +3,7 @@
 pub mod artwork;
 pub mod badges;
 pub mod dialogs;
+pub mod eq_indicator;
 pub mod i18n_ui;
 pub mod lyrics_page;
 pub mod palette;
@@ -24,9 +25,11 @@ pub use badges::{
 pub use dialogs::{
     ALL_OUTPUT_ROUTE_MODES, AuthStatus, AuthTokenState, DialogKind, HesperAccountPage,
     HesperSettingsPage, OFFSET_MAX_MS, OFFSET_MIN_MS, OFFSET_STEP_MS, OffsetState, WrapperHealth,
-    WrapperHealthState, WrapperUrlError, clamp_offset_ms, present_badge_details_dialog,
-    present_clock_mismatch_dialog, present_hires_guide_dialog, validate_wrapper_loopback_url,
+    WrapperHealthState, WrapperUrlError, clamp_offset_ms, format_offset_sink_subtitle,
+    present_badge_details_dialog, present_clock_mismatch_dialog, present_hires_guide_dialog,
+    route_mode_display_label, validate_wrapper_loopback_url,
 };
+pub use eq_indicator::{HesperEqIndicator, TRACK_PLAYING_EQ_ICON};
 pub use i18n_ui::apply_widget_tree_translations;
 pub use lyrics_page::{
     CONTROLS_IDLE_HIDE_DELAY_MS, ControlsRevealState, FullscreenLayoutMetrics, HesperLyricsPage,
@@ -35,15 +38,16 @@ pub use lyrics_page::{
     compute_poster_cover_side, format_lyrics_badge_label,
 };
 pub use palette::{
-    ArtworkLuminance, DecodedRgbaImage, DynamicCssManager, PaletteError, PalettePair,
-    THEME_CLASS_DARK, THEME_CLASS_LIGHT, THEME_CLASS_OPAQUE, decode_thumbnail_rgba,
-    decode_thumbnail_rgba_with_palette, default_palette_for_scheme,
-    extract_palette_from_image_bytes, extract_palette_pair_from_image_bytes, generate_palette_css,
-    palette_pair_from_seed, sync_window_opaque_class, sync_window_theme_class,
+    ArtworkLuminance, DecodedRgbaImage, DynamicCssManager, LANG_CLASS_EN, LANG_CLASS_ZH,
+    PaletteError, PalettePair, SurfaceTierColors, THEME_CLASS_DARK, THEME_CLASS_LIGHT,
+    compute_surface_tiers, decode_thumbnail_rgba, decode_thumbnail_rgba_with_palette,
+    default_palette_for_scheme, extract_palette_from_image_bytes,
+    extract_palette_pair_from_image_bytes, generate_palette_css, palette_pair_from_seed,
+    sync_window_language_class, sync_window_theme_class,
 };
 pub use player_bar::{
-    HesperPlayerBar, format_duration_ms, repeat_mode_icon_name, repeat_mode_tooltip,
-    shuffle_tooltip,
+    HesperPlayerBar, TrackQualityOption, TrackQualityState, format_duration_ms,
+    repeat_mode_icon_name, repeat_mode_tooltip, shuffle_tooltip,
 };
 pub use seek::{
     SEEK_KEYBOARD_DEBOUNCE_MS, SEEK_SETTLE_HOLD_MS, SEEK_SETTLE_TOLERANCE_MS, SeekDebounceState,
@@ -53,7 +57,7 @@ pub use window::{
     ARTIST_BLUR_THUMBNAIL_PX, ARTIST_HERO_THUMBNAIL_PX, AlbumDetailViewModel,
     ArtistDetailViewModel, ArtistLatestReleaseViewModel, ArtistLink, BrowseCategoryTargetUi,
     BrowseCategoryViewModel, BrowseDrilldownViewModel, CollectionViewModel, DiscoveryCardItem,
-    DiscoveryCardKind, DiscoveryShelfViewModel, GenreChipViewModel, HesperWindow,
+    DiscoveryCardKind, DiscoveryShelfViewModel, EntityRatingKind, GenreChipViewModel, HesperWindow,
     HomePageViewModel, LibraryTab, LibraryTrackRowMetadata, LibraryViewModel, NewPageViewModel,
     RadioPageViewModel, SearchLandingViewModel, SearchResultItem, SearchResultKind, SidebarPage,
     SidebarPlaylistItem, TrackListItem, TrackRowMetadata, UiAction, build_plain_toast,
@@ -134,10 +138,18 @@ mod tests {
             "/io/github/scsfu/Hesper/ui/lyrics_page.ui",
             "/io/github/scsfu/Hesper/ui/account_page.ui",
             "/io/github/scsfu/Hesper/ui/settings_page.ui",
+            "/io/github/scsfu/Hesper/icons/scalable/apps/io.github.scsfu.Hesper.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-autoplay-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-artist-star-outline-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-explicit-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-link-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-station-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-play-next-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-play-last-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-suggest-less-symbolic.svg",
             "/io/github/scsfu/Hesper/style.css",
         ];
 
@@ -160,7 +172,23 @@ mod tests {
             assert!(!svg.contains("stroke="));
         }
 
-        // 校验 style.css 严守三类模糊边界：窗口级声明 backdrop-filter，内部悬浮栏禁止 backdrop-filter
+        for path in [
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-explicit-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-link-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-station-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-play-next-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-play-last-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-suggest-less-symbolic.svg",
+        ] {
+            let svg_bytes = gio::resources_lookup_data(path, gio::ResourceLookupFlags::NONE)
+                .expect("lookup custom menu/explicit svg");
+            let svg = std::str::from_utf8(&svg_bytes).expect("utf-8 svg");
+            assert!(svg.contains("fill=\"currentColor\""));
+            assert!(svg.contains("fill-rule=\"evenodd\""));
+            assert!(!svg.contains("stroke="));
+        }
+
+        // 校验 style.css 全站 100% 不透明动态底色且禁用窗口及内部 backdrop-filter 模糊
         let css_bytes = gio::resources_lookup_data(
             "/io/github/scsfu/Hesper/style.css",
             gio::ResourceLookupFlags::NONE,
@@ -169,9 +197,15 @@ mod tests {
         let css = std::str::from_utf8(&css_bytes).expect("utf-8 style.css");
         assert!(css.contains(".hesper-window.hesper-dark"));
         assert!(css.contains(".hesper-window.hesper-light"));
-        assert!(css.contains(".hesper-window.hesper-opaque"));
+        assert!(!css.contains(".hesper-opaque"));
+        assert!(!css.contains("--hesper-page-alpha"));
+        assert!(!css.contains("backdrop-filter: blur("));
+        assert!(css.contains(".hesper-content-surface"));
+        assert!(css.contains("--hesper-sidebar-bg"));
+        assert!(css.contains("--hesper-playerbar-bg"));
+        assert!(css.contains("--hesper-page-glow"));
+        assert!(css.contains("button.hesper-quality-option-btn"));
         assert!(css.contains(".hesper-floating-bar"));
-        assert!(css.contains("backdrop-filter: blur(1px)"));
         assert!(css.contains("backdrop-filter: none"));
         assert!(css.contains("entry.hesper-search-entry"));
         assert!(css.contains("border-radius: 0px;"));
@@ -199,12 +233,119 @@ mod tests {
         );
         assert!(css.contains("button.favorite-btn.is-favorited"));
         assert!(css.contains(".hesper-track-more-menu"));
+        let menu_style = css
+            .split_once("popover.hesper-context-menu > contents {")
+            .and_then(|(_, rule)| rule.split_once('}'))
+            .expect("context menu surface")
+            .0;
+        assert!(menu_style.contains("background: var(--hesper-menu-bg"));
+        assert!(menu_style.contains("border: 1px solid rgba(255, 255, 255, 0.08);"));
+        assert!(
+            menu_style.contains("padding: 6px;") && menu_style.contains("border-radius: 12px;"),
+            "context menu popover should use 6px padding + 12px concentric outer radius"
+        );
+        let menu_item_style = css
+            .split_once("button.hesper-context-menu-item {")
+            .and_then(|(_, rule)| rule.split_once('}'))
+            .expect("context menu item rule")
+            .0;
+        assert!(
+            menu_item_style.contains("border-radius: 6px;")
+                && menu_item_style.contains("padding: 4px 8px;")
+                && menu_item_style.contains("margin: 0px;")
+                && menu_item_style.contains("min-height: 20px;")
+                && menu_item_style.contains("font-size: 13px;"),
+            "context menu items should use compact 28px total height (20px content + 4px*2 padding) with balanced 8px horiz padding and concentric 6px radius"
+        );
+        assert!(css.contains("headerbar.hesper-sidebar-header"));
+        assert!(css.contains("image.hesper-track-explicit"));
+        assert!(css.contains("border-radius: 18px;"));
+        assert!(css.contains("border-radius: 20px;"));
+        assert!(css.contains("border-radius: 14px;"));
         assert!(css.contains("label.hesper-preview-badge"));
         assert!(css.contains(".hesper-light label.hesper-preview-badge"));
+        assert!(
+            css.contains("overlay-split-view.hesper-navigation-split > dimming")
+                && css.contains("rgba(0, 0, 0, 0.24)"),
+            "collapsed overlay split view dimming scrim should be lightened to ~0.24 alpha"
+        );
+        assert!(css.contains(".hesper-artist-latest-title"));
+        assert!(css.contains(".hesper-artist-latest-meta"));
+        assert!(
+            css.contains("calc(100% - 16px)"),
+            "3x3 artist top songs divider must stop at the visual right edge of `⋮` (6px + 10px = 16px)"
+        );
+        let top_songs_style = css
+            .split_once(".hesper-artist-top-songs {")
+            .and_then(|(_, rule)| rule.split_once('}'))
+            .expect("artist top songs rule")
+            .0;
+        assert!(
+            top_songs_style.contains("margin-left: -6px;")
+                && top_songs_style.contains("margin-right: -16px;"),
+            "3x3 artist top songs must offset col-3 `⋮` 10px transparent right inset to align symmetrically at 36px"
+        );
+        let artist_open = css
+            .split_once("button.hesper-library-artist-open {")
+            .and_then(|(_, rule)| rule.split_once('}'))
+            .expect("library artist open link rule")
+            .0;
+        assert!(
+            artist_open.contains("padding: 0px;")
+                && artist_open.contains("min-height: 0px;")
+                && artist_open.contains("background: transparent;"),
+            "library artist open button must be a flat text link with zero hover box padding"
+        );
+        assert!(
+            !css.contains(".hesper-artist-hero-gradient"),
+            "artist hero bottom gradient must be rendered in-pass inside HesperArtworkFrame::snapshot(), not as a separate CSS overlay"
+        );
+        assert!(
+            css.contains(
+                ".hesper-lang-zh image.hesper-track-explicit.hesper-artist-latest-explicit"
+            ) && css.contains(
+                ".hesper-lang-en image.hesper-track-explicit.hesper-artist-latest-explicit"
+            ),
+            "artist latest release explicit badge should adapt 1px baseline nudge to Zh vs En"
+        );
+        assert!(
+            css.contains("label.hesper-quality-badge-label.hesper-quality-label-latin")
+                && css.contains("label.hesper-quality-badge-label.hesper-quality-label-cjk"),
+            "player bar quality badge should distinguish CJK vs Latin vertical baseline"
+        );
         assert!(
             !css.contains("margin-start") && !css.contains("margin-end"),
             "GTK4 CSS must use physical margin-left/margin-right"
         );
+
+        // 验证 style.css 与动态色板 CSS 在真实 GTK4 CssProvider 中零解析警告/错误
+        run_gtk_test(|| {
+            init_resources();
+            let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let provider = gtk4::CssProvider::new();
+            let errs_cb = std::rc::Rc::clone(&errors);
+            provider.connect_parsing_error(move |_, section, err| {
+                errs_cb.borrow_mut().push(format!(
+                    "{}:{}: {}",
+                    section.start_location().lines(),
+                    section.start_location().line_chars(),
+                    err
+                ));
+            });
+            provider.load_from_resource("/io/github/scsfu/Hesper/style.css");
+            assert!(
+                errors.borrow().is_empty(),
+                "style.css had GTK4 CSS parse errors/warnings: {:?}",
+                errors.borrow()
+            );
+            let dyn_css = generate_palette_css(&default_palette_for_scheme(true));
+            provider.load_from_string(&dyn_css);
+            assert!(
+                errors.borrow().is_empty(),
+                "dynamic palette CSS had GTK4 CSS parse errors/warnings: {:?}",
+                errors.borrow()
+            );
+        });
 
         // 校验 window.ui 与 lyrics_page.ui 契约：官方三大分组侧边栏 + 零音乐视频 + 艺人详情 + 集合 Shuffle + 严禁外套 GtkScrolledWindow 包裹 lyrics_slot
         let win_ui_bytes = gio::resources_lookup_data(
@@ -240,11 +381,12 @@ mod tests {
         assert!(!win_ui.contains("id=\"nav_account_row\""));
         assert!(!win_ui.contains("id=\"sidebar_status_card\""));
         assert!(!win_ui.contains("AdwBottomSheet"));
-        assert!(win_ui.contains("AdwOverlaySplitView"));
+        assert!(win_ui.contains("class=\"AdwOverlaySplitView\" id=\"queue_drawer_split\""));
         assert!(win_ui.contains("document-open-recent-symbolic"));
         assert!(win_ui.contains("audio-input-microphone-symbolic"));
         assert!(win_ui.contains("starred-symbolic"));
-        assert!(win_ui.contains("AdwNavigationSplitView"));
+        assert!(win_ui.contains("class=\"AdwOverlaySplitView\" id=\"split_view\""));
+        assert!(win_ui.contains("id=\"content_menu_button\""));
         assert!(win_ui.contains("AdwBreakpoint"));
 
         let lyrics_ui_bytes = gio::resources_lookup_data(
@@ -254,6 +396,7 @@ mod tests {
         .expect("lookup lyrics_page.ui");
         let lyrics_ui = std::str::from_utf8(&lyrics_ui_bytes).expect("utf-8 lyrics_page.ui");
         assert!(lyrics_ui.contains("id=\"lyrics_slot\""));
+        assert!(lyrics_ui.contains("id=\"fullscreen_button\""));
         assert!(lyrics_ui.contains("id=\"lyrics_settings_button\""));
         assert!(lyrics_ui.contains("id=\"blend_mode_switch\""));
         assert!(lyrics_ui.contains("id=\"title_badge_row\""));
@@ -289,7 +432,14 @@ mod tests {
         assert!(player_ui.contains("id=\"repeat_button\""));
         assert!(!player_ui.contains("id=\"lyrics_toggle_button\""));
         assert!(!player_ui.contains("id=\"mode_cycle_button\""));
-        assert!(!player_ui.contains("max-width-chars"));
+        for id in ["track_title_label", "track_subtitle_label"] {
+            let label = player_ui
+                .split_once(&format!("id=\"{id}\""))
+                .and_then(|(_, object)| object.split_once("</object>"))
+                .unwrap_or_else(|| panic!("missing player bar label: {id}"))
+                .0;
+            assert!(!label.contains("max-width-chars"), "{id} must grow freely");
+        }
 
         let settings_ui_bytes = gio::resources_lookup_data(
             "/io/github/scsfu/Hesper/ui/settings_page.ui",

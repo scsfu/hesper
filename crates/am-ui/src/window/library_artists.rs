@@ -12,6 +12,57 @@ impl HesperWindow {
 
     pub(super) fn wire_library_artists(&self) {
         let imp = self.imp();
+        // Bind external overlay scrollbar to master pane vadjustment and center it over the 1px divider.
+        let vadj = imp.library_artists_master_scroll.vadjustment();
+        imp.library_artists_master_scrollbar
+            .set_adjustment(Some(&vadj));
+        let sync_scrollbar_visibility = |adj: &gtk::Adjustment, sb: &gtk::Scrollbar| {
+            let scrollable = adj.upper() > adj.page_size() + 1.0;
+            sb.set_visible(scrollable);
+        };
+        sync_scrollbar_visibility(&vadj, &imp.library_artists_master_scrollbar);
+        let sb_weak = imp.library_artists_master_scrollbar.downgrade();
+        vadj.connect_upper_notify(move |adj| {
+            if let Some(sb) = sb_weak.upgrade() {
+                sync_scrollbar_visibility(adj, &sb);
+            }
+        });
+        let sb_weak = imp.library_artists_master_scrollbar.downgrade();
+        vadj.connect_page_size_notify(move |adj| {
+            if let Some(sb) = sb_weak.upgrade() {
+                sync_scrollbar_visibility(adj, &sb);
+            }
+        });
+        let weak = self.downgrade();
+        imp.library_artists_panes_overlay
+            .connect_get_child_position(move |overlay, child| {
+                let win = weak.upgrade()?;
+                let imp = win.imp();
+                if child != &*imp.library_artists_master_scrollbar {
+                    return None;
+                }
+                let sb_w = child.measure(gtk::Orientation::Horizontal, -1).1.max(5);
+                let (divider_center_x, y, height) = imp
+                    .library_artists_divider
+                    .compute_bounds(overlay)
+                    .map(|b| {
+                        (
+                            b.x() + b.width() * 0.5,
+                            b.y().round() as i32,
+                            b.height().round().max(1.0) as i32,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            imp.library_artists_master_scroll.width() as f32 + 0.5,
+                            12,
+                            (overlay.height() - 24).max(1),
+                        )
+                    });
+                let x = (divider_center_x - sb_w as f32 * 0.5).round() as i32;
+                Some(gdk::Rectangle::new(x, y, sb_w, height))
+            });
+
         let weak = self.downgrade();
         imp.library_artists_list
             .connect_row_selected(move |_, row| {
@@ -63,6 +114,25 @@ impl HesperWindow {
                 });
             }
         });
+        let weak = self.downgrade();
+        imp.library_artist_more.connect_clicked(move |button| {
+            if let Some(win) = weak.upgrade()
+                && let Some(item) = win.imp().library_artist_selection.borrow().clone()
+            {
+                let imp = win.imp();
+                let catalog_id = imp.library_artist_catalog_id.borrow().clone();
+                let target = EntityContextTarget::Artist {
+                    id: item.id,
+                    show_go_to_artist: false,
+                    catalog_id,
+                    title: item.title,
+                    is_favorite: imp.library_artist_is_favorite.get(),
+                    show_play_actions: false,
+                    show_suggest_less: false,
+                };
+                win.open_entity_context_menu_for_widget(button, target);
+            }
+        });
     }
 
     pub(super) fn append_library_artist_rows(&self, items: &[SearchResultItem]) {
@@ -84,14 +154,27 @@ impl HesperWindow {
                 avatar_box.add_overlay(&icon);
             }
             child.append(&avatar_box);
-            child.append(
-                &gtk::Label::builder()
-                    .label(&item.title)
-                    .xalign(0.0)
-                    .ellipsize(gtk::pango::EllipsizeMode::End)
-                    .build(),
-            );
+            let name_lbl = gtk::Label::builder()
+                .label(&item.title)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            child.append(&name_lbl);
+            if self.is_artist_pinned(&item.id) {
+                let pin_icon = gtk::Image::from_icon_name("view-pin-symbolic");
+                pin_icon.set_pixel_size(12);
+                pin_icon.set_valign(gtk::Align::Center);
+                pin_icon.add_css_class("dim-label");
+                child.append(&pin_icon);
+            }
             row.set_child(Some(&child));
+            let artist_item = item.clone();
+            self.attach_right_click_menu(&row, move |win, rect| {
+                if let Some(target) = win.entity_target_from_item(&artist_item) {
+                    win.open_entity_context_menu_at(rect, target);
+                }
+            });
             self.imp().library_artists_list.append(&row);
         }
     }
@@ -100,13 +183,14 @@ impl HesperWindow {
         let imp = self.imp();
         let request = imp.library_artist_request.get().wrapping_add(1);
         imp.library_artist_request.set(request);
-        clear_flow_box(&imp.library_artist_albums);
+        clear_box_children(imp.library_artist_albums.upcast_ref());
         imp.library_artist_album_ids.borrow_mut().clear();
         imp.library_artist_catalog_id.borrow_mut().take();
         self.set_library_artist_favorite(None);
         imp.library_artist_status.set_visible(false);
         imp.library_artist_play.set_sensitive(false);
         imp.library_artist_shuffle.set_sensitive(false);
+        imp.library_artist_more.set_sensitive(item.is_some());
         imp.library_artist_open.set_visible(false);
         imp.library_artist_chevron.set_visible(false);
         imp.library_artist_plain_name.set_visible(item.is_some());
@@ -145,7 +229,7 @@ impl HesperWindow {
         }
         if let Some(albums) = albums {
             imp.library_artist_loading.set_visible(false);
-            clear_flow_box(&imp.library_artist_albums);
+            clear_box_children(imp.library_artist_albums.upcast_ref());
             let status = match albums {
                 Ok(albums) => {
                     let has_albums = !albums.is_empty();
@@ -159,7 +243,7 @@ impl HesperWindow {
                         &albums,
                         UiAction::OpenLibraryItem,
                     );
-                    (!has_albums).then(|| "No saved albums for this artist".to_owned())
+                    (!has_albums).then(|| am_core::tr("No saved albums for this artist").to_owned())
                 }
                 Err(message) => Some(message),
             };
@@ -173,19 +257,25 @@ impl HesperWindow {
     pub(super) fn set_library_artist_favorite(&self, favorite: Option<bool>) {
         let imp = self.imp();
         imp.library_artist_is_favorite.set(favorite);
+        let selected = favorite == Some(true);
         imp.library_artist_favorite
             .set_sensitive(favorite.is_some());
-        imp.library_artist_favorite
-            .set_icon_name(if favorite == Some(true) {
-                crate::STAR_FILLED_BADGE_ICON
+        imp.library_artist_favorite_icon
+            .set_icon_name(Some(if selected {
+                "starred-symbolic"
             } else {
-                crate::STAR_OUTLINE_ICON
-            });
+                "hesper-artist-star-outline-symbolic"
+            }));
+        if selected {
+            imp.library_artist_favorite.add_css_class("is-favorited");
+        } else {
+            imp.library_artist_favorite.remove_css_class("is-favorited");
+        }
         imp.library_artist_favorite
-            .set_tooltip_text(Some(if favorite == Some(true) {
-                "Unfavorite Artist"
+            .set_tooltip_text(Some(if selected {
+                am_core::tr("Unfavorite Artist")
             } else {
-                "Favorite Artist"
+                am_core::tr("Favorite Artist")
             }));
     }
 }
@@ -265,6 +355,7 @@ mod tests {
             );
             assert!(imp.library_artist_loading.get_visible());
             assert!(!imp.library_artist_favorite.is_sensitive());
+            assert!(imp.library_artist_more.is_sensitive());
             assert!(!imp.library_artist_open.get_visible());
             assert!(imp.library_artist_plain_name.get_visible());
             win.set_library_artist(beta_request, Some((None, false)), None);
@@ -281,21 +372,18 @@ mod tests {
             assert!(imp.library_artist_play.is_sensitive());
             assert!(imp.library_artist_shuffle.is_sensitive());
             assert!(imp.library_artist_favorite.is_sensitive());
+            assert!(imp.library_artist_more.is_sensitive());
+            assert_eq!(imp.library_artist_favorite_icon.pixel_size(), 20);
 
-            let panes = imp.library_artists_stack.visible_child().unwrap();
-            let master = panes
-                .first_child()
-                .and_downcast::<gtk::ScrolledWindow>()
-                .unwrap();
-            let detail = panes
-                .last_child()
-                .and_downcast::<gtk::ScrolledWindow>()
-                .unwrap();
-            let minimum = panes.measure(gtk::Orientation::Horizontal, -1).0;
+            let overlay = &*imp.library_artists_panes_overlay;
+            let panes = &*imp.library_artists_panes;
+            let master = &*imp.library_artists_master_scroll;
+            let detail = &*imp.library_artists_detail_scroll;
+            let minimum = overlay.measure(gtk::Orientation::Horizontal, -1).0;
             assert!(minimum <= 500, "artist panes need {minimum}px");
-            panes.allocate(500, 640, -1, None);
+            overlay.allocate(500, 640, -1, None);
             assert_ne!(master.vadjustment(), detail.vadjustment());
-            panes.allocate(760, 640, -1, None);
+            overlay.allocate(760, 640, -1, None);
             assert!(
                 (250..=270).contains(&master.width()),
                 "master allocated {}px, detail allocated {}px",
@@ -303,6 +391,24 @@ mod tests {
                 detail.width()
             );
             assert!(master.width() < detail.width());
+
+            // Verify divider-centered vertical scrollbar aligns its horizontal center directly over the 1px divider.
+            master
+                .vadjustment()
+                .configure(0.0, 0.0, 2000.0, 20.0, 200.0, 640.0);
+            assert!(imp.library_artists_master_scrollbar.get_visible());
+            overlay.allocate(760, 640, -1, None);
+            let div_bounds = imp.library_artists_divider.compute_bounds(overlay).unwrap();
+            let sb_bounds = imp
+                .library_artists_master_scrollbar
+                .compute_bounds(overlay)
+                .unwrap();
+            let div_center = div_bounds.x() + div_bounds.width() * 0.5;
+            let sb_center = sb_bounds.x() + sb_bounds.width() * 0.5;
+            assert!(
+                (div_center - sb_center).abs() <= 0.5,
+                "scrollbar center ({sb_center}) should sit directly over divider center ({div_center})"
+            );
 
             imp.library_artist_open.emit_clicked();
             let mut catalog_artist = beta.clone();
@@ -313,28 +419,91 @@ mod tests {
             );
             let album_card = imp
                 .library_artist_albums
-                .child_at_index(0)
-                .unwrap()
-                .child()
+                .first_child()
                 .and_downcast::<gtk::Button>()
                 .unwrap();
-            let title_x = imp.library_artist_name.compute_bounds(&detail).unwrap().x();
-            let artwork = album_card
-                .first_child()
-                .unwrap()
-                .first_child()
-                .unwrap()
-                .first_child()
-                .unwrap();
-            let artwork_x = artwork.compute_bounds(&detail).unwrap().x();
-            let actions = imp.library_artist_favorite.compute_bounds(&detail).unwrap();
-            assert_eq!(title_x, 28.0);
-            assert_eq!(artwork_x, title_x);
+            let title_x = imp.library_artist_name.compute_bounds(detail).unwrap().x();
+            let artwork = album_card.first_child().unwrap().first_child().unwrap();
+            let artwork_bounds = artwork.compute_bounds(detail).unwrap();
+            let artwork_x = artwork_bounds.x();
+            let actions = imp.library_artist_more.compute_bounds(detail).unwrap();
+            assert_eq!(title_x, 20.0);
             assert_eq!(
-                artwork_x - album_card.compute_bounds(&detail).unwrap().x(),
+                artwork_x, title_x,
+                "the first artist album cover should align with the artist heading"
+            );
+            assert_eq!(
+                artwork_x - album_card.compute_bounds(detail).unwrap().x(),
                 8.0
             );
-            assert_eq!(detail.width() as f32 - actions.x() - actions.width(), 28.0);
+            let actions_box = imp
+                .library_artist_more
+                .parent()
+                .and_downcast::<gtk::Box>()
+                .unwrap();
+            assert_eq!(
+                actions_box.spacing(),
+                8,
+                "library artist 4 circular action buttons should have 8px spacing"
+            );
+            assert!(
+                (actions.width() - 32.0).abs() <= 0.5 && (actions.height() - 32.0).abs() <= 0.5,
+                "library artist action buttons should be 32x32 circles, got {}x{}",
+                actions.width(),
+                actions.height()
+            );
+            // The rightmost `⋮` circular button's right edge aligns strictly at 36px from detail right,
+            // matching the visual right edge of the rightmost album cover below.
+            let more_right_margin = detail.width() as f32 - (actions.x() + actions.width());
+            assert!(
+                (more_right_margin - 36.0).abs() <= 0.5,
+                "right edge of ⋮ circle should sit 36px from detail right (matching rightmost album cover), got {more_right_margin}"
+            );
+
+            // Artist name link must be a pure flat text link (zero horizontal padding box),
+            // align its header row flush with the left scroll area top, and keep a 16px gap below.
+            imp.library_artist_name.set_label("(G)I-DLE");
+            panes.allocate(760, 640, -1, None);
+            overlay.allocate(760, 640, -1, None);
+            let master_in_panes = master.compute_bounds(panes).unwrap();
+            let detail_header_in_panes = imp
+                .library_artist_play
+                .parent()
+                .and_then(|p| p.parent())
+                .unwrap()
+                .compute_bounds(panes)
+                .unwrap();
+            let albums_in_panes = imp.library_artist_albums.compute_bounds(panes).unwrap();
+            assert!(
+                (detail_header_in_panes.y() - master_in_panes.y()).abs() <= 0.5,
+                "right-pane artist header top ({}) must align flush with left scroll area top ({})",
+                detail_header_in_panes.y(),
+                master_in_panes.y()
+            );
+            let header_to_albums_gap = albums_in_panes.y()
+                - (detail_header_in_panes.y() + detail_header_in_panes.height());
+            assert!(
+                (header_to_albums_gap - 16.0).abs() <= 0.5,
+                "gap from artist header row to albums grid should be 16px, got {header_to_albums_gap}px"
+            );
+            let open_bounds = imp.library_artist_open.compute_bounds(detail).unwrap();
+            let name_bounds = imp.library_artist_name.compute_bounds(detail).unwrap();
+            let chevron_bounds = imp.library_artist_chevron.compute_bounds(detail).unwrap();
+            let left_pad = name_bounds.x() - open_bounds.x();
+            let right_pad = (open_bounds.x() + open_bounds.width())
+                - (chevron_bounds.x() + chevron_bounds.width());
+            assert!(
+                left_pad.abs() <= 0.5 && right_pad.abs() <= 0.5,
+                "flat artist text link must have zero horizontal hover box padding, got left={left_pad}px right={right_pad}px"
+            );
+            assert!(
+                open_bounds.width() < (detail.width() as f32) * 0.45,
+                "short artist pill button should wrap tightly, got {}px in {}px detail pane",
+                open_bounds.width(),
+                detail.width()
+            );
+            imp.library_artist_name.set_label(&beta.title);
+            overlay.allocate(760, 640, -1, None);
             album_card.emit_clicked();
             assert_eq!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(album)));
             for (button, shuffle) in [
@@ -358,6 +527,13 @@ mod tests {
                     artist_id: "202".into(),
                     favorite: true,
                 })
+            );
+
+            // Clicking `...` opens the artist context menu with Station, Pin, Favorite, Copy Link.
+            imp.library_artist_more.emit_clicked();
+            assert!(
+                win.entity_context_menu_popover().is_some(),
+                "artist more button should open entity context menu"
             );
 
             library.items.swap(0, 1);

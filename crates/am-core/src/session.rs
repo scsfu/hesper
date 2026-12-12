@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::config::save_private_atomically;
-use crate::queue::{QueueEntryOrigin, QueueSource};
+use crate::queue::{MAX_PLAYBACK_HISTORY, QueueEntryOrigin, QueueSource};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTrack {
@@ -25,6 +25,8 @@ pub struct SessionTrack {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybackSession {
     pub tracks: Vec<SessionTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<SessionTrack>,
     pub source: QueueSource,
     pub current_index: Option<usize>,
     pub position_ms: u64,
@@ -42,6 +44,8 @@ impl PlaybackSession {
             Err(err) => return Err(err.into()),
         };
         let mut session: Self = toml::from_str(&body)?;
+        session.history.dedup_by(|next, prev| next.id == prev.id);
+        session.history.truncate(MAX_PLAYBACK_HISTORY);
         session.current_index = session
             .current_index
             .filter(|&index| index < session.tracks.len());
@@ -101,15 +105,23 @@ mod tests {
         };
         let mut session = PlaybackSession {
             tracks: vec![track.clone(), track],
+            history: Vec::new(),
             source: QueueSource::Playlist("Playlist".into()),
             current_index: Some(1),
             position_ms: 21_300,
             shuffle_order: vec![1, 0],
         };
         session.save_at(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("history"));
         assert_eq!(PlaybackSession::load_at(&path).unwrap(), session);
 
         session.position_ms = 44_100;
+        session.history = (0..MAX_PLAYBACK_HISTORY)
+            .map(|index| SessionTrack {
+                id: index.to_string(),
+                ..session.tracks[0].clone()
+            })
+            .collect();
         session.save_at(&path).unwrap();
         assert_eq!(PlaybackSession::load_at(&path).unwrap(), session);
         #[cfg(unix)]
@@ -128,6 +140,16 @@ mod tests {
         assert_eq!(reloaded.current_index, None);
         assert_eq!(reloaded.position_ms, 0);
         assert_eq!(reloaded.tracks, session.tracks);
+
+        let history = session.history.clone();
+        session.history.insert(1, history[0].clone());
+        session.history.push(session.tracks[0].clone());
+        session.save_at(&path).unwrap();
+        assert_eq!(PlaybackSession::load_at(&path).unwrap().history, history);
+
+        session.history.clear();
+        session.save_at(&path).unwrap();
+        assert!(PlaybackSession::load_at(&path).unwrap().history.is_empty());
         fs::remove_dir_all(&directory).unwrap();
     }
 }

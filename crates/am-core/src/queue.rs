@@ -185,7 +185,7 @@ pub enum RemoveQueueOutcome {
     RemovedCurrentEmpty,
 }
 
-const DEFAULT_MAX_HISTORY: usize = 200;
+pub(crate) const MAX_PLAYBACK_HISTORY: usize = 100;
 
 /// 维护待播队列、来源标记、三独立播控状态、Fisher-Yates 洗牌序与最近播放历史的通用队列引擎。
 #[derive(Debug, Clone)]
@@ -198,7 +198,6 @@ pub struct PlaybackQueueEngine<T> {
     shuffle_order: Vec<usize>,
     shuffle_cursor: Option<usize>,
     history: Vec<T>,
-    max_history: usize,
 }
 
 impl<T> Default for PlaybackQueueEngine<T>
@@ -224,7 +223,6 @@ where
             shuffle_order: Vec::new(),
             shuffle_cursor: None,
             history: Vec::new(),
-            max_history: DEFAULT_MAX_HISTORY,
         }
     }
 
@@ -500,7 +498,7 @@ where
         self.queue.get(idx)
     }
 
-    /// 将曲目记录到历史列表头部（若队头已是同 `track_id` 则跳过连续重复，最多保留 200 条）。
+    /// 将曲目记录到历史列表头部（若队头已是同 `track_id` 则跳过连续重复，最多保留 100 条）。
     pub fn record_history(&mut self, track: T) {
         if self
             .history
@@ -510,14 +508,15 @@ where
             return;
         }
         self.history.insert(0, track);
-        if self.history.len() > self.max_history {
-            self.history.truncate(self.max_history);
-        }
+        self.history.truncate(MAX_PLAYBACK_HISTORY);
     }
 
     pub fn remove_history_at(&mut self, idx: usize) -> Option<T> {
         if idx < self.history.len() {
-            Some(self.history.remove(idx))
+            let removed = self.history.remove(idx);
+            self.history
+                .dedup_by(|next, prev| next.track_id() == prev.track_id());
+            Some(removed)
         } else {
             None
         }
@@ -1117,12 +1116,20 @@ mod tests {
             let id = format!("t{}", i / 2);
             eng.record_history(DummyTrack(id));
         }
-        assert_eq!(eng.history().len(), 105);
+        assert_eq!(eng.history().len(), MAX_PLAYBACK_HISTORY);
         assert_eq!(eng.history()[0].track_id(), "t104");
         assert!(eng.remove_history_at(0).is_some());
         assert_eq!(eng.history()[0].track_id(), "t103");
         eng.clear_history();
         assert!(eng.history().is_empty());
+
+        for id in ["a", "b", "a"] {
+            eng.record_history(DummyTrack(id.into()));
+        }
+        assert_eq!(eng.history().len(), 3);
+        assert_eq!(eng.remove_history_at(1).unwrap().track_id(), "b");
+        assert_eq!(eng.history().len(), 1);
+        assert_eq!(eng.history()[0].track_id(), "a");
     }
 
     #[test]
