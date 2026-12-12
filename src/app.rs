@@ -11289,7 +11289,7 @@ fn build_track_quality_state(
                 }
                 am_core::AudioQualityPriority::HighQualityAac => "256 kbps".to_string(),
             });
-            TrackQualityOption {
+            am_ui::TrackQualityOption {
                 tier,
                 available,
                 active: tier == active_tier,
