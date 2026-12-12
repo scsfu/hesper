@@ -1180,7 +1180,10 @@ mod tests {
     fn narrow_layout_change_keeps_previous_line_measurements_until_allocation() {
         use gtk4::prelude::WidgetExt;
 
-        if gtk4::init().is_err() {
+        let has_display = ["WAYLAND_DISPLAY", "DISPLAY", "GDK_BACKEND"]
+            .into_iter()
+            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+        if !has_display || gtk4::init().is_err() {
             eprintln!("Skipping layout test: no graphical display available");
             return;
         }

@@ -1032,13 +1032,14 @@ impl LyricsView {
         };
         let hover_moving = (imp.hover_unblur.get() - hover_target).abs() > 0.002;
         let interlude_moving = imp.interlude_dots.borrow().is_animating();
-        let bg_animating = if imp.shared_bg.borrow().is_some() {
-            true
-        } else if imp.render_background.get() {
-            !imp.fluid_bg.borrow().is_palette_settled() || imp.is_playing.get()
-        } else {
-            false
-        };
+        let bg_animating =
+            if let Some(bg) = imp.shared_bg.borrow().as_ref().and_then(|w| w.upgrade()) {
+                imp.is_playing.get() || !bg.is_palette_settled()
+            } else if imp.render_background.get() {
+                !imp.fluid_bg.borrow().is_palette_settled() || imp.is_playing.get()
+            } else {
+                false
+            };
         let in_transition = glib::monotonic_time() < imp.transition_until_us.get();
 
         let needs_tick = self.is_mapped()
@@ -1264,7 +1265,12 @@ impl LyricsView {
             self.queue_draw();
         }
 
-        let bg_still_animating = imp.shared_bg.borrow().is_some()
+        let bg_still_animating = imp
+            .shared_bg
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some_and(|bg| active_playing || !bg.is_palette_settled())
             || (imp.render_background.get()
                 && (active_playing || !imp.fluid_bg.borrow().is_palette_settled()));
 

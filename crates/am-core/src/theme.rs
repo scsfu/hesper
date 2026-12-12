@@ -38,44 +38,44 @@ pub struct DynamicPalette {
 }
 
 impl DynamicPalette {
-    /// 默认暗色 M3 基线色板（无封面或启动初始态）。
+    /// 默认暗色基线色板（通透深海蓝 / 午夜靛青基调 + 清爽高亮天蓝强调色，无封面或取色不可用时使用）。
     pub fn default_dark() -> Self {
         Self {
-            seed_argb: 0xFFFA2D48,
+            seed_argb: 0xFF56B2FF,
             is_dark: true,
-            accent: RgbaColor::rgb(0.98, 0.35, 0.44),
-            on_accent: RgbaColor::rgb(1.0, 1.0, 1.0),
-            surface_tint: RgbaColor::new(0.98, 0.35, 0.44, 0.14),
-            surface_container: RgbaColor::rgb(0.11, 0.11, 0.13),
-            lyric_active: RgbaColor::new(1.0, 1.0, 1.0, 0.96),
-            lyric_inactive: RgbaColor::new(1.0, 1.0, 1.0, 0.40),
-            lyric_bg_vocal: RgbaColor::new(1.0, 1.0, 1.0, 0.56),
+            accent: RgbaColor::rgb(0.38, 0.75, 1.0),
+            on_accent: RgbaColor::rgb(0.03, 0.11, 0.22),
+            surface_tint: RgbaColor::new(0.38, 0.75, 1.0, 0.16),
+            surface_container: RgbaColor::new(0.082, 0.125, 0.204, 0.95),
+            lyric_active: RgbaColor::new(0.95, 0.97, 1.0, 0.96),
+            lyric_inactive: RgbaColor::new(0.82, 0.89, 0.98, 0.42),
+            lyric_bg_vocal: RgbaColor::new(0.76, 0.85, 0.97, 0.62),
             fluid_stops: [
-                RgbaColor::rgb(0.24, 0.08, 0.14),
-                RgbaColor::rgb(0.12, 0.10, 0.22),
-                RgbaColor::rgb(0.32, 0.14, 0.20),
-                RgbaColor::rgb(0.08, 0.08, 0.12),
+                RgbaColor::rgb(0.07, 0.16, 0.30),
+                RgbaColor::rgb(0.05, 0.23, 0.37),
+                RgbaColor::rgb(0.11, 0.14, 0.33),
+                RgbaColor::rgb(0.04, 0.08, 0.15),
             ],
         }
     }
 
-    /// 默认浅色 M3 基线色板。
+    /// 默认浅色基线色板（清透晴空靛青基调）。
     pub fn default_light() -> Self {
         Self {
-            seed_argb: 0xFFD6002F,
+            seed_argb: 0xFF1A68C8,
             is_dark: false,
-            accent: RgbaColor::rgb(0.84, 0.0, 0.18),
+            accent: RgbaColor::rgb(0.10, 0.41, 0.78),
             on_accent: RgbaColor::rgb(1.0, 1.0, 1.0),
-            surface_tint: RgbaColor::new(0.84, 0.0, 0.18, 0.08),
-            surface_container: RgbaColor::rgb(0.95, 0.94, 0.96),
-            lyric_active: RgbaColor::new(0.08, 0.08, 0.10, 0.96),
-            lyric_inactive: RgbaColor::new(0.08, 0.08, 0.10, 0.42),
-            lyric_bg_vocal: RgbaColor::new(0.08, 0.08, 0.10, 0.58),
+            surface_tint: RgbaColor::new(0.10, 0.41, 0.78, 0.08),
+            surface_container: RgbaColor::new(0.925, 0.948, 0.980, 0.96),
+            lyric_active: RgbaColor::new(0.06, 0.10, 0.18, 0.96),
+            lyric_inactive: RgbaColor::new(0.06, 0.10, 0.18, 0.42),
+            lyric_bg_vocal: RgbaColor::new(0.12, 0.20, 0.34, 0.62),
             fluid_stops: [
-                RgbaColor::rgb(0.96, 0.85, 0.88),
-                RgbaColor::rgb(0.88, 0.86, 0.96),
-                RgbaColor::rgb(0.94, 0.88, 0.84),
-                RgbaColor::rgb(0.96, 0.95, 0.98),
+                RgbaColor::rgb(0.84, 0.91, 0.98),
+                RgbaColor::rgb(0.86, 0.94, 0.97),
+                RgbaColor::rgb(0.88, 0.90, 0.98),
+                RgbaColor::rgb(0.94, 0.96, 0.99),
             ],
         }
     }

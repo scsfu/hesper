@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use am_core::{
-    AtomicClockStore, AudioClockReader, AudioClockSnapshot, BitPerfectBadge,
-    HiresPipewireConfigGuide, OutputRouteMode, PlaybackController, PlaybackError, PlaybackEvent,
-    PlaybackSnapshot, PlaybackState, TrackMetadata, compute_extrapolated_position,
+    AtomicClockStore, AudioClockReader, AudioClockSnapshot, AudioFallbackEvent, AudioFallbackState,
+    BitPerfectBadge, HiresPipewireConfigGuide, OutputRouteMode, PlaybackController, PlaybackError,
+    PlaybackEvent, PlaybackSnapshot, PlaybackState, StreamMediaKind, TrackMetadata,
+    compute_extrapolated_position,
 };
 use libspa_sys as spa_sys;
 use pipewire as pw;
@@ -31,8 +32,12 @@ use pw::types::ObjectType;
 use rtrb::{Consumer, Producer, RingBuffer};
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::decoder::{AudioDecoder, FfmpegDecoder};
-use crate::ffi_pw::{build_s32le_format_pod, stream_get_nsec};
+use crate::atmos_ipc::{
+    AtmosPacketPipeline, AtmosPumpOutput, OrenderDiscovery, build_orender_launch_plan,
+    iec61937_burst_to_s32le_slots,
+};
+use crate::decoder::{AudioDecoder, DecodedPcmChunk, DecoderError, FfmpegDecoder};
+use crate::ffi_pw::{build_iec958_eac3_format_pod, build_s32le_format_pod, stream_get_nsec};
 use crate::rate_switch::{
     DriverClockObservation, RateSwitchAction, RateSwitchPlanner, verify_driver_clock,
 };
@@ -164,6 +169,7 @@ enum PwCmd {
         channels: u16,
         volume: f32,
         initial_paused: bool,
+        iec958_eac3_passthrough: bool,
         consumer: Consumer<i32>,
         generation: u64,
         generation_seq: Arc<AtomicU64>,
@@ -208,6 +214,7 @@ struct PwRuntimeTelemetry {
     allowed_rates_hz: Vec<u32>,
     active_sink_name: String,
     sink_supported_rates: Vec<u32>,
+    supports_iec958_eac3: bool,
     sink_count: usize,
     topology_version: u64,
     now_pw_ns: u64,
@@ -245,6 +252,7 @@ struct SinkInfoCache {
     node_name: String,
     active_rate_hz: u32,
     supported_rates: Vec<u32>,
+    supports_iec958_eac3: bool,
 }
 
 struct BoundSinkNode {
@@ -340,6 +348,7 @@ struct ActiveStream {
     _listener: StreamListener<StreamUserData>,
     channels: u16,
     is_paused: bool,
+    iec958_eac3_passthrough: bool,
     is_streaming_flag: Arc<AtomicBool>,
     stream_error_flag: Arc<AtomicBool>,
     stream_disconnected_flag: Arc<AtomicBool>,
@@ -543,6 +552,7 @@ fn run_pipewire_loop(
 
                         let st_info = Rc::clone(&reg_state_cb);
                         let st_param = Rc::clone(&reg_state_cb);
+                        let topo_param = Arc::clone(&topo_global);
                         let listener = node
                             .add_listener_local()
                             .info(move |info| {
@@ -572,6 +582,12 @@ fn run_pipewire_loop(
                                         pod,
                                         &mut bound.info.supported_rates,
                                     );
+                                    if detect_iec958_eac3_from_enum_pod(pod)
+                                        && !bound.info.supports_iec958_eac3
+                                    {
+                                        bound.info.supports_iec958_eac3 = true;
+                                        topo_param.fetch_add(1, Ordering::Release);
+                                    }
                                 }
                             })
                             .register();
@@ -583,6 +599,7 @@ fn run_pipewire_loop(
                                     node_name,
                                     active_rate_hz: 0,
                                     supported_rates: Vec::new(),
+                                    supports_iec958_eac3: false,
                                 },
                                 _proxy: node,
                                 _listener: Box::new(listener),
@@ -618,6 +635,7 @@ fn run_pipewire_loop(
             channels,
             volume,
             initial_paused,
+            iec958_eac3_passthrough,
             consumer,
             generation,
             generation_seq,
@@ -641,6 +659,7 @@ fn run_pipewire_loop(
                 channels,
                 volume,
                 initial_paused,
+                iec958_eac3_passthrough,
                 consumer,
                 Arc::clone(&clock_store_cb),
                 generation,
@@ -707,7 +726,13 @@ fn run_pipewire_loop(
             if let Some(active) = active_stream_cb.borrow().as_ref()
                 && owner_id.is_none_or(|id| active.owner_id == id)
             {
-                let vols = vec![volume.clamp(0.0, 1.0); active.channels.max(1) as usize];
+                // M3 红线：HDMI IEC 61937 直通会话期间强制锁定 1.0 软件音量，禁止破坏压缩码流。
+                let eff_vol = if active.iec958_eac3_passthrough {
+                    1.0
+                } else {
+                    volume.clamp(0.0, 1.0)
+                };
+                let vols = vec![eff_vol; active.channels.max(1) as usize];
                 let _ = active
                     .stream
                     .set_control(spa_sys::SPA_PROP_channelVolumes, &vols);
@@ -741,6 +766,7 @@ fn run_pipewire_loop(
             let active_sink_name = sink.map(|s| s.node_name.clone()).unwrap_or_default();
             let sink_rate = sink.map(|s| s.active_rate_hz).unwrap_or(0);
             let sink_supported_rates = sink.map(|s| s.supported_rates.clone()).unwrap_or_default();
+            let supports_iec958_eac3 = sink.map(|s| s.supports_iec958_eac3).unwrap_or(false);
             let driver_rate_hz = if sink_rate > 0 {
                 sink_rate
             } else {
@@ -777,6 +803,7 @@ fn run_pipewire_loop(
                 allowed_rates_hz: st.allowed_rates_hz.clone(),
                 active_sink_name,
                 sink_supported_rates,
+                supports_iec958_eac3,
                 sink_count: st.sink_nodes.len(),
                 topology_version: topo_cmd.load(Ordering::Acquire),
                 now_pw_ns,
@@ -820,6 +847,7 @@ fn create_and_connect_stream(
     channels: u16,
     volume: f32,
     initial_paused: bool,
+    iec958_eac3_passthrough: bool,
     consumer: Consumer<i32>,
     clock_store: Arc<AtomicClockStore>,
     generation: u64,
@@ -1140,7 +1168,11 @@ fn create_and_connect_stream(
         .register()
         .map_err(|e| format!("注册 PipeWire StreamListener 失败: {e}"))?;
 
-    let pod_bytes = build_s32le_format_pod(rate_hz, channels as u32)?;
+    let pod_bytes = if iec958_eac3_passthrough {
+        build_iec958_eac3_format_pod(crate::atmos_ipc::IEC61937_EAC3_CARRIER_HZ)?
+    } else {
+        build_s32le_format_pod(rate_hz, channels as u32)?
+    };
     let pod =
         spa::pod::Pod::from_bytes(&pod_bytes).ok_or_else(|| "构造 SPA Pod 失败".to_string())?;
     let mut params = [pod];
@@ -1154,7 +1186,12 @@ fn create_and_connect_stream(
         .connect(spa::utils::Direction::Output, None, flags, &mut params)
         .map_err(|e| format!("连接 PipeWire Stream 失败: {e}"))?;
 
-    let vols = vec![volume.clamp(0.0, 1.0); channels.max(1) as usize];
+    let eff_vol = if iec958_eac3_passthrough {
+        1.0
+    } else {
+        volume.clamp(0.0, 1.0)
+    };
+    let vols = vec![eff_vol; channels.max(1) as usize];
     let _ = stream.set_control(spa_sys::SPA_PROP_channelVolumes, &vols);
 
     Ok(ActiveStream {
@@ -1163,6 +1200,7 @@ fn create_and_connect_stream(
         _listener: listener,
         channels,
         is_paused: initial_paused,
+        iec958_eac3_passthrough,
         is_streaming_flag,
         stream_error_flag,
         stream_disconnected_flag,
@@ -1180,6 +1218,7 @@ struct InteractiveAudioState {
     active_producer: Option<Producer<i32>>,
     active_anchor: Option<Arc<GaplessAnchor>>,
     total_pushed_frames: u64,
+    active_iec958_passthrough: bool,
 }
 
 /// 高层本地无损播放引擎（供 M1a CLI 与 M2+ 桌面前端复用）。
@@ -1195,6 +1234,9 @@ pub struct LocalPlaybackEngine {
     /// 单调递增的活动流会话所有权代号：防止被取消的旧播放线程延迟退出时误杀新会话流或回写 `Idle`。
     active_owner_id: Arc<AtomicU64>,
     interactive: std::sync::Mutex<InteractiveAudioState>,
+    audio_quality_priority: std::sync::atomic::AtomicU8,
+    hdmi_passthrough_enabled: AtomicBool,
+    atmos_output_mode: std::sync::atomic::AtomicU8,
 }
 
 impl LocalPlaybackEngine {
@@ -1219,7 +1261,50 @@ impl LocalPlaybackEngine {
             min_publish_generation: Arc::new(AtomicU64::new(0)),
             active_owner_id,
             interactive: std::sync::Mutex::new(InteractiveAudioState::default()),
+            audio_quality_priority: std::sync::atomic::AtomicU8::new(
+                am_core::AudioQualityPriority::HiResLossless.as_u8(),
+            ),
+            hdmi_passthrough_enabled: AtomicBool::new(false),
+            atmos_output_mode: std::sync::atomic::AtomicU8::new(
+                am_core::AtmosOutputMode::Binaural.as_u8(),
+            ),
         })
+    }
+
+    /// M3：同步运行期 Atmos 与 HDMI IEC 61937 直通偏好开关。
+    pub fn set_audio_preferences(
+        &self,
+        quality_priority: am_core::AudioQualityPriority,
+        hdmi_passthrough_enabled: bool,
+    ) {
+        self.audio_quality_priority
+            .store(quality_priority.as_u8(), Ordering::Release);
+        self.hdmi_passthrough_enabled
+            .store(hdmi_passthrough_enabled, Ordering::Release);
+    }
+
+    pub fn audio_quality_priority(&self) -> am_core::AudioQualityPriority {
+        am_core::AudioQualityPriority::from_u8(self.audio_quality_priority.load(Ordering::Acquire))
+    }
+
+    pub fn hdmi_passthrough_enabled(&self) -> bool {
+        self.hdmi_passthrough_enabled.load(Ordering::Acquire)
+    }
+
+    /// M3：设置杜比全景声 `orender` 输出模式（耳机双耳或 12 套扬声器预设）。
+    pub fn set_atmos_output_mode(&self, mode: am_core::AtmosOutputMode) {
+        self.atmos_output_mode
+            .store(mode.as_u8(), Ordering::Release);
+    }
+
+    pub fn atmos_output_mode(&self) -> am_core::AtmosOutputMode {
+        am_core::AtmosOutputMode::from_u8(self.atmos_output_mode.load(Ordering::Acquire))
+    }
+
+    /// 仅在启用 HDMI 直通且音质优先级为 Dolby Atmos 时允许协商 IEC 61937 直通。
+    pub fn effective_hdmi_passthrough_enabled(&self) -> bool {
+        self.hdmi_passthrough_enabled()
+            && self.audio_quality_priority() == am_core::AudioQualityPriority::DolbyAtmos
     }
 
     pub fn take_command_receiver(&mut self) -> Option<mpsc::Receiver<am_core::PlaybackCommand>> {
@@ -1239,6 +1324,31 @@ impl LocalPlaybackEngine {
             .ok()
             .map(|t| t.active_sink_name)
             .filter(|s| !s.is_empty())
+    }
+
+    /// M3：查询当前活动 PipeWire Sink 是否声明支持 `SPA_AUDIO_IEC958_CODEC_EAC3` 直通。
+    pub fn query_sink_supports_iec958_eac3(&self) -> bool {
+        self.query_telemetry()
+            .map(|t| t.supports_iec958_eac3)
+            .unwrap_or(false)
+    }
+
+    /// M3：结合当前 Sink 能力与 `orender` 可用性，确定性裁决音频路由状态机。
+    pub fn evaluate_atmos_route(
+        &self,
+        kind: StreamMediaKind,
+        track_rate_hz: u32,
+        passthrough_enabled: bool,
+        orender_available: bool,
+    ) -> AudioFallbackState {
+        let sink_supports_iec958_eac3 = self.query_sink_supports_iec958_eac3();
+        AudioFallbackState::DetectingCapabilities.transition(AudioFallbackEvent::StartStream {
+            kind,
+            track_rate_hz,
+            passthrough_enabled,
+            sink_supports_iec958_eac3,
+            orender_available,
+        })
     }
 
     pub fn topology_version(&self) -> u64 {
@@ -1312,6 +1422,7 @@ impl LocalPlaybackEngine {
             st.active_anchor = None;
             st.total_pushed_frames = 0;
             st.planner = RateSwitchPlanner::default();
+            st.active_iec958_passthrough = false;
 
             let (d_tx, d_rx) = std::sync::mpsc::channel();
             let _ = self.pw.send(PwCmd::DiscardAndCloseIfOwner {
@@ -1356,6 +1467,7 @@ impl LocalPlaybackEngine {
             st.active_anchor = None;
             st.total_pushed_frames = 0;
             st.planner = RateSwitchPlanner::default();
+            st.active_iec958_passthrough = false;
 
             let (d_tx, d_rx) = std::sync::mpsc::channel();
             let _ = self.pw.send(PwCmd::DiscardAndClose { reply: d_tx });
@@ -1374,6 +1486,7 @@ impl LocalPlaybackEngine {
             st.active_anchor = None;
             st.total_pushed_frames = 0;
             st.planner = RateSwitchPlanner::default();
+            st.active_iec958_passthrough = false;
 
             let (d_tx, d_rx) = std::sync::mpsc::channel();
             let _ = self.pw.send(PwCmd::DiscardAndClose { reply: d_tx });
@@ -1400,6 +1513,18 @@ impl LocalPlaybackEngine {
         ctrl: Arc<InteractiveTrackControl>,
         supports_in_place_seek: bool,
     ) -> Result<TrackEndReason, PlaybackError> {
+        self.play_interactive_source_with_start(source, ctrl, supports_in_place_seek, || {})
+    }
+
+    /// Run `on_started` on the playback worker once audio has been queued and the clock verified.
+    pub fn play_interactive_source_with_start(
+        &self,
+        source: DecoderTrackSource,
+        ctrl: Arc<InteractiveTrackControl>,
+        supports_in_place_seek: bool,
+        on_started: impl FnOnce(),
+    ) -> Result<TrackEndReason, PlaybackError> {
+        let mut on_started = Some(on_started);
         let t5_start = Instant::now();
         let decode_cancel = ctrl.cancel_token();
         if ctrl.is_cancelled() || decode_cancel.load(Ordering::Acquire) {
@@ -1465,9 +1590,62 @@ impl LocalPlaybackEngine {
         }
         let my_owner = self.active_owner_id.fetch_add(1, Ordering::SeqCst) + 1;
 
-        let action = prev_state
+        let mut orender_output_channels: Option<u16> = None;
+        let mut atmos_pipe = if info.is_eac3_codec() {
+            let discovery = OrenderDiscovery::probe();
+            let route_state = self.evaluate_atmos_route(
+                StreamMediaKind::DolbyAtmosEac3Joc,
+                48_000,
+                self.hdmi_passthrough_enabled(),
+                discovery.is_ready(),
+            );
+            let launch_plan =
+                build_orender_launch_plan(self.atmos_output_mode(), &discovery, None, None).ok();
+            let arg_refs: Vec<&str> = launch_plan
+                .as_ref()
+                .map(|plan| plan.args.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let pipe = AtmosPacketPipeline::from_route_state(route_state, &discovery, &arg_refs);
+            if matches!(pipe.state(), AudioFallbackState::AtmosSubprocessOrender) {
+                orender_output_channels = launch_plan.map(|p| p.output_channels);
+            }
+            Some(pipe)
+        } else {
+            None
+        };
+        let mut use_iec958_passthrough = matches!(
+            atmos_pipe.as_ref().map(AtmosPacketPipeline::state),
+            Some(AudioFallbackState::PassthroughIec61937)
+        );
+        // IEC 61937 E-AC-3 载波固定使用 192 kHz / 2ch 容器；orender 子进程使用目标输出模式声道数；常规 PCM / 回退保持源流参数。
+        let mut stream_rate_hz = if use_iec958_passthrough {
+            crate::atmos_ipc::IEC61937_EAC3_CARRIER_HZ
+        } else {
+            info.sample_rate_hz
+        };
+        let mut stream_channels: u16 = if use_iec958_passthrough {
+            2
+        } else if let Some(ch) = orender_output_channels {
+            ch
+        } else {
+            info.channels
+        };
+
+        // 严禁在 PCM Bit-Perfect 与 IEC 61937 直通 / Atmos 之间 Gapless 复用流，必须先排空重建。
+        let mut action = prev_state
             .planner
-            .plan_next(info.sample_rate_hz, info.channels);
+            .plan_next(stream_rate_hz, stream_channels);
+        if matches!(action, RateSwitchAction::ReuseGapless)
+            && (use_iec958_passthrough != prev_state.active_iec958_passthrough
+                || atmos_pipe.is_some())
+        {
+            let from_hz = prev_state.planner.active_rate_hz.unwrap_or(stream_rate_hz);
+            action = RateSwitchAction::DrainAndRecreate {
+                from_hz,
+                to_hz: stream_rate_hz,
+            };
+        }
+
         if let RateSwitchAction::DrainAndRecreate { from_hz, to_hz } = action {
             self.update_snapshot_if_owner(my_owner, |s| {
                 s.state = PlaybackState::DrainingForRateSwitch {
@@ -1477,6 +1655,7 @@ impl LocalPlaybackEngine {
                 };
             });
             drop(prev_state.active_producer.take());
+            prev_state.active_iec958_passthrough = false;
             let (d_tx, d_rx) = std::sync::mpsc::channel();
             self.pw
                 .send(PwCmd::DrainAndClose { reply: d_tx })
@@ -1503,7 +1682,11 @@ impl LocalPlaybackEngine {
                 .send(PlaybackEvent::RateSwitched { from_hz, to_hz });
         }
 
-        let mut current_volume = ctrl.volume();
+        let mut current_volume = if use_iec958_passthrough {
+            1.0
+        } else {
+            ctrl.volume()
+        };
         let mut current_strict = ctrl.is_strict();
         let open_paused = ctrl.is_paused();
         let generation = self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1530,18 +1713,19 @@ impl LocalPlaybackEngine {
             }
             _ => {
                 let anchor = Arc::new(GaplessAnchor::default());
-                let ring_elems = (info.sample_rate_hz as usize)
-                    * (info.channels as usize).min(SINK_MAX_CHANNELS)
+                let ring_elems = (stream_rate_hz as usize)
+                    * (stream_channels as usize).min(SINK_MAX_CHANNELS)
                     * RING_BUFFER_SECONDS;
                 let (prod, cons) = RingBuffer::<i32>::new(ring_elems.max(16_384));
                 let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                 self.pw
                     .send(PwCmd::OpenStream {
                         owner_id: my_owner,
-                        rate_hz: info.sample_rate_hz,
-                        channels: info.channels,
+                        rate_hz: stream_rate_hz,
+                        channels: stream_channels,
                         volume: current_volume,
                         initial_paused: open_paused,
+                        iec958_eac3_passthrough: use_iec958_passthrough,
                         consumer: cons,
                         generation,
                         generation_seq: Arc::clone(&self.generation_seq),
@@ -1560,13 +1744,15 @@ impl LocalPlaybackEngine {
                 }
                 prev_state
                     .planner
-                    .record_active(info.sample_rate_hz, info.channels);
+                    .record_active(stream_rate_hz, stream_channels);
+                prev_state.active_iec958_passthrough = use_iec958_passthrough;
                 (prod, Some(anchor), 0u64)
             }
         };
         drop(prev_state);
 
         // 非 Strict 新开流场景下在等流收敛前先预填首批 PCM，消除首个 PipeWire process() 静音缓冲帧
+        let frames_before_prefill = total_pushed_frames;
         let mut pre_eof = false;
         let mut force_stream_reconnect = false;
         let mut pending_samples: Option<(Vec<i32>, usize, u64)> = None;
@@ -1582,7 +1768,42 @@ impl LocalPlaybackEngine {
                     self.finish_owned_stream_on_stop(my_owner, None);
                     return Ok(TrackEndReason::Cancelled);
                 }
-                match decoder.read_next_chunk() {
+                let prev_atmos_state = atmos_pipe.as_ref().map(|p| p.state().clone());
+                let prefill_res = read_next_playback_chunk(
+                    decoder.as_mut(),
+                    &mut atmos_pipe,
+                    stream_channels as usize,
+                    Some(&decode_cancel),
+                );
+                let next_iec958 = matches!(
+                    atmos_pipe.as_ref().map(AtmosPacketPipeline::state),
+                    Some(AudioFallbackState::PassthroughIec61937)
+                );
+                if use_iec958_passthrough && !next_iec958 {
+                    // 直通路径在预填期回退至 PCM：禁止把 PCM 样本推入 IEC 61937 流，改为立即重连 PCM 流。
+                    use_iec958_passthrough = false;
+                    stream_rate_hz = info.sample_rate_hz;
+                    stream_channels = info.channels;
+                    current_volume = ctrl.volume();
+                    force_stream_reconnect = true;
+                    if let Ok(Some(chunk)) = prefill_res {
+                        pending_samples = Some((chunk.samples_s32, 0usize, chunk.frames as u64));
+                    }
+                    break;
+                }
+                if prev_atmos_state.as_ref() != atmos_pipe.as_ref().map(AtmosPacketPipeline::state)
+                    && let Some(ref pipe) = atmos_pipe
+                {
+                    let badge = pipe.badge();
+                    let route_mode = pipe.state().route_mode(false);
+                    if self.update_snapshot_if_owner(my_owner, |s| {
+                        s.badge = badge.clone();
+                        s.route_mode = route_mode;
+                    }) {
+                        let _ = self.event_tx.send(PlaybackEvent::BadgeChanged(badge));
+                    }
+                }
+                match prefill_res {
                     Ok(Some(chunk)) => {
                         match push_all_blocking_with_pause_and_ctrl(
                             &mut producer,
@@ -1598,7 +1819,7 @@ impl LocalPlaybackEngine {
                             }
                             PushChunkOutcome::Paused(written_rel)
                             | PushChunkOutcome::TopologyChanged(written_rel) => {
-                                let ch = (info.channels as usize).max(1);
+                                let ch = (stream_channels as usize).max(1);
                                 total_pushed_frames =
                                     total_pushed_frames.saturating_add((written_rel / ch) as u64);
                                 if written_rel < chunk.samples_s32.len() {
@@ -1613,7 +1834,7 @@ impl LocalPlaybackEngine {
                                     self.finish_owned_stream_on_stop(my_owner, None);
                                     return Ok(TrackEndReason::Cancelled);
                                 }
-                                let ch = (info.channels as usize).max(1);
+                                let ch = (stream_channels as usize).max(1);
                                 total_pushed_frames =
                                     total_pushed_frames.saturating_add((written_rel / ch) as u64);
                                 if written_rel < chunk.samples_s32.len() {
@@ -1733,27 +1954,42 @@ impl LocalPlaybackEngine {
         );
 
         if !needs_clock_verify {
-            let verdict = verify_now(&telemetry, current_volume, current_strict);
-            if !self.update_snapshot_if_owner(my_owner, |s| {
-                s.badge = verdict.badge.clone();
-                s.driver_rate_hz = telemetry.driver_rate_hz;
-                s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
-                s.active_sink_name = telemetry.active_sink_name.clone();
-                s.route_mode = if matches!(verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
-                    OutputRouteMode::PcmBitPerfect
-                } else {
-                    OutputRouteMode::PcmStandard
-                };
-            }) {
-                return Ok(TrackEndReason::Cancelled);
-            }
-            let _ = self
-                .event_tx
-                .send(PlaybackEvent::BadgeChanged(verdict.badge.clone()));
+            if let Some(ref pipe) = atmos_pipe {
+                let badge = pipe.badge();
+                let route_mode = pipe.state().route_mode(false);
+                if !self.update_snapshot_if_owner(my_owner, |s| {
+                    s.badge = badge.clone();
+                    s.driver_rate_hz = telemetry.driver_rate_hz;
+                    s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                    s.active_sink_name = telemetry.active_sink_name.clone();
+                    s.route_mode = route_mode;
+                }) {
+                    return Ok(TrackEndReason::Cancelled);
+                }
+                let _ = self.event_tx.send(PlaybackEvent::BadgeChanged(badge));
+            } else {
+                let verdict = verify_now(&telemetry, current_volume, current_strict);
+                if !self.update_snapshot_if_owner(my_owner, |s| {
+                    s.badge = verdict.badge.clone();
+                    s.driver_rate_hz = telemetry.driver_rate_hz;
+                    s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                    s.active_sink_name = telemetry.active_sink_name.clone();
+                    s.route_mode = if matches!(verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
+                        OutputRouteMode::PcmBitPerfect
+                    } else {
+                        OutputRouteMode::PcmStandard
+                    };
+                }) {
+                    return Ok(TrackEndReason::Cancelled);
+                }
+                let _ = self
+                    .event_tx
+                    .send(PlaybackEvent::BadgeChanged(verdict.badge.clone()));
 
-            if let Err(err) = verdict.strict_result {
-                self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
-                return Err(err);
+                if let Err(err) = verdict.strict_result {
+                    self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
+                    return Err(err);
+                }
             }
         }
 
@@ -1761,6 +1997,14 @@ impl LocalPlaybackEngine {
         let mut last_topology_version = telemetry.topology_version;
         let mut last_sink_name = telemetry.active_sink_name.clone();
         let mut last_hotplug_check = Instant::now();
+        if !needs_clock_verify
+            && total_pushed_frames > frames_before_prefill
+            && !ctrl.is_cancelled()
+            && self.is_active_owner(my_owner)
+            && let Some(started) = on_started.take()
+        {
+            started();
+        }
         if pre_eof {
             if let Ok(mut st) = self.interactive.lock() {
                 if !self.is_active_owner(my_owner) {
@@ -1873,11 +2117,59 @@ impl LocalPlaybackEngine {
                             } else {
                                 let pushed_ns = (total_pushed_frames as u128)
                                     .saturating_mul(1_000_000_000)
-                                    / (u128::from(info.sample_rate_hz.max(1)));
+                                    / (u128::from(stream_rate_hz.max(1)));
                                 logical_base_pts_ns =
                                     logical_base_pts_ns.saturating_add(pushed_ns as u64);
                                 base_pts_ms = logical_base_pts_ns / 1_000_000;
                                 total_pushed_frames = 0;
+                            }
+
+                            // 若正在进行 HDMI IEC 61937 直通而新 Sink 不再支持直通，则显式降级为 orender/5.1 Core PCM
+                            if let Some(ref mut pipe) = atmos_pipe
+                                && matches!(pipe.state(), AudioFallbackState::PassthroughIec61937)
+                                && !check_tele.supports_iec958_eac3
+                            {
+                                let discovery = OrenderDiscovery::probe();
+                                let launch_plan = build_orender_launch_plan(
+                                    self.atmos_output_mode(),
+                                    &discovery,
+                                    None,
+                                    None,
+                                )
+                                .ok();
+                                let arg_refs: Vec<&str> = launch_plan
+                                    .as_ref()
+                                    .map(|plan| plan.args.iter().map(String::as_str).collect())
+                                    .unwrap_or_default();
+                                pipe.handle_passthrough_device_lost_with_args(
+                                    &discovery, &arg_refs,
+                                );
+                                use_iec958_passthrough =
+                                    matches!(pipe.state(), AudioFallbackState::PassthroughIec61937);
+                                stream_rate_hz = if use_iec958_passthrough {
+                                    crate::atmos_ipc::IEC61937_EAC3_CARRIER_HZ
+                                } else {
+                                    info.sample_rate_hz
+                                };
+                                stream_channels = if use_iec958_passthrough {
+                                    2
+                                } else if matches!(
+                                    pipe.state(),
+                                    AudioFallbackState::AtmosSubprocessOrender
+                                ) {
+                                    launch_plan
+                                        .map(|p| p.output_channels)
+                                        .unwrap_or_else(|| self.atmos_output_mode().channel_count())
+                                } else {
+                                    info.channels
+                                };
+                                current_volume = if use_iec958_passthrough {
+                                    1.0
+                                } else {
+                                    ctrl.volume()
+                                };
+                                // 清除旧直通容器尚未发送的残留突发帧，避免误写进 PCM 流
+                                pending_samples = None;
                             }
 
                             if ctrl.is_cancelled() || !self.is_active_owner(my_owner) {
@@ -1905,17 +2197,18 @@ impl LocalPlaybackEngine {
                                 self.min_publish_generation
                                     .store(new_gen, Ordering::Release);
                                 let anchor = Arc::new(GaplessAnchor::default());
-                                let ring_elems = (info.sample_rate_hz as usize)
-                                    * (info.channels as usize).min(SINK_MAX_CHANNELS)
+                                let ring_elems = (stream_rate_hz as usize)
+                                    * (stream_channels as usize).min(SINK_MAX_CHANNELS)
                                     * RING_BUFFER_SECONDS;
                                 let (prod, cons) = RingBuffer::<i32>::new(ring_elems.max(16_384));
                                 let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                                 if let Err(e) = self.pw.send(PwCmd::OpenStream {
                                     owner_id: my_owner,
-                                    rate_hz: info.sample_rate_hz,
-                                    channels: info.channels,
+                                    rate_hz: stream_rate_hz,
+                                    channels: stream_channels,
                                     volume: current_volume,
                                     initial_paused: last_paused,
+                                    iec958_eac3_passthrough: use_iec958_passthrough,
                                     consumer: cons,
                                     generation: new_gen,
                                     generation_seq: Arc::clone(&self.generation_seq),
@@ -1970,6 +2263,13 @@ impl LocalPlaybackEngine {
                                 return Err(err);
                             };
 
+                            if let Ok(mut st) = self.interactive.lock()
+                                && self.is_active_owner(my_owner)
+                            {
+                                st.planner.record_active(stream_rate_hz, stream_channels);
+                                st.active_iec958_passthrough = use_iec958_passthrough;
+                            }
+
                             producer = new_prod;
                             active_anchor = Some(new_anchor);
                             telemetry = new_tele;
@@ -1980,36 +2280,60 @@ impl LocalPlaybackEngine {
                             }
 
                             if !needs_clock_verify {
-                                let updated_verdict =
-                                    verify_now(&telemetry, current_volume, current_strict);
-                                if !self.update_snapshot_if_owner(my_owner, |s| {
-                                    s.badge = updated_verdict.badge.clone();
-                                    s.driver_rate_hz = telemetry.driver_rate_hz;
-                                    s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
-                                    s.active_sink_name = telemetry.active_sink_name.clone();
-                                    s.route_mode = if matches!(
-                                        updated_verdict.badge,
-                                        BitPerfectBadge::BitPerfect { .. }
-                                    ) {
-                                        OutputRouteMode::PcmBitPerfect
-                                    } else {
-                                        OutputRouteMode::PcmStandard
-                                    };
-                                }) {
-                                    return Ok(TrackEndReason::Cancelled);
-                                }
-                                let _ = self.event_tx.send(PlaybackEvent::AudioDeviceChanged {
-                                    previous_sink: prev_sink,
-                                    current_sink: telemetry.active_sink_name.clone(),
-                                    reconnected: true,
-                                });
-                                let _ = self.event_tx.send(PlaybackEvent::BadgeChanged(
-                                    updated_verdict.badge.clone(),
-                                ));
+                                if let Some(ref pipe) = atmos_pipe {
+                                    let badge = pipe.badge();
+                                    let route_mode = pipe.state().route_mode(false);
+                                    if !self.update_snapshot_if_owner(my_owner, |s| {
+                                        s.badge = badge.clone();
+                                        s.volume = current_volume;
+                                        s.driver_rate_hz = telemetry.driver_rate_hz;
+                                        s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                                        s.active_sink_name = telemetry.active_sink_name.clone();
+                                        s.route_mode = route_mode;
+                                    }) {
+                                        return Ok(TrackEndReason::Cancelled);
+                                    }
+                                    let _ = self.event_tx.send(PlaybackEvent::AudioDeviceChanged {
+                                        previous_sink: prev_sink,
+                                        current_sink: telemetry.active_sink_name.clone(),
+                                        reconnected: true,
+                                    });
+                                    let _ = self.event_tx.send(PlaybackEvent::BadgeChanged(badge));
+                                } else {
+                                    let updated_verdict =
+                                        verify_now(&telemetry, current_volume, current_strict);
+                                    if !self.update_snapshot_if_owner(my_owner, |s| {
+                                        s.badge = updated_verdict.badge.clone();
+                                        s.driver_rate_hz = telemetry.driver_rate_hz;
+                                        s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                                        s.active_sink_name = telemetry.active_sink_name.clone();
+                                        s.route_mode = if matches!(
+                                            updated_verdict.badge,
+                                            BitPerfectBadge::BitPerfect { .. }
+                                        ) {
+                                            OutputRouteMode::PcmBitPerfect
+                                        } else {
+                                            OutputRouteMode::PcmStandard
+                                        };
+                                    }) {
+                                        return Ok(TrackEndReason::Cancelled);
+                                    }
+                                    let _ = self.event_tx.send(PlaybackEvent::AudioDeviceChanged {
+                                        previous_sink: prev_sink,
+                                        current_sink: telemetry.active_sink_name.clone(),
+                                        reconnected: true,
+                                    });
+                                    let _ = self.event_tx.send(PlaybackEvent::BadgeChanged(
+                                        updated_verdict.badge.clone(),
+                                    ));
 
-                                if let Err(err) = updated_verdict.strict_result {
-                                    self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
-                                    return Err(err);
+                                    if let Err(err) = updated_verdict.strict_result {
+                                        self.finish_owned_stream_on_stop(
+                                            my_owner,
+                                            Some(err.clone()),
+                                        );
+                                        return Err(err);
+                                    }
                                 }
                             } else {
                                 let _ = self.event_tx.send(PlaybackEvent::AudioDeviceChanged {
@@ -2043,6 +2367,7 @@ impl LocalPlaybackEngine {
                         st.active_anchor = None;
                         st.total_pushed_frames = 0;
                         st.planner = RateSwitchPlanner::default();
+                        st.active_iec958_passthrough = false;
                     }
                     self.update_snapshot_if_owner(my_owner, |s| {
                         s.state = PlaybackState::Seeking { target_ms };
@@ -2089,18 +2414,19 @@ impl LocalPlaybackEngine {
                 let new_gen = self.reset_clock_for_track_transition(target_ms);
                 let seek_paused = ctrl.is_paused();
                 let anchor = Arc::new(GaplessAnchor::default());
-                let ring_elems = (info.sample_rate_hz as usize)
-                    * (info.channels as usize).min(SINK_MAX_CHANNELS)
+                let ring_elems = (stream_rate_hz as usize)
+                    * (stream_channels as usize).min(SINK_MAX_CHANNELS)
                     * RING_BUFFER_SECONDS;
                 let (prod, cons) = RingBuffer::<i32>::new(ring_elems.max(16_384));
                 let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                 self.pw
                     .send(PwCmd::OpenStream {
                         owner_id: my_owner,
-                        rate_hz: info.sample_rate_hz,
-                        channels: info.channels,
+                        rate_hz: stream_rate_hz,
+                        channels: stream_channels,
                         volume: current_volume,
                         initial_paused: seek_paused,
+                        iec958_eac3_passthrough: use_iec958_passthrough,
                         consumer: cons,
                         generation: new_gen,
                         generation_seq: Arc::clone(&self.generation_seq),
@@ -2138,7 +2464,11 @@ impl LocalPlaybackEngine {
                 });
             }
 
-            let want_vol = ctrl.volume();
+            let want_vol = if use_iec958_passthrough {
+                1.0
+            } else {
+                ctrl.volume()
+            };
             let want_strict = ctrl.is_strict();
             if (want_vol - current_volume).abs() > 1e-4 || want_strict != current_strict {
                 if (want_vol - current_volume).abs() > 1e-4 {
@@ -2152,26 +2482,42 @@ impl LocalPlaybackEngine {
                 if let Ok(fresh_tele) = self.query_telemetry() {
                     telemetry = fresh_tele;
                 }
-                let updated_verdict = verify_now(&telemetry, current_volume, current_strict);
-                if !self.update_snapshot_if_owner(my_owner, |s| {
-                    s.volume = current_volume;
-                    s.strict_bit_perfect = current_strict;
-                    s.badge = updated_verdict.badge.clone();
-                    s.route_mode =
-                        if matches!(updated_verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
+                if let Some(ref pipe) = atmos_pipe {
+                    let badge = pipe.badge();
+                    let route_mode = pipe.state().route_mode(false);
+                    if !self.update_snapshot_if_owner(my_owner, |s| {
+                        s.volume = current_volume;
+                        s.strict_bit_perfect = current_strict;
+                        s.badge = badge.clone();
+                        s.route_mode = route_mode;
+                    }) {
+                        return Ok(TrackEndReason::Cancelled);
+                    }
+                    let _ = self.event_tx.send(PlaybackEvent::BadgeChanged(badge));
+                } else {
+                    let updated_verdict = verify_now(&telemetry, current_volume, current_strict);
+                    if !self.update_snapshot_if_owner(my_owner, |s| {
+                        s.volume = current_volume;
+                        s.strict_bit_perfect = current_strict;
+                        s.badge = updated_verdict.badge.clone();
+                        s.route_mode = if matches!(
+                            updated_verdict.badge,
+                            BitPerfectBadge::BitPerfect { .. }
+                        ) {
                             OutputRouteMode::PcmBitPerfect
                         } else {
                             OutputRouteMode::PcmStandard
                         };
-                }) {
-                    return Ok(TrackEndReason::Cancelled);
-                }
-                let _ = self
-                    .event_tx
-                    .send(PlaybackEvent::BadgeChanged(updated_verdict.badge.clone()));
-                if let Err(err) = updated_verdict.strict_result {
-                    self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
-                    return Err(err);
+                    }) {
+                        return Ok(TrackEndReason::Cancelled);
+                    }
+                    let _ = self
+                        .event_tx
+                        .send(PlaybackEvent::BadgeChanged(updated_verdict.badge.clone()));
+                    if let Err(err) = updated_verdict.strict_result {
+                        self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
+                        return Err(err);
+                    }
                 }
             }
 
@@ -2230,27 +2576,42 @@ impl LocalPlaybackEngine {
                     if !telemetry.active_sink_name.is_empty() {
                         last_sink_name = telemetry.active_sink_name.clone();
                     }
-                    let verdict = verify_now(&telemetry, current_volume, current_strict);
-                    if !self.update_snapshot_if_owner(my_owner, |s| {
-                        s.badge = verdict.badge.clone();
-                        s.driver_rate_hz = telemetry.driver_rate_hz;
-                        s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
-                        s.active_sink_name = telemetry.active_sink_name.clone();
-                        s.route_mode =
-                            if matches!(verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
-                                OutputRouteMode::PcmBitPerfect
-                            } else {
-                                OutputRouteMode::PcmStandard
-                            };
-                    }) {
-                        return Ok(TrackEndReason::Cancelled);
-                    }
-                    let _ = self
-                        .event_tx
-                        .send(PlaybackEvent::BadgeChanged(verdict.badge.clone()));
-                    if let Err(err) = verdict.strict_result {
-                        self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
-                        return Err(err);
+                    if let Some(ref pipe) = atmos_pipe {
+                        let badge = pipe.badge();
+                        let route_mode = pipe.state().route_mode(false);
+                        if !self.update_snapshot_if_owner(my_owner, |s| {
+                            s.badge = badge.clone();
+                            s.driver_rate_hz = telemetry.driver_rate_hz;
+                            s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                            s.active_sink_name = telemetry.active_sink_name.clone();
+                            s.route_mode = route_mode;
+                        }) {
+                            return Ok(TrackEndReason::Cancelled);
+                        }
+                        let _ = self.event_tx.send(PlaybackEvent::BadgeChanged(badge));
+                    } else {
+                        let verdict = verify_now(&telemetry, current_volume, current_strict);
+                        if !self.update_snapshot_if_owner(my_owner, |s| {
+                            s.badge = verdict.badge.clone();
+                            s.driver_rate_hz = telemetry.driver_rate_hz;
+                            s.allowed_rates_hz = telemetry.allowed_rates_hz.clone();
+                            s.active_sink_name = telemetry.active_sink_name.clone();
+                            s.route_mode =
+                                if matches!(verdict.badge, BitPerfectBadge::BitPerfect { .. }) {
+                                    OutputRouteMode::PcmBitPerfect
+                                } else {
+                                    OutputRouteMode::PcmStandard
+                                };
+                        }) {
+                            return Ok(TrackEndReason::Cancelled);
+                        }
+                        let _ = self
+                            .event_tx
+                            .send(PlaybackEvent::BadgeChanged(verdict.badge.clone()));
+                        if let Err(err) = verdict.strict_result {
+                            self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -2258,9 +2619,41 @@ impl LocalPlaybackEngine {
             let next_chunk = if let Some((samples, offset, frames)) = pending_samples.take() {
                 Ok(Some((samples, offset, frames)))
             } else {
-                decoder
-                    .read_next_chunk()
-                    .map(|opt| opt.map(|chunk| (chunk.samples_s32, 0usize, chunk.frames as u64)))
+                let prev_atmos_state = atmos_pipe.as_ref().map(|p| p.state().clone());
+                let read_res = read_next_playback_chunk(
+                    decoder.as_mut(),
+                    &mut atmos_pipe,
+                    stream_channels as usize,
+                    Some(&decode_cancel),
+                )
+                .map(|opt| opt.map(|chunk| (chunk.samples_s32, 0usize, chunk.frames as u64)));
+                if prev_atmos_state.as_ref() != atmos_pipe.as_ref().map(AtmosPacketPipeline::state)
+                    && let Some(ref pipe) = atmos_pipe
+                {
+                    let badge = pipe.badge();
+                    let route_mode = pipe.state().route_mode(false);
+                    if self.update_snapshot_if_owner(my_owner, |s| {
+                        s.badge = badge.clone();
+                        s.route_mode = route_mode;
+                    }) {
+                        let _ = self.event_tx.send(PlaybackEvent::BadgeChanged(badge));
+                    }
+                    let next_iec958 =
+                        matches!(pipe.state(), AudioFallbackState::PassthroughIec61937);
+                    if use_iec958_passthrough && !next_iec958 {
+                        // 运行中直通退化为 PCM：切回 PCM 参数并强制重建流，禁止向 IEC 61937 流喂入原始 PCM。
+                        use_iec958_passthrough = false;
+                        stream_rate_hz = info.sample_rate_hz;
+                        stream_channels = info.channels;
+                        current_volume = ctrl.volume();
+                        if let Ok(Some((samples, offset, frames))) = read_res {
+                            pending_samples = Some((samples, offset, frames));
+                        }
+                        force_stream_reconnect = true;
+                        continue;
+                    }
+                }
+                read_res
             };
 
             match next_chunk {
@@ -2275,10 +2668,17 @@ impl LocalPlaybackEngine {
                     ) {
                         PushChunkOutcome::Completed => {
                             total_pushed_frames = total_pushed_frames.saturating_add(frames);
+                            if frames > 0
+                                && !ctrl.is_cancelled()
+                                && self.is_active_owner(my_owner)
+                                && let Some(started) = on_started.take()
+                            {
+                                started();
+                            }
                         }
                         PushChunkOutcome::TopologyChanged(written_rel)
                         | PushChunkOutcome::Paused(written_rel) => {
-                            let ch = (info.channels as usize).max(1);
+                            let ch = (stream_channels as usize).max(1);
                             let written_frames = (written_rel / ch) as u64;
                             total_pushed_frames =
                                 total_pushed_frames.saturating_add(written_frames);
@@ -2297,7 +2697,7 @@ impl LocalPlaybackEngine {
                                 self.finish_owned_stream_on_stop(my_owner, None);
                                 return Ok(TrackEndReason::Cancelled);
                             }
-                            let ch = (info.channels as usize).max(1);
+                            let ch = (stream_channels as usize).max(1);
                             let written_frames = (written_rel / ch) as u64;
                             total_pushed_frames =
                                 total_pushed_frames.saturating_add(written_frames);
@@ -2505,6 +2905,7 @@ impl LocalPlaybackEngine {
                             channels: info.channels,
                             volume,
                             initial_paused: false,
+                            iec958_eac3_passthrough: false,
                             consumer: cons,
                             generation,
                             generation_seq: Arc::clone(&self.generation_seq),
@@ -2907,6 +3308,82 @@ fn collect_rates_from_enum_pod(pod: &spa::pod::Pod, out: &mut Vec<u32>) {
     let mut sorted: Vec<u32> = rates_set.into_iter().collect();
     sorted.sort_unstable();
     *out = sorted;
+}
+
+/// M3：按需分流 E-AC-3 JOC 原始包至 `AtmosPacketPipeline`，常规 PCM 与降级流严格走 FFmpeg 软解。
+fn read_next_playback_chunk(
+    decoder: &mut dyn AudioDecoder,
+    atmos_pipe: &mut Option<AtmosPacketPipeline>,
+    channels: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<DecodedPcmChunk>, DecoderError> {
+    if let Some(pipe) = atmos_pipe.as_mut()
+        && matches!(
+            pipe.state(),
+            AudioFallbackState::PassthroughIec61937 | AudioFallbackState::AtmosSubprocessOrender
+        )
+    {
+        if let Some(pkt) = decoder.read_next_encoded_packet()? {
+            match pipe.process_eac3_frame_cancellable(&pkt.data, cancel) {
+                AtmosPumpOutput::Iec61937Burst(burst) => {
+                    let mut slots = Vec::new();
+                    iec61937_burst_to_s32le_slots(&burst, &mut slots);
+                    let frames = slots.len() / 2;
+                    return Ok(Some(DecodedPcmChunk {
+                        samples_s32: slots,
+                        frames,
+                        pts_ms: pkt.pts_ms,
+                    }));
+                }
+                AtmosPumpOutput::RenderedPcmS32(samples_s32) => {
+                    let ch = channels.max(1);
+                    let frames = samples_s32.len() / ch;
+                    return Ok(Some(DecodedPcmChunk {
+                        samples_s32,
+                        frames,
+                        pts_ms: pkt.pts_ms,
+                    }));
+                }
+                AtmosPumpOutput::Cancelled => {
+                    return Err(DecoderError::Cancelled);
+                }
+                AtmosPumpOutput::FallbackToFfmpegCore { .. } => {}
+            }
+        } else {
+            return Ok(None);
+        }
+    }
+    decoder.read_next_chunk()
+}
+
+/// M3：解析 Sink `SPA_PARAM_EnumFormat` Pod，检测是否声明 `SPA_AUDIO_IEC958_CODEC_EAC3`。
+fn detect_iec958_eac3_from_enum_pod(pod: &spa::pod::Pod) -> bool {
+    use spa::pod::deserialize::PodDeserializer;
+    use spa::pod::{ChoiceValue, Value};
+
+    let Ok((_, Value::Object(obj))) = PodDeserializer::deserialize_any_from(pod.as_bytes()) else {
+        return false;
+    };
+    let target = spa_sys::SPA_AUDIO_IEC958_CODEC_EAC3;
+    for prop in obj.properties {
+        if prop.key == spa_sys::SPA_FORMAT_AUDIO_iec958Codec {
+            match prop.value {
+                Value::Id(id) if id.0 == target => return true,
+                Value::Choice(ChoiceValue::Id(choice)) => match choice.1 {
+                    spa::utils::ChoiceEnum::None(id) if id.0 == target => return true,
+                    spa::utils::ChoiceEnum::Enum {
+                        default,
+                        alternatives,
+                    } if default.0 == target || alternatives.iter().any(|id| id.0 == target) => {
+                        return true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -3727,6 +4204,7 @@ mod tests {
                 channels: 2,
                 volume: 1.0,
                 initial_paused: false,
+                iec958_eac3_passthrough: false,
                 consumer: live_cons,
                 generation: gen1,
                 generation_seq: Arc::clone(&engine.generation_seq),
@@ -3753,6 +4231,7 @@ mod tests {
                 channels: 2,
                 volume: 1.0,
                 initial_paused: false,
+                iec958_eac3_passthrough: false,
                 consumer: stale_cons,
                 generation: gen1 + 1,
                 generation_seq: Arc::clone(&engine.generation_seq),

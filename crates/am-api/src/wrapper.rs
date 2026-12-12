@@ -47,7 +47,7 @@ pub struct WrapperInfo {
     pub decryption: String,
     #[serde(default)]
     pub profile: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "architecture")]
     pub arch: Option<String>,
 }
 
@@ -133,6 +133,30 @@ pub enum WrapperError {
     ApiStatus { status: u16, body: String },
     #[error("响应解析失败: {0}")]
     Parse(String),
+}
+
+impl WrapperError {
+    /// 是否为 `POST /session/restore` 返回的磁盘无缓存会话（HTTP 404 `no_cached_session`）。
+    pub fn is_no_cached_session(&self) -> bool {
+        matches!(
+            self,
+            Self::ApiStatus { status: 404, body }
+                if body.contains("no_cached_session") || !body.contains("not_found")
+        )
+    }
+
+    /// 是否为认证失败或会话已过期（HTTP 401/403，如 `session_expired` / `authentication_required`）。
+    pub fn is_auth_or_session_expired(&self) -> bool {
+        matches!(self, Self::AuthFailed(_))
+    }
+
+    /// 播放/取钥过程中可尝试通过 `POST /session/restore` 自愈的错误类型。
+    pub fn is_recoverable_session_error(&self) -> bool {
+        matches!(
+            self,
+            Self::AuthFailed(_) | Self::PlaybackLeaseUnavailable(_)
+        )
+    }
 }
 
 /// 严格校验 URL 必须为回环地址：`localhost`、IPv4 loopback (`127.0.0.0/8`) 或 IPv6 loopback (`::1`)。
@@ -421,6 +445,9 @@ pub struct WrapperClient {
     scheduler: Arc<WrapperPriorityScheduler>,
 }
 
+/// 播放/密钥路径遇到瞬时上游抖动（502/503/504 或 `retryable: true`）时的短退避间隔（毫秒）。
+const TRANSIENT_RETRY_BACKOFFS_MS: [u64; 2] = [300, 800];
+
 impl WrapperClient {
     pub fn new(raw_base_url: &str, _http: Client) -> Result<Self, WrapperError> {
         let base_url = validate_loopback_url(raw_base_url)?;
@@ -646,7 +673,7 @@ impl WrapperClient {
         let mut url = self.endpoint("playback")?;
         url.query_pairs_mut().append_pair("adam_id", adam_id);
         let (status, body) = self
-            .send_serialized(priority, Duration::from_secs(30), || {
+            .send_playback_with_retry("playback", priority, Duration::from_secs(30), || {
                 self.http.get(url.clone())
             })
             .await?;
@@ -674,14 +701,51 @@ impl WrapperClient {
             .append_pair("adam_id", adam_id)
             .append_pair("key_uri", key_uri);
         let (status, body) = self
-            .send_serialized(priority, Duration::from_secs(CONTEXT_TIMEOUT_SECS), || {
-                self.http.get(url.clone())
-            })
+            .send_playback_with_retry(
+                "context",
+                priority,
+                Duration::from_secs(CONTEXT_TIMEOUT_SECS),
+                || self.http.get(url.clone()),
+            )
             .await?;
         if !status.is_success() {
             return Err(classify_error(status.as_u16(), body));
         }
         Ok(body)
+    }
+
+    /// 播放与密钥路径的短退避重试包装：仅对 HTTP 502/503/504 或显式 `retryable: true`（且 `restart_required` 非 true）
+    /// 自动执行 1–2 次短退避重试（300ms / 800ms），退避期间不占用调度器租约。
+    async fn send_playback_with_retry<F>(
+        &self,
+        endpoint: &'static str,
+        priority: WrapperPriority,
+        timeout: Duration,
+        mut build_req: F,
+    ) -> Result<(StatusCode, String), WrapperError>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        for attempt in 0..=TRANSIENT_RETRY_BACKOFFS_MS.len() {
+            let (status, body) = self
+                .send_serialized(priority, timeout, &mut build_req)
+                .await?;
+            if let Some(&backoff_ms) = TRANSIENT_RETRY_BACKOFFS_MS.get(attempt)
+                && is_retryable_upstream_error(status, &body)
+            {
+                tracing::warn!(
+                    endpoint,
+                    status = status.as_u16(),
+                    attempt = attempt + 1,
+                    backoff_ms,
+                    "Wrapper v2 返回可重试上游错误，短退避后自动重试"
+                );
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                continue;
+            }
+            return Ok((status, body));
+        }
+        unreachable!("retry loop always returns on final attempt")
     }
 
     async fn send_serialized<F>(
@@ -732,8 +796,46 @@ impl WrapperClient {
     }
 }
 
+fn extract_json_bool_field(body: &str, key: &str) -> Option<bool> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    v.get(key).and_then(Value::as_bool).or_else(|| {
+        v.get("error")
+            .and_then(|e| e.get(key))
+            .and_then(Value::as_bool)
+    })
+}
+
+fn is_restart_required_response(body: &str) -> bool {
+    body.contains("playback_lease_unavailable")
+        || extract_json_bool_field(body, "restart_required") == Some(true)
+}
+
+fn is_retryable_upstream_error(status: StatusCode, body: &str) -> bool {
+    if status.is_success()
+        || status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+        || is_restart_required_response(body)
+    {
+        return false;
+    }
+    if matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        return true;
+    }
+    extract_json_bool_field(body, "retryable") == Some(true)
+}
+
 fn is_worker_busy(status: StatusCode, body: &str) -> bool {
-    status == StatusCode::SERVICE_UNAVAILABLE || body.contains("worker_busy")
+    if is_restart_required_response(body) {
+        return false;
+    }
+    if body.contains("worker_busy") {
+        return true;
+    }
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && extract_json_bool_field(body, "retryable").is_none()
 }
 
 fn classify_error(status: u16, body: String) -> WrapperError {
@@ -881,6 +983,20 @@ mod tests {
             validate_wrapper_info(&bad_dec),
             Err(WrapperError::IncompatibleProtocol(_))
         ));
+
+        // 对齐 Wrapper v2 1.0.1 实际返回的 `architecture` 字段，同时兼容旧 `arch` 字段
+        let from_v101: WrapperInfo = serde_json::from_str(
+            r#"{"version":"1.0.1","protocol_version":1,"context_format":"temari","decryption":"client_side","profile":"apple-music-1109-x86_64","architecture":"x86_64","linux_architecture":"x86_64"}"#,
+        )
+        .expect("wrapper-v2 1.0.1 info json");
+        assert_eq!(from_v101.arch.as_deref(), Some("x86_64"));
+        assert!(validate_wrapper_info(&from_v101).is_ok());
+
+        let from_legacy: WrapperInfo = serde_json::from_str(
+            r#"{"version":"1.0.1","protocol_version":1,"context_format":"temari","decryption":"client_side","arch":"arm64-v8a"}"#,
+        )
+        .expect("legacy arch field");
+        assert_eq!(from_legacy.arch.as_deref(), Some("arm64-v8a"));
     }
 
     #[tokio::test]
@@ -1178,6 +1294,135 @@ mod tests {
             matches!(err, WrapperError::ApiStatus { status: 307, .. }),
             "expected ApiStatus 307, got {err:?}"
         );
+        server.await.expect("server");
+    }
+
+    async fn read_http_request_head(sock: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let n = sock.read(&mut chunk).await.expect("read request");
+            assert!(n > 0, "unexpected EOF reading HTTP request");
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn get_playback_retries_transient_502_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let head = read_http_request_head(&mut sock).await;
+                assert!(head.starts_with("GET /playback?adam_id=12345 "));
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = if idx == 0 {
+                    let body = r#"{"error":"upstream_bad_gateway","retryable":true,"restart_required":false}"#;
+                    format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"enhanced_hls_url":"https://cdn.example.com/master.m3u8"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let client =
+            WrapperClient::new(&format!("http://{addr}"), Client::new()).expect("loopback");
+        let pb = client
+            .get_playback("12345", WrapperPriority::P0Realtime)
+            .await
+            .expect("should recover on second attempt");
+        assert_eq!(
+            pb.enhanced_hls_url.as_deref(),
+            Some("https://cdn.example.com/master.m3u8")
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn get_context_retries_retryable_json_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let head = read_http_request_head(&mut sock).await;
+                assert!(head.starts_with("GET /context?"));
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = if idx < 2 {
+                    let body = r#"{"error":{"code":"upstream_timeout","retryable":true,"restart_required":false}}"#;
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"ctx":"ok","state":"ok"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let client =
+            WrapperClient::new(&format!("http://{addr}"), Client::new()).expect("loopback");
+        let ctx = client
+            .get_context("12345", "skd://key", WrapperPriority::P0Realtime)
+            .await
+            .expect("should recover on third attempt");
+        assert!(ctx.contains("\"ctx\":\"ok\""));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn get_playback_does_not_short_retry_when_restart_required() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let _ = read_http_request_head(&mut sock).await;
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"error":"playback_lease_unavailable","retryable":true,"restart_required":true}"#;
+            let resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let client =
+            WrapperClient::new(&format!("http://{addr}"), Client::new()).expect("loopback");
+        let err = client
+            .get_playback("12345", WrapperPriority::P0Realtime)
+            .await
+            .expect_err("must surface lease error immediately");
+        assert!(matches!(err, WrapperError::PlaybackLeaseUnavailable(_)));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         server.await.expect("server");
     }
 }

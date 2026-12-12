@@ -23,6 +23,7 @@ template $HesperLyricsPage: Gtk.Widget {
 
       Gtk.CenterBox top_bar {
         hexpand: true;
+        valign: start;
         styles ["hesper-lyrics-controls-wrap", "hesper-lyrics-top-bar"]
 
         [start]
@@ -31,6 +32,8 @@ template $HesperLyricsPage: Gtk.Widget {
           sensitive: false;
           tooltip-text: "No lyrics available for this track";
           focus-on-click: false;
+          width-request: 36;
+          height-request: 36;
           valign: center;
           styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn", "hesper-lyrics-corner-btn"]
         }
@@ -39,6 +42,8 @@ template $HesperLyricsPage: Gtk.Widget {
         Gtk.Button top_collapse_handle_btn {
           tooltip-text: "Close Fullscreen Lyrics";
           focus-on-click: false;
+          width-request: 72;
+          height-request: 36;
           halign: center;
           valign: center;
           styles ["flat", "hesper-lyrics-collapse-handle"]
@@ -55,14 +60,27 @@ template $HesperLyricsPage: Gtk.Widget {
         [end]
         Gtk.Box top_right_controls {
           orientation: horizontal;
-          spacing: 6;
+          spacing: 8;
+          halign: end;
           valign: center;
 
-          // 右上角保留单一歌词设置二级菜单（其余曲目/队列/收起入口均收拢至底部悬浮栏），并随静止 2.5s 一同淡出
+          // 全屏与歌词设置跟随顶栏一起淡出。
+          Gtk.Button fullscreen_button {
+            icon-name: "view-fullscreen-symbolic";
+            tooltip-text: "Enter Fullscreen";
+            focus-on-click: false;
+            width-request: 36;
+            height-request: 36;
+            valign: center;
+            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn"]
+          }
+
           Gtk.MenuButton lyrics_settings_button {
             icon-name: "preferences-other-symbolic";
             tooltip-text: "Lyrics Settings &amp; Offset Calibration";
             focus-on-click: false;
+            width-request: 36;
+            height-request: 36;
             valign: center;
             styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn"]
 
@@ -193,18 +211,15 @@ template $HesperLyricsPage: Gtk.Widget {
             width-request: 36;
             height-request: 36;
             visible: false;
-            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-more-btn"]
+            styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn", "hesper-lyrics-more-btn"]
 
             popover: Gtk.Popover track_more_popover {
-              has-arrow: true;
+              has-arrow: false;
+              styles ["hesper-context-menu"]
 
               child: Gtk.Box track_more_menu_box {
                 orientation: vertical;
-                spacing: 2;
-                margin-top: 6;
-                margin-bottom: 6;
-                margin-start: 6;
-                margin-end: 6;
+                spacing: 0;
                 styles ["hesper-track-more-menu"]
 
                 Gtk.Button menu_add_to_library_btn {
@@ -215,12 +230,13 @@ template $HesperLyricsPage: Gtk.Widget {
                     orientation: horizontal;
                     spacing: 10;
 
-                    Gtk.Image {
+                    Gtk.Image menu_add_to_library_icon {
                       icon-name: "list-add-symbolic";
-                      pixel-size: 16;
+                      pixel-size: 15;
+                      styles ["hesper-context-menu-icon"]
                     }
 
-                    Gtk.Label {
+                    Gtk.Label menu_add_to_library_label {
                       label: "Add to Library";
                       hexpand: true;
                       xalign: 0.0;
@@ -238,7 +254,8 @@ template $HesperLyricsPage: Gtk.Widget {
 
                     Gtk.Image {
                       icon-name: "bookmark-new-symbolic";
-                      pixel-size: 16;
+                      pixel-size: 15;
+                      styles ["hesper-context-menu-icon"]
                     }
 
                     Gtk.Label {
@@ -251,8 +268,7 @@ template $HesperLyricsPage: Gtk.Widget {
 
                 Gtk.Separator menu_sep_library {
                   visible: false;
-                  margin-top: 4;
-                  margin-bottom: 4;
+                  styles ["hesper-context-menu-sep"]
                 }
 
                 Gtk.Button menu_copy_link_btn {
@@ -264,8 +280,9 @@ template $HesperLyricsPage: Gtk.Widget {
                     spacing: 10;
 
                     Gtk.Image {
-                      icon-name: "insert-link-symbolic";
-                      pixel-size: 16;
+                      icon-name: "hesper-link-symbolic";
+                      pixel-size: 15;
+                      styles ["hesper-context-menu-icon"]
                     }
 
                     Gtk.Label {
@@ -286,7 +303,8 @@ template $HesperLyricsPage: Gtk.Widget {
 
                     Gtk.Image {
                       icon-name: "dialog-information-symbolic";
-                      pixel-size: 16;
+                      pixel-size: 15;
+                      styles ["hesper-context-menu-icon"]
                     }
 
                     Gtk.Label {
@@ -306,8 +324,9 @@ template $HesperLyricsPage: Gtk.Widget {
                     spacing: 10;
 
                     Gtk.Image {
-                      icon-name: "network-wireless-symbolic";
-                      pixel-size: 16;
+                      icon-name: "hesper-station-symbolic";
+                      pixel-size: 15;
+                      styles ["hesper-context-menu-icon"]
                     }
 
                     Gtk.Label {
@@ -328,7 +347,8 @@ template $HesperLyricsPage: Gtk.Widget {
 
                     Gtk.Image {
                       icon-name: "alarm-symbolic";
-                      pixel-size: 16;
+                      pixel-size: 15;
+                      styles ["hesper-context-menu-icon"]
                     }
 
                     Gtk.Label {
@@ -341,8 +361,7 @@ template $HesperLyricsPage: Gtk.Widget {
 
                 Gtk.Separator menu_sep_taste {
                   visible: false;
-                  margin-top: 4;
-                  margin-bottom: 4;
+                  styles ["hesper-context-menu-sep"]
                 }
 
                 Gtk.Button menu_favorite_btn {
@@ -355,7 +374,8 @@ template $HesperLyricsPage: Gtk.Widget {
 
                     Gtk.Image menu_favorite_icon {
                       icon-name: "hesper-star-outline-symbolic";
-                      pixel-size: 16;
+                      pixel-size: 15;
+                      styles ["hesper-context-menu-icon"]
                     }
 
                     Gtk.Label menu_favorite_label {
@@ -375,8 +395,9 @@ template $HesperLyricsPage: Gtk.Widget {
                     spacing: 10;
 
                     Gtk.Image {
-                      icon-name: "action-unavailable-symbolic";
-                      pixel-size: 16;
+                      icon-name: "hesper-suggest-less-symbolic";
+                      pixel-size: 15;
+                      styles ["hesper-context-menu-icon"]
                     }
 
                     Gtk.Label menu_suggest_less_label {
@@ -592,6 +613,8 @@ template $HesperLyricsPage: Gtk.Widget {
           icon-name: "go-down-symbolic";
           tooltip-text: "Exit Fullscreen Lyrics (Esc)";
           focus-on-click: false;
+          width-request: 36;
+          height-request: 36;
           valign: center;
           styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn", "hesper-lyrics-bottom-side"]
         }
@@ -599,7 +622,7 @@ template $HesperLyricsPage: Gtk.Widget {
         [center]
         Gtk.Box center_controls {
           orientation: vertical;
-          spacing: 7;
+          spacing: 8;
           halign: center;
           valign: center;
 
@@ -714,7 +737,9 @@ template $HesperLyricsPage: Gtk.Widget {
             icon-name: "audio-volume-high-symbolic";
             tooltip-text: "Volume 100% (click for slider, scroll to adjust)";
             focus-on-click: false;
-            valign: end;
+            width-request: 36;
+            height-request: 36;
+            valign: center;
             styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-volume-trigger", "hesper-lyrics-corner-btn"]
 
             popover: Gtk.Popover volume_popover {
@@ -771,7 +796,9 @@ template $HesperLyricsPage: Gtk.Widget {
             icon-name: "view-list-symbolic";
             tooltip-text: "Up Next &amp; Playback History";
             focus-on-click: false;
-            valign: end;
+            width-request: 36;
+            height-request: 36;
+            valign: center;
             styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-drawer-toggle", "hesper-lyrics-corner-btn"]
           }
         }

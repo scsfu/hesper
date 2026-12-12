@@ -37,7 +37,7 @@ impl HesperWindow {
                 .build();
             let retry = gtk::Button::builder()
                 .halign(gtk::Align::Center)
-                .label("Retry Loading")
+                .label(am_core::tr("Retry Loading"))
                 .css_classes(["flat", "pill"])
                 .visible(false)
                 .build();
@@ -47,18 +47,27 @@ impl HesperWindow {
             let weak = self.downgrade();
             scroller.vadjustment().connect_changed(move |_| {
                 if let Some(window) = weak.upgrade() {
+                    if tab == LibraryTab::Songs {
+                        window.maybe_append_library_songs_rows();
+                    }
                     window.schedule_library_pagination(tab);
                 }
             });
             let weak = self.downgrade();
             scroller.vadjustment().connect_value_changed(move |_| {
                 if let Some(window) = weak.upgrade() {
+                    if tab == LibraryTab::Songs {
+                        window.maybe_append_library_songs_rows();
+                    }
                     window.schedule_library_pagination(tab);
                 }
             });
             let weak = self.downgrade();
             scroller.connect_map(move |_| {
                 if let Some(window) = weak.upgrade() {
+                    if tab == LibraryTab::Songs {
+                        window.maybe_append_library_songs_rows();
+                    }
                     window.schedule_library_pagination(tab);
                 }
             });
@@ -139,6 +148,12 @@ impl HesperWindow {
             || !page.scroller.is_mapped()
             || page.loading.get()
         {
+            return;
+        }
+        if tab == LibraryTab::Songs && self.has_pending_library_songs_rows() {
+            if self.maybe_append_library_songs_rows() > 0 {
+                return;
+            }
             return;
         }
         let ready = if retry {

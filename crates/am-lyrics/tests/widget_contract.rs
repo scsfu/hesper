@@ -9,7 +9,10 @@ use gtk4::prelude::*;
 
 #[test]
 fn lyrics_view_preserves_frozen_mount_contract() {
-    if gtk::init().is_err() {
+    let has_display = ["WAYLAND_DISPLAY", "DISPLAY", "GDK_BACKEND"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    if !has_display || gtk::init().is_err() {
         eprintln!("跳过 widget_contract 测试：当前环境无可用图形显示会话");
         return;
     }

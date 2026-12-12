@@ -888,6 +888,9 @@ fn format_online_tier(tier: OnlineQualityTier) -> String {
         OnlineQualityTier::Aac256Fallback => {
             "AAC 256 kbps Fallback (无 ALAC 资源，复用 FairPlay 解密链路)".to_string()
         }
+        OnlineQualityTier::DolbyAtmosEac3 { channels } => {
+            format!("Dolby Atmos E-AC-3 JOC ({channels}ch / 48kHz)")
+        }
     }
 }
 

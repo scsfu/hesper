@@ -763,6 +763,8 @@ mod imp {
         #[template_child]
         pub collapse_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub fullscreen_button: TemplateChild<gtk::Button>,
+        #[template_child]
         pub lyrics_settings_button: TemplateChild<gtk::MenuButton>,
         #[template_child]
         pub lyrics_settings_popover: TemplateChild<gtk::Popover>,
@@ -867,6 +869,10 @@ mod imp {
         #[template_child]
         pub menu_add_to_library_btn: TemplateChild<gtk::Button>,
         #[template_child]
+        pub menu_add_to_library_icon: TemplateChild<gtk::Image>,
+        #[template_child]
+        pub menu_add_to_library_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub menu_add_to_playlist_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub menu_sep_library: TemplateChild<gtk::Separator>,
@@ -901,6 +907,7 @@ mod imp {
         pub controls: Cell<PlaybackControlState>,
         pub track_favorite: Cell<bool>,
         pub track_disliked: Cell<bool>,
+        pub track_library_id: RefCell<Option<String>>,
         pub menu_capabilities: Cell<TrackMenuCapabilities>,
         pub quality_label_slot_a: Cell<bool>,
         pub last_quality_text: RefCell<String>,
@@ -939,6 +946,7 @@ mod imp {
                 top_bar: Default::default(),
                 top_collapse_handle_btn: Default::default(),
                 collapse_button: Default::default(),
+                fullscreen_button: Default::default(),
                 lyrics_settings_button: Default::default(),
                 lyrics_settings_popover: Default::default(),
                 offset_value_label: Default::default(),
@@ -991,6 +999,8 @@ mod imp {
                 track_more_button: Default::default(),
                 track_more_popover: Default::default(),
                 menu_add_to_library_btn: Default::default(),
+                menu_add_to_library_icon: Default::default(),
+                menu_add_to_library_label: Default::default(),
                 menu_add_to_playlist_btn: Default::default(),
                 menu_sep_library: Default::default(),
                 menu_copy_link_btn: Default::default(),
@@ -1012,6 +1022,7 @@ mod imp {
                 controls: Cell::new(PlaybackControlState::default()),
                 track_favorite: Cell::new(false),
                 track_disliked: Cell::new(false),
+                track_library_id: RefCell::new(None),
                 menu_capabilities: Cell::new(TrackMenuCapabilities::none()),
                 quality_label_slot_a: Cell::new(true),
                 last_quality_text: RefCell::new("Idle".to_string()),
@@ -1300,7 +1311,7 @@ impl HesperLyricsPage {
         }
     }
 
-    fn current_track_id(&self) -> Option<String> {
+    pub(crate) fn current_track_id(&self) -> Option<String> {
         self.imp().current_track_id.borrow().clone()
     }
 
@@ -1491,8 +1502,21 @@ impl HesperLyricsPage {
             });
         };
 
-        wire_track_menu_btn(&imp.menu_add_to_library_btn, |track_id| {
-            UiAction::AddTrackToLibrary { track_id }
+        let page_weak = self.downgrade();
+        imp.menu_add_to_library_btn.connect_clicked(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                page.imp().track_more_popover.popdown();
+                if let Some(track_id) = page.current_track_id() {
+                    let action = match page.imp().track_library_id.borrow().clone() {
+                        Some(library_id) => UiAction::RemoveTrackFromLibrary {
+                            track_id,
+                            library_id,
+                        },
+                        None => UiAction::AddTrackToLibrary { track_id },
+                    };
+                    page.emit_action(action);
+                }
+            }
         });
         wire_track_menu_btn(&imp.menu_add_to_playlist_btn, |track_id| {
             UiAction::AddTrackToPlaylist { track_id }
@@ -1845,6 +1869,19 @@ impl HesperLyricsPage {
         let has_track = imp.current_track_id.borrow().is_some();
         let fav = imp.track_favorite.get();
         let disliked = imp.track_disliked.get();
+        let in_library = imp.track_library_id.borrow().is_some();
+
+        imp.menu_add_to_library_icon
+            .set_icon_name(Some(if in_library {
+                "user-trash-symbolic"
+            } else {
+                "list-add-symbolic"
+            }));
+        imp.menu_add_to_library_label.set_label(if in_library {
+            am_core::tr("Remove from Library")
+        } else {
+            am_core::tr("Add to Library")
+        });
 
         imp.favorite_button.set_sensitive(has_track);
         imp.favorite_icon.set_icon_name(Some(if fav {
@@ -1869,9 +1906,9 @@ impl HesperLyricsPage {
             STAR_OUTLINE_ICON
         }));
         imp.menu_favorite_label.set_label(if fav {
-            "Remove from Favorites"
+            am_core::tr("Undo Favorite")
         } else {
-            "Favorite"
+            am_core::tr("Favorite")
         });
         if fav {
             imp.menu_favorite_btn
@@ -1882,9 +1919,9 @@ impl HesperLyricsPage {
         }
 
         imp.menu_suggest_less_label.set_label(if disliked {
-            "Undo Suggest Less"
+            am_core::tr("Undo Suggest Less")
         } else {
-            "Suggest Less"
+            am_core::tr("Suggest Less")
         });
         if disliked {
             imp.menu_suggest_less_btn
@@ -1914,13 +1951,12 @@ impl HesperLyricsPage {
         imp.menu_add_to_library_btn.set_visible(caps.add_to_library);
         imp.menu_add_to_playlist_btn
             .set_visible(caps.add_to_playlist);
-        imp.menu_sep_library
-            .set_visible(caps.show_sep_after_library());
+        imp.menu_sep_library.set_visible(false);
         imp.menu_copy_link_btn.set_visible(caps.copy_link);
         imp.menu_track_info_btn.set_visible(caps.track_info);
         imp.menu_create_station_btn.set_visible(caps.create_station);
         imp.menu_sleep_timer_btn.set_visible(caps.sleep_timer);
-        imp.menu_sep_taste.set_visible(caps.show_sep_before_taste());
+        imp.menu_sep_taste.set_visible(false);
         imp.menu_favorite_btn.set_visible(caps.favorite);
         imp.menu_suggest_less_btn.set_visible(caps.suggest_less);
 
@@ -1968,7 +2004,12 @@ impl HesperLyricsPage {
         if *imp.current_track_id.borrow() == track_id {
             return false;
         }
+        let fallback_library_id = track_id
+            .as_deref()
+            .filter(|id| id.starts_with("i."))
+            .map(str::to_owned);
         *imp.current_track_id.borrow_mut() = track_id;
+        *imp.track_library_id.borrow_mut() = fallback_library_id;
         imp.seek_controller.reset();
         imp.clock_sampler.borrow_mut().reset();
         imp.has_valid_clock_sample.set(false);
@@ -1982,6 +2023,21 @@ impl HesperLyricsPage {
     /// 切歌时预设曲目 ID，避免后续快照重置已到达的歌词或评分。
     pub fn set_active_track_id(&self, track_id: Option<&str>) {
         self.reset_for_track(track_id.map(str::to_owned));
+    }
+
+    /// 同步当前播放曲目的在库 ID（决定 `⋮` 菜单展示「添加到资料库」或「从资料库中删除」）。
+    pub fn set_track_library_id(&self, library_id: Option<&str>) {
+        *self.imp().track_library_id.borrow_mut() = library_id.map(str::to_owned);
+        self.sync_track_rating_visuals();
+    }
+
+    pub fn track_library_id(&self) -> Option<String> {
+        self.imp().track_library_id.borrow().clone()
+    }
+
+    /// 语言切换后刷新全屏歌词页 `⋮` 菜单的动态标签（收藏/减少推荐/资料库状态）。
+    pub fn refresh_dynamic_translations(&self) {
+        self.sync_track_rating_visuals();
     }
 
     /// 同步当前曲目的喜爱态（与第 4 行 ⭐ 按钮及 `⋮` 菜单项双向联动）。
@@ -2583,6 +2639,21 @@ impl HesperLyricsPage {
         &self.imp().top_collapse_handle_btn
     }
 
+    pub(crate) fn fullscreen_button(&self) -> &gtk::Button {
+        &self.imp().fullscreen_button
+    }
+
+    pub(crate) fn sync_fullscreen_button(&self, fullscreen: bool) {
+        let (icon, tooltip) = if fullscreen {
+            ("view-restore-symbolic", "Exit Fullscreen (Esc)")
+        } else {
+            ("view-fullscreen-symbolic", "Enter Fullscreen")
+        };
+        let button = self.fullscreen_button();
+        button.set_icon_name(icon);
+        button.set_tooltip_text(Some(am_core::tr(tooltip)));
+    }
+
     pub fn lyrics_visibility_toggle(&self) -> &gtk::ToggleButton {
         &self.imp().lyrics_visibility_toggle
     }
@@ -2948,6 +3019,7 @@ mod tests {
             page.set_position_ms(3_723_000, 7_200_000);
             let controls = [
                 ("lyrics", imp.lyrics_visibility_toggle.upcast_ref()),
+                ("fullscreen", imp.fullscreen_button.upcast_ref()),
                 ("settings", &settings),
                 ("collapse", imp.collapse_button.upcast_ref()),
                 ("volume", &volume),
@@ -2962,6 +3034,7 @@ mod tests {
                 let bottom_y = height as f32 - 24.0 - 36.0;
                 let positions = [
                     (24.0, 24.0),
+                    (right_x - 36.0 - 8.0, 24.0),
                     (right_x, 24.0),
                     (24.0, bottom_y),
                     (right_x - 36.0 - 8.0, bottom_y),
@@ -2977,8 +3050,28 @@ mod tests {
                     );
                 }
 
+                let center_controls = imp
+                    .play_pause_button
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .unwrap()
+                    .compute_bounds(&page)
+                    .unwrap();
+                let bottom_center_y = bottom_y + 18.0;
+                assert!(
+                    (center_controls.center().y() - bottom_center_y).abs() <= 0.5,
+                    "bottom center_controls y ({}) must align with corner buttons ({bottom_center_y}) at {width}px",
+                    center_controls.center().y(),
+                );
+
                 let pill = pill.compute_bounds(&page).unwrap();
                 assert_eq!(pill.center().y(), 42.0);
+                assert!(
+                    (pill.center().x() - width as f32 / 2.0).abs() <= 0.5,
+                    "top collapse pill horizontal center {}px != {}px at {width}px",
+                    pill.center().x(),
+                    width as f32 / 2.0
+                );
                 let play = imp.play_pause_button.compute_bounds(&page).unwrap();
                 assert!(
                     (play.center().x() - width as f32 / 2.0).abs() <= 0.5,
@@ -3005,8 +3098,8 @@ mod tests {
                 assert_eq!(seek_track_center_y, seek.center().y(), "seek at {width}px");
                 let seek_row = imp.position_label.parent().unwrap();
                 let seek_row = seek_row.compute_bounds(&page).unwrap();
-                assert_eq!(seek_row.y() - play.y() - play.height(), 7.0);
-                assert_eq!(height as f32 - seek_row.y() - seek_row.height(), 11.0);
+                assert_eq!(seek_row.y() - play.y() - play.height(), 8.0);
+                assert_eq!(height as f32 - seek_row.y() - seek_row.height(), 8.0);
                 assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
             }
         });

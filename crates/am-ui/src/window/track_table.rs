@@ -1,19 +1,183 @@
 use super::*;
+use crate::eq_indicator::HesperEqIndicator;
 
 const PLAY_ICON: &str = "media-playback-start-symbolic";
-const TRACK_PLAYING_ICON: &str = "hesper-track-playing-symbolic";
-const SONG_COLUMN_WIDTH: i32 = 96;
-const COLUMN_AVAILABLE_WIDTH: i32 = 72;
+const TRACK_PLAYING_ICON: &str = crate::eq_indicator::TRACK_PLAYING_EQ_ICON;
+const SONG_COLUMN_MIN_WIDTH: i32 = 96;
+const SONG_COLUMN_NAT_WIDTH: i32 = 640;
+const ARTIST_COLUMN_MIN_WIDTH: i32 = 64;
+const ARTIST_COLUMN_NAT_WIDTH: i32 = 420;
+const ALBUM_COLUMN_MIN_WIDTH: i32 = 72;
+const ALBUM_COLUMN_NAT_WIDTH: i32 = 570;
 const COLUMN_GAP: i32 = 10;
-const LEAD_GAP: i32 = 8;
-const COVER_WIDTH: i32 = 40;
-const STAR_WIDTH: i32 = 16;
-const ROW_INSET: i32 = 8;
-const ALBUM_NUMBER_WIDTH: i32 = 20;
-const DURATION_WIDTH: i32 = 42;
-const MENU_WIDTH: i32 = 32;
+const LEAD_GAP: i32 = 10;
+const PLAYLIST_COVER_WIDTH: i32 = 36;
+const COMPACT_COVER_WIDTH: i32 = 44;
+const STAR_WIDTH: i32 = 14;
+/// 星标外槽右沿与曲目行悬停框左沿之间的留白（`4px` + `ROW_INSET 6px` = 保持星标到封面/序号 `10px` 间距）。
+const STAR_TO_HOVER_GAP: i32 = 4;
+/// 曲目行悬停/播放框上、下、左三边等距内边距（与 6px 内封面圆角构成严格同心外圆角 `6 + 6 = 12px`）。
+pub(super) const ROW_INSET: i32 = 6;
+/// 曲目行悬停框右侧内边距（配合 24px 宽 `⋮` 按钮的 4px 内部留白，使 16px 图标框右侧同样保持 `4 + 2 = 6px` 对称留白）。
+pub(super) const ROW_RIGHT_INSET: i32 = 2;
+/// `24px` 宽 `view-more-symbolic` 按钮内，居中 16px SVG 的三点视觉右沿（x=14）距按钮右沿（x=24）的透明留白。
+pub(super) const MENU_ICON_RIGHT_INSET: i32 = 10;
+pub(super) const STAR_GUTTER_WIDTH: i32 = STAR_WIDTH + STAR_TO_HOVER_GAP;
+/// 全站曲目列表统一水平边距（与一级页面 36px 主轴线对齐，且按视觉实体边界严格左右等距）：
+/// - 左侧视觉边距（侧边栏分隔线 → 大标题/小封面/序号/专辑大封面/分割线左沿）：
+///   `TRACK_TABLE_LIST_MARGIN_START (12) + STAR_GUTTER_WIDTH (18) + ROW_INSET (6) = 36px`
+/// - 右侧视觉边距（`⋮` 三点图标视觉右沿/分割线右沿 → 窗口右沿）：
+///   `TRACK_TABLE_LIST_MARGIN_END (24) + ROW_RIGHT_INSET (2) + MENU_ICON_RIGHT_INSET (10) = 36px`
+pub(super) const TRACK_TABLE_CONTENT_MARGIN: i32 = 36;
+pub(super) const TRACK_TABLE_HOVER_MARGIN: i32 = TRACK_TABLE_CONTENT_MARGIN - ROW_INSET;
+pub(super) const TRACK_TABLE_LIST_MARGIN_START: i32 = TRACK_TABLE_HOVER_MARGIN - STAR_GUTTER_WIDTH;
+pub(super) const TRACK_TABLE_LIST_MARGIN_END: i32 =
+    TRACK_TABLE_CONTENT_MARGIN - ROW_RIGHT_INSET - MENU_ICON_RIGHT_INSET;
+pub(super) const TRACK_TABLE_DIVIDER_START_IN_ROW: i32 = STAR_GUTTER_WIDTH + ROW_INSET;
+pub(super) const TRACK_TABLE_DIVIDER_END_IN_ROW: i32 = ROW_RIGHT_INSET + MENU_ICON_RIGHT_INSET;
+const ALBUM_NUMBER_WIDTH: i32 = 18;
+const ALBUM_PLAY_ICON_PX: i32 = 12;
+const DURATION_WIDTH: i32 = 44;
+const MENU_WIDTH: i32 = 24;
+const SONG_LEAD_WIDTH: i32 = PLAYLIST_COVER_WIDTH;
+const LEAD_COLUMN: i32 = 1;
+const SONG_COLUMN: i32 = 2;
+const ARTIST_COLUMN: i32 = 3;
+const ALBUM_COLUMN: i32 = 4;
+const DURATION_COLUMN: i32 = 5;
+const MENU_COLUMN: i32 = 6;
 
-pub(super) const COLLECTION_LEAD_OFFSET: i32 = ROW_INSET + STAR_WIDTH + LEAD_GAP;
+mod track_column_layout_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct TrackColumnLayout {
+        pub min_width: Cell<i32>,
+        pub nat_width: Cell<i32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for TrackColumnLayout {
+        const NAME: &'static str = "HesperTrackColumnLayout";
+        type Type = super::TrackColumnLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for TrackColumnLayout {}
+
+    impl LayoutManagerImpl for TrackColumnLayout {
+        fn measure(
+            &self,
+            widget: &gtk::Widget,
+            orientation: gtk::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            if orientation == gtk::Orientation::Horizontal {
+                let min = self.min_width.get().max(1);
+                let nat = self.nat_width.get().max(min);
+                return (min, nat, -1, -1);
+            }
+            let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
+                return (0, 0, -1, -1);
+            };
+            let clamped_for_size = if for_size >= 0 {
+                let (child_min_w, _, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                for_size.max(child_min_w)
+            } else {
+                for_size
+            };
+            child.measure(orientation, clamped_for_size)
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, baseline: i32) {
+            if let Some(child) = widget.first_child().filter(WidgetExt::should_layout) {
+                let w = width.max(0);
+                let (child_min_w, _, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                let (min_h, _, _, _) =
+                    child.measure(gtk::Orientation::Vertical, w.max(child_min_w).max(-1));
+                let h = height.max(min_h).max(0);
+                child.allocate(w, h, baseline, None);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct TrackColumnLayout(ObjectSubclass<track_column_layout_imp::TrackColumnLayout>)
+        @extends gtk::LayoutManager;
+}
+
+impl TrackColumnLayout {
+    fn new(min_width: i32, nat_width: i32) -> Self {
+        let layout: Self = glib::Object::new();
+        layout.imp().min_width.set(min_width);
+        layout.imp().nat_width.set(nat_width);
+        layout
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TrackColumnSpec {
+    Song,
+    Artist,
+    Album,
+}
+
+impl TrackColumnSpec {
+    const fn widths(self) -> (i32, i32) {
+        match self {
+            Self::Song => (SONG_COLUMN_MIN_WIDTH, SONG_COLUMN_NAT_WIDTH),
+            Self::Artist => (ARTIST_COLUMN_MIN_WIDTH, ARTIST_COLUMN_NAT_WIDTH),
+            Self::Album => (ALBUM_COLUMN_MIN_WIDTH, ALBUM_COLUMN_NAT_WIDTH),
+        }
+    }
+}
+
+pub(crate) fn track_table_header_text(
+    col_key: &str,
+    lang: am_core::ResolvedLanguage,
+) -> &'static str {
+    let zh = lang == am_core::ResolvedLanguage::ZhCn;
+    match col_key {
+        "hesper-col-song" => {
+            if zh {
+                "歌曲"
+            } else {
+                "Song"
+            }
+        }
+        "hesper-col-artist" => {
+            if zh {
+                "艺人"
+            } else {
+                "Artist"
+            }
+        }
+        "hesper-col-album" => {
+            if zh {
+                "专辑"
+            } else {
+                "Album"
+            }
+        }
+        "hesper-col-time" => {
+            if zh {
+                "时长"
+            } else {
+                "Time"
+            }
+        }
+        _ => "",
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::window) struct RowHoverHold {
+    pub menu_open: Rc<Cell<bool>>,
+    pub pointer_inside: Rc<Cell<bool>>,
+    pub motion: glib::WeakRef<gtk::EventControllerMotion>,
+    pub sync: Rc<dyn Fn()>,
+}
 
 #[derive(Default)]
 pub(in crate::window) struct TrackTableState {
@@ -22,26 +186,47 @@ pub(in crate::window) struct TrackTableState {
     favorites: RefCell<HashSet<String>>,
     favorite_stars: RefCell<HashMap<String, Vec<glib::WeakRef<gtk::Image>>>>,
     library_ids: RefCell<HashMap<String, Option<String>>>,
-    metadata_columns: OnceCell<gtk::SizeGroup>,
+    song_column: OnceCell<gtk::SizeGroup>,
+    artist_column: OnceCell<gtk::SizeGroup>,
+    album_column: OnceCell<gtk::SizeGroup>,
     duration_column: OnceCell<gtk::SizeGroup>,
+    menu_column: OnceCell<gtk::SizeGroup>,
     menu: OnceCell<TrackMenu>,
     artist_picker: OnceCell<gtk::Popover>,
 }
 
 #[derive(Clone)]
-struct TrackMenuTarget {
-    id: String,
-    fallback_library_id: Option<String>,
+pub(in crate::window) struct TrackMenuTarget {
+    pub id: String,
+    pub fallback_library_id: Option<String>,
+    pub artist_action: Option<UiAction>,
+    pub album_action: Option<UiAction>,
 }
 
 struct TrackMenu {
     popover: gtk::Popover,
     stack: gtk::Stack,
     playlists: gtk::Box,
+    back_label: gtk::Label,
+    play_next_label: gtk::Label,
+    play_last_label: gtk::Label,
+    add_playlist_label: gtk::Label,
+    station_label: gtk::Label,
     favorite: gtk::Label,
+    favorite_icon: gtk::Image,
+    suggest_less_btn: gtk::Button,
+    suggest_less_label: gtk::Label,
     library: gtk::Label,
+    library_icon: gtk::Image,
+    artist_btn: gtk::Button,
+    artist_label: gtk::Label,
+    album_btn: gtk::Button,
+    album_label: gtk::Label,
+    track_info_label: gtk::Label,
+    copy_label: gtk::Label,
     target: RefCell<Option<TrackMenuTarget>>,
-    anchor: glib::WeakRef<gtk::Button>,
+    anchor: glib::WeakRef<gtk::Widget>,
+    active_hover_hold: RefCell<Option<RowHoverHold>>,
 }
 
 #[derive(Clone, Copy)]
@@ -51,7 +236,11 @@ enum TrackMenuEntry {
     Playlist,
     Station,
     Favorite,
+    SuggestLess,
     Library,
+    GoToArtist,
+    GoToAlbum,
+    TrackInfo,
     Copy,
 }
 
@@ -61,6 +250,63 @@ pub(super) enum TrackTableLayout {
     ArtistTopSongs,
     Album { number: usize, width: i32 },
     Compact,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackGridColumns {
+    lead: i32,
+    song: i32,
+    artist: Option<i32>,
+    album: Option<i32>,
+    duration: Option<i32>,
+    menu: i32,
+}
+
+impl TrackGridColumns {
+    const fn catalog(include_artist: bool) -> Self {
+        if include_artist {
+            Self {
+                lead: LEAD_COLUMN,
+                song: SONG_COLUMN,
+                artist: Some(ARTIST_COLUMN),
+                album: Some(ALBUM_COLUMN),
+                duration: Some(DURATION_COLUMN),
+                menu: MENU_COLUMN,
+            }
+        } else {
+            Self {
+                lead: LEAD_COLUMN,
+                song: SONG_COLUMN,
+                artist: None,
+                album: Some(ARTIST_COLUMN),
+                duration: Some(ALBUM_COLUMN),
+                menu: DURATION_COLUMN,
+            }
+        }
+    }
+
+    const fn for_layout(layout: TrackTableLayout) -> Self {
+        match layout {
+            TrackTableLayout::Songs => Self::catalog(true),
+            TrackTableLayout::ArtistTopSongs => Self::catalog(false),
+            TrackTableLayout::Album { .. } => Self {
+                lead: LEAD_COLUMN,
+                song: SONG_COLUMN,
+                artist: None,
+                album: None,
+                duration: Some(DURATION_COLUMN),
+                menu: MENU_COLUMN,
+            },
+            TrackTableLayout::Compact => Self {
+                lead: LEAD_COLUMN,
+                song: SONG_COLUMN,
+                artist: None,
+                album: None,
+                duration: None,
+                menu: MENU_COLUMN,
+            },
+        }
+    }
 }
 
 pub(super) fn album_track_number(track: &TrackListItem, index: usize) -> usize {
@@ -146,6 +392,19 @@ impl HesperWindow {
             .library_ids
             .borrow_mut()
             .insert(track_id.to_owned(), library_id.map(str::to_owned));
+        if self.imp().lyrics_page.current_track_id().as_deref() == Some(track_id) {
+            self.imp().lyrics_page.set_track_library_id(library_id);
+        }
+    }
+
+    pub(super) fn track_row_library_id(&self, track_id: &str) -> Option<String> {
+        self.imp()
+            .track_table_state
+            .library_ids
+            .borrow()
+            .get(track_id)
+            .cloned()
+            .unwrap_or_else(|| track_id.starts_with("i.").then(|| track_id.to_owned()))
     }
 
     pub fn clear_track_row_state(&self) {
@@ -171,44 +430,123 @@ impl HesperWindow {
         self.append_track_table_header_for_artist(list, false);
     }
 
-    fn append_track_table_header_for_artist(&self, list: &gtk::ListBox, include_artist: bool) {
+    pub(super) fn append_album_track_table_header(&self, list: &gtk::ListBox, number_width: i32) {
+        let columns = TrackGridColumns::for_layout(TrackTableLayout::Album {
+            number: 1,
+            width: number_width,
+        });
         let row = gtk::ListBoxRow::builder()
             .activatable(false)
             .selectable(false)
             .focusable(false)
             .build();
         row.add_css_class("hesper-track-table-header");
+        let lang = am_core::active_language();
         let grid = track_table_grid();
-        let title_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        title_space.set_width_request(SONG_COLUMN_WIDTH);
-        title_space.set_hexpand(true);
-        let album = self.track_column_cell(&track_column_label("Album"));
-        self.register_album_column(album.upcast_ref());
-        let duration = gtk::Label::builder().label("Time").xalign(1.0).build();
+
+        let lead_width = number_width.max(ALBUM_NUMBER_WIDTH);
+        let lead_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        lead_space.set_width_request(lead_width);
+
+        let heading = track_label(track_table_header_text("hesper-col-song", lang));
+        heading.set_widget_name("hesper-col-song");
+        heading.set_hexpand(true);
+        heading.set_valign(gtk::Align::Center);
+
+        let duration = gtk::Label::builder()
+            .label(track_table_header_text("hesper-col-time", lang))
+            .halign(gtk::Align::Fill)
+            .xalign(1.0)
+            .valign(gtk::Align::Center)
+            .build();
+        duration.set_widget_name("hesper-col-time");
         self.group_track_duration(&duration);
+
         let menu_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        menu_gap.set_width_request(MENU_WIDTH);
-        let star_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        star_space.set_width_request(STAR_WIDTH);
-        let heading = track_label("Song");
-        heading.set_width_request(COVER_WIDTH);
-        let star_and_heading = gtk::Box::new(gtk::Orientation::Horizontal, LEAD_GAP);
-        star_and_heading.append(&star_space);
-        star_and_heading.append(&heading);
-        grid.attach(&star_and_heading, 1, 0, 1, 1);
-        grid.attach(&title_space, 2, 0, 1, 1);
-        if include_artist {
-            let artist = self.track_column_cell(&track_column_label("Artist"));
-            grid.attach(&artist, 3, 0, 1, 1);
-            grid.attach(&album, 4, 0, 1, 1);
-            grid.attach(&duration, 5, 0, 1, 1);
-            grid.attach(&menu_gap, 6, 0, 1, 1);
-        } else {
-            grid.attach(&album, 3, 0, 1, 1);
-            grid.attach(&duration, 4, 0, 1, 1);
-            grid.attach(&menu_gap, 5, 0, 1, 1);
+        self.group_track_menu(&menu_gap);
+
+        grid.attach(&lead_space, columns.lead, 0, 1, 1);
+        grid.attach(&heading, columns.song, 0, 1, 1);
+        grid.attach(
+            &duration,
+            columns.duration.expect("album header has duration column"),
+            0,
+            1,
+            1,
+        );
+        grid.attach(&menu_gap, columns.menu, 0, 1, 1);
+        let star_gutter = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        star_gutter.set_width_request(STAR_GUTTER_WIDTH);
+        let outer = wrap_track_table_with_gutter(&star_gutter, &grid);
+        row.set_child(Some(&outer));
+        list.append(&row);
+    }
+
+    fn append_track_table_header_for_artist(&self, list: &gtk::ListBox, include_artist: bool) {
+        let columns = TrackGridColumns::catalog(include_artist);
+        let row = gtk::ListBoxRow::builder()
+            .activatable(false)
+            .selectable(false)
+            .focusable(false)
+            .build();
+        row.add_css_class("hesper-track-table-header");
+        let lang = am_core::active_language();
+        let grid = track_table_grid();
+
+        // 星标 gutter 独立置于悬停框左侧，表格内前置占位严格等于封面缩略图宽，确保「歌曲」表头与曲目标题起始位垂直对齐。
+        let lead_space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        lead_space.set_width_request(SONG_LEAD_WIDTH);
+
+        let heading = track_column_label(track_table_header_text("hesper-col-song", lang));
+        heading.set_widget_name("hesper-col-song");
+        let song_cell = self.track_column_cell(&heading, TrackColumnSpec::Song);
+
+        let album_lbl = track_column_label(track_table_header_text("hesper-col-album", lang));
+        album_lbl.set_widget_name("hesper-col-album");
+        let album = self.track_column_cell(&album_lbl, TrackColumnSpec::Album);
+        self.register_album_column(album.upcast_ref());
+
+        let duration = gtk::Label::builder()
+            .label(track_table_header_text("hesper-col-time", lang))
+            .halign(gtk::Align::Fill)
+            .xalign(1.0)
+            .valign(gtk::Align::Center)
+            .build();
+        duration.set_widget_name("hesper-col-time");
+        self.group_track_duration(&duration);
+
+        let menu_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        self.group_track_menu(&menu_gap);
+
+        grid.attach(&lead_space, columns.lead, 0, 1, 1);
+        grid.attach(&song_cell, columns.song, 0, 1, 1);
+        if let Some(artist_column) = columns.artist {
+            let artist_lbl = track_column_label(track_table_header_text("hesper-col-artist", lang));
+            artist_lbl.set_widget_name("hesper-col-artist");
+            let artist = self.track_column_cell(&artist_lbl, TrackColumnSpec::Artist);
+            grid.attach(&artist, artist_column, 0, 1, 1);
         }
-        row.set_child(Some(&grid));
+        grid.attach(
+            &album,
+            columns.album.expect("catalog header has album column"),
+            0,
+            1,
+            1,
+        );
+        grid.attach(
+            &duration,
+            columns
+                .duration
+                .expect("catalog header has duration column"),
+            0,
+            1,
+            1,
+        );
+        grid.attach(&menu_gap, columns.menu, 0, 1, 1);
+        let star_gutter = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        star_gutter.set_width_request(STAR_GUTTER_WIDTH);
+        let outer = wrap_track_table_with_gutter(&star_gutter, &grid);
+        row.set_child(Some(&outer));
         list.append(&row);
     }
 
@@ -223,35 +561,141 @@ impl HesperWindow {
             .selectable(false)
             .build();
         row.add_css_class("hesper-track-table-row");
+        let columns = TrackGridColumns::for_layout(layout);
         let grid = track_table_grid();
         let compact = matches!(layout, TrackTableLayout::Compact);
         let (cover, hover_play, indicator) = self.build_track_table_lead(&track, layout);
         if compact {
             grid.add_css_class("hesper-artist-track-content");
-            grid.attach(&cover, 1, 0, 1, 1);
-        } else {
-            let lead = self.build_track_star_lead(track.track_id, &cover);
-            grid.attach(&lead, 1, 0, 1, 1);
         }
+        grid.attach(&cover, columns.lead, 0, 1, 1);
         let motion = gtk::EventControllerMotion::new();
-        motion.connect_enter({
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let menu_open = Rc::new(Cell::new(false));
+        let pointer_inside = Rc::new(Cell::new(false));
+        let hidden_above: Rc<RefCell<Option<glib::WeakRef<gtk::Widget>>>> =
+            Rc::new(RefCell::new(None));
+        let sync_hover: Rc<dyn Fn()> = Rc::new({
             let hover_play = hover_play.clone();
             let indicator = indicator.clone();
-            move |_, _, _| hover_play.set_visible(!indicator.get_visible())
+            let menu_open = Rc::clone(&menu_open);
+            let pointer_inside = Rc::clone(&pointer_inside);
+            let hidden_above = Rc::clone(&hidden_above);
+            let row_weak = row.downgrade();
+            move || {
+                let held = menu_open.get();
+                let hovered = pointer_inside.get();
+                let active = held || hovered;
+                hover_play.set_visible(!indicator.get_visible() && active);
+                if let Some(prev) = hidden_above
+                    .borrow_mut()
+                    .take()
+                    .and_then(|weak| weak.upgrade())
+                {
+                    prev.remove_css_class("hesper-hide-bottom-divider");
+                }
+                if let Some(row) = row_weak.upgrade() {
+                    if hovered {
+                        row.add_css_class("is-hovered");
+                    } else {
+                        row.remove_css_class("is-hovered");
+                    }
+                    if held {
+                        row.add_css_class("is-menu-open");
+                    } else {
+                        row.remove_css_class("is-menu-open");
+                    }
+                    if active {
+                        let above = if compact {
+                            row.parent()
+                                .and_then(|list| list.parent())
+                                .and_then(|child| child.downcast::<gtk::FlowBoxChild>().ok())
+                                .and_then(|fb_child| {
+                                    let flowbox = fb_child
+                                        .parent()
+                                        .and_then(|p| p.downcast::<gtk::FlowBox>().ok())?;
+                                    if let Some(my_bounds) = fb_child.compute_bounds(&flowbox)
+                                        && my_bounds.y() > 0.5
+                                    {
+                                        let mut best: Option<(f32, gtk::Widget)> = None;
+                                        let mut idx = 0;
+                                        while let Some(cand) = flowbox.child_at_index(idx) {
+                                            idx += 1;
+                                            if !cand.get_visible() || cand == fb_child {
+                                                continue;
+                                            }
+                                            if let Some(b) = cand.compute_bounds(&flowbox)
+                                                && (b.x() - my_bounds.x()).abs() <= 2.0
+                                                && b.y() < my_bounds.y() - 0.5
+                                                && best.as_ref().is_none_or(|(y, _)| b.y() > *y)
+                                            {
+                                                best = Some((b.y(), cand.upcast::<gtk::Widget>()));
+                                            }
+                                        }
+                                        if let Some((_, widget)) = best {
+                                            return Some(widget);
+                                        }
+                                    }
+                                    let cols = flowbox.max_children_per_line().max(1) as i32;
+                                    let above_index = fb_child.index() - cols;
+                                    if above_index >= 0 {
+                                        flowbox
+                                            .child_at_index(above_index)
+                                            .map(|c| c.upcast::<gtk::Widget>())
+                                    } else {
+                                        None
+                                    }
+                                })
+                        } else {
+                            row.prev_sibling()
+                        };
+                        if let Some(above_widget) = above {
+                            above_widget.add_css_class("hesper-hide-bottom-divider");
+                            *hidden_above.borrow_mut() = Some(above_widget.downgrade());
+                        }
+                    }
+                }
+            }
+        });
+        motion.connect_enter({
+            let pointer_inside = Rc::clone(&pointer_inside);
+            let sync = Rc::clone(&sync_hover);
+            move |_, _, _| {
+                pointer_inside.set(true);
+                sync();
+            }
         });
         motion.connect_leave({
-            let hover_play = hover_play.clone();
-            move |_| hover_play.set_visible(false)
+            let pointer_inside = Rc::clone(&pointer_inside);
+            let sync = Rc::clone(&sync_hover);
+            move |_| {
+                pointer_inside.set(false);
+                sync();
+            }
+        });
+        motion.connect_contains_pointer_notify({
+            let pointer_inside = Rc::clone(&pointer_inside);
+            let sync = Rc::clone(&sync_hover);
+            move |controller| {
+                pointer_inside.set(controller.contains_pointer());
+                sync();
+            }
+        });
+        row.connect_unmap({
+            let pointer_inside = Rc::clone(&pointer_inside);
+            let menu_open = Rc::clone(&menu_open);
+            let sync = Rc::clone(&sync_hover);
+            move |_| {
+                pointer_inside.set(false);
+                menu_open.set(false);
+                sync();
+            }
+        });
+        indicator.connect_visible_notify({
+            let sync = Rc::clone(&sync_hover);
+            move |_| sync()
         });
         let motion_weak = motion.downgrade();
-        indicator.connect_visible_notify(move |indicator| {
-            hover_play.set_visible(
-                !indicator.get_visible()
-                    && motion_weak
-                        .upgrade()
-                        .is_some_and(|motion| motion.contains_pointer()),
-            );
-        });
         row.add_controller(motion);
         self.register_track_row_indicator(track.track_id, &indicator, true);
 
@@ -275,70 +719,102 @@ impl HesperWindow {
                 subtitle_label.add_css_class("hesper-artist-track-subtitle");
                 labels.append(&subtitle_label);
             }
-            grid.attach(&labels, 2, 0, 1, 1);
+            let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            cell.set_hexpand(true);
+            cell.set_valign(gtk::Align::Center);
+            cell.set_layout_manager(Some(TrackColumnLayout::new(36, 100)));
+            cell.append(&labels);
+            grid.attach(&cell, columns.song, 0, 1, 1);
         } else if matches!(
             layout,
             TrackTableLayout::Songs | TrackTableLayout::ArtistTopSongs
         ) {
-            let space = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            space.set_width_request(SONG_COLUMN_WIDTH);
-            let cell = gtk::Overlay::builder().child(&space).hexpand(true).build();
             title.set_valign(gtk::Align::Center);
-            cell.add_overlay(&title);
-            grid.attach(&cell, 2, 0, 1, 1);
+            let cell = self.track_column_cell(&title, TrackColumnSpec::Song);
+            grid.attach(&cell, columns.song, 0, 1, 1);
         } else {
             title.set_hexpand(true);
             title.set_valign(gtk::Align::Center);
-            grid.attach(&title, 2, 0, 1, 1);
+            grid.attach(&title, columns.song, 0, 1, 1);
         }
 
-        if matches!(layout, TrackTableLayout::Songs) {
+        if let Some(artist_column) = columns.artist {
             let artist = self.build_track_column(&track, SearchResultKind::Artist);
+            grid.attach(&artist, artist_column, 0, 1, 1);
+        }
+        if let Some(album_column) = columns.album {
             let album = self.build_track_column(&track, SearchResultKind::Album);
             self.register_album_column(album.upcast_ref());
-            grid.attach(&artist, 3, 0, 1, 1);
-            grid.attach(&album, 4, 0, 1, 1);
-        } else if matches!(layout, TrackTableLayout::ArtistTopSongs) {
-            let album = self.build_track_column(&track, SearchResultKind::Album);
-            self.register_album_column(album.upcast_ref());
-            grid.attach(&album, 3, 0, 1, 1);
+            grid.attach(&album, album_column, 0, 1, 1);
         }
 
-        if !compact {
+        if let Some(duration_column) = columns.duration {
             let duration = gtk::Label::builder()
+                .halign(gtk::Align::Fill)
                 .xalign(1.0)
                 .valign(gtk::Align::Center)
                 .build();
             if let Some(duration_ms) = track.duration_ms {
                 duration.set_label(&format_duration_ms(duration_ms));
             }
-            if matches!(
-                layout,
-                TrackTableLayout::Songs | TrackTableLayout::ArtistTopSongs
-            ) {
-                self.group_track_duration(&duration);
-            } else {
-                duration.set_width_request(DURATION_WIDTH);
-            }
+            self.group_track_duration(&duration);
             duration.add_css_class("hesper-track-duration");
-            let duration_column = if matches!(layout, TrackTableLayout::ArtistTopSongs) {
-                4
-            } else {
-                5
-            };
             grid.attach(&duration, duration_column, 0, 1, 1);
         }
-        let menu = self.build_track_menu(&track);
-        let menu_column = if matches!(layout, TrackTableLayout::ArtistTopSongs) {
-            5
-        } else {
-            6
+        let hover_hold = RowHoverHold {
+            menu_open: Rc::clone(&menu_open),
+            pointer_inside: Rc::clone(&pointer_inside),
+            motion: motion_weak,
+            sync: Rc::clone(&sync_hover),
         };
-        grid.attach(&menu, menu_column, 0, 1, 1);
-        row.set_child(Some(&grid));
+        let mut target = self.track_menu_target(&track);
+        if matches!(layout, TrackTableLayout::Album { .. }) {
+            // 专辑详情页内的曲目行不再展示冗余的“前往专辑”
+            target.album_action = None;
+        }
+        if matches!(
+            layout,
+            TrackTableLayout::Compact | TrackTableLayout::ArtistTopSongs
+        ) {
+            let current_id = self.imp().current_artist_id.borrow();
+            let current_catalog_id = self.imp().current_artist_catalog_id.borrow();
+            let points_to_current_artist = track.metadata.artists.first().is_none_or(|first| {
+                current_id.as_deref() == Some(first.id.as_str())
+                    || current_catalog_id.as_deref() == Some(first.id.as_str())
+            });
+            if track.metadata.artists.len() <= 1 || points_to_current_artist {
+                // 艺人详情页 / 艺人热门歌曲内指向当前艺人的曲目行不再展示冗余的“前往艺人”
+                target.artist_action = None;
+            }
+        }
+        let menu = self.build_track_menu(target.clone(), Some(hover_hold.clone()));
+        grid.attach(&menu, columns.menu, 0, 1, 1);
+        if compact {
+            row.set_child(Some(&grid));
+        } else {
+            let star_gutter = self.build_track_star_gutter(track.track_id);
+            let outer = wrap_track_table_with_gutter(&star_gutter, &grid);
+            row.set_child(Some(&outer));
+        }
+        self.register_track_row_widget(track.track_id, row.upcast_ref());
+        let row_weak = row.downgrade();
+        self.attach_right_click_menu(&row, move |win, rect| {
+            let anchor = row_weak.upgrade().map(|r| r.upcast::<gtk::Widget>());
+            win.open_track_menu_at_with_hold(
+                anchor.as_ref(),
+                rect,
+                &target,
+                Some(hover_hold.clone()),
+            );
+        });
         let tx = self.imp().action_tx.clone();
+        let win_weak = self.downgrade();
+        let clicked_track_id = track.track_id.to_owned();
         let activate = gio::SimpleAction::new("play", None);
         activate.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                win.mark_track_loading(&clicked_track_id);
+            }
             let _ = tx.try_send(activate_action.clone());
         });
         let actions = gio::SimpleActionGroup::new();
@@ -398,6 +874,17 @@ impl HesperWindow {
         state.album_columns.borrow_mut().push(column.downgrade());
     }
 
+    fn build_track_star_gutter(&self, track_id: &str) -> gtk::Box {
+        let gutter = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        gutter.set_width_request(STAR_GUTTER_WIDTH);
+        gutter.set_halign(gtk::Align::Start);
+        gutter.set_valign(gtk::Align::Center);
+        let star = self.build_track_star(track_id);
+        star.set_halign(gtk::Align::Start);
+        gutter.append(&star);
+        gutter
+    }
+
     pub(super) fn build_track_star_lead(
         &self,
         track_id: &str,
@@ -412,7 +899,7 @@ impl HesperWindow {
 
     fn build_track_star(&self, track_id: &str) -> gtk::Image {
         let star = gtk::Image::from_icon_name("starred-symbolic");
-        star.set_pixel_size(10);
+        star.set_pixel_size(12);
         star.set_width_request(STAR_WIDTH);
         star.set_can_target(false);
         star.set_valign(gtk::Align::Center);
@@ -436,19 +923,28 @@ impl HesperWindow {
         &self,
         track: &TrackTableRow<'_>,
         layout: TrackTableLayout,
-    ) -> (gtk::Overlay, gtk::Image, gtk::Image) {
+    ) -> (gtk::Overlay, gtk::Image, HesperEqIndicator) {
         let overlay = gtk::Overlay::builder().valign(gtk::Align::Center).build();
         let hover = overlay_image(PLAY_ICON);
-        let indicator = overlay_image(TRACK_PLAYING_ICON);
+        let indicator = HesperEqIndicator::new();
+        indicator.set_icon_name(Some(TRACK_PLAYING_ICON));
+        indicator.set_visible(false);
         match layout {
             TrackTableLayout::Album { number, width } => {
+                let slot_width = width.max(ALBUM_NUMBER_WIDTH);
                 let number = gtk::Label::builder()
                     .label(number.to_string())
                     .xalign(0.0)
+                    .halign(gtk::Align::Start)
                     .valign(gtk::Align::Center)
-                    .width_request(width)
+                    .width_request(slot_width)
                     .build();
                 number.add_css_class("hesper-track-number");
+                hover.set_pixel_size(ALBUM_PLAY_ICON_PX);
+                hover.set_halign(gtk::Align::Start);
+                hover.set_valign(gtk::Align::Center);
+                indicator.set_halign(gtk::Align::Start);
+                indicator.set_valign(gtk::Align::Center);
                 indicator.add_css_class("hesper-track-number-indicator");
                 hover.add_css_class("hesper-track-number-indicator");
                 let number_weak = number.downgrade();
@@ -479,11 +975,22 @@ impl HesperWindow {
                 });
                 overlay.set_child(Some(&number));
             }
-            TrackTableLayout::Songs
-            | TrackTableLayout::ArtistTopSongs
-            | TrackTableLayout::Compact => {
-                let cover =
-                    self.create_bound_thumb(track.artwork_url, COVER_WIDTH, "hesper-drawer-thumb");
+            TrackTableLayout::Songs | TrackTableLayout::ArtistTopSongs => {
+                let cover = self.create_bound_thumb(
+                    track.artwork_url,
+                    PLAYLIST_COVER_WIDTH,
+                    "hesper-drawer-thumb",
+                );
+                overlay.set_child(Some(&cover));
+                hover.add_css_class("hesper-track-row-playback");
+                indicator.add_css_class("hesper-track-row-playback");
+            }
+            TrackTableLayout::Compact => {
+                let cover = self.create_bound_thumb(
+                    track.artwork_url,
+                    COMPACT_COVER_WIDTH,
+                    "hesper-drawer-thumb",
+                );
                 overlay.set_child(Some(&cover));
                 hover.add_css_class("hesper-track-row-playback");
                 indicator.add_css_class("hesper-track-row-playback");
@@ -501,12 +1008,18 @@ impl HesperWindow {
         } else {
             (track.album, track.metadata.album_id.as_deref())
         };
+        let spec = if kind == SearchResultKind::Artist {
+            TrackColumnSpec::Artist
+        } else {
+            TrackColumnSpec::Album
+        };
         let label = track_column_label(title);
         if title.trim().is_empty() && (kind != SearchResultKind::Artist || artists.is_empty()) {
-            return self.track_column_cell(&label);
+            return self.track_column_cell(&label, spec);
         }
         let button = gtk::Button::builder()
             .child(&label)
+            .halign(gtk::Align::Fill)
             .focus_on_click(false)
             .css_classes(["flat", "hesper-track-column-link"])
             .tooltip_text(title)
@@ -519,7 +1032,7 @@ impl HesperWindow {
                     win.open_track_artist_picker(button, &artists);
                 }
             });
-            return self.track_column_cell(&button);
+            return self.track_column_cell(&button, spec);
         }
         let action = if kind == SearchResultKind::Artist
             && let [artist] = artists.as_slice()
@@ -554,7 +1067,7 @@ impl HesperWindow {
         button.connect_clicked(move |_| {
             let _ = tx.try_send(action.clone());
         });
-        self.track_column_cell(&button)
+        self.track_column_cell(&button, spec)
     }
 
     fn open_track_artist_picker(&self, button: &gtk::Button, artists: &[ArtistLink]) {
@@ -564,11 +1077,13 @@ impl HesperWindow {
         };
         let picker = imp.track_table_state.artist_picker.get_or_init(|| {
             let popover = gtk::Popover::new();
+            popover.set_has_arrow(false);
             popover.set_position(gtk::PositionType::Bottom);
+            popover.add_css_class("hesper-context-menu");
             imp.track_menu_overlay.add_overlay(&popover);
             popover
         });
-        let choices = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let choices = gtk::Box::new(gtk::Orientation::Vertical, 2);
         for artist in artists {
             let label = track_menu_label(artist.label(&artist.id));
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -602,18 +1117,24 @@ impl HesperWindow {
         picker.popup();
     }
 
-    fn track_column_cell(&self, child: &impl IsA<gtk::Widget>) -> gtk::Box {
+    fn track_column_cell(&self, child: &impl IsA<gtk::Widget>, spec: TrackColumnSpec) -> gtk::Box {
+        let (min_w, nat_w) = spec.widths();
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        cell.set_width_request(COLUMN_AVAILABLE_WIDTH);
-        cell.set_homogeneous(true);
+        cell.set_layout_manager(Some(TrackColumnLayout::new(min_w, nat_w)));
         cell.set_valign(gtk::Align::Center);
         cell.set_hexpand(true);
-        cell.add_css_class("hesper-track-metadata-column");
+        if !matches!(spec, TrackColumnSpec::Song) {
+            cell.add_css_class("hesper-track-metadata-column");
+        }
         child.set_hexpand(true);
         cell.append(child);
-        self.imp()
-            .track_table_state
-            .metadata_columns
+        let state = &self.imp().track_table_state;
+        let group = match spec {
+            TrackColumnSpec::Song => &state.song_column,
+            TrackColumnSpec::Artist => &state.artist_column,
+            TrackColumnSpec::Album => &state.album_column,
+        };
+        group
             .get_or_init(|| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
             .add_widget(&cell);
         cell
@@ -624,6 +1145,15 @@ impl HesperWindow {
         self.imp()
             .track_table_state
             .duration_column
+            .get_or_init(|| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
+            .add_widget(widget);
+    }
+
+    fn group_track_menu(&self, widget: &impl IsA<gtk::Widget>) {
+        widget.set_width_request(MENU_WIDTH);
+        self.imp()
+            .track_table_state
+            .menu_column
             .get_or_init(|| gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal))
             .add_widget(widget);
     }
@@ -639,21 +1169,47 @@ impl HesperWindow {
         layout.pixel_size().0.max(ALBUM_NUMBER_WIDTH)
     }
 
-    fn build_track_menu(&self, track: &TrackTableRow<'_>) -> gtk::Button {
-        self.imp()
-            .track_table_state
-            .menu
-            .get_or_init(|| TrackMenu::new(self));
-        let button = gtk::Button::builder()
-            .label("⋯")
-            .tooltip_text("More track actions")
-            .valign(gtk::Align::Center)
-            .focus_on_click(false)
-            .width_request(MENU_WIDTH)
-            .build();
-        button.add_css_class("flat");
-        button.add_css_class("hesper-track-menu");
-        let target = TrackMenuTarget {
+    pub(super) fn track_menu_target(&self, track: &TrackTableRow<'_>) -> TrackMenuTarget {
+        let artist_action = if let Some(first) = track.metadata.artists.first() {
+            Some(first.open(track.artist))
+        } else if !track.artist.trim().is_empty() {
+            Some(UiAction::OpenTrackRelated {
+                track_id: track.track_id.to_owned(),
+                kind: SearchResultKind::Artist,
+                title: track.artist.to_owned(),
+                artist: track.artist.to_owned(),
+            })
+        } else {
+            None
+        };
+        let album_action = if let Some(album_id) = track.metadata.album_id.as_deref() {
+            let item = SearchResultItem {
+                id: album_id.to_owned(),
+                kind: SearchResultKind::Album,
+                title: track.album.to_owned(),
+                subtitle: track.artist.to_owned(),
+                artwork_url: track.artwork_url.map(str::to_owned),
+                audio_traits: Vec::new(),
+                duration_ms: None,
+                preview_only: false,
+                track_row: None,
+            };
+            Some(if album_id.starts_with("l.") {
+                UiAction::OpenLibraryItem(item)
+            } else {
+                UiAction::OpenSearchResult(item)
+            })
+        } else if !track.album.trim().is_empty() {
+            Some(UiAction::OpenTrackRelated {
+                track_id: track.track_id.to_owned(),
+                kind: SearchResultKind::Album,
+                title: track.album.to_owned(),
+                artist: track.artist.to_owned(),
+            })
+        } else {
+            None
+        };
+        TrackMenuTarget {
             id: track.track_id.to_owned(),
             fallback_library_id: track.metadata.library_id.clone().or_else(|| {
                 track
@@ -661,20 +1217,65 @@ impl HesperWindow {
                     .starts_with("i.")
                     .then(|| track.track_id.to_owned())
             }),
-        };
+            artist_action,
+            album_action,
+        }
+    }
+
+    pub(super) fn open_track_menu_at(
+        &self,
+        anchor: Option<&gtk::Widget>,
+        rect: gdk::Rectangle,
+        target: &TrackMenuTarget,
+    ) {
+        self.open_track_menu_at_with_hold(anchor, rect, target, None);
+    }
+
+    pub(super) fn open_track_menu_at_with_hold(
+        &self,
+        anchor: Option<&gtk::Widget>,
+        rect: gdk::Rectangle,
+        target: &TrackMenuTarget,
+        hover_hold: Option<RowHoverHold>,
+    ) {
+        let menu = self
+            .imp()
+            .track_table_state
+            .menu
+            .get_or_init(|| TrackMenu::new(self));
+        menu.open_at(self, anchor, rect, target, hover_hold);
+    }
+
+    pub(super) fn build_track_menu(
+        &self,
+        target: TrackMenuTarget,
+        hover_hold: Option<RowHoverHold>,
+    ) -> gtk::Button {
+        let button = gtk::Button::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text(am_core::tr("More track actions"))
+            .valign(gtk::Align::Center)
+            .focus_on_click(false)
+            .build();
+        self.group_track_menu(&button);
+        button.add_css_class("flat");
+        button.add_css_class("hesper-track-menu");
         let win = self.downgrade();
         button.connect_clicked(move |button| {
-            if let Some(win) = win.upgrade()
-                && let Some(menu) = win.imp().track_table_state.menu.get()
-            {
-                menu.open(&win, button, &target);
+            if let Some(win) = win.upgrade() {
+                let menu = win
+                    .imp()
+                    .track_table_state
+                    .menu
+                    .get_or_init(|| TrackMenu::new(&win));
+                menu.open(&win, button, &target, hover_hold.clone());
             }
         });
         let win = self.downgrade();
         button.connect_unmap(move |button| {
             if let Some(win) = win.upgrade()
                 && let Some(menu) = win.imp().track_table_state.menu.get()
-                && menu.anchor.upgrade().as_ref() == Some(button)
+                && menu.anchor.upgrade().as_ref() == Some(button.upcast_ref::<gtk::Widget>())
             {
                 menu.popover.popdown();
                 menu.anchor.set(None);
@@ -690,12 +1291,16 @@ impl HesperWindow {
     }
 
     #[cfg(test)]
+    pub(super) fn is_track_menu_initialized(&self) -> bool {
+        self.imp().track_table_state.menu.get().is_some()
+    }
+
+    #[cfg(test)]
     pub(super) fn track_menu_popover(&self) -> gtk::Popover {
         self.imp()
             .track_table_state
             .menu
-            .get()
-            .unwrap()
+            .get_or_init(|| TrackMenu::new(self))
             .popover
             .clone()
     }
@@ -709,27 +1314,91 @@ impl HesperWindow {
 impl TrackMenu {
     fn new(win: &HesperWindow) -> Self {
         let popover = gtk::Popover::new();
+        popover.set_has_arrow(false);
         popover.set_position(gtk::PositionType::Bottom);
+        popover.add_css_class("hesper-context-menu");
         let stack = gtk::Stack::builder()
             .hhomogeneous(false)
             .vhomogeneous(false)
             .build();
         let actions = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let favorite = gtk::Label::builder().xalign(0.0).build();
-        let library = gtk::Label::builder().xalign(0.0).build();
-        for (entry, label) in [
-            (TrackMenuEntry::Next, track_menu_label("Play Next")),
-            (TrackMenuEntry::Last, track_menu_label("Play Last")),
+        actions.add_css_class("hesper-context-menu");
+        let play_next_label = context_menu::context_menu_label(am_core::tr("Play Next"));
+        let play_last_label = context_menu::context_menu_label(am_core::tr("Play Last"));
+        let add_playlist_label = context_menu::context_menu_label(am_core::tr("Add to Playlist"));
+        let station_label = context_menu::context_menu_label(am_core::tr("Create Station"));
+        let favorite = context_menu::context_menu_label(am_core::tr("Favorite"));
+        let favorite_icon = context_menu::context_menu_icon("hesper-artist-star-outline-symbolic");
+        let suggest_less_label = context_menu::context_menu_label(am_core::tr("Suggest Less"));
+        let library = context_menu::context_menu_label(am_core::tr("Add to Library"));
+        let library_icon = context_menu::context_menu_icon("list-add-symbolic");
+        let artist_label = context_menu::context_menu_label(am_core::tr("Go to Artist"));
+        let album_label = context_menu::context_menu_label(am_core::tr("Go to Album"));
+        let track_info_label = context_menu::context_menu_label(am_core::tr("Track Info"));
+        let copy_label = context_menu::context_menu_label(am_core::tr("Copy Link"));
+        let mut suggest_less_btn = None;
+        let mut artist_btn = None;
+        let mut album_btn = None;
+        // 对齐 Apple Music 官方单曲菜单顺序（无水平分割线，紧凑连贯）：
+        // 资料库 → 歌单与队列 → 电台、偏好与信息 → 导航与拷贝链接
+        for (entry, label, icon) in [
+            (
+                TrackMenuEntry::Library,
+                library.clone(),
+                library_icon.clone(),
+            ),
             (
                 TrackMenuEntry::Playlist,
-                track_menu_label("Add to Playlist"),
+                add_playlist_label.clone(),
+                context_menu::context_menu_icon("go-next-symbolic"),
             ),
-            (TrackMenuEntry::Station, track_menu_label("Create Station")),
-            (TrackMenuEntry::Favorite, favorite.clone()),
-            (TrackMenuEntry::Library, library.clone()),
-            (TrackMenuEntry::Copy, track_menu_label("Copy Link")),
+            (
+                TrackMenuEntry::Next,
+                play_next_label.clone(),
+                context_menu::context_menu_icon("hesper-play-next-symbolic"),
+            ),
+            (
+                TrackMenuEntry::Last,
+                play_last_label.clone(),
+                context_menu::context_menu_icon("hesper-play-last-symbolic"),
+            ),
+            (
+                TrackMenuEntry::Station,
+                station_label.clone(),
+                context_menu::context_menu_icon("hesper-station-symbolic"),
+            ),
+            (
+                TrackMenuEntry::Favorite,
+                favorite.clone(),
+                favorite_icon.clone(),
+            ),
+            (
+                TrackMenuEntry::SuggestLess,
+                suggest_less_label.clone(),
+                context_menu::context_menu_icon("hesper-suggest-less-symbolic"),
+            ),
+            (
+                TrackMenuEntry::TrackInfo,
+                track_info_label.clone(),
+                context_menu::context_menu_icon("dialog-information-symbolic"),
+            ),
+            (
+                TrackMenuEntry::GoToArtist,
+                artist_label.clone(),
+                context_menu::context_menu_icon("audio-input-microphone-symbolic"),
+            ),
+            (
+                TrackMenuEntry::GoToAlbum,
+                album_label.clone(),
+                context_menu::context_menu_icon("media-optical-symbolic"),
+            ),
+            (
+                TrackMenuEntry::Copy,
+                copy_label.clone(),
+                context_menu::context_menu_icon("hesper-link-symbolic"),
+            ),
         ] {
-            let button = track_menu_button(&label);
+            let button = context_menu::context_menu_action_button(&label, &icon);
             let weak = win.downgrade();
             button.connect_clicked(move |_| {
                 if let Some(win) = weak.upgrade()
@@ -738,11 +1407,20 @@ impl TrackMenu {
                     menu.activate(&win, entry);
                 }
             });
+            if matches!(entry, TrackMenuEntry::SuggestLess) {
+                suggest_less_btn = Some(button.clone());
+            } else if matches!(entry, TrackMenuEntry::GoToArtist) {
+                artist_btn = Some(button.clone());
+            } else if matches!(entry, TrackMenuEntry::GoToAlbum) {
+                album_btn = Some(button.clone());
+            }
             actions.append(&button);
         }
         stack.add_named(&actions, Some("actions"));
         let picker = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let back = track_menu_button(&track_menu_label("‹  Track Actions"));
+        picker.add_css_class("hesper-context-menu");
+        let back_label = context_menu::context_menu_label(am_core::tr("‹  Track Actions"));
+        let back = context_menu::context_menu_plain_button(&back_label);
         back.connect_clicked({
             let weak = stack.downgrade();
             move |_| {
@@ -762,47 +1440,135 @@ impl TrackMenu {
         picker.append(&scroll);
         stack.add_named(&picker, Some("playlists"));
         popover.set_child(Some(&stack));
+        let win_weak = win.downgrade();
+        popover.connect_closed(move |_| {
+            if let Some(win) = win_weak.upgrade()
+                && let Some(menu) = win.imp().track_table_state.menu.get()
+                && let Some(hold) = menu.active_hover_hold.borrow_mut().take()
+            {
+                hold.menu_open.set(false);
+                hold.pointer_inside.set(
+                    hold.motion
+                        .upgrade()
+                        .is_some_and(|controller| controller.contains_pointer()),
+                );
+                (hold.sync)();
+            }
+        });
         // The popup has one stable parent, outside every track row and size group.
         win.imp().track_menu_overlay.add_overlay(&popover);
         let menu = Self {
             popover,
             stack,
             playlists,
+            back_label,
+            play_next_label,
+            play_last_label,
+            add_playlist_label,
+            station_label,
             favorite,
+            favorite_icon,
+            suggest_less_btn: suggest_less_btn.expect("suggest less button"),
+            suggest_less_label,
             library,
+            library_icon,
+            artist_btn: artist_btn.expect("artist button"),
+            artist_label,
+            album_btn: album_btn.expect("album button"),
+            album_label,
+            track_info_label,
+            copy_label,
             target: Default::default(),
             anchor: Default::default(),
+            active_hover_hold: RefCell::new(None),
         };
         menu.set_playlists(win);
         menu
     }
 
-    fn open(&self, win: &HesperWindow, button: &gtk::Button, target: &TrackMenuTarget) {
+    fn open(
+        &self,
+        win: &HesperWindow,
+        button: &gtk::Button,
+        target: &TrackMenuTarget,
+        hover_hold: Option<RowHoverHold>,
+    ) {
         let Some(bounds) = button.compute_bounds(&*win.imp().track_menu_overlay) else {
             return;
         };
-        let state = &win.imp().track_table_state;
-        let favorite = state.favorites.borrow().contains(&target.id);
-        self.favorite.set_label(if favorite {
-            "Undo Favorite"
-        } else {
-            "Favorite"
-        });
-        self.library
-            .set_label(if target.library_id(state).is_some() {
-                "Remove from Library"
-            } else {
-                "Add to Library"
-            });
-        self.stack.set_visible_child_name("actions");
-        *self.target.borrow_mut() = Some(target.clone());
-        self.anchor.set(Some(button));
-        self.popover.set_pointing_to(Some(&gdk::Rectangle::new(
+        let rect = gdk::Rectangle::new(
             bounds.x().round() as i32,
             bounds.y().round() as i32,
             bounds.width().round() as i32,
             bounds.height().round() as i32,
-        )));
+        );
+        self.open_at(win, Some(button.upcast_ref()), rect, target, hover_hold);
+    }
+
+    fn open_at(
+        &self,
+        win: &HesperWindow,
+        anchor: Option<&gtk::Widget>,
+        rect: gdk::Rectangle,
+        target: &TrackMenuTarget,
+        hover_hold: Option<RowHoverHold>,
+    ) {
+        if let Some(prev) = self.active_hover_hold.borrow_mut().take() {
+            prev.menu_open.set(false);
+            prev.pointer_inside.set(
+                prev.motion
+                    .upgrade()
+                    .is_some_and(|controller| controller.contains_pointer()),
+            );
+            (prev.sync)();
+        }
+        if let Some(hold) = hover_hold {
+            hold.menu_open.set(true);
+            (hold.sync)();
+            *self.active_hover_hold.borrow_mut() = Some(hold);
+        }
+        let state = &win.imp().track_table_state;
+        let favorite = state.favorites.borrow().contains(&target.id);
+        let in_library = target.library_id(state).is_some();
+        self.play_next_label.set_label(am_core::tr("Play Next"));
+        self.play_last_label.set_label(am_core::tr("Play Last"));
+        self.add_playlist_label
+            .set_label(am_core::tr("Add to Playlist"));
+        self.station_label.set_label(am_core::tr("Create Station"));
+        self.favorite.set_label(if favorite {
+            am_core::tr("Undo Favorite")
+        } else {
+            am_core::tr("Favorite")
+        });
+        self.favorite_icon.set_icon_name(Some(if favorite {
+            "starred-symbolic"
+        } else {
+            "hesper-artist-star-outline-symbolic"
+        }));
+        self.suggest_less_label
+            .set_label(am_core::tr("Suggest Less"));
+        self.suggest_less_btn.set_visible(!favorite);
+        self.library.set_label(if in_library {
+            am_core::tr("Remove from Library")
+        } else {
+            am_core::tr("Add to Library")
+        });
+        self.library_icon.set_icon_name(Some(if in_library {
+            "user-trash-symbolic"
+        } else {
+            "list-add-symbolic"
+        }));
+        self.artist_label.set_label(am_core::tr("Go to Artist"));
+        self.artist_btn.set_visible(target.artist_action.is_some());
+        self.album_label.set_label(am_core::tr("Go to Album"));
+        self.album_btn.set_visible(target.album_action.is_some());
+        self.track_info_label.set_label(am_core::tr("Track Info"));
+        self.copy_label.set_label(am_core::tr("Copy Link"));
+        self.back_label.set_label(am_core::tr("‹  Track Actions"));
+        self.stack.set_visible_child_name("actions");
+        *self.target.borrow_mut() = Some(target.clone());
+        self.anchor.set(anchor);
+        self.popover.set_pointing_to(Some(&rect));
         self.popover.popup();
     }
 
@@ -812,7 +1578,7 @@ impl TrackMenu {
         }
         let playlists = win.imp().sidebar_playlists.borrow();
         if playlists.is_empty() {
-            let label = track_menu_label("No playlists available");
+            let label = track_menu_label(am_core::tr("No playlists available"));
             label.add_css_class("dim-label");
             self.playlists.append(&label);
         }
@@ -860,6 +1626,10 @@ impl TrackMenu {
                 favorite: !state.favorites.borrow().contains(&track_id),
                 track_id,
             },
+            TrackMenuEntry::SuggestLess => UiAction::SetTrackDisliked {
+                track_id,
+                disliked: true,
+            },
             TrackMenuEntry::Library => match target.library_id(state) {
                 Some(library_id) => UiAction::RemoveTrackFromLibrary {
                     track_id,
@@ -867,6 +1637,21 @@ impl TrackMenu {
                 },
                 None => UiAction::AddTrackToLibrary { track_id },
             },
+            TrackMenuEntry::GoToArtist => {
+                let Some(action) = target.artist_action.clone() else {
+                    self.popover.popdown();
+                    return;
+                };
+                action
+            }
+            TrackMenuEntry::GoToAlbum => {
+                let Some(action) = target.album_action.clone() else {
+                    self.popover.popdown();
+                    return;
+                };
+                action
+            }
+            TrackMenuEntry::TrackInfo => UiAction::OpenTrackInfo { track_id },
             TrackMenuEntry::Copy => UiAction::CopyTrackLink { track_id },
         };
         win.emit_action(action);
@@ -890,9 +1675,7 @@ fn track_menu_label(text: &str) -> gtk::Label {
 }
 
 fn track_menu_button(label: &gtk::Label) -> gtk::Button {
-    let button = gtk::Button::builder().child(label).build();
-    button.add_css_class("flat");
-    button
+    context_menu::context_menu_plain_button(label)
 }
 
 fn overlay_image(icon: &str) -> gtk::Image {
@@ -903,6 +1686,15 @@ fn overlay_image(icon: &str) -> gtk::Image {
         .can_target(false)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build()
+}
+
+fn wrap_track_table_with_gutter(gutter: &impl IsA<gtk::Widget>, grid: &gtk::Grid) -> gtk::Box {
+    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    outer.add_css_class("hesper-track-table-outer");
+    grid.set_hexpand(true);
+    outer.append(gutter);
+    outer.append(grid);
+    outer
 }
 
 fn track_table_grid() -> gtk::Grid {
@@ -922,19 +1714,24 @@ fn track_label(text: &str) -> gtk::Label {
 }
 
 pub(super) fn track_title_cell(text: &str, explicit: bool, style: Option<&str>) -> gtk::Box {
-    let title = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let title = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     let label = track_label(text);
     label.set_valign(gtk::Align::Center);
     label.set_tooltip_text(Some(text));
     if let Some(style) = style {
         label.add_css_class(style);
+    } else {
+        label.add_css_class("hesper-track-title");
     }
     title.append(&label);
     if explicit {
-        let badge = gtk::Label::new(Some("E"));
+        let badge = gtk::Image::builder()
+            .icon_name("hesper-explicit-symbolic")
+            .pixel_size(12)
+            .tooltip_text(am_core::tr("Explicit"))
+            .valign(gtk::Align::Center)
+            .build();
         badge.add_css_class("hesper-track-explicit");
-        badge.set_tooltip_text(Some("Explicit"));
-        badge.set_valign(gtk::Align::Center);
         title.append(&badge);
     }
     title
@@ -946,4 +1743,45 @@ fn track_column_label(text: &str) -> gtk::Label {
     // grid's natural width or move that row's column boundaries.
     label.set_max_width_chars(1);
     label
+}
+
+#[cfg(test)]
+mod column_layout_tests {
+    use super::*;
+
+    #[test]
+    fn table_headers_and_rows_use_the_same_column_positions() {
+        let songs = TrackGridColumns::catalog(true);
+        assert_eq!(songs, TrackGridColumns::for_layout(TrackTableLayout::Songs));
+
+        let artist_top_songs = TrackGridColumns::catalog(false);
+        assert_eq!(
+            artist_top_songs,
+            TrackGridColumns::for_layout(TrackTableLayout::ArtistTopSongs)
+        );
+        assert_eq!(
+            (
+                artist_top_songs.album,
+                artist_top_songs.duration,
+                artist_top_songs.menu
+            ),
+            (Some(ARTIST_COLUMN), Some(ALBUM_COLUMN), DURATION_COLUMN)
+        );
+
+        let album = TrackGridColumns::for_layout(TrackTableLayout::Album {
+            number: 1,
+            width: ALBUM_NUMBER_WIDTH,
+        });
+        assert_eq!(
+            (album.lead, album.song, album.duration, album.menu),
+            (LEAD_COLUMN, SONG_COLUMN, Some(DURATION_COLUMN), MENU_COLUMN)
+        );
+        assert_eq!((album.artist, album.album), (None, None));
+
+        let compact = TrackGridColumns::for_layout(TrackTableLayout::Compact);
+        assert_eq!(
+            (compact.lead, compact.song, compact.duration, compact.menu),
+            (LEAD_COLUMN, SONG_COLUMN, None, MENU_COLUMN)
+        );
+    }
 }
