@@ -54,9 +54,8 @@ use am_ui::{
     CollectionViewModel, DiscoveryCardItem, DiscoveryCardKind, EntityRatingKind, HesperWindow,
     HomePageViewModel, LibraryTab, LibraryViewModel, NewPageViewModel, OffsetState, PalettePair,
     RadioPageViewModel, SearchLandingViewModel, SearchResultItem, SearchResultKind, SidebarPage,
-    SidebarPlaylistItem, TrackListItem, TrackMenuCapabilities, TrackQualityOption,
-    TrackQualityState, UiAction, WrapperHealth, format_duration_ms, present_hires_guide_dialog,
-    validate_wrapper_loopback_url,
+    SidebarPlaylistItem, TrackListItem, TrackMenuCapabilities, TrackQualityState, UiAction,
+    WrapperHealth, format_duration_ms, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
 use gtk4 as gtk;
 use gtk4::{gdk, glib, prelude::*};
