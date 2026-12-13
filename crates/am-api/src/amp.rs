@@ -1,8 +1,8 @@
 //! Apple Music AMP API 客户端、Enhanced HLS Master 解析与 `previews` 引导（M1b CP1）。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use am_core::OutputRouteMode;
@@ -11,7 +11,13 @@ use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, ORIGIN, REF
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 
-use crate::auth::{AuthCallError, AuthError, AuthRecoveryError, AuthSessionManager, SecretStorage};
+use crate::auth::{
+    AuthCallError, AuthError, AuthRecoveryError, AuthSessionManager, BoundAuthSession,
+    SecretStorage,
+};
+
+#[path = "amp/performance.rs"]
+mod performance;
 
 pub type HttpClient = Client;
 
@@ -100,9 +106,13 @@ pub struct CatalogCollectionSummary {
     pub kind: CatalogCollectionKind,
     pub name: String,
     pub subtitle: String,
+    pub description: Option<String>,
     pub artwork_url: Option<String>,
     pub is_explicit: bool,
     pub is_favorite_songs: bool,
+    pub can_edit: Option<bool>,
+    pub can_delete: Option<bool>,
+    pub catalog_id: Option<String>,
 }
 
 /// 个人资料库或目录中的艺人摘要条目。
@@ -167,6 +177,10 @@ pub struct CatalogCollection {
     pub artwork_url: Option<String>,
     pub album: Option<AlbumDetail>,
     pub tracks: Vec<CatalogSong>,
+    pub can_edit: Option<bool>,
+    pub can_delete: Option<bool>,
+    pub catalog_id: Option<String>,
+    pub is_favorite_songs: bool,
 }
 
 /// Apple Music 目录多类型搜索结果（曲目 / 专辑 / 歌单 / 艺人）。
@@ -492,6 +506,8 @@ pub enum AmpError {
     Parse(String),
     #[error("未找到目标曲目：{0}")]
     NotFound(String),
+    #[error("当前播放列表权限不允许此操作：{0}")]
+    PermissionDenied(String),
 }
 
 impl From<reqwest::Error> for AmpError {
@@ -515,8 +531,12 @@ impl AmpError {
             Self::Auth(AuthError::KeyringLocked(_)) => {
                 "系统密钥环已锁定，请先解锁密钥环后重试".to_string()
             }
+            Self::Auth(AuthError::SessionChanged) => {
+                "Apple Music 登录账号已改变，请重试操作".to_string()
+            }
             Self::Auth(_) => "Apple Music 鉴权失败，请检查账号登录状态".to_string(),
             Self::NotFound(_) => "未找到目标曲目、歌单或电台".to_string(),
+            Self::PermissionDenied(_) => "当前播放列表为只读或不允许此操作".to_string(),
             Self::ApiStatus { status, .. } => {
                 format!("Apple Music 服务返回异常状态（HTTP {status}）")
             }
@@ -540,6 +560,31 @@ pub struct AmpClient<S: SecretStorage> {
     auth: Arc<AuthSessionManager<S>>,
     base_url: String,
     library_catalog_index: LibraryCatalogIndex,
+    playlist_write_locks: PlaylistWriteLocks,
+}
+
+/// Serialize each playlist's permission check and write without blocking other
+/// playlists. Weak entries let completed and cancelled operations release keys.
+#[derive(Default)]
+struct PlaylistWriteLocks {
+    locks: parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl PlaylistWriteLocks {
+    fn for_playlist(&self, playlist_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(playlist_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(playlist_id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    async fn lock(&self, playlist_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.for_playlist(playlist_id.trim()).lock_owned().await
+    }
 }
 
 #[derive(Default)]
@@ -596,11 +641,17 @@ impl<S: SecretStorage> AmpClient<S> {
             auth,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             library_catalog_index: LibraryCatalogIndex::default(),
+            playlist_write_locks: PlaylistWriteLocks::default(),
         }
     }
 
     pub fn auth(&self) -> &Arc<AuthSessionManager<S>> {
         &self.auth
+    }
+
+    /// Identify the current login without exposing credentials.
+    pub fn auth_generation(&self) -> u64 {
+        self.auth.auth_generation()
     }
 
     /// 探测当前登录账号的 `storefront`、订阅激活状态与限制标记。
@@ -2280,6 +2331,310 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(())
     }
 
+    /// 从资料库移除一个允许删除的播放列表。
+    ///
+    /// 先重新读取播放列表并要求服务端明确给出 `canDelete == true`，同时排除系统喜爱歌曲。
+    /// 删除请求使用实测的 `DELETE /v1/me/library/playlists/{id}`，不附加 query 或 body。
+    pub async fn remove_playlist_from_library(&self, playlist_id: &str) -> Result<(), AmpError> {
+        let session = self.auth.bind_session().await?;
+        let _write_guard = self.playlist_write_locks.lock(playlist_id).await;
+        self.auth.ensure_session_current(&session)?;
+        let id = self
+            .verify_playlist_write_permission(&session, playlist_id, false)
+            .await?;
+        let delete_url = format!("{}/v1/me/library/playlists/{id}", self.base_url);
+        self.request_optional_json_for_session(
+            &session,
+            reqwest::Method::DELETE,
+            &delete_url,
+            None,
+            true,
+            true,
+        )
+        .await?;
+        self.invalidate_library_catalog_index();
+        Ok(())
+    }
+
+    /// 编辑播放列表名称和描述，契约经临时私有列表实测。
+    pub async fn edit_library_playlist(
+        &self,
+        playlist_id: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<(), AmpError> {
+        let session = self.auth.bind_session().await?;
+        let _write_guard = self.playlist_write_locks.lock(playlist_id).await;
+        self.auth.ensure_session_current(&session)?;
+        let id = self
+            .verify_playlist_write_permission(&session, playlist_id, true)
+            .await?;
+        let mut url = url::Url::parse(&format!("{}/v1/me/library/playlists/{id}", self.base_url))
+            .map_err(|err| AmpError::Parse(err.to_string()))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("l", amp_locale_tag());
+            query.append_pair("platform", "web");
+            query.append_pair("format[resources]", "map");
+        }
+        let payload = serde_json::json!({
+            "attributes": {
+                "name": name,
+                "description": description,
+            }
+        });
+        let _ = self
+            .request_optional_json_for_session(
+                &session,
+                reqwest::Method::PATCH,
+                url.as_str(),
+                Some(payload),
+                true,
+                true,
+            )
+            .await?;
+        self.invalidate_library_catalog_index();
+        Ok(())
+    }
+
+    /// 删除当前用户可编辑的自建播放列表。订阅列表需走单独的资料库移除能力。
+    pub async fn delete_library_playlist(&self, playlist_id: &str) -> Result<(), AmpError> {
+        let session = self.auth.bind_session().await?;
+        let _write_guard = self.playlist_write_locks.lock(playlist_id).await;
+        self.auth.ensure_session_current(&session)?;
+        let id = self
+            .verify_playlist_write_permission(&session, playlist_id, true)
+            .await?;
+        let delete_url = format!("{}/v1/me/library/playlists/{id}", self.base_url);
+        self.request_optional_json_for_session(
+            &session,
+            reqwest::Method::DELETE,
+            &delete_url,
+            None,
+            true,
+            true,
+        )
+        .await?;
+        self.invalidate_library_catalog_index();
+        Ok(())
+    }
+
+    /// 创建一个私有播放列表，并在同一 POST 中按给定次序加入曲目引用。
+    pub async fn create_library_playlist_with_tracks(
+        &self,
+        name: &str,
+        description: &str,
+        track_ids: &[String],
+    ) -> Result<String, AmpError> {
+        let session = self.auth.bind_session().await?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AmpError::PermissionDenied("empty playlist name".into()));
+        }
+        let data: Vec<Value> = track_ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "type": if id.starts_with("i.") { "library-songs" } else { "songs" },
+                })
+            })
+            .collect();
+        if data.is_empty() {
+            return Err(AmpError::NotFound("新播放列表没有可添加的曲目".into()));
+        }
+        let mut url = url::Url::parse(&format!("{}/v1/me/library/playlists", self.base_url))
+            .map_err(|err| AmpError::Parse(err.to_string()))?;
+        url.query_pairs_mut().append_pair("l", amp_locale_tag());
+        let payload = serde_json::json!({
+            "attributes": {
+                "name": name,
+                "description": description,
+                "isPublic": false,
+            },
+            "relationships": {"tracks": {"data": data}},
+        });
+        // The creation payload must be sent exactly once. Use the optional-body
+        // path directly so transient retries cannot duplicate a playlist.
+        let response = self
+            .request_optional_json_for_session(
+                &session,
+                reqwest::Method::POST,
+                url.as_str(),
+                Some(payload),
+                true,
+                false,
+            )
+            .await?;
+        let playlist_id = response
+            .as_ref()
+            .and_then(|json| json.pointer("/data/0/id"))
+            .and_then(Value::as_str)
+            .filter(|id| id.starts_with("p."))
+            .ok_or_else(|| AmpError::Parse("创建播放列表未返回资料库标识".into()))?
+            .to_owned();
+        self.invalidate_library_catalog_index();
+        Ok(playlist_id)
+    }
+
+    /// 从可编辑播放列表移除指定位置的单条曲目引用，保留其余引用顺序及重复项。
+    pub async fn remove_track_from_library_playlist_at(
+        &self,
+        playlist_id: &str,
+        position: usize,
+        expected_track_id: &str,
+    ) -> Result<(), AmpError> {
+        let session = self.auth.bind_session().await?;
+        let _write_guard = self.playlist_write_locks.lock(playlist_id).await;
+        self.auth.ensure_session_current(&session)?;
+        let id = self
+            .verify_playlist_write_permission(&session, playlist_id, true)
+            .await?;
+        let first_url = format!(
+            "{}/v1/me/library/playlists/{id}?include=tracks,catalog&limit[tracks]=100",
+            self.base_url
+        );
+        let first = self.get_json_for_session(&session, &first_url).await?;
+        let item = first
+            .pointer("/data/0")
+            .map(|node| resolve_map_node(&first, node))
+            .ok_or_else(|| AmpError::NotFound(id.clone()))?;
+        let mut refs = Vec::<(String, String, Option<String>)>::new();
+        let Some(entries) = item
+            .pointer("/relationships/tracks/data")
+            .and_then(Value::as_array)
+        else {
+            return Err(AmpError::Parse("播放列表没有可验证的曲目引用列表".into()));
+        };
+        refs.extend(
+            entries
+                .iter()
+                .map(|entry| playlist_track_reference(&first, entry))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        let mut next = collection_tracks_next(&first).map(ToOwned::to_owned);
+        let mut visited = HashSet::new();
+        while let Some(path) = next {
+            if !path.starts_with("/v1/") || !visited.insert(path.clone()) {
+                return Err(AmpError::Parse("播放列表曲目分页游标无效或重复".into()));
+            }
+            let page_url = collection_tracks_page_url(&self.base_url, &path, true)?;
+            let expected_offset = refs.len();
+            if page_url
+                .query_pairs()
+                .find(|(key, _)| key == "offset")
+                .and_then(|(_, value)| value.parse::<usize>().ok())
+                != Some(expected_offset)
+            {
+                return Err(AmpError::Parse(
+                    "播放列表曲目分页偏移与已读取条目不一致".into(),
+                ));
+            }
+            let page = self
+                .get_json_for_session(&session, page_url.as_str())
+                .await?;
+            let Some(entries) = page.get("data").and_then(Value::as_array) else {
+                return Err(AmpError::Parse("播放列表曲目分页缺少 data".into()));
+            };
+            refs.extend(
+                entries
+                    .iter()
+                    .map(|entry| playlist_track_reference(&page, entry))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+            next = non_empty_str(page.get("next")).map(ToOwned::to_owned);
+        }
+        if let Some(total) = item
+            .pointer("/attributes/trackCount")
+            .and_then(Value::as_u64)
+            .or_else(|| first.pointer("/meta/total").and_then(Value::as_u64))
+            && usize::try_from(total).ok() != Some(refs.len())
+        {
+            return Err(AmpError::Parse(
+                "播放列表总曲目数与完整分页结果不一致".into(),
+            ));
+        }
+        let Some((target_id, _target_type, catalog_id)) = refs.get(position) else {
+            return Err(AmpError::NotFound(format!(
+                "播放列表位置 {position} 已不存在"
+            )));
+        };
+        let expected = expected_track_id.trim();
+        if target_id != expected && catalog_id.as_deref() != Some(expected) {
+            return Err(AmpError::NotFound(format!(
+                "播放列表位置 {position} 的曲目标识已变化"
+            )));
+        }
+        let remaining: Vec<Value> = refs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != position)
+            .map(|(_, (ref_id, ref_type, _))| serde_json::json!({ "id": ref_id, "type": ref_type }))
+            .collect();
+        let mut url = url::Url::parse(&format!(
+            "{}/v1/me/library/playlists/{id}/tracks",
+            self.base_url
+        ))
+        .map_err(|err| AmpError::Parse(err.to_string()))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("l", amp_locale_tag());
+            query.append_pair("platform", "web");
+            query.append_pair("format[resources]", "map");
+        }
+        let payload = serde_json::json!({ "data": remaining });
+        let _ = self
+            .request_optional_json_for_session(
+                &session,
+                reqwest::Method::PUT,
+                url.as_str(),
+                Some(payload),
+                true,
+                false,
+            )
+            .await?;
+        self.invalidate_library_catalog_index();
+        Ok(())
+    }
+
+    async fn verify_playlist_write_permission(
+        &self,
+        session: &BoundAuthSession,
+        playlist_id: &str,
+        require_edit: bool,
+    ) -> Result<String, AmpError> {
+        let id = playlist_id.trim();
+        if !id.starts_with("p.") || id.contains(['/', '?', '#']) {
+            return Err(AmpError::NotFound(playlist_id.to_owned()));
+        }
+        let detail_url = format!(
+            "{}/v1/me/library/playlists/{id}?include=catalog",
+            self.base_url
+        );
+        let detail = self.get_json_for_session(session, &detail_url).await?;
+        let item = detail
+            .pointer("/data/0")
+            .map(|node| resolve_map_node(&detail, node))
+            .ok_or_else(|| AmpError::NotFound(id.to_owned()))?;
+        let valid_id = item.get("id").and_then(Value::as_str) == Some(id);
+        let can_delete = item
+            .pointer("/attributes/canDelete")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let can_edit = item.pointer("/attributes/canEdit").and_then(Value::as_bool) == Some(true);
+        if !valid_id
+            || detect_favorite_songs_playlist(item)
+            || !can_delete
+            || require_edit && !can_edit
+        {
+            return Err(AmpError::PermissionDenied(id.to_owned()));
+        }
+        Ok(id.to_owned())
+    }
+
     /// 尝试将资料库专辑/播放列表 ID（`l.` / `p.`）解析为可分享的目录 ID。
     pub async fn resolve_catalog_collection_id(
         &self,
@@ -2555,10 +2910,14 @@ impl<S: SecretStorage> AmpClient<S> {
         playlist_id: &str,
         song_ids: &[&str],
     ) -> Result<(), AmpError> {
-        let pid = playlist_id.trim();
-        if pid.is_empty() {
-            return Err(AmpError::NotFound("歌单 ID 不能为空".to_string()));
-        }
+        let session = self.auth.bind_session().await?;
+        let _write_guard = self.playlist_write_locks.lock(playlist_id).await;
+        self.auth.ensure_session_current(&session)?;
+        // Every entry point revalidates permissions at write time. This also
+        // protects legacy picker surfaces and stale menu snapshots.
+        let pid = self
+            .verify_playlist_write_permission(&session, playlist_id, true)
+            .await?;
         let entries: Vec<Value> = song_ids
             .iter()
             .map(|id| id.trim())
@@ -2582,7 +2941,8 @@ impl<S: SecretStorage> AmpClient<S> {
         let payload = serde_json::json!({ "data": entries });
         // 歌单追加在 5xx 上不盲目重试以避免重复添加，但在 401/403 拒绝时允许刷新一次 dev-token 后重试。
         let _ = self
-            .request_optional_json_with_auth(
+            .request_optional_json_for_session(
+                &session,
                 reqwest::Method::POST,
                 &url,
                 Some(payload),
@@ -2775,54 +3135,104 @@ impl<S: SecretStorage> AmpClient<S> {
         require_user_token: bool,
         retry_transient_errors: bool,
     ) -> Result<Option<Value>, AmpError> {
+        let session = self.auth.bind_session().await?;
+        self.request_optional_json_for_session(
+            &session,
+            method,
+            url,
+            json_body,
+            require_user_token,
+            retry_transient_errors,
+        )
+        .await
+    }
+
+    async fn get_json_for_session(
+        &self,
+        session: &BoundAuthSession,
+        url: &str,
+    ) -> Result<Value, AmpError> {
+        self.request_optional_json_for_session(session, reqwest::Method::GET, url, None, true, true)
+            .await?
+            .ok_or_else(|| AmpError::Parse("AMP 响应体为空（期望 JSON）".to_string()))
+    }
+
+    async fn request_optional_json_for_session(
+        &self,
+        session: &BoundAuthSession,
+        method: reqwest::Method,
+        url: &str,
+        json_body: Option<Value>,
+        require_user_token: bool,
+        retry_transient_errors: bool,
+    ) -> Result<Option<Value>, AmpError> {
         let url_owned = url.to_string();
+        let auth = Arc::clone(&self.auth);
+        let session_generation = session.generation();
         self.auth
-            .execute_with_auth_recovery(true, require_user_token, |dev_tok, user_tok| {
-                let client = self.http.clone();
-                let u = url_owned.clone();
-                let m = method.clone();
-                let body_opt = json_body.clone();
-                async move {
-                    let mut headers = HeaderMap::new();
-                    let dev_raw = dev_tok.expose().to_string();
-                    let bearer = format!("Bearer {dev_raw}");
-                    let auth_val = HeaderValue::from_str(&bearer).map_err(|e| {
-                        AuthCallError::Other(AmpError::Parse(format!("无效 Bearer 头: {e}")))
-                    })?;
-                    headers.insert(AUTHORIZATION, auth_val);
-                    headers.insert(ORIGIN, HeaderValue::from_static("https://music.apple.com"));
-                    headers.insert(
-                        REFERER,
-                        HeaderValue::from_static("https://music.apple.com/"),
-                    );
+            .execute_with_bound_auth_recovery(
+                session,
+                true,
+                require_user_token,
+                |dev_tok, user_tok| {
+                    let client = self.http.clone();
+                    let u = url_owned.clone();
+                    let m = method.clone();
+                    let body_opt = json_body.clone();
+                    let auth = Arc::clone(&auth);
+                    async move {
+                        if auth.auth_generation() != session_generation {
+                            return Err(AuthCallError::Other(AmpError::Auth(
+                                AuthError::SessionChanged,
+                            )));
+                        }
+                        let mut headers = HeaderMap::new();
+                        let dev_raw = dev_tok.expose().to_string();
+                        let bearer = format!("Bearer {dev_raw}");
+                        let auth_val = HeaderValue::from_str(&bearer).map_err(|e| {
+                            AuthCallError::Other(AmpError::Parse(format!("无效 Bearer 头: {e}")))
+                        })?;
+                        headers.insert(AUTHORIZATION, auth_val);
+                        headers.insert(ORIGIN, HeaderValue::from_static("https://music.apple.com"));
+                        headers.insert(
+                            REFERER,
+                            HeaderValue::from_static("https://music.apple.com/"),
+                        );
 
-                    let mut user_raw = None;
-                    if let Some(ref mut_tok) = user_tok {
-                        let mut_str = mut_tok.expose();
-                        user_raw = Some(mut_str.to_string());
-                        if let Ok(hv) = HeaderValue::from_str(mut_str) {
-                            headers.insert("media-user-token", hv);
+                        let mut user_raw = None;
+                        if let Some(ref mut_tok) = user_tok {
+                            let mut_str = mut_tok.expose();
+                            user_raw = Some(mut_str.to_string());
+                            if let Ok(hv) = HeaderValue::from_str(mut_str) {
+                                headers.insert("media-user-token", hv);
+                            }
+                            if let Ok(ck) =
+                                HeaderValue::from_str(&format!("media-user-token={mut_str}"))
+                            {
+                                headers.insert(COOKIE, ck);
+                            }
                         }
-                        if let Ok(ck) =
-                            HeaderValue::from_str(&format!("media-user-token={mut_str}"))
-                        {
-                            headers.insert(COOKIE, ck);
+
+                        let result = send_optional_json_with_backoff(
+                            &client,
+                            m,
+                            &u,
+                            headers,
+                            body_opt,
+                            retry_transient_errors,
+                            &dev_raw,
+                            user_raw.as_deref(),
+                        )
+                        .await;
+                        if auth.auth_generation() != session_generation {
+                            return Err(AuthCallError::Other(AmpError::Auth(
+                                AuthError::SessionChanged,
+                            )));
                         }
+                        result
                     }
-
-                    send_optional_json_with_backoff(
-                        &client,
-                        m,
-                        &u,
-                        headers,
-                        body_opt,
-                        retry_transient_errors,
-                        &dev_raw,
-                        user_raw.as_deref(),
-                    )
-                    .await
-                }
-            })
+                },
+            )
             .await
             .map_err(AmpError::from)
     }
@@ -3139,11 +3549,29 @@ fn parse_collection_summary(
         kind,
         name,
         subtitle,
+        description: attrs
+            .pointer("/description/standard")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
         artwork_url,
         is_explicit: kind == CatalogCollectionKind::Album
             && attrs.get("contentRating").and_then(Value::as_str) == Some("explicit"),
         is_favorite_songs: false,
+        can_edit: attrs.get("canEdit").and_then(Value::as_bool),
+        can_delete: attrs.get("canDelete").and_then(Value::as_bool),
+        catalog_id: collection_public_catalog_id(item, attrs),
     })
+}
+
+fn collection_public_catalog_id(item: &Value, attrs: &Value) -> Option<String> {
+    catalog_relationship_id(item)
+        .or_else(|| non_empty_str(attrs.pointer("/playParams/catalogId")))
+        .or_else(|| non_empty_str(attrs.pointer("/playParams/globalId")))
+        .or_else(|| {
+            let id = non_empty_str(item.get("id"))?;
+            (!id.starts_with("p.") && !id.starts_with("l.")).then_some(id)
+        })
+        .map(ToOwned::to_owned)
 }
 
 pub fn parse_catalog_collection_json(
@@ -3211,11 +3639,40 @@ pub fn parse_catalog_collection_json(
         artwork_url,
         album: (kind == CatalogCollectionKind::Album).then(|| parse_album_detail(v, item, false)),
         tracks,
+        can_edit: attrs.get("canEdit").and_then(Value::as_bool),
+        can_delete: attrs.get("canDelete").and_then(Value::as_bool),
+        catalog_id: collection_public_catalog_id(item, attrs),
+        is_favorite_songs: kind == CatalogCollectionKind::Playlist
+            && detect_favorite_songs_playlist(item),
     })
 }
 
 fn catalog_relationship_id(item: &Value) -> Option<&str> {
     non_empty_str(item.pointer("/relationships/catalog/data/0/id"))
+}
+
+fn playlist_track_reference(
+    root: &Value,
+    reference: &Value,
+) -> Result<(String, String, Option<String>), AmpError> {
+    let id = reference
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| AmpError::Parse("播放列表包含缺少 ID 的曲目引用".into()))?;
+    let resource_type = reference
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|resource_type| matches!(*resource_type, "songs" | "library-songs"))
+        .ok_or_else(|| AmpError::Parse("播放列表包含不支持的曲目资源类型".into()))?;
+    let resolved = resolve_map_node(root, reference);
+    let attributes = resolved.get("attributes");
+    let catalog_id = catalog_relationship_id(resolved)
+        .or_else(|| {
+            non_empty_str(attributes.and_then(|attrs| attrs.pointer("/playParams/catalogId")))
+        })
+        .map(ToOwned::to_owned);
+    Ok((id.to_owned(), resource_type.to_owned(), catalog_id))
 }
 
 fn numeric_id(value: Option<&Value>) -> Option<&str> {
@@ -3669,10 +4126,17 @@ fn parse_library_collection_summary_node(
         kind,
         name,
         subtitle,
+        description: attrs
+            .pointer("/description/standard")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
         artwork_url,
         is_explicit: kind == CatalogCollectionKind::Album
             && attrs.get("contentRating").and_then(Value::as_str) == Some("explicit"),
         is_favorite_songs,
+        can_edit: attrs.get("canEdit").and_then(Value::as_bool),
+        can_delete: attrs.get("canDelete").and_then(Value::as_bool),
+        catalog_id: collection_public_catalog_id(item, attrs),
     })
 }
 
@@ -5078,6 +5542,11 @@ pub fn parse_library_collection_json(
         artwork_url,
         album: (kind == CatalogCollectionKind::Album).then(|| parse_album_detail(v, item, true)),
         tracks,
+        can_edit: attrs.get("canEdit").and_then(Value::as_bool),
+        can_delete: attrs.get("canDelete").and_then(Value::as_bool),
+        catalog_id: collection_public_catalog_id(item, attrs),
+        is_favorite_songs: kind == CatalogCollectionKind::Playlist
+            && detect_favorite_songs_playlist(item),
     })
 }
 
@@ -5502,6 +5971,337 @@ pub fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn playlist_write_locks_serialize_same_id_without_blocking_other_playlists() {
+        let locks = PlaylistWriteLocks::default();
+        let first = locks.lock("p.shared").await;
+        let mut same_playlist = Box::pin(locks.lock(" p.shared "));
+        assert!(futures_util::poll!(same_playlist.as_mut()).is_pending());
+
+        let mut other_playlist = Box::pin(locks.lock("p.other"));
+        let std::task::Poll::Ready(other) = futures_util::poll!(other_playlist.as_mut()) else {
+            panic!("another playlist must have an independent write lock");
+        };
+        drop(first);
+        let std::task::Poll::Ready(second) = futures_util::poll!(same_playlist.as_mut()) else {
+            panic!("the next write must resume after its predecessor finishes");
+        };
+        drop((second, other));
+        assert!(
+            locks
+                .locks
+                .lock()
+                .values()
+                .all(|lock| lock.upgrade().is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn playlist_write_locks_release_cancelled_waiters_and_prune_completed_keys() {
+        let locks = PlaylistWriteLocks::default();
+        let first = locks.lock("p.cancelled").await;
+        let mut waiter = Box::pin(locks.lock("p.cancelled"));
+        assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        assert_eq!(locks.locks.lock()["p.cancelled"].strong_count(), 2);
+        drop(waiter);
+        assert_eq!(locks.locks.lock()["p.cancelled"].strong_count(), 1);
+        drop(first);
+
+        let next = locks.lock("p.next").await;
+        let keys = locks.locks.lock();
+        assert_eq!(keys.len(), 1);
+        assert!(keys.contains_key("p.next"));
+        drop(keys);
+        drop(next);
+    }
+
+    #[test]
+    fn playlist_write_guards_and_catalog_permissions_are_explicit() {
+        let read_only: Value = serde_json::json!({
+            "id": "p.subscribed",
+            "type": "library-playlists",
+            "attributes": {"name":"Subscribed", "canEdit":false, "canDelete":true,
+                "playParams":{"globalId":"pl.public"}}
+        });
+        assert!(!detect_favorite_songs_playlist(&read_only));
+        assert_eq!(
+            read_only
+                .pointer("/attributes/canEdit")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            read_only
+                .pointer("/attributes/canDelete")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            collection_public_catalog_id(&read_only, &read_only["attributes"]).as_deref(),
+            Some("pl.public")
+        );
+
+        let favorites: Value = serde_json::json!({
+            "id":"p.favorite", "type":"library-playlists",
+            "attributes":{"name":"Favorite Songs", "canEdit":false,"canDelete":false,"hasCatalog":true}
+        });
+        assert!(detect_favorite_songs_playlist(&favorites));
+    }
+
+    #[tokio::test]
+    async fn playlist_writes_match_verified_contracts_and_remove_duplicate_by_position() {
+        use crate::auth::{AuthError, DeveloperTokenProvider, SecretString};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct TestSecretStore;
+        impl SecretStorage for TestSecretStore {
+            async fn load_media_user_token(&self) -> Result<Option<SecretString>, AuthError> {
+                Ok(Some(SecretString::new("test-user-token")))
+            }
+            async fn save_media_user_token(&self, _: &SecretString) -> Result<(), AuthError> {
+                unreachable!("test never refreshes media-user-token")
+            }
+            async fn delete_media_user_token(&self) -> Result<(), AuthError> {
+                unreachable!("test never deletes media-user-token")
+            }
+        }
+
+        async fn request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+            let mut bytes = Vec::new();
+            while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                bytes.push(socket.read_u8().await.unwrap());
+            }
+            let header_end = bytes
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + length {
+                bytes.push(socket.read_u8().await.unwrap());
+            }
+            let mut request_line = headers.lines().next().unwrap().split_ascii_whitespace();
+            let method = request_line.next().unwrap();
+            let target = request_line.next().unwrap();
+            (format!("{method} {target}"), bytes[header_end..].to_vec())
+        }
+
+        async fn respond(socket: &mut tokio::net::TcpStream, status: &str, body: &str) {
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_base_url = base_url.clone();
+        let server = tokio::spawn(async move {
+            let permission_edit = r#"{"data":[{"id":"p.probe","type":"library-playlists","attributes":{"canEdit":true,"canDelete":true,"hasCatalog":false}}]}"#;
+            for step in 0..9 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (target, body) = request(&mut socket).await;
+                let (method, path) = target.split_once(' ').unwrap_or(("", ""));
+                let path = if path.is_empty() {
+                    target.as_str()
+                } else {
+                    path
+                };
+                match step {
+                    0 => {
+                        assert_eq!(method, "GET");
+                        assert!(
+                            path.starts_with("/v1/me/library/playlists/p.probe?include=catalog")
+                        );
+                        respond(&mut socket, "200 OK", permission_edit).await;
+                    }
+                    1 => {
+                        assert_eq!(method, "PATCH");
+                        let url = url::Url::parse(&format!("{server_base_url}{path}")).unwrap();
+                        assert_eq!(url.path(), "/v1/me/library/playlists/p.probe");
+                        let query: HashMap<_, _> = url.query_pairs().collect();
+                        assert!(query.contains_key("l"));
+                        assert_eq!(query["platform"], "web");
+                        assert_eq!(query["format[resources]"], "map");
+                        let payload: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(
+                            payload.pointer("/attributes/name").and_then(Value::as_str),
+                            Some("Renamed")
+                        );
+                        assert_eq!(
+                            payload
+                                .pointer("/attributes/description")
+                                .and_then(Value::as_str),
+                            Some("Updated description")
+                        );
+                        respond(&mut socket, "204 No Content", "").await;
+                    }
+                    2 => {
+                        assert_eq!(method, "GET");
+                        assert!(
+                            path.starts_with("/v1/me/library/playlists/p.probe?include=catalog")
+                        );
+                        respond(&mut socket, "200 OK", permission_edit).await;
+                    }
+                    3 => {
+                        assert_eq!(method, "GET");
+                        assert!(path.starts_with(
+                            "/v1/me/library/playlists/p.probe?include=tracks,catalog"
+                        ));
+                        let payload = serde_json::json!({
+                            "data":[{"id":"p.probe","type":"library-playlists","attributes":{"canEdit":true,"canDelete":true,"trackCount":2},
+                                "relationships":{"tracks":{"data":[
+                                    {"id":"i.first","type":"library-songs"},
+                                    {"id":"i.second","type":"library-songs"}
+                                ]}}}],
+                            "resources":{"library-songs":{
+                                "i.first":{"id":"i.first","type":"library-songs","attributes":{"playParams":{"catalogId":"42"}}},
+                                "i.second":{"id":"i.second","type":"library-songs","attributes":{"playParams":{"catalogId":"42"}}}
+                            }}
+                        }).to_string();
+                        respond(&mut socket, "200 OK", &payload).await;
+                    }
+                    4 => {
+                        assert_eq!(method, "PUT");
+                        let url = url::Url::parse(&format!("{server_base_url}{path}")).unwrap();
+                        assert_eq!(url.path(), "/v1/me/library/playlists/p.probe/tracks");
+                        let query: HashMap<_, _> = url.query_pairs().collect();
+                        assert_eq!(query["platform"], "web");
+                        assert_eq!(query["format[resources]"], "map");
+                        let payload: Value = serde_json::from_slice(&body).unwrap();
+                        let remaining = payload.pointer("/data").and_then(Value::as_array).unwrap();
+                        assert_eq!(remaining.len(), 1);
+                        assert_eq!(remaining[0]["id"], "i.first");
+                        assert_eq!(remaining[0]["type"], "library-songs");
+                        respond(&mut socket, "204 No Content", "").await;
+                    }
+                    5 => {
+                        assert_eq!(method, "GET");
+                        respond(&mut socket, "200 OK", permission_edit).await;
+                    }
+                    6 => {
+                        assert_eq!(method, "DELETE");
+                        assert_eq!(path, "/v1/me/library/playlists/p.probe");
+                        respond(&mut socket, "204 No Content", "").await;
+                    }
+                    7 => {
+                        assert_eq!(method, "POST");
+                        let url = url::Url::parse(&format!("{server_base_url}{path}")).unwrap();
+                        assert_eq!(url.path(), "/v1/me/library/playlists");
+                        let payload: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(
+                            payload
+                                .pointer("/attributes/isPublic")
+                                .and_then(Value::as_bool),
+                            Some(false)
+                        );
+                        assert_eq!(
+                            payload
+                                .pointer("/relationships/tracks/data/0/id")
+                                .and_then(Value::as_str),
+                            Some("101")
+                        );
+                        assert_eq!(
+                            payload
+                                .pointer("/relationships/tracks/data/0/type")
+                                .and_then(Value::as_str),
+                            Some("songs")
+                        );
+                        assert_eq!(
+                            payload
+                                .pointer("/relationships/tracks/data/1/id")
+                                .and_then(Value::as_str),
+                            Some("i.202")
+                        );
+                        assert_eq!(
+                            payload
+                                .pointer("/relationships/tracks/data/1/type")
+                                .and_then(Value::as_str),
+                            Some("library-songs")
+                        );
+                        respond(
+                            &mut socket,
+                            "201 Created",
+                            r#"{"data":[{"id":"p.created","type":"library-playlists"}]}"#,
+                        )
+                        .await;
+                    }
+                    8 => {
+                        assert_eq!(method, "GET");
+                        assert_eq!(path, "/v1/me/library/playlists/p.readonly?include=catalog");
+                        respond(
+                            &mut socket,
+                            "200 OK",
+                            r#"{"data":[{"id":"p.readonly","type":"library-playlists","attributes":{"canEdit":false,"canDelete":true}}]}"#,
+                        )
+                        .await;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let http = default_http_client().unwrap();
+        let dev = Arc::new(DeveloperTokenProvider::with_custom_endpoints(
+            http.clone(),
+            &base_url,
+            Some("test.dev.jwt".into()),
+            None,
+        ));
+        let auth = Arc::new(AuthSessionManager::new(dev, Arc::new(TestSecretStore)));
+        let amp = AmpClient::with_base_url(http, auth, base_url);
+
+        let edit_guard = amp.playlist_write_locks.lock("p.probe").await;
+        let mut edit =
+            Box::pin(amp.edit_library_playlist("p.probe", "Renamed", "Updated description"));
+        assert!(futures_util::poll!(edit.as_mut()).is_pending());
+        drop(edit_guard);
+        edit.await.unwrap();
+        let remove_guard = amp.playlist_write_locks.lock("p.probe").await;
+        let mut remove = Box::pin(amp.remove_track_from_library_playlist_at("p.probe", 1, "42"));
+        assert!(futures_util::poll!(remove.as_mut()).is_pending());
+        drop(remove_guard);
+        remove.await.unwrap();
+        amp.delete_library_playlist("p.probe").await.unwrap();
+        let created = amp
+            .create_library_playlist_with_tracks(
+                "Created",
+                "Description",
+                &["101".into(), "i.202".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(created, "p.created");
+        assert!(matches!(
+            amp.add_song_to_playlist("p.readonly", "i.song").await,
+            Err(AmpError::PermissionDenied(_))
+        ));
+        assert!(
+            amp.playlist_write_locks
+                .locks
+                .lock()
+                .values()
+                .all(|lock| lock.upgrade().is_none())
+        );
+        server.await.unwrap();
+    }
 
     #[test]
     fn parses_account_status_with_us_fallback() {
@@ -6324,6 +7124,13 @@ track_gr128.m3u8
                             || path == "/v1/me/library?ids[songs]=1440857781")
                     {
                         ("202 Accepted", Vec::new())
+                    } else if method == "GET"
+                        && path == "/v1/me/library/playlists/p.pl77?include=catalog"
+                    {
+                        (
+                            "200 OK",
+                            br#"{"data":[{"id":"p.pl77","type":"library-playlists","attributes":{"canEdit":true,"canDelete":true,"hasCatalog":false}}]}"#.to_vec(),
+                        )
                     } else if method == "POST" && path == "/v1/me/library/playlists/p.pl77/tracks" {
                         ("204 No Content", Vec::new())
                     } else if method == "GET" && path == "/v1/catalog/us/songs/1440857781/station" {

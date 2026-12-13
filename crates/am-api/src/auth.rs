@@ -9,6 +9,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use am_core::HesperConfig;
@@ -113,6 +114,8 @@ pub enum AuthError {
         "Apple Music 会话已失效（401/403）：{0}。请通过外部浏览器重新导出 cookies.txt 并执行 `hesper smoke import-cookie` 或在设置中重新导入 Token"
     )]
     MediaUserTokenExpired(String),
+    #[error("Apple Music 登录账号已改变，请重试操作")]
+    SessionChanged,
 }
 
 #[derive(Debug)]
@@ -539,6 +542,21 @@ pub struct AuthSessionManager<S: SecretStorage = KeyringStore> {
     storage: Arc<S>,
     media_user_token: RwLock<Option<SecretString>>,
     state: RwLock<AuthSessionState>,
+    identity_update: Mutex<()>,
+    generation: AtomicU64,
+}
+
+/// A request sequence keeps one identity even if credentials are imported while
+/// it waits for another operation. The token remains memory-only and redacted.
+pub(crate) struct BoundAuthSession {
+    generation: u64,
+    media_user_token: Option<SecretString>,
+}
+
+impl BoundAuthSession {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl<S: SecretStorage> AuthSessionManager<S> {
@@ -548,7 +566,24 @@ impl<S: SecretStorage> AuthSessionManager<S> {
             storage,
             media_user_token: RwLock::new(None),
             state: RwLock::new(AuthSessionState::Ready),
+            identity_update: Mutex::new(()),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    /// Changes whenever credentials are imported, cleared, or frozen.
+    pub fn auth_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn ensure_session_current(
+        &self,
+        session: &BoundAuthSession,
+    ) -> Result<(), AuthError> {
+        if self.auth_generation() != session.generation {
+            return Err(AuthError::SessionChanged);
+        }
+        Ok(())
     }
 
     pub async fn session_state(&self) -> AuthSessionState {
@@ -569,21 +604,38 @@ impl<S: SecretStorage> AuthSessionManager<S> {
 
     /// 读取 `media-user-token`（优先内存缓存，其次通过 `oo7` 系统密钥环查询）。
     pub async fn media_user_token(&self) -> Result<Option<SecretString>, AuthError> {
+        Ok(self.bind_session().await?.media_user_token)
+    }
+
+    pub(crate) async fn bind_session(&self) -> Result<BoundAuthSession, AuthError> {
+        // Loading from the keyring and replacing an identity must be ordered so
+        // a slow old load cannot restore credentials after an import or logout.
+        let _identity_guard = self.identity_update.lock().await;
         if let AuthSessionState::ReauthRequired { reason } = &*self.state.read().await {
             return Err(AuthError::MediaUserTokenExpired(reason.clone()));
         }
         if let Some(tok) = self.media_user_token.read().await.as_ref() {
-            return Ok(Some(tok.clone()));
+            return Ok(BoundAuthSession {
+                generation: self.auth_generation(),
+                media_user_token: Some(tok.clone()),
+            });
         }
         let loaded = self.storage.load_media_user_token().await?;
         if let Some(ref tok) = loaded {
             *self.media_user_token.write().await = Some(tok.clone());
         }
-        Ok(loaded)
+        Ok(BoundAuthSession {
+            generation: self.auth_generation(),
+            media_user_token: loaded,
+        })
     }
 
     /// 导入新的 `media-user-token` 至系统密钥环并恢复 `Ready` 状态。
     pub async fn import_media_user_token(&self, token: SecretString) -> Result<(), AuthError> {
+        let _identity_guard = self.identity_update.lock().await;
+        // Invalidate operations as soon as replacement starts so requests
+        // already waiting on per-playlist locks cannot proceed as the old user.
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.storage.save_media_user_token(&token).await?;
         *self.media_user_token.write().await = Some(token);
         *self.state.write().await = AuthSessionState::Ready;
@@ -592,6 +644,8 @@ impl<S: SecretStorage> AuthSessionManager<S> {
     }
 
     pub async fn clear_media_user_token(&self) -> Result<(), AuthError> {
+        let _identity_guard = self.identity_update.lock().await;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         {
             let mut guard = self.media_user_token.write().await;
             if let Some(ref mut tok) = *guard {
@@ -610,20 +664,32 @@ impl<S: SecretStorage> AuthSessionManager<S> {
         &self,
         is_idempotent: bool,
         require_user_token: bool,
+        op: F,
+    ) -> Result<T, AuthRecoveryError<E>>
+    where
+        F: FnMut(SecretString, Option<SecretString>) -> Fut,
+        Fut: Future<Output = Result<T, AuthCallError<E>>>,
+    {
+        let session = self.bind_session().await?;
+        self.execute_with_bound_auth_recovery(&session, is_idempotent, require_user_token, op)
+            .await
+    }
+
+    pub(crate) async fn execute_with_bound_auth_recovery<T, E, F, Fut>(
+        &self,
+        session: &BoundAuthSession,
+        is_idempotent: bool,
+        require_user_token: bool,
         mut op: F,
     ) -> Result<T, AuthRecoveryError<E>>
     where
         F: FnMut(SecretString, Option<SecretString>) -> Fut,
         Fut: Future<Output = Result<T, AuthCallError<E>>>,
     {
-        if let AuthSessionState::ReauthRequired { reason } = self.state.read().await.clone() {
-            return Err(AuthRecoveryError::Auth(AuthError::MediaUserTokenExpired(
-                reason,
-            )));
-        }
-
+        self.ensure_session_current(session)?;
         let dev = self.dev_provider.get_token(false).await?;
-        let user_tok = self.media_user_token().await?;
+        self.ensure_session_current(session)?;
+        let user_tok = session.media_user_token.clone();
         if require_user_token && user_tok.is_none() {
             return Err(AuthRecoveryError::Auth(AuthError::MediaUserTokenExpired(
                 "尚未导入 media-user-token".to_string(),
@@ -634,11 +700,13 @@ impl<S: SecretStorage> AuthSessionManager<S> {
             Ok(v) => Ok(v),
             Err(AuthCallError::Other(e)) => Err(AuthRecoveryError::Call(e)),
             Err(AuthCallError::Unauthorized { status, detail }) => {
+                self.ensure_session_current(session)?;
                 tracing::warn!(
                     status,
                     "Apple Music 返回鉴权拒绝，尝试强制刷新一次 developer-token"
                 );
                 let refreshed = self.dev_provider.get_token(true).await?;
+                self.ensure_session_current(session)?;
                 if is_idempotent {
                     match op(refreshed.token, user_tok).await {
                         Ok(v) => return Ok(v),
@@ -648,7 +716,8 @@ impl<S: SecretStorage> AuthSessionManager<S> {
                             detail: d2,
                         }) => {
                             let reason = format!("HTTP {s2} ({d2})");
-                            self.freeze_reauth(reason.clone()).await;
+                            self.freeze_reauth(session.generation, reason.clone())
+                                .await?;
                             return Err(AuthRecoveryError::Auth(AuthError::MediaUserTokenExpired(
                                 reason,
                             )));
@@ -657,7 +726,8 @@ impl<S: SecretStorage> AuthSessionManager<S> {
                 }
 
                 let reason = format!("HTTP {status} ({detail})");
-                self.freeze_reauth(reason.clone()).await;
+                self.freeze_reauth(session.generation, reason.clone())
+                    .await?;
                 Err(AuthRecoveryError::Auth(AuthError::MediaUserTokenExpired(
                     reason,
                 )))
@@ -665,7 +735,12 @@ impl<S: SecretStorage> AuthSessionManager<S> {
         }
     }
 
-    async fn freeze_reauth(&self, reason: String) {
+    async fn freeze_reauth(&self, generation: u64, reason: String) -> Result<(), AuthError> {
+        let _identity_guard = self.identity_update.lock().await;
+        if self.auth_generation() != generation {
+            return Err(AuthError::SessionChanged);
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
         {
             let mut guard = self.media_user_token.write().await;
             if let Some(ref mut tok) = *guard {
@@ -674,6 +749,7 @@ impl<S: SecretStorage> AuthSessionManager<S> {
             *guard = None;
         }
         *self.state.write().await = AuthSessionState::ReauthRequired { reason };
+        Ok(())
     }
 }
 
@@ -723,6 +799,95 @@ mod tests {
         assert!(!dbg.contains("super_secret"));
         assert!(dbg.contains("redacted"));
         assert!(!s.mask().contains("super_secret"));
+    }
+
+    fn test_auth_session() -> AuthSessionManager<InMemorySecretStore> {
+        AuthSessionManager::new(
+            Arc::new(DeveloperTokenProvider::with_custom_endpoints(
+                Client::new(),
+                "http://127.0.0.1:9/",
+                Some("synthetic-developer-token".to_owned()),
+                None,
+            )),
+            Arc::new(InMemorySecretStore::with_token(Some("synthetic-user-a"))),
+        )
+    }
+
+    #[tokio::test]
+    async fn auth_generation_changes_on_reimport_and_clear_and_rejects_old_binding() {
+        let mgr = test_auth_session();
+        let bound = mgr.bind_session().await.expect("bind identity");
+        let initial = mgr.auth_generation();
+        mgr.import_media_user_token(SecretString::new("synthetic-user-b"))
+            .await
+            .expect("import replacement");
+        assert_eq!(mgr.auth_generation(), initial + 1);
+        let calls = AtomicUsize::new(0);
+        let result: Result<(), AuthRecoveryError<()>> = mgr
+            .execute_with_bound_auth_recovery(&bound, true, true, |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(AuthRecoveryError::Auth(AuthError::SessionChanged))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        mgr.import_media_user_token(SecretString::new("synthetic-user-b"))
+            .await
+            .expect("reimport signed-in identity");
+        assert_eq!(mgr.auth_generation(), initial + 2);
+        mgr.clear_media_user_token().await.expect("clear identity");
+        assert_eq!(mgr.auth_generation(), initial + 3);
+        assert!(
+            mgr.media_user_token()
+                .await
+                .expect("cleared token")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn late_unauthorized_responses_cannot_retry_or_freeze_replacement_identity() {
+        // Cover a replacement during the first request and during the dev-token
+        // retry. Neither response may clear the newly imported credentials.
+        for replace_on_attempt in [0, 1] {
+            let mgr = test_auth_session();
+            let initial = mgr.auth_generation();
+            let calls = AtomicUsize::new(0);
+            let mgr_ref = &mgr;
+            let result: Result<(), AuthRecoveryError<()>> = mgr
+                .execute_with_auth_recovery(true, true, |_, token| {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert!(token.is_some());
+                        if attempt == replace_on_attempt {
+                            mgr_ref
+                                .import_media_user_token(SecretString::new("synthetic-user-b"))
+                                .await
+                                .expect("replace identity during request");
+                        }
+                        Err(AuthCallError::Unauthorized {
+                            status: 401,
+                            detail: "synthetic authorization rejection".to_owned(),
+                        })
+                    }
+                })
+                .await;
+            assert!(matches!(
+                result,
+                Err(AuthRecoveryError::Auth(AuthError::SessionChanged))
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), replace_on_attempt + 1);
+            assert_eq!(mgr.auth_generation(), initial + 1);
+            assert!(matches!(mgr.session_state().await, AuthSessionState::Ready));
+            assert_eq!(
+                mgr.media_user_token().await.expect("new identity"),
+                Some(SecretString::new("synthetic-user-b"))
+            );
+        }
     }
 
     #[test]

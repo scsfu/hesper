@@ -305,6 +305,8 @@ pub struct HesperConfig {
     pub pinned_artist_ids: Vec<String>,
     /// 用户在资料库专辑列表中置顶的专辑 ID 列表。
     pub pinned_album_ids: Vec<String>,
+    /// 用户在歌曲上下文菜单中置顶的资料库歌曲 ID 列表。
+    pub pinned_song_ids: Vec<String>,
 }
 
 impl std::fmt::Debug for HesperConfig {
@@ -339,6 +341,7 @@ impl std::fmt::Debug for HesperConfig {
             .field("pinned_playlist_ids", &self.pinned_playlist_ids)
             .field("pinned_artist_ids", &self.pinned_artist_ids)
             .field("pinned_album_ids", &self.pinned_album_ids)
+            .field("pinned_song_ids", &self.pinned_song_ids)
             .finish()
     }
 }
@@ -373,6 +376,7 @@ impl Default for HesperConfig {
             pinned_playlist_ids: Vec::new(),
             pinned_artist_ids: Vec::new(),
             pinned_album_ids: Vec::new(),
+            pinned_song_ids: Vec::new(),
         }
     }
 }

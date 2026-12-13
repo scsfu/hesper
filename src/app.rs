@@ -323,14 +323,69 @@ enum BackendAction {
         is_playlist: bool,
         playlist_id: String,
         playlist_name: String,
+        auth_generation: u64,
+    },
+    CreatePlaylistAndAdd {
+        name: String,
+        description: String,
+        source_collection_id: String,
+        is_playlist: bool,
+        auth_generation: u64,
+    },
+    CreatePlaylistWithTracks {
+        name: String,
+        description: String,
+        track_ids: Vec<String>,
+        auth_generation: u64,
+    },
+    RemoveTrackFromPlaylist {
+        playlist_id: String,
+        track_id: String,
+        position: usize,
+        auth_generation: u64,
     },
     #[cfg(feature = "online")]
     CollectionContextActionReady {
         collection: Arc<am_api::amp::CatalogCollection>,
         op: CollectionContextOp,
+        auth_generation: u64,
     },
     AddPlaylistToLibrary {
         playlist_id: String,
+        auth_generation: u64,
+    },
+    RemovePlaylistFromLibrary {
+        playlist_id: String,
+        auth_generation: u64,
+    },
+    SavePlaylistEdits {
+        playlist_id: String,
+        name: String,
+        description: String,
+        auth_generation: u64,
+    },
+    PlaylistEditCommitted {
+        playlist_id: String,
+        name: String,
+        description: String,
+        auth_generation: u64,
+    },
+    DeletePlaylist {
+        playlist_id: String,
+        auth_generation: u64,
+    },
+    PlaylistDeleteCommitted {
+        playlist_id: String,
+        deleted: bool,
+        auth_generation: u64,
+    },
+    PlaylistTracksMutationCommitted {
+        playlist_id: String,
+        auth_generation: u64,
+    },
+    PlaylistRemovalFailed {
+        playlist_id: String,
+        auth_generation: u64,
     },
     TogglePinPlaylist {
         playlist_id: String,
@@ -340,6 +395,16 @@ enum BackendAction {
         collection_id: String,
         is_playlist: bool,
     },
+    CopyCollectionEmbedCode {
+        collection_id: String,
+        is_playlist: bool,
+    },
+    CopyTrackEmbedCode {
+        track_id: String,
+    },
+    ViewTrackCredits {
+        track_id: String,
+    },
     PlayArtistContext {
         artist_id: String,
         name: String,
@@ -348,6 +413,12 @@ enum BackendAction {
     ToggleArtistFavoriteContext {
         artist_id: String,
         favorite: bool,
+        account_epoch: u64,
+        auth_generation: u64,
+    },
+    LoadArtistFavorite {
+        artist_id: String,
+        catalog_id: Option<String>,
         account_epoch: u64,
     },
     CopyArtistLink {
@@ -367,6 +438,10 @@ enum BackendAction {
         album_id: String,
         pinned: bool,
     },
+    TogglePinSong {
+        song_id: String,
+        pinned: bool,
+    },
     SetEntityFavorite {
         kind: EntityRatingKind,
         id: String,
@@ -383,6 +458,11 @@ enum BackendAction {
     SetAutoplay(bool),
     PlayQueueIndex(usize),
     RemoveQueueIndex(usize),
+    MoveQueueIndex {
+        from: usize,
+        to: usize,
+        expected: Vec<(usize, String)>,
+    },
     ReplayHistoryTrack {
         track_id: String,
     },
@@ -439,6 +519,7 @@ enum BackendAction {
         track_id: String,
         playlist_id: String,
         playlist_name: String,
+        auth_generation: u64,
     },
     CopyTrackLink {
         track_id: String,
@@ -522,6 +603,42 @@ fn detail_item(
     }
 }
 
+#[cfg(feature = "online")]
+fn apple_music_embed_iframe(public_url: &str, is_song: bool) -> String {
+    let src = public_url.replacen(
+        "https://music.apple.com/",
+        "https://embed.music.apple.com/",
+        1,
+    );
+    let height = if is_song { "150" } else { "450" };
+    format!(
+        "<iframe allow=\"autoplay *; encrypted-media *;\" frameborder=\"0\" height=\"{height}\" style=\"width:100%;max-width:660px;overflow:hidden;background:transparent;\" sandbox=\"allow-forms allow-popups allow-same-origin allow-scripts allow-storage-access-by-user-activation allow-top-navigation-by-user-activation\" src=\"{src}\"></iframe>"
+    )
+}
+
+#[cfg(all(test, feature = "online"))]
+mod apple_music_embed_tests {
+    use super::apple_music_embed_iframe;
+
+    #[test]
+    fn matches_current_apple_music_iframe_attributes_and_dimensions() {
+        let track =
+            apple_music_embed_iframe("https://music.apple.com/us/song/example/123456", true);
+        assert!(track.contains("height=\"150\""));
+        assert!(track.contains("src=\"https://embed.music.apple.com/us/song/example/123456\""));
+        assert!(track.contains("allow=\"autoplay *; encrypted-media *;\""));
+        assert!(track.contains("allow-storage-access-by-user-activation"));
+        assert!(track.ends_with("</iframe>"));
+
+        let playlist = apple_music_embed_iframe(
+            "https://music.apple.com/us/playlist/example/pl.abc123",
+            false,
+        );
+        assert!(playlist.contains("height=\"450\""));
+        assert!(playlist.contains("background:transparent;"));
+    }
+}
+
 fn open_detail(
     win: &HesperWindow,
     backend: &async_channel::Sender<BackendAction>,
@@ -592,6 +709,22 @@ enum UiUpdate {
         target_page: SidebarPage,
         extras: Arc<DetailExtras>,
     },
+    CollectionTracksAppended {
+        request: u64,
+        collection_id: String,
+        start_index: usize,
+        tracks: Vec<TrackListItem>,
+        extras: Arc<DetailExtras>,
+        album_library_state: Option<(String, bool)>,
+    },
+    PlaylistEditCompleted {
+        playlist_id: String,
+        name: String,
+        description: String,
+    },
+    PlaylistDeleteCompleted {
+        playlist_id: String,
+    },
     FavoriteSongsEmpty(u64),
     ArtistDetailLoaded {
         request: u64,
@@ -612,7 +745,10 @@ enum UiUpdate {
     RadioLoaded(RadioPageViewModel),
     SearchLandingLoaded(SearchLandingViewModel),
     BrowseDrilldownLoaded(BrowseDrilldownViewModel),
-    SignedInChanged(bool),
+    SignedInChanged {
+        signed_in: bool,
+        auth_generation: u64,
+    },
     SyncDefaultStartupPage {
         signed_in: bool,
     },
@@ -666,6 +802,7 @@ enum UiUpdate {
         pinned_playlist_ids: Vec<String>,
         pinned_artist_ids: Vec<String>,
         pinned_album_ids: Vec<String>,
+        pinned_song_ids: Vec<String>,
     },
     IdleInhibitEnabled(bool),
     AtmosPreferences {
@@ -682,6 +819,7 @@ enum UiUpdate {
     PinnedPlaylists(Vec<String>),
     PinnedArtists(Vec<String>),
     PinnedAlbums(Vec<String>),
+    PinnedSongs(Vec<String>),
     CollectionFavoriteChanged {
         id: String,
         favorite: bool,
@@ -726,6 +864,12 @@ enum UiUpdate {
         favorite: bool,
         account_epoch: u64,
     },
+    ArtistFavoriteLoaded {
+        artist_id: String,
+        catalog_id: Option<String>,
+        favorite: Option<bool>,
+        account_epoch: u64,
+    },
     CopyTextToClipboard {
         text: String,
         toast: String,
@@ -738,6 +882,7 @@ enum UiUpdate {
         track_id: String,
         track_title: String,
         playlists: Vec<(String, String)>,
+        auth_generation: u64,
     },
     SleepTimerStatus {
         label: Option<String>,
@@ -766,6 +911,7 @@ struct UiBridgeState {
     rating_op_seq: u64,
     row_revision: u64,
     account_epoch: u64,
+    auth_generation: u64,
     row_favorite_revisions: HashMap<String, u64>,
     row_library_revisions: HashMap<String, u64>,
     artist_favorite_changes: HashMap<String, bool>,
@@ -1453,16 +1599,89 @@ fn wire_glib_event_loops(
                     playlist_id,
                     playlist_name,
                 } => {
+                    let auth_generation = state_act.borrow().auth_generation;
                     let _ = backend_act.try_send(BackendAction::AddCollectionToPlaylist {
                         collection_id,
                         is_playlist,
                         playlist_id,
                         playlist_name,
+                        auth_generation,
+                    });
+                }
+                UiAction::CreatePlaylistAndAdd {
+                    name,
+                    description,
+                    source_collection_id,
+                    is_playlist,
+                } => {
+                    let auth_generation = state_act.borrow().auth_generation;
+                    let _ = backend_act.try_send(BackendAction::CreatePlaylistAndAdd {
+                        name,
+                        description,
+                        source_collection_id,
+                        is_playlist,
+                        auth_generation,
+                    });
+                }
+                UiAction::CreatePlaylistWithTracks {
+                    name,
+                    description,
+                    track_ids,
+                } => {
+                    let auth_generation = state_act.borrow().auth_generation;
+                    let _ = backend_act.try_send(BackendAction::CreatePlaylistWithTracks {
+                        name,
+                        description,
+                        track_ids,
+                        auth_generation,
+                    });
+                }
+                UiAction::RemoveTrackFromPlaylist {
+                    playlist_id,
+                    track_id,
+                    position,
+                } => {
+                    let auth_generation = state_act.borrow().auth_generation;
+                    let _ = backend_act.try_send(BackendAction::RemoveTrackFromPlaylist {
+                        playlist_id,
+                        track_id,
+                        position,
+                        auth_generation,
                     });
                 }
                 UiAction::AddPlaylistToLibrary { playlist_id } => {
-                    let _ =
-                        backend_act.try_send(BackendAction::AddPlaylistToLibrary { playlist_id });
+                    let auth_generation = state_act.borrow().auth_generation;
+                    let _ = backend_act.try_send(BackendAction::AddPlaylistToLibrary {
+                        playlist_id,
+                        auth_generation,
+                    });
+                }
+                UiAction::RemovePlaylistFromLibrary { playlist_id } => {
+                    let auth_generation = state_act.borrow().auth_generation;
+                    let _ = backend_act.try_send(BackendAction::RemovePlaylistFromLibrary {
+                        playlist_id,
+                        auth_generation,
+                    });
+                }
+                UiAction::SavePlaylistEdits {
+                    playlist_id,
+                    name,
+                    description,
+                } => {
+                    let auth_generation = state_act.borrow().auth_generation;
+                    let _ = backend_act.try_send(BackendAction::SavePlaylistEdits {
+                        playlist_id,
+                        name,
+                        description,
+                        auth_generation,
+                    });
+                }
+                UiAction::DeletePlaylist { playlist_id } => {
+                    let auth_generation = state_act.borrow().auth_generation;
+                    let _ = backend_act.try_send(BackendAction::DeletePlaylist {
+                        playlist_id,
+                        auth_generation,
+                    });
                 }
                 UiAction::TogglePinPlaylist {
                     playlist_id,
@@ -1478,6 +1697,15 @@ fn wire_glib_event_loops(
                     is_playlist,
                 } => {
                     let _ = backend_act.try_send(BackendAction::CopyCollectionLink {
+                        collection_id,
+                        is_playlist,
+                    });
+                }
+                UiAction::CopyCollectionEmbedCode {
+                    collection_id,
+                    is_playlist,
+                } => {
+                    let _ = backend_act.try_send(BackendAction::CopyCollectionEmbedCode {
                         collection_id,
                         is_playlist,
                     });
@@ -1498,10 +1726,22 @@ fn wire_glib_event_loops(
                     favorite,
                 } => {
                     let account_epoch = state_act.borrow().account_epoch;
+                    let auth_generation = state_act.borrow().auth_generation;
                     let _ = backend_act.try_send(BackendAction::ToggleArtistFavoriteContext {
                         artist_id,
                         favorite,
                         account_epoch,
+                        auth_generation,
+                    });
+                }
+                UiAction::LoadArtistFavorite {
+                    artist_id,
+                    catalog_id,
+                } => {
+                    let _ = backend_act.try_send(BackendAction::LoadArtistFavorite {
+                        artist_id,
+                        catalog_id,
+                        account_epoch: state_act.borrow().account_epoch,
                     });
                 }
                 UiAction::CopyArtistLink { artist_id } => {
@@ -1520,6 +1760,9 @@ fn wire_glib_event_loops(
                 UiAction::TogglePinAlbum { album_id, pinned } => {
                     let _ =
                         backend_act.try_send(BackendAction::TogglePinAlbum { album_id, pinned });
+                }
+                UiAction::TogglePinSong { song_id, pinned } => {
+                    let _ = backend_act.try_send(BackendAction::TogglePinSong { song_id, pinned });
                 }
                 UiAction::SetEntityFavorite { kind, id, favorite } => {
                     let _ = backend_act.try_send(BackendAction::SetEntityFavorite {
@@ -1668,6 +1911,10 @@ fn wire_glib_event_loops(
                 UiAction::RemoveQueueIndex(idx) => {
                     let _ = backend_act.try_send(BackendAction::RemoveQueueIndex(idx));
                 }
+                UiAction::MoveQueueIndex { from, to, expected } => {
+                    let _ =
+                        backend_act.try_send(BackendAction::MoveQueueIndex { from, to, expected });
+                }
                 UiAction::ReplayHistoryTrack { track_id } => {
                     let _ = backend_act.try_send(BackendAction::ReplayHistoryTrack { track_id });
                 }
@@ -1785,14 +2032,22 @@ fn wire_glib_event_loops(
                     playlist_id,
                     playlist_name,
                 } => {
+                    let auth_generation = state_act.borrow().auth_generation;
                     let _ = backend_act.try_send(BackendAction::ConfirmAddTrackToPlaylist {
                         track_id,
                         playlist_id,
                         playlist_name,
+                        auth_generation,
                     });
                 }
                 UiAction::CopyTrackLink { track_id } => {
                     let _ = backend_act.try_send(BackendAction::CopyTrackLink { track_id });
+                }
+                UiAction::CopyTrackEmbedCode { track_id } => {
+                    let _ = backend_act.try_send(BackendAction::CopyTrackEmbedCode { track_id });
+                }
+                UiAction::ViewTrackCredits { track_id } => {
+                    let _ = backend_act.try_send(BackendAction::ViewTrackCredits { track_id });
                 }
                 UiAction::OpenTrackInfo { track_id } => {
                     let _ = backend_act.try_send(BackendAction::RequestTrackInfo { track_id });
@@ -1953,6 +2208,18 @@ fn wire_glib_event_loops(
                 UiUpdate::SidebarPlaylistsLoaded(items) => {
                     win.set_sidebar_playlists(&items);
                 }
+                UiUpdate::PlaylistEditCompleted {
+                    playlist_id,
+                    name,
+                    description,
+                } => {
+                    win.apply_playlist_edit(&playlist_id, &name, &description);
+                    let _ = backend_for_updates.try_send(BackendAction::RefreshSidebarPlaylists);
+                }
+                UiUpdate::PlaylistDeleteCompleted { playlist_id } => {
+                    win.remove_playlist_from_library(&playlist_id);
+                    let _ = backend_for_updates.try_send(BackendAction::RefreshSidebarPlaylists);
+                }
                 UiUpdate::CollectionLoaded { request, vm, target_page, extras } => {
                     if !win.is_detail_request_current(request) { continue; }
                     win.finish_detail_loading();
@@ -1969,6 +2236,30 @@ fn wire_glib_event_loops(
                         vm.title,
                         vm.tracks.len()
                     ));
+                }
+                UiUpdate::CollectionTracksAppended {
+                    request,
+                    collection_id,
+                    start_index,
+                    tracks,
+                    extras,
+                    album_library_state,
+                } => {
+                    if !win.is_detail_request_current(request) {
+                        continue;
+                    }
+                    extras.install(&win, &state_upd.borrow());
+                    if let Some((album_id, in_library)) = album_library_state {
+                        win.set_album_in_library(&album_id, in_library);
+                    }
+                    if !tracks.is_empty() {
+                        state_upd.borrow().request_track_row_sync(
+                            &backend_for_updates,
+                            tracks.iter().map(|track| track.track_id.clone()),
+                            false,
+                        );
+                    }
+                    win.append_collection_tracks(&collection_id, start_index, &tracks);
                 }
                 UiUpdate::FavoriteSongsEmpty(request) => {
                     if !win.is_detail_request_current(request) { continue; }
@@ -2029,13 +2320,19 @@ fn wire_glib_event_loops(
                     win.set_status_text(&format!("Loaded {}", vm.title));
                     win.present_browse_drilldown(&vm);
                 }
-                UiUpdate::SignedInChanged(signed_in) => {
-                    win.set_signed_in(signed_in);
+                UiUpdate::SignedInChanged {
+                    signed_in,
+                    auth_generation,
+                } => {
                     let mut state = state_upd.borrow_mut();
                     state.account_epoch = state.account_epoch.wrapping_add(1);
+                    state.auth_generation = auth_generation;
                     state.row_favorite_revisions.clear();
                     state.row_library_revisions.clear();
                     state.artist_favorite_changes.clear();
+                    drop(state);
+                    win.set_signed_in(signed_in);
+                    win.clear_artist_menu_state();
                     win.clear_track_row_state();
                 }
                 UiUpdate::SyncDefaultStartupPage { signed_in } => {
@@ -2139,6 +2436,7 @@ fn wire_glib_event_loops(
                     pinned_playlist_ids,
                     pinned_artist_ids,
                     pinned_album_ids,
+                    pinned_song_ids,
                 } => {
                     win.player_bar().bind_snapshot(&PlaybackSnapshot {
                         strict_bit_perfect: strict,
@@ -2162,6 +2460,7 @@ fn wire_glib_event_loops(
                     win.set_pinned_playlists(&pinned_playlist_ids);
                     win.set_pinned_artists(&pinned_artist_ids);
                     win.set_pinned_albums(&pinned_album_ids);
+                    win.set_pinned_songs(&pinned_song_ids);
                     win.set_language(language);
                     win.set_signed_in(signed_in);
                     win.restore_startup_page(SidebarPage::from_persist_key(&startup_page_key));
@@ -2202,6 +2501,9 @@ fn wire_glib_event_loops(
                 }
                 UiUpdate::PinnedAlbums(ids) => {
                     win.set_pinned_albums(&ids);
+                }
+                UiUpdate::PinnedSongs(ids) => {
+                    win.set_pinned_songs(&ids);
                 }
                 UiUpdate::CollectionFavoriteChanged { id, favorite } => {
                     win.set_collection_favorite(&id, favorite);
@@ -2288,6 +2590,18 @@ fn wire_glib_event_loops(
                         win.set_artist_favorite(&artist_id, Some(favorite));
                     }
                 }
+                UiUpdate::ArtistFavoriteLoaded {
+                    artist_id, catalog_id, favorite, account_epoch,
+                } => {
+                    let state = state_upd.borrow();
+                    if account_epoch == state.account_epoch {
+                        let favorite = catalog_id.as_ref()
+                            .and_then(|id| state.artist_favorite_changes.get(id))
+                            .or_else(|| state.artist_favorite_changes.get(&artist_id))
+                            .copied().or(favorite);
+                        win.set_artist_favorite_state(&artist_id, catalog_id.as_deref(), favorite);
+                    }
+                }
                 UiUpdate::CopyTextToClipboard { text, toast } => {
                     win.clipboard().set_text(&text);
                     win.show_toast(&toast);
@@ -2299,14 +2613,18 @@ fn wire_glib_event_loops(
                     track_id,
                     track_title,
                     playlists,
+                    auth_generation,
                 } => {
-                    present_playlist_picker_dialog(
-                        &win,
-                        track_id,
-                        &track_title,
-                        playlists,
-                        backend_upd.clone(),
-                    );
+                    if state_upd.borrow().auth_generation == auth_generation {
+                        present_playlist_picker_dialog(
+                            &win,
+                            track_id,
+                            &track_title,
+                            playlists,
+                            auth_generation,
+                            backend_upd.clone(),
+                        );
+                    }
                 }
                 UiUpdate::SleepTimerStatus { label } => {
                     state_upd.borrow_mut().sleep_timer_label = label;
@@ -2409,11 +2727,15 @@ fn present_playlist_picker_dialog(
     track_id: String,
     track_title: &str,
     playlists: Vec<(String, String)>,
+    auth_generation: u64,
     backend_tx: async_channel::Sender<BackendAction>,
 ) {
     let dialog = adw::AlertDialog::builder()
-        .heading("添加到歌单")
-        .body(format!("选择要加入「{track_title}」的歌单"))
+        .heading(am_core::tr("Add to Playlist"))
+        .body(format!(
+            "{}「{track_title}」",
+            am_core::tr("Choose a playlist for")
+        ))
         .build();
     dialog.add_response("close", "取消");
     dialog.set_close_response("close");
@@ -2435,6 +2757,7 @@ fn present_playlist_picker_dialog(
                 track_id: tid.clone(),
                 playlist_id: pid.clone(),
                 playlist_name: pname.clone(),
+                auth_generation,
             });
             if let Some(d) = dlg_weak.upgrade() {
                 d.force_close();
@@ -2616,6 +2939,7 @@ async fn run_backend_coordinator(
             pinned_playlist_ids: config.pinned_playlist_ids.clone(),
             pinned_artist_ids: config.pinned_artist_ids.clone(),
             pinned_album_ids: config.pinned_album_ids.clone(),
+            pinned_song_ids: config.pinned_song_ids.clone(),
         })
         .await;
     let _ = mpris_upd_tx
@@ -3130,19 +3454,113 @@ async fn run_backend_coordinator(
                     if lib_cache.detail_in_flight.get(&outcome.key).map(|load| load.sequence) != Some(outcome.sequence) {
                         continue;
                     }
-                    lib_cache.detail_in_flight.remove(&outcome.key);
+                    if outcome.complete {
+                        lib_cache.detail_in_flight.remove(&outcome.key);
+                    }
+                    let progress = outcome.progress;
                     match outcome.result {
                         Ok(mut detail) => {
                             lib_cache.reconcile_album_membership(&mut detail.data, outcome.sequence);
-                            lib_cache.cache_detail(&outcome.key, &detail);
-                            publish_detail(&mut lib_cache, &outcome.key, &detail, &storefront, amp, &queue_engine,
-                                &mut search_song_cache, &detail_fetch_tx, &ui_tx);
+                            if let Some(progress) = progress {
+                                match &detail.data {
+                                    DetailData::Collection(collection) => {
+                                        search_song_cache.extend(collection.tracks.iter().map(|track| {
+                                            (track.id.clone(), QueueTrack::from_catalog_song(track))
+                                        }));
+                                        if progress.initial {
+                                            publish_detail(&mut lib_cache, &outcome.key, &detail, &storefront, amp, &queue_engine,
+                                                &mut search_song_cache, &detail_fetch_tx, &ui_tx).await;
+                                        } else if let Some((active, request, _)) = &lib_cache.active_detail
+                                            && *active == outcome.key
+                                        {
+                                            let current = queue_engine.current_track().map(|track| track.id.as_str());
+                                            let tracks = collection.tracks.iter().enumerate()
+                                                .map(|(offset, track)| catalog_song_to_track_list_item(
+                                                    progress.start_index + offset,
+                                                    track,
+                                                    current,
+                                                ))
+                                                .collect();
+                                            let _ = ui_tx.send(UiUpdate::CollectionTracksAppended {
+                                                request: *request,
+                                                collection_id: collection.id.clone(),
+                                                start_index: progress.start_index,
+                                                tracks,
+                                                extras: Arc::clone(&detail.extras),
+                                                album_library_state: collection.album.as_ref().map(|album| {
+                                                    (collection.id.clone(), album.in_library)
+                                                }),
+                                            }).await;
+                                        }
+                                    }
+                                    DetailData::Artist(_) | DetailData::EmptyFavorites => {
+                                        publish_detail(&mut lib_cache, &outcome.key, &detail, &storefront, amp, &queue_engine,
+                                            &mut search_song_cache, &detail_fetch_tx, &ui_tx).await;
+                                    }
+                                }
+                            } else if outcome.complete {
+                                if let DetailData::Collection(collection) = &detail.data {
+                                    lib_cache.playlist_removals_pending.remove(&collection.id);
+                                }
+                                lib_cache.cache_detail(&outcome.key, &detail);
+                                if detail.streamed
+                                    && let DetailData::Collection(collection) = &detail.data
+                                {
+                                    lib_cache.remember_visible_detail(&detail.data, true);
+                                    search_song_cache.extend(collection.tracks.iter().map(|track| {
+                                        (track.id.clone(), QueueTrack::from_catalog_song(track))
+                                    }));
+                                    if let Some((active, request, _)) = &lib_cache.active_detail
+                                        && *active == outcome.key
+                                    {
+                                        let start = detail.progress_rows_sent.min(collection.tracks.len());
+                                        let current = queue_engine.current_track().map(|track| track.id.as_str());
+                                        let tracks = collection.tracks.iter().enumerate()
+                                            .skip(start)
+                                            .map(|(index, track)| catalog_song_to_track_list_item(index, track, current))
+                                            .collect();
+                                        let _ = ui_tx.send(UiUpdate::CollectionTracksAppended {
+                                            request: *request,
+                                            collection_id: collection.id.clone(),
+                                            start_index: start,
+                                            tracks,
+                                            extras: Arc::clone(&detail.extras),
+                                            album_library_state: collection.album.as_ref().map(|album| {
+                                                (collection.id.clone(), album.in_library)
+                                            }),
+                                        }).await;
+                                    }
+                                } else {
+                                    publish_detail(&mut lib_cache, &outcome.key, &detail, &storefront, amp, &queue_engine,
+                                        &mut search_song_cache, &detail_fetch_tx, &ui_tx).await;
+                                }
+                            }
                         }
                         Err(error) => {
+                            if let DetailKey::Collection { id, kind: CatalogCollectionKind::Playlist, .. } = &outcome.key
+                                && lib_cache.playlist_removals_pending.remove(id)
+                            {
+                                lib_cache.details.remove(&outcome.key);
+                                lib_cache.visible_details.retain(|data| {
+                                    !matches!(data, DetailData::Collection(collection) if collection.id == *id)
+                                });
+                                lib_cache.complete_visible_collections.remove(id);
+                            }
                             if let Some((key, request, _)) = &lib_cache.active_detail
                                 && *key == outcome.key
                             {
-                                let _ = ui_tx.try_send(UiUpdate::DetailFailed { request: *request, message: error.user_toast_message() });
+                                let has_stale_detail = lib_cache
+                                    .details
+                                    .get(&outcome.key)
+                                    .is_some_and(|entry| {
+                                        entry.fetched_at.elapsed() < DETAIL_CACHE_MAX_AGE
+                                    });
+                                if !has_stale_detail {
+                                    let _ = ui_tx.try_send(UiUpdate::DetailFailed {
+                                        request: *request,
+                                        message: error.user_toast_message(),
+                                    });
+                                }
                                 if matches!(error, AmpError::Auth(_)) {
                                     handle_auth_state_update(false, false, &config, amp, &storefront,
                                         !wrapper_state.is_authenticated_online(), &mut library_signed_in,
@@ -3200,30 +3618,6 @@ async fn run_backend_coordinator(
                                     );
                                 }
                             }
-                        }
-                        LibraryMutationEvent::AddedTrackToPlaylist { playlist_id } => {
-                            for tab in [LibraryTab::Playlists, LibraryTab::RecentlyAdded] {
-                                lib_cache.pages[library_tab_index(tab)].invalidate();
-                                if active_library_tab == tab {
-                                    spawn_library_tab_fetch(
-                                        amp,
-                                        &storefront,
-                                        tab,
-                                        0,
-                                        true,
-                                        preview_mode,
-                                        &mut lib_cache.pages[library_tab_index(tab)],
-                                        &lib_fetch_tx,
-                                    );
-                                }
-                            }
-                            spawn_sidebar_playlists_fetch(
-                                amp,
-                                &mut lib_cache.sidebar_seq,
-                                &mut lib_cache.sidebar_in_flight,
-                                &sidebar_pl_tx,
-                            );
-                            lib_cache.refresh_playlist_detail(amp, &storefront, &playlist_id, &detail_fetch_tx);
                         }
                         LibraryMutationEvent::ChangedTrackFavorite => {
                             if let Some(fav_id) = lib_cache.favorite_playlist_id.clone() {
@@ -4507,6 +4901,32 @@ async fn run_backend_coordinator(
 
             act = backend_rx.recv() => {
                 let Ok(action) = act else { break; };
+                #[cfg(feature = "online")]
+                {
+                    let generation = match &action {
+                        BackendAction::PlaylistEditCommitted { auth_generation, .. } => Some(*auth_generation),
+                        BackendAction::PlaylistDeleteCommitted { auth_generation, .. } => Some(*auth_generation),
+                        BackendAction::PlaylistTracksMutationCommitted { auth_generation, .. } => Some(*auth_generation),
+                        BackendAction::PlaylistRemovalFailed { auth_generation, .. } => Some(*auth_generation),
+                        BackendAction::CollectionContextActionReady { auth_generation, .. } => Some(*auth_generation),
+                        BackendAction::AddCollectionToPlaylist { auth_generation, .. }
+                        | BackendAction::CreatePlaylistAndAdd { auth_generation, .. }
+                        | BackendAction::CreatePlaylistWithTracks { auth_generation, .. }
+                        | BackendAction::RemoveTrackFromPlaylist { auth_generation, .. }
+                        | BackendAction::AddPlaylistToLibrary { auth_generation, .. }
+                        | BackendAction::RemovePlaylistFromLibrary { auth_generation, .. }
+                        | BackendAction::SavePlaylistEdits { auth_generation, .. }
+                        | BackendAction::DeletePlaylist { auth_generation, .. }
+                        | BackendAction::ToggleArtistFavoriteContext { auth_generation, .. }
+                        | BackendAction::ConfirmAddTrackToPlaylist { auth_generation, .. } => Some(*auth_generation),
+                        _ => None,
+                    };
+                    if let Some(generation) = generation
+                        && amp_client.as_ref().is_none_or(|amp| amp.auth_generation() != generation)
+                    {
+                        continue;
+                    }
+                }
                 match action {
                     BackendAction::Shutdown(page) => {
                         if let Some(normalized) = page.and_then(am_core::normalize_last_page_key) {
@@ -5341,9 +5761,12 @@ async fn run_backend_coordinator(
                             }
                             if let Some(request) = request {
                                 lib_cache.active_detail = Some((key.clone(), request, page));
-                                if let Some(cached) = lib_cache.get_detail(&key) {
+                                if let Some((cached, stale)) = lib_cache.get_detail_swr(&key) {
                                     publish_detail(&mut lib_cache, &key, &cached, &storefront, amp, &queue_engine,
-                                        &mut search_song_cache, &detail_fetch_tx, &ui_tx);
+                                        &mut search_song_cache, &detail_fetch_tx, &ui_tx).await;
+                                    if stale {
+                                        lib_cache.refresh_detail(amp, &storefront, key.clone(), &detail_fetch_tx);
+                                    }
                                     continue;
                                 }
                             }
@@ -5968,6 +6391,7 @@ async fn run_backend_coordinator(
                         is_playlist,
                         playlist_id,
                         playlist_name,
+                        ..
                     } => {
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
@@ -5980,6 +6404,7 @@ async fn run_backend_coordinator(
                                     playlist_name,
                                     song_ids,
                                     ui_tx.clone(),
+                                    backend_tx.clone(),
                                 );
                             } else {
                                 let kind = infer_collection_kind_from_id(&collection_id, Some(is_playlist));
@@ -6004,10 +6429,138 @@ async fn run_backend_coordinator(
                         #[cfg(not(feature = "online"))]
                         let _ = (collection_id, is_playlist, playlist_id, playlist_name);
                     }
+                    BackendAction::CreatePlaylistAndAdd {
+                        name,
+                        description,
+                        source_collection_id,
+                        is_playlist,
+                        ..
+                    } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            if let Some(collection) = lib_cache.collection(&source_collection_id) {
+                                let track_ids = collection_playlist_track_ids(collection);
+                                spawn_create_playlist(
+                                    Arc::clone(amp),
+                                    name,
+                                    description,
+                                    track_ids,
+                                    ui_tx.clone(),
+                                    backend_tx.clone(),
+                                );
+                            } else {
+                                let kind = infer_collection_kind_from_id(
+                                    &source_collection_id,
+                                    Some(is_playlist),
+                                );
+                                spawn_collection_context_fetch(
+                                    Arc::clone(amp),
+                                    storefront.clone(),
+                                    source_collection_id,
+                                    kind,
+                                    CollectionContextOp::CreatePlaylist { name, description },
+                                    backend_tx.clone(),
+                                    ui_tx.clone(),
+                                );
+                            }
+                        } else {
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    am_core::tr("Sign in to create playlists").to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = (name, description, source_collection_id, is_playlist);
+                    }
+                    BackendAction::CreatePlaylistWithTracks {
+                        name,
+                        description,
+                        track_ids,
+                        ..
+                    } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            spawn_create_playlist(
+                                Arc::clone(amp),
+                                name,
+                                description,
+                                track_ids,
+                                ui_tx.clone(),
+                                backend_tx.clone(),
+                            );
+                        } else {
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    am_core::tr("Sign in to create playlists").to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = (name, description, track_ids);
+                    }
+                    BackendAction::RemoveTrackFromPlaylist {
+                        playlist_id,
+                        track_id,
+                        position,
+                        auth_generation,
+                    } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            if !lib_cache.playlist_removals_pending.insert(playlist_id.clone()) {
+                                let _ = ui_tx.send(UiUpdate::Toast(am_core::tr("Updating playlist…").to_owned())).await;
+                                continue;
+                            }
+                            let amp = Arc::clone(amp);
+                            let ui = ui_tx.clone();
+                            let backend = backend_tx.clone();
+                            let id = playlist_id.clone();
+                            tokio::spawn(async move {
+                                if amp.auth_generation() != auth_generation { return; }
+                                let result = amp
+                                    .remove_track_from_library_playlist_at(
+                                        &id,
+                                        position,
+                                        &track_id,
+                                    )
+                                    .await;
+                                if amp.auth_generation() != auth_generation { return; }
+                                match result {
+                                    Ok(()) => {
+                                        let _ = backend
+                                            .send(BackendAction::PlaylistTracksMutationCommitted {
+                                                playlist_id: id,
+                                             auth_generation, })
+                                            .await;
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(
+                                                am_core::tr("Removed track from playlist")
+                                                    .to_string(),
+                                            ))
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        let _ = backend.send(BackendAction::PlaylistRemovalFailed { playlist_id: id, auth_generation }).await;
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(err.user_toast_message()))
+                                            .await;
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    am_core::tr("Sign in to edit playlists").to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = (playlist_id, track_id, position, auth_generation);
+                    }
                     #[cfg(feature = "online")]
-                    BackendAction::CollectionContextActionReady { collection, op } => {
+                    BackendAction::CollectionContextActionReady { collection, op, .. } => {
                         let collection_id = collection.id.clone();
-                        lib_cache.remember_visible_detail(&DetailData::Collection(Arc::clone(&collection)));
+                        lib_cache.remember_visible_detail(&DetailData::Collection(Arc::clone(&collection)), true);
                         match op {
                             CollectionContextOp::Play => {
                                 let _ = backend_tx.try_send(BackendAction::PlayCollection { collection_id });
@@ -6050,20 +6603,35 @@ async fn run_backend_coordinator(
                                         playlist_name,
                                         song_ids,
                                         ui_tx.clone(),
+                                        backend_tx.clone(),
+                                    );
+                                }
+                            }
+                            CollectionContextOp::CreatePlaylist { name, description } => {
+                                if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                                    spawn_create_playlist(
+                                        Arc::clone(amp),
+                                        name,
+                                        description,
+                                        collection_playlist_track_ids(&collection),
+                                        ui_tx.clone(),
+                                        backend_tx.clone(),
                                     );
                                 }
                             }
                         }
                     }
-                    BackendAction::AddPlaylistToLibrary { playlist_id } => {
+                    BackendAction::AddPlaylistToLibrary { playlist_id, auth_generation } => {
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
                             let amp = Arc::clone(amp);
                             let ui = ui_tx.clone();
                             let backend = backend_tx.clone();
                             tokio::spawn(async move {
+                                if amp.auth_generation() != auth_generation { return; }
                                 match amp.add_playlist_to_library(&playlist_id).await {
                                     Ok(()) => {
+                                        if amp.auth_generation() != auth_generation { return; }
                                         let _ = ui
                                             .send(UiUpdate::Toast(
                                                 am_core::tr("Added playlist to Library").to_string(),
@@ -6072,6 +6640,7 @@ async fn run_backend_coordinator(
                                         let _ = backend.try_send(BackendAction::RefreshSidebarPlaylists);
                                     }
                                     Err(err) => {
+                                        if amp.auth_generation() != auth_generation { return; }
                                         let _ = ui.send(UiUpdate::Toast(err.user_toast_message())).await;
                                     }
                                 }
@@ -6082,6 +6651,209 @@ async fn run_backend_coordinator(
                                 .await;
                         }
                         #[cfg(not(feature = "online"))]
+                        let _ = (playlist_id, auth_generation);
+                    }
+                    BackendAction::RemovePlaylistFromLibrary { playlist_id, auth_generation } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            let amp = Arc::clone(amp);
+                            let ui = ui_tx.clone();
+                            let backend = backend_tx.clone();
+                            let id = playlist_id.clone();
+                            tokio::spawn(async move {
+                                if amp.auth_generation() != auth_generation { return; }
+                                let result = amp.remove_playlist_from_library(&id).await;
+                                if amp.auth_generation() != auth_generation { return; }
+                                match result {
+                                    Ok(()) => {
+                                        let _ = backend
+                                            .send(BackendAction::PlaylistDeleteCommitted {
+                                                playlist_id: id,
+                                                deleted: false,
+                                             auth_generation, })
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(err.user_toast_message()))
+                                            .await;
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    "Sign in to change your Library".to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = (playlist_id, auth_generation);
+                    }
+                    BackendAction::SavePlaylistEdits {
+                        playlist_id,
+                        name,
+                        description,
+                        auth_generation,
+                    } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            if lib_cache.playlist_removals_pending.contains(&playlist_id) {
+                                let _ = ui_tx.send(UiUpdate::Toast(am_core::tr("Updating playlist…").to_owned())).await;
+                                continue;
+                            }
+                            let amp = Arc::clone(amp);
+                            let ui = ui_tx.clone();
+                            let backend = backend_tx.clone();
+                            let id = playlist_id;
+                            tokio::spawn(async move {
+                                if amp.auth_generation() != auth_generation { return; }
+                                let result = amp.edit_library_playlist(&id, &name, &description).await;
+                                if amp.auth_generation() != auth_generation { return; }
+                                match result {
+                                    Ok(()) => {
+                                        let _ = backend
+                                            .send(BackendAction::PlaylistEditCommitted {
+                                                playlist_id: id,
+                                                name,
+                                                description,
+                                             auth_generation, })
+                                            .await;
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(
+                                                am_core::tr("Playlist updated").to_string(),
+                                            ))
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(err.user_toast_message()))
+                                            .await;
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    "Sign in to edit playlists".to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = (playlist_id, name, description, auth_generation);
+                    }
+                    BackendAction::PlaylistEditCommitted { playlist_id, name, description, .. } => {
+                        #[cfg(feature = "online")]
+                        lib_cache.apply_playlist_edit(&playlist_id, &name, &description);
+                        let _ = ui_tx.send(UiUpdate::PlaylistEditCompleted {
+                            playlist_id, name, description,
+                        }).await;
+                    }
+                    BackendAction::DeletePlaylist { playlist_id, auth_generation } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            let amp = Arc::clone(amp);
+                            let ui = ui_tx.clone();
+                            let backend = backend_tx.clone();
+                            let id = playlist_id.clone();
+                            tokio::spawn(async move {
+                                if amp.auth_generation() != auth_generation { return; }
+                                let result = amp.delete_library_playlist(&id).await;
+                                if amp.auth_generation() != auth_generation { return; }
+                                match result {
+                                    Ok(()) => {
+                                        let _ = backend
+                                            .send(BackendAction::PlaylistDeleteCommitted {
+                                                playlist_id: id,
+                                                deleted: true,
+                                             auth_generation, })
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(err.user_toast_message()))
+                                            .await;
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = ui_tx
+                                .send(UiUpdate::Toast(
+                                    "Sign in to delete playlists".to_string(),
+                                ))
+                                .await;
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = (playlist_id, auth_generation);
+                    }
+                    BackendAction::PlaylistDeleteCommitted {
+                        playlist_id,
+                        deleted,
+                        ..
+                    } => {
+                        #[cfg(feature = "online")]
+                        lib_cache.playlist_removals_pending.remove(&playlist_id);
+                        config.pinned_playlist_ids.retain(|id| id != &playlist_id);
+                        persist_config_async(&config, &config_path);
+                        #[cfg(feature = "online")]
+                        {
+                            lib_cache.cancel_detail(&DetailKey::Collection {
+                                kind: CatalogCollectionKind::Playlist,
+                                library: true,
+                                id: playlist_id.clone(),
+                            });
+                            lib_cache.visible_details.retain(|data| {
+                                !matches!(data, DetailData::Collection(collection) if collection.id == playlist_id)
+                            });
+                        }
+                        let _ = ui_tx
+                            .send(UiUpdate::PlaylistDeleteCompleted {
+                                playlist_id: playlist_id.clone(),
+                            })
+                            .await;
+                        let _ = ui_tx
+                            .send(UiUpdate::Toast(
+                                am_core::tr(if deleted {
+                                    "Playlist deleted"
+                                } else {
+                                    "Removed playlist from Library"
+                                })
+                                .to_string(),
+                            ))
+                            .await;
+                        let _ = backend_tx
+                            .send(BackendAction::RefreshSidebarPlaylists)
+                            .await;
+                        let _ = ui_tx
+                            .send(UiUpdate::PinnedPlaylists(
+                                config.pinned_playlist_ids.clone(),
+                            ))
+                            .await;
+                    }
+                    BackendAction::PlaylistRemovalFailed { playlist_id, .. } => {
+                        #[cfg(feature = "online")]
+                        lib_cache.playlist_removals_pending.remove(&playlist_id);
+                        let _ = playlist_id;
+                    }
+                    BackendAction::PlaylistTracksMutationCommitted { playlist_id, .. } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref() {
+                            for tab in [LibraryTab::Playlists, LibraryTab::RecentlyAdded] {
+                                lib_cache.pages[library_tab_index(tab)].invalidate();
+                            }
+                            lib_cache.refresh_playlist_detail(
+                                amp,
+                                &storefront,
+                                &playlist_id,
+                                &detail_fetch_tx,
+                            );
+                            spawn_sidebar_playlists_fetch(
+                                amp,
+                                &mut lib_cache.sidebar_seq,
+                                &mut lib_cache.sidebar_in_flight,
+                                &sidebar_pl_tx,
+                            );
+                        }
                         let _ = playlist_id;
                     }
                     BackendAction::TogglePinPlaylist {
@@ -6168,6 +6940,58 @@ async fn run_backend_coordinator(
                         #[cfg(not(feature = "online"))]
                         let _ = (collection_id, is_playlist);
                     }
+                    BackendAction::CopyCollectionEmbedCode {
+                        collection_id,
+                        is_playlist,
+                    } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref() {
+                            let amp = Arc::clone(amp);
+                            let sf = storefront.clone();
+                            let ui = ui_tx.clone();
+                            let kind = if is_playlist {
+                                CatalogCollectionKind::Playlist
+                            } else {
+                                CatalogCollectionKind::Album
+                            };
+                            tokio::spawn(async move {
+                                match amp
+                                    .resolve_catalog_collection_id(&collection_id, kind)
+                                    .await
+                                {
+                                    Ok(Some(catalog_id)) => {
+                                        let segment = if is_playlist { "playlist" } else { "album" };
+                                        let url = format!(
+                                            "https://music.apple.com/{sf}/{segment}/{catalog_id}"
+                                        );
+                                        let code = apple_music_embed_iframe(&url, false);
+                                        let _ = ui
+                                            .send(UiUpdate::CopyTextToClipboard {
+                                                text: code,
+                                                toast: am_core::tr("Copied Apple Music embed code")
+                                                    .to_string(),
+                                            })
+                                            .await;
+                                    }
+                                    Ok(None) => {
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(
+                                                am_core::tr("No public Apple Music link available")
+                                                    .to_string(),
+                                            ))
+                                            .await;
+                                    }
+                                    Err(error) => {
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(error.user_toast_message()))
+                                            .await;
+                                    }
+                                }
+                            });
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = (collection_id, is_playlist);
+                    }
                     BackendAction::PlayArtistContext {
                         artist_id,
                         name,
@@ -6234,10 +7058,58 @@ async fn run_backend_coordinator(
                         #[cfg(not(feature = "online"))]
                         let _ = (artist_id, name, shuffle);
                     }
+                    BackendAction::LoadArtistFavorite { artist_id, catalog_id, account_epoch } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
+                            let catalog_id = catalog_id.or_else(|| {
+                                if artist_id.starts_with("r.") {
+                                    lib_cache.artist_catalog_ids.get(&artist_id).cloned().flatten()
+                                } else {
+                                    Some(artist_id.clone())
+                                }
+                            }).filter(|id| {
+                                !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+                            });
+                            let amp = Arc::clone(amp);
+                            let ui = ui_tx.clone();
+                            tokio::spawn(async move {
+                                let requested_catalog_id = catalog_id.clone();
+                                let result = if let Some(catalog_id) = catalog_id {
+                                    amp.artist_is_favorite(&catalog_id).await
+                                        .map(|favorite| (Some(catalog_id), favorite))
+                                } else if artist_id.starts_with("r.")
+                                    && !artist_id.contains(['/', '?', '#'])
+                                {
+                                    amp.fetch_library_artist(&artist_id).await
+                                        .map(|(artist, favorite)| (artist.catalog_id, favorite))
+                                } else {
+                                    Err(AmpError::NotFound(artist_id.clone()))
+                                };
+                                let (catalog_id, favorite) = match result {
+                                    Ok((catalog_id, favorite)) => {
+                                        (catalog_id, Some(favorite))
+                                    }
+                                    Err(_) => (requested_catalog_id, None),
+                                };
+                                let _ = ui.try_send(UiUpdate::ArtistFavoriteLoaded {
+                                    artist_id, catalog_id, favorite, account_epoch,
+                                });
+                            });
+                        } else {
+                            let _ = ui_tx.try_send(UiUpdate::ArtistFavoriteLoaded {
+                                artist_id, catalog_id, favorite: None, account_epoch,
+                            });
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = ui_tx.try_send(UiUpdate::ArtistFavoriteLoaded {
+                            artist_id, catalog_id, favorite: None, account_epoch,
+                        });
+                    }
                     BackendAction::ToggleArtistFavoriteContext {
                         artist_id,
                         favorite,
                         account_epoch,
+                        auth_generation,
                     } => {
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
@@ -6253,6 +7125,7 @@ async fn run_backend_coordinator(
                             let amp = Arc::clone(amp);
                             let ui = ui_tx.clone();
                             tokio::spawn(async move {
+                                if amp.auth_generation() != auth_generation { return; }
                                 let resolved = if let Some(cid) = cached_catalog {
                                     Ok(Some(cid))
                                 } else {
@@ -6260,18 +7133,22 @@ async fn run_backend_coordinator(
                                         .await
                                         .map(|(a, _)| a.catalog_id)
                                 };
+                                if amp.auth_generation() != auth_generation { return; }
                                 match resolved {
                                     Ok(Some(cid)) => {
+                                        if amp.auth_generation() != auth_generation { return; }
                                         let final_fav =
                                             match amp.set_artist_favorite(&cid, favorite).await {
                                                 Ok(()) => favorite,
                                                 Err(err) => {
+                                                    if amp.auth_generation() != auth_generation { return; }
                                                     let _ = ui.try_send(UiUpdate::Toast(
                                                         err.user_toast_message(),
                                                     ));
                                                     !favorite
                                                 }
                                             };
+                                        if amp.auth_generation() != auth_generation { return; }
                                         let _ = ui.try_send(UiUpdate::ArtistFavoriteChanged {
                                             artist_id: cid,
                                             favorite: final_fav,
@@ -6296,7 +7173,7 @@ async fn run_backend_coordinator(
                             ));
                         }
                         #[cfg(not(feature = "online"))]
-                        let _ = (artist_id, favorite, account_epoch);
+                        let _ = (artist_id, favorite, account_epoch, auth_generation);
                     }
                     BackendAction::CopyArtistLink { artist_id } => {
                         #[cfg(feature = "online")]
@@ -6470,6 +7347,26 @@ async fn run_backend_coordinator(
                                     "Pinned album"
                                 } else {
                                     "Unpinned album"
+                                })
+                                .to_string(),
+                            ))
+                            .await;
+                    }
+                    BackendAction::TogglePinSong { song_id, pinned } => {
+                        config.pinned_song_ids.retain(|id| id != &song_id);
+                        if pinned {
+                            config.pinned_song_ids.insert(0, song_id);
+                        }
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx
+                            .send(UiUpdate::PinnedSongs(config.pinned_song_ids.clone()))
+                            .await;
+                        let _ = ui_tx
+                            .send(UiUpdate::Toast(
+                                am_core::tr(if pinned {
+                                    "Pinned song"
+                                } else {
+                                    "Unpinned song"
                                 })
                                 .to_string(),
                             ))
@@ -6882,6 +7779,27 @@ async fn run_backend_coordinator(
                                 }
                             }
                             RemoveQueueOutcome::OutOfBounds => {}
+                        }
+                    }
+                    BackendAction::MoveQueueIndex { from, to, expected } => {
+                        let matches_snapshot = queue_reorder_snapshot_matches(
+                            &expected,
+                            queue_engine
+                                .ordered_display_indices()
+                                .into_iter()
+                                .filter_map(|index| {
+                                    queue_engine.queue().get(index).map(|track| (index, track.id.as_str()))
+                                }),
+                        );
+                        if matches_snapshot && queue_engine.move_at(from, to) {
+                            push_queue(
+                                &ui_tx,
+                                &mpris_upd_tx,
+                                &queue_engine,
+                                active_ctrl.is_some(),
+                            )
+                            .await;
+                            save_session_now = true;
                         }
                     }
                     BackendAction::ReplayHistoryTrack { track_id } => {
@@ -8279,47 +9197,44 @@ async fn run_backend_coordinator(
                             .unwrap_or_else(|| "当前曲目".to_string());
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
-                            let cached_playlists: Vec<(String, String)> = if !lib_cache.sidebar_playlists.is_empty() {
-                                lib_cache
-                                    .sidebar_playlists
-                                    .iter()
-                                    .filter(|p| !p.is_favorite_songs)
-                                    .map(|p| (p.id.clone(), p.name.clone()))
-                                    .collect()
-                            } else {
-                                lib_cache.pages[library_tab_index(LibraryTab::Playlists)]
-                                    .items
-                                    .iter()
-                                    .filter(|it| {
-                                        lib_cache.favorite_playlist_id.as_deref() != Some(it.id.as_str())
-                                    })
-                                    .map(|it| (it.id.clone(), it.title.clone()))
-                                    .collect()
-                            };
+                            let auth_generation = amp.auth_generation();
+                            let cached_playlists: Vec<(String, String)> = lib_cache
+                                .sidebar_playlists
+                                .iter()
+                                .filter(|p| p.can_edit == Some(true) && !p.is_favorite_songs)
+                                .map(|p| (p.id.clone(), p.name.clone()))
+                                .collect();
                             if !cached_playlists.is_empty() {
                                 let _ = ui_tx
                                     .send(UiUpdate::ShowPlaylistPicker {
                                         track_id,
                                         track_title,
                                         playlists: cached_playlists,
+                                        auth_generation,
                                     })
                                     .await;
                             } else {
                                 let amp = Arc::clone(amp);
                                 let ui = ui_tx.clone();
                                 tokio::spawn(async move {
-                                    match amp.fetch_sidebar_playlists(50, 0).await {
+                                    let result = amp.fetch_sidebar_playlists(50, 0).await;
+                                    if amp.auth_generation() != auth_generation { return; }
+                                    match result {
                                         Ok(page) => {
                                             let playlists: Vec<(String, String)> = page
                                                 .items
                                                 .into_iter()
-                                                .filter(|p| !p.is_favorite_songs)
+                                                    .filter(|p| {
+                                                        p.can_edit == Some(true)
+                                                            && !p.is_favorite_songs
+                                                    })
                                                 .map(|p| (p.id, p.name))
                                                 .collect();
                                             if playlists.is_empty() {
                                                 let _ = ui
                                                     .send(UiUpdate::Toast(
-                                                        "资料库中暂无可用歌单".to_string(),
+                                                        am_core::tr("No playlists available")
+                                                            .to_string(),
                                                     ))
                                                     .await;
                                             } else {
@@ -8328,6 +9243,7 @@ async fn run_backend_coordinator(
                                                         track_id,
                                                         track_title,
                                                         playlists,
+                                                        auth_generation,
                                                     })
                                                     .await;
                                             }
@@ -8344,7 +9260,7 @@ async fn run_backend_coordinator(
                             let _ = (track_id, track_title);
                             let _ = ui_tx
                                 .send(UiUpdate::Toast(
-                                    "请先登录 Apple Music 账号后再添加到歌单".to_string(),
+                                    "请先登录 Apple Music 账号后再添加到播放列表".to_string(),
                                 ))
                                 .await;
                         }
@@ -8352,7 +9268,7 @@ async fn run_backend_coordinator(
                         {
                             let _ = (track_id, track_title);
                             let _ = ui_tx
-                                .send(UiUpdate::Toast("离线构建不支持添加到歌单".to_string()))
+                                .send(UiUpdate::Toast("离线构建不支持添加到播放列表".to_string()))
                                 .await;
                         }
                     }
@@ -8360,44 +9276,27 @@ async fn run_backend_coordinator(
                         track_id,
                         playlist_id,
                         playlist_name,
+                        auth_generation,
                     } => {
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
-                            let amp = Arc::clone(amp);
-                            let ui = ui_tx.clone();
-                            let mut_tx = lib_mutation_tx.clone();
-                            tokio::spawn(async move {
-                                match amp.add_song_to_playlist(&playlist_id, &track_id).await {
-                                    Ok(()) => {
-                                        let _ = mut_tx
-                                            .send(LibraryMutationEvent::AddedTrackToPlaylist {
-                                                playlist_id,
-                                            })
-                                            .await;
-                                        let _ = ui
-                                            .send(UiUpdate::Toast(format!(
-                                                "已添加到歌单「{playlist_name}」"
-                                            )))
-                                            .await;
-                                    }
-                                    Err(e) => {
-                                        let _ = ui.send(UiUpdate::Toast(e.user_toast_message())).await;
-                                    }
-                                }
-                            });
+                            spawn_add_songs_to_playlist(
+                                Arc::clone(amp), playlist_id, playlist_name, vec![track_id],
+                                ui_tx.clone(), backend_tx.clone(),
+                            );
                         } else {
-                            let _ = (track_id, playlist_id, playlist_name);
+                            let _ = (track_id, playlist_id, playlist_name, auth_generation);
                             let _ = ui_tx
                                 .send(UiUpdate::Toast(
-                                    "请先登录 Apple Music 账号后再添加到歌单".to_string(),
+                                    "请先登录 Apple Music 账号后再添加到播放列表".to_string(),
                                 ))
                                 .await;
                         }
                         #[cfg(not(feature = "online"))]
                         {
-                            let _ = (track_id, playlist_id, playlist_name);
+                            let _ = (track_id, playlist_id, playlist_name, auth_generation);
                             let _ = ui_tx
-                                .send(UiUpdate::Toast("离线构建不支持添加到歌单".to_string()))
+                                .send(UiUpdate::Toast("离线构建不支持添加到播放列表".to_string()))
                                 .await;
                         }
                     }
@@ -8441,6 +9340,56 @@ async fn run_backend_coordinator(
                                 })
                                 .await;
                         }
+                    }
+                    BackendAction::CopyTrackEmbedCode { track_id } => {
+                        #[cfg(feature = "online")]
+                        if let Some(amp) = amp_client.as_ref() {
+                            let amp = Arc::clone(amp);
+                            let sf = storefront.clone();
+                            let ui = ui_tx.clone();
+                            tokio::spawn(async move {
+                                match amp.resolve_catalog_song_id(&track_id).await {
+                                    Ok(catalog_id)
+                                        if catalog_id.bytes().all(|byte| byte.is_ascii_digit()) =>
+                                    {
+                                        let url = format!(
+                                            "https://music.apple.com/{sf}/song/{catalog_id}"
+                                        );
+                                        let code = apple_music_embed_iframe(&url, true);
+                                        let _ = ui
+                                            .send(UiUpdate::CopyTextToClipboard {
+                                                text: code,
+                                                toast: am_core::tr("Copied Apple Music embed code")
+                                                    .to_string(),
+                                            })
+                                            .await;
+                                    }
+                                    Ok(_) => {
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(
+                                                am_core::tr("No public Apple Music link available")
+                                                    .to_string(),
+                                            ))
+                                            .await;
+                                    }
+                                    Err(error) => {
+                                        let _ = ui
+                                            .send(UiUpdate::Toast(error.user_toast_message()))
+                                            .await;
+                                    }
+                                }
+                            });
+                        }
+                        #[cfg(not(feature = "online"))]
+                        let _ = track_id;
+                    }
+                    BackendAction::ViewTrackCredits { track_id } => {
+                        let _ = track_id;
+                        let _ = ui_tx
+                            .send(UiUpdate::Toast(
+                                am_core::tr("Track credits are not available").to_string(),
+                            ))
+                            .await;
                     }
                     BackendAction::RequestTrackInfo { track_id } => {
                         let snap = engine.controller().snapshot();
@@ -8635,6 +9584,23 @@ struct DetailFetchOutcome {
     sequence: u64,
     #[cfg(feature = "online")]
     result: Result<ReadyDetail, AmpError>,
+    #[cfg(feature = "online")]
+    complete: bool,
+    #[cfg(feature = "online")]
+    progress: Option<DetailProgress>,
+}
+
+#[cfg(feature = "online")]
+struct DetailProgress {
+    start_index: usize,
+    initial: bool,
+}
+
+#[cfg(feature = "online")]
+#[derive(Default)]
+struct DetailProgressState {
+    first_event_sent: bool,
+    collection_rows_sent: usize,
 }
 
 #[derive(Default)]
@@ -8807,6 +9773,7 @@ impl DetailExtras {
 }
 
 #[cfg(feature = "online")]
+#[allow(clippy::too_many_arguments)]
 async fn fetch_ready_detail(
     amp: &AmpClient<KeyringStore>,
     storefront: &str,
@@ -8815,13 +9782,19 @@ async fn fetch_ready_detail(
     library_artist_id: Option<String>,
     cache_store: Option<&Arc<XdgCacheStore>>,
     signed_in: bool,
+    progress_tx: Option<&tokio::sync::mpsc::Sender<DetailFetchOutcome>>,
+    progress_sequence: u64,
 ) -> Result<ReadyDetail, AmpError> {
+    let mut progress = DetailProgressState::default();
     let data = fetch_detail_data(
         amp,
         storefront,
         key,
         favorite_id,
         library_artist_id.as_deref(),
+        progress_tx,
+        progress_sequence,
+        &mut progress,
     )
     .await?;
     let (tracks, artist_id, cover_url, hero_url, collection_rating_target) = match &data {
@@ -8909,6 +9882,9 @@ async fn fetch_ready_detail(
             artist_favorite,
             collection_favorite,
         }),
+        complete: true,
+        streamed: progress.first_event_sent,
+        progress_rows_sent: progress.collection_rows_sent,
     })
 }
 
@@ -8922,6 +9898,10 @@ enum CollectionContextOp {
     AddToPlaylist {
         playlist_id: String,
         playlist_name: String,
+    },
+    CreatePlaylist {
+        name: String,
+        description: String,
     },
 }
 
@@ -8954,7 +9934,11 @@ fn spawn_collection_context_fetch(
     backend_tx: async_channel::Sender<BackendAction>,
     ui_tx: async_channel::Sender<UiUpdate>,
 ) {
+    let auth_generation = amp.auth_generation();
     tokio::spawn(async move {
+        if amp.auth_generation() != auth_generation {
+            return;
+        }
         let is_library = collection_id.starts_with("l.") || collection_id.starts_with("p.");
         let fetched = if is_library {
             amp.fetch_library_collection(&storefront, kind, &collection_id)
@@ -8963,12 +9947,16 @@ fn spawn_collection_context_fetch(
             amp.fetch_catalog_collection(&storefront, kind, &collection_id)
                 .await
         };
+        if amp.auth_generation() != auth_generation {
+            return;
+        }
         match fetched {
             Ok(collection) => {
                 let _ = backend_tx
                     .send(BackendAction::CollectionContextActionReady {
                         collection: Arc::new(collection),
                         op,
+                        auth_generation,
                     })
                     .await;
             }
@@ -8986,8 +9974,13 @@ fn spawn_add_songs_to_playlist(
     playlist_name: String,
     song_ids: Vec<String>,
     ui_tx: async_channel::Sender<UiUpdate>,
+    backend_tx: async_channel::Sender<BackendAction>,
 ) {
+    let auth_generation = amp.auth_generation();
     tokio::spawn(async move {
+        if amp.auth_generation() != auth_generation {
+            return;
+        }
         if song_ids.is_empty() {
             let _ = ui_tx
                 .send(UiUpdate::Toast("No tracks available to add".to_string()))
@@ -8995,8 +9988,18 @@ fn spawn_add_songs_to_playlist(
             return;
         }
         let refs: Vec<&str> = song_ids.iter().map(String::as_str).collect();
-        match amp.add_songs_to_playlist(&playlist_id, &refs).await {
+        let result = amp.add_songs_to_playlist(&playlist_id, &refs).await;
+        if amp.auth_generation() != auth_generation {
+            return;
+        }
+        match result {
             Ok(()) => {
+                let _ = backend_tx
+                    .send(BackendAction::PlaylistTracksMutationCommitted {
+                        playlist_id,
+                        auth_generation,
+                    })
+                    .await;
                 let _ = ui_tx
                     .send(UiUpdate::Toast(format!(
                         "Added {} tracks to {}",
@@ -9012,12 +10015,59 @@ fn spawn_add_songs_to_playlist(
     });
 }
 
+#[cfg(feature = "online")]
+fn collection_playlist_track_ids(collection: &am_api::amp::CatalogCollection) -> Vec<String> {
+    collection
+        .tracks
+        .iter()
+        .map(|track| track.library_id.as_deref().unwrap_or(&track.id).to_owned())
+        .collect()
+}
+
+#[cfg(feature = "online")]
+fn spawn_create_playlist(
+    amp: Arc<AmpClient<KeyringStore>>,
+    name: String,
+    description: String,
+    track_ids: Vec<String>,
+    ui_tx: async_channel::Sender<UiUpdate>,
+    backend_tx: async_channel::Sender<BackendAction>,
+) {
+    let auth_generation = amp.auth_generation();
+    tokio::spawn(async move {
+        if amp.auth_generation() != auth_generation {
+            return;
+        }
+        let result = amp
+            .create_library_playlist_with_tracks(&name, &description, &track_ids)
+            .await;
+        if amp.auth_generation() != auth_generation {
+            return;
+        }
+        match result {
+            Ok(playlist_id) => {
+                let _ = backend_tx
+                    .send(BackendAction::RefreshSidebarPlaylists)
+                    .await;
+                let _ = ui_tx
+                    .send(UiUpdate::Toast(am_core::tr("Playlist created").to_string()))
+                    .await;
+                let _ = playlist_id;
+            }
+            Err(error) => {
+                let _ = ui_tx
+                    .send(UiUpdate::Toast(error.user_toast_message()))
+                    .await;
+            }
+        }
+    });
+}
+
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
 enum LibraryMutationEvent {
     AddedTrackToLibrary,
     RemovedTrackFromLibrary { library_id: String },
     AlbumMembershipChanged { album_id: String, in_library: bool },
-    AddedTrackToPlaylist { playlist_id: String },
     ChangedTrackFavorite,
 }
 
@@ -9151,6 +10201,8 @@ impl DiscoveryCache {
 #[cfg(feature = "online")]
 const DETAIL_CACHE_TTL: Duration = Duration::from_secs(420);
 #[cfg(feature = "online")]
+const DETAIL_CACHE_MAX_AGE: Duration = Duration::from_secs(1800);
+#[cfg(feature = "online")]
 const DETAIL_CACHE_CAPACITY: usize = 48;
 
 #[cfg(feature = "online")]
@@ -9185,6 +10237,9 @@ enum DetailData {
 struct ReadyDetail {
     data: DetailData,
     extras: Arc<DetailExtras>,
+    complete: bool,
+    streamed: bool,
+    progress_rows_sent: usize,
 }
 
 #[cfg(feature = "online")]
@@ -9255,7 +10310,34 @@ impl OnlineLibraryCache {
         Some(cached.ready.clone())
     }
 
+    /// Return usable detail data even when stale so the UI can render it while a
+    /// background refresh runs. Data older than the maximum stale age is evicted.
+    fn get_detail_swr(&mut self, key: &DetailKey) -> Option<(ReadyDetail, bool)> {
+        let cached = self.details.get_mut(key)?;
+        let age = cached.fetched_at.elapsed();
+        if age >= DETAIL_CACHE_MAX_AGE {
+            self.details.remove(key);
+            return None;
+        }
+        self.detail_sequence = self.detail_sequence.wrapping_add(1);
+        cached.last_used = self.detail_sequence;
+        Some((cached.ready.clone(), age >= DETAIL_CACHE_TTL))
+    }
+
+    fn refresh_detail(
+        &mut self,
+        amp: &Arc<AmpClient<KeyringStore>>,
+        storefront: &str,
+        key: DetailKey,
+        tx: &tokio::sync::mpsc::Sender<DetailFetchOutcome>,
+    ) {
+        self.fetch_detail_with_cache(amp, storefront, key, false, true, tx);
+    }
+
     fn cache_detail(&mut self, key: &DetailKey, ready: &ReadyDetail) {
+        if !ready.complete {
+            return;
+        }
         if self.details.len() >= DETAIL_CACHE_CAPACITY
             && !self.details.contains_key(key)
             && let Some(oldest) = self
@@ -9281,7 +10363,18 @@ impl OnlineLibraryCache {
         self.visible_details
             .iter()
             .rev()
-            .chain(self.details.values().map(|entry| &entry.ready.data))
+            .filter(|data| {
+                matches!(data, DetailData::Collection(collection)
+                if self.complete_visible_collections.contains(&collection.id))
+            })
+            .chain(
+                self.details
+                    .values()
+                    .filter(|entry| {
+                        entry.ready.complete && entry.fetched_at.elapsed() < DETAIL_CACHE_MAX_AGE
+                    })
+                    .map(|entry| &entry.ready.data),
+            )
             .find_map(|data| match data {
                 DetailData::Collection(collection) if collection.id == id => {
                     Some(collection.as_ref())
@@ -9294,19 +10387,33 @@ impl OnlineLibraryCache {
         self.visible_details
             .iter()
             .rev()
-            .chain(self.details.values().map(|entry| &entry.ready.data))
+            .chain(
+                self.details
+                    .values()
+                    .filter(|entry| {
+                        entry.ready.complete && entry.fetched_at.elapsed() < DETAIL_CACHE_MAX_AGE
+                    })
+                    .map(|entry| &entry.ready.data),
+            )
             .find_map(|data| match data {
                 DetailData::Artist(artist) if artist.id == id => Some(artist.as_ref()),
                 _ => None,
             })
     }
 
-    fn remember_visible_detail(&mut self, data: &DetailData) {
+    fn remember_visible_detail(&mut self, data: &DetailData, complete: bool) {
         let id = |data: &DetailData| match data {
             DetailData::Collection(_) => 0,
             DetailData::Artist(_) => 1,
             DetailData::EmptyFavorites => 0,
         };
+        if let DetailData::Collection(collection) = data {
+            self.complete_visible_collections.clear();
+            if complete {
+                self.complete_visible_collections
+                    .insert(collection.id.clone());
+            }
+        }
         self.visible_details
             .retain(|previous| id(previous) != id(data));
         self.visible_details.push(data.clone());
@@ -9316,6 +10423,45 @@ impl OnlineLibraryCache {
         self.details.remove(key);
         if let Some(load) = self.detail_in_flight.remove(key) {
             load.task.abort();
+        }
+    }
+
+    fn apply_playlist_edit(&mut self, id: &str, name: &str, description: &str) {
+        // A pre-write fetch must never restore the old title after a successful edit.
+        let keys: Vec<_> = self.detail_in_flight.keys().filter(|key| {
+            matches!(key, DetailKey::Collection { id: key_id, kind: CatalogCollectionKind::Playlist, .. } if key_id == id)
+        }).cloned().collect();
+        for key in keys {
+            if let Some(load) = self.detail_in_flight.remove(&key) {
+                load.task.abort();
+            }
+        }
+        let update = |data: &mut DetailData| {
+            if let DetailData::Collection(collection) = data
+                && collection.kind == CatalogCollectionKind::Playlist
+                && collection.id == id
+            {
+                let collection = Arc::make_mut(collection);
+                collection.name = name.to_owned();
+                collection.description = Some(description.to_owned());
+            }
+        };
+        self.visible_details.iter_mut().for_each(update);
+        for cached in self.details.values_mut() {
+            update(&mut cached.ready.data);
+        }
+        for playlist in self
+            .sidebar_playlists
+            .iter_mut()
+            .filter(|item| item.id == id)
+        {
+            playlist.name = name.to_owned();
+            playlist.description = Some(description.to_owned());
+        }
+        for page in &mut self.pages {
+            for item in page.items.iter_mut().filter(|item| item.id == id) {
+                item.title = name.to_owned();
+            }
         }
     }
 
@@ -9442,11 +10588,15 @@ impl OnlineLibraryCache {
         if affects_favorites {
             self.cancel_detail(&DetailKey::Favorites);
         }
-        if let Some((key, _, _)) = self.active_detail.clone()
-            && (key == playlist || (affects_favorites && key == DetailKey::Favorites))
-        {
-            self.fetch_detail(amp, storefront, key, false, tx);
-        }
+        let key = self
+            .active_detail
+            .as_ref()
+            .filter(|(key, _, _)| affects_favorites && *key == DetailKey::Favorites)
+            .map(|(key, _, _)| key.clone())
+            .unwrap_or(playlist);
+        // Refresh even after navigating away so the positional mutation guard
+        // can finish and the next visit cannot reuse a pre-write snapshot.
+        self.fetch_detail(amp, storefront, key, false, tx);
     }
 
     fn fetch_detail(
@@ -9457,13 +10607,27 @@ impl OnlineLibraryCache {
         prefetch: bool,
         tx: &tokio::sync::mpsc::Sender<DetailFetchOutcome>,
     ) {
+        self.fetch_detail_with_cache(amp, storefront, key, prefetch, false, tx);
+    }
+
+    fn fetch_detail_with_cache(
+        &mut self,
+        amp: &Arc<AmpClient<KeyringStore>>,
+        storefront: &str,
+        key: DetailKey,
+        prefetch: bool,
+        force_refresh: bool,
+        tx: &tokio::sync::mpsc::Sender<DetailFetchOutcome>,
+    ) {
         if let Some(load) = self.detail_in_flight.get_mut(&key) {
             if !prefetch {
                 load.prefetch = false;
             }
             return;
         }
-        if self.get_detail(&key).is_some() || (prefetch && !self.has_detail_prefetch_slot()) {
+        if (!force_refresh && self.get_detail(&key).is_some())
+            || (prefetch && !self.has_detail_prefetch_slot())
+        {
             return;
         }
         self.detail_sequence = self.detail_sequence.wrapping_add(1);
@@ -9482,6 +10646,7 @@ impl OnlineLibraryCache {
         };
         let artwork_cache = self.detail_artwork_cache.clone();
         let signed_in = self.detail_signed_in;
+        let publish_progress = !prefetch && !force_refresh;
         let task = tokio::spawn(async move {
             let result = fetch_ready_detail(
                 &amp,
@@ -9491,6 +10656,8 @@ impl OnlineLibraryCache {
                 library_artist_id,
                 artwork_cache.as_ref(),
                 signed_in,
+                publish_progress.then_some(&tx),
+                sequence,
             )
             .await;
             let _ = tx
@@ -9498,6 +10665,8 @@ impl OnlineLibraryCache {
                     key: requested,
                     sequence,
                     result,
+                    complete: true,
+                    progress: None,
                 })
                 .await;
         });
@@ -9534,13 +10703,200 @@ impl OnlineLibraryCache {
     }
 }
 
+#[cfg(all(test, feature = "online"))]
+mod detail_cache_tests {
+    use super::*;
+
+    fn playlist_detail() -> DetailData {
+        DetailData::Collection(Arc::new(am_api::amp::CatalogCollection {
+            id: "p.fixture".into(),
+            kind: CatalogCollectionKind::Playlist,
+            name: "Before".into(),
+            subtitle: "Creator".into(),
+            description: Some("Old description".into()),
+            artwork_url: None,
+            album: None,
+            tracks: Vec::new(),
+            can_edit: Some(true),
+            can_delete: Some(true),
+            catalog_id: None,
+            is_favorite_songs: false,
+        }))
+    }
+
+    #[test]
+    fn partial_collection_cannot_be_used_for_whole_collection_actions() {
+        let mut cache = OnlineLibraryCache::default();
+        let data = playlist_detail();
+        cache.remember_visible_detail(&data, false);
+        assert!(cache.collection("p.fixture").is_none());
+        cache.remember_visible_detail(&data, true);
+        assert!(cache.collection("p.fixture").is_some());
+    }
+
+    #[tokio::test]
+    async fn successful_playlist_edit_updates_visible_swr_and_sidebar_and_cancels_old_fetch() {
+        let mut cache = OnlineLibraryCache::default();
+        let key = DetailKey::Collection {
+            id: "p.fixture".into(),
+            kind: CatalogCollectionKind::Playlist,
+            library: true,
+        };
+        let ready = ReadyDetail {
+            data: playlist_detail(),
+            ..ready_detail(true)
+        };
+        cache.cache_detail(&key, &ready);
+        cache.remember_visible_detail(&ready.data, true);
+        cache.sidebar_playlists.push(SidebarPlaylistItem {
+            id: "p.fixture".into(),
+            name: "Before".into(),
+            description: None,
+            is_favorite_songs: false,
+            can_edit: Some(true),
+            can_delete: Some(true),
+            catalog_id: None,
+        });
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        cache.detail_in_flight.insert(
+            key.clone(),
+            DetailLoad {
+                sequence: 1,
+                prefetch: false,
+                task,
+            },
+        );
+        cache.apply_playlist_edit("p.fixture", "After", "New description");
+        assert!(!cache.detail_in_flight.contains_key(&key));
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished());
+        assert_eq!(cache.collection("p.fixture").unwrap().name, "After");
+        let cached = cache.get_detail_swr(&key).unwrap().0;
+        let DetailData::Collection(collection) = cached.data else {
+            panic!("expected collection")
+        };
+        assert_eq!(collection.name, "After");
+        assert_eq!(collection.description.as_deref(), Some("New description"));
+        assert_eq!(cache.sidebar_playlists[0].name, "After");
+    }
+
+    fn ready_detail(complete: bool) -> ReadyDetail {
+        ReadyDetail {
+            data: DetailData::EmptyFavorites,
+            extras: Arc::new(DetailExtras::default()),
+            complete,
+            streamed: false,
+            progress_rows_sent: 0,
+        }
+    }
+
+    #[test]
+    fn detail_cache_returns_fresh_and_stale_values_with_swr_age_limit() {
+        let key = DetailKey::Favorites;
+        let mut cache = OnlineLibraryCache::default();
+        cache.cache_detail(&key, &ready_detail(true));
+
+        assert!(cache.get_detail_swr(&key).is_some_and(|(_, stale)| !stale));
+        cache.details.get_mut(&key).unwrap().fetched_at =
+            Instant::now() - DETAIL_CACHE_TTL - Duration::from_secs(1);
+        assert!(cache.get_detail_swr(&key).is_some_and(|(_, stale)| stale));
+
+        cache.details.get_mut(&key).unwrap().fetched_at =
+            Instant::now() - DETAIL_CACHE_MAX_AGE - Duration::from_secs(1);
+        assert!(cache.get_detail_swr(&key).is_none());
+        assert!(!cache.details.contains_key(&key));
+    }
+
+    #[test]
+    fn detail_cache_rejects_partial_stream_snapshots() {
+        let key = DetailKey::Favorites;
+        let mut cache = OnlineLibraryCache::default();
+        cache.cache_detail(&key, &ready_detail(false));
+        assert!(!cache.details.contains_key(&key));
+    }
+}
+
 #[cfg(feature = "online")]
+fn send_collection_progress(
+    tx: &tokio::sync::mpsc::Sender<DetailFetchOutcome>,
+    key: &DetailKey,
+    sequence: u64,
+    collection: &am_api::amp::CatalogCollection,
+    page_start: usize,
+    progress: &mut DetailProgressState,
+    _complete: bool,
+) {
+    debug_assert!(page_start <= collection.tracks.len());
+    let start_index = progress.collection_rows_sent.min(collection.tracks.len());
+    let initial = !progress.first_event_sent;
+    let mut page = collection.clone();
+    page.tracks = collection.tracks[start_index..].to_vec();
+    let result = tx.try_send(DetailFetchOutcome {
+        key: key.clone(),
+        sequence,
+        result: Ok(ReadyDetail {
+            data: DetailData::Collection(Arc::new(page)),
+            extras: Arc::new(DetailExtras::default()),
+            complete: false,
+            streamed: true,
+            progress_rows_sent: 0,
+        }),
+        complete: false,
+        progress: Some(DetailProgress {
+            start_index,
+            initial,
+        }),
+    });
+    if result.is_ok() {
+        progress.first_event_sent = true;
+        progress.collection_rows_sent = collection.tracks.len();
+    }
+}
+
+#[cfg(feature = "online")]
+fn send_artist_progress(
+    tx: &tokio::sync::mpsc::Sender<DetailFetchOutcome>,
+    key: &DetailKey,
+    sequence: u64,
+    detail: &ArtistDetail,
+    progress: &mut DetailProgressState,
+) {
+    let initial = !progress.first_event_sent;
+    if tx
+        .try_send(DetailFetchOutcome {
+            key: key.clone(),
+            sequence,
+            result: Ok(ReadyDetail {
+                data: DetailData::Artist(Arc::new(detail.clone())),
+                extras: Arc::new(DetailExtras::default()),
+                complete: false,
+                streamed: true,
+                progress_rows_sent: 0,
+            }),
+            complete: false,
+            progress: Some(DetailProgress {
+                start_index: 0,
+                initial,
+            }),
+        })
+        .is_ok()
+    {
+        progress.first_event_sent = true;
+    }
+}
+
+#[cfg(feature = "online")]
+#[allow(clippy::too_many_arguments)]
 async fn fetch_detail_data(
     amp: &AmpClient<KeyringStore>,
     storefront: &str,
     key: &DetailKey,
     favorite_id: Option<String>,
     library_artist_id: Option<&str>,
+    progress_tx: Option<&tokio::sync::mpsc::Sender<DetailFetchOutcome>>,
+    sequence: u64,
+    progress: &mut DetailProgressState,
 ) -> Result<DetailData, AmpError> {
     use CatalogCollectionKind::{Album, Playlist};
     match key {
@@ -9548,26 +10904,68 @@ async fn fetch_detail_data(
             id,
             kind,
             library: true,
-        } => amp
-            .fetch_library_collection(storefront, *kind, id)
+        } => {
+            let tx = progress_tx.cloned();
+            let key = key.clone();
+            amp.fetch_library_collection_progressive(
+                storefront,
+                *kind,
+                id,
+                |collection, page_start, complete| {
+                    if let Some(tx) = &tx {
+                        send_collection_progress(
+                            tx, &key, sequence, collection, page_start, progress, complete,
+                        );
+                    }
+                },
+            )
             .await
-            .map(|data| DetailData::Collection(Arc::new(data))),
+            .map(|data| DetailData::Collection(Arc::new(data)))
+        }
         DetailKey::Collection {
             id,
             kind,
             library: false,
-        } => amp
-            .fetch_catalog_collection(storefront, *kind, id)
+        } => {
+            let tx = progress_tx.cloned();
+            let key = key.clone();
+            amp.fetch_catalog_collection_progressive(
+                storefront,
+                *kind,
+                id,
+                |collection, page_start, complete| {
+                    if let Some(tx) = &tx {
+                        send_collection_progress(
+                            tx, &key, sequence, collection, page_start, progress, complete,
+                        );
+                    }
+                },
+            )
             .await
-            .map(|data| DetailData::Collection(Arc::new(data))),
-        DetailKey::Artist(id) => amp
-            .fetch_artist_detail(storefront, library_artist_id, Some(id))
+            .map(|data| DetailData::Collection(Arc::new(data)))
+        }
+        DetailKey::Artist(id) => {
+            let tx = progress_tx.cloned();
+            let key = key.clone();
+            amp.fetch_artist_detail_progressive(storefront, library_artist_id, Some(id), |detail| {
+                if let Some(tx) = &tx {
+                    send_artist_progress(tx, &key, sequence, detail, progress);
+                }
+            })
             .await
-            .map(|data| DetailData::Artist(Arc::new(data))),
-        DetailKey::LibraryArtist(id) => amp
-            .fetch_artist_detail(storefront, Some(id), None)
+            .map(|data| DetailData::Artist(Arc::new(data)))
+        }
+        DetailKey::LibraryArtist(id) => {
+            let tx = progress_tx.cloned();
+            let key = key.clone();
+            amp.fetch_artist_detail_progressive(storefront, Some(id), None, |detail| {
+                if let Some(tx) = &tx {
+                    send_artist_progress(tx, &key, sequence, detail, progress);
+                }
+            })
             .await
-            .map(|data| DetailData::Artist(Arc::new(data))),
+            .map(|data| DetailData::Artist(Arc::new(data)))
+        }
         DetailKey::Related {
             track_id,
             kind,
@@ -9577,17 +10975,37 @@ async fn fetch_detail_data(
             let id = resolve_track_related(amp, storefront, track_id, *kind, title, artist).await?;
             if *kind == SearchResultKind::Artist {
                 let library = id.starts_with("r.");
-                amp.fetch_artist_detail(
+                let tx = progress_tx.cloned();
+                let key = key.clone();
+                amp.fetch_artist_detail_progressive(
                     storefront,
                     library.then_some(id.as_str()),
                     (!library).then_some(id.as_str()),
+                    |detail| {
+                        if let Some(tx) = &tx {
+                            send_artist_progress(tx, &key, sequence, detail, progress);
+                        }
+                    },
                 )
                 .await
                 .map(|data| DetailData::Artist(Arc::new(data)))
             } else {
-                amp.fetch_catalog_collection(storefront, Album, &id)
-                    .await
-                    .map(|data| DetailData::Collection(Arc::new(data)))
+                let tx = progress_tx.cloned();
+                let key = key.clone();
+                amp.fetch_catalog_collection_progressive(
+                    storefront,
+                    Album,
+                    &id,
+                    |collection, page_start, complete| {
+                        if let Some(tx) = &tx {
+                            send_collection_progress(
+                                tx, &key, sequence, collection, page_start, progress, complete,
+                            );
+                        }
+                    },
+                )
+                .await
+                .map(|data| DetailData::Collection(Arc::new(data)))
             }
         }
         DetailKey::Favorites => {
@@ -9599,8 +11017,21 @@ async fn fetch_detail_data(
             let Some(id) = id else {
                 return Ok(DetailData::EmptyFavorites);
             };
+            let tx = progress_tx.cloned();
+            let key = key.clone();
             match amp
-                .fetch_library_collection(storefront, Playlist, &id)
+                .fetch_library_collection_progressive(
+                    storefront,
+                    Playlist,
+                    &id,
+                    |collection, page_start, complete| {
+                        if let Some(tx) = &tx {
+                            send_collection_progress(
+                                tx, &key, sequence, collection, page_start, progress, complete,
+                            );
+                        }
+                    },
+                )
                 .await
             {
                 Ok(data) => Ok(DetailData::Collection(Arc::new(data))),
@@ -9613,7 +11044,7 @@ async fn fetch_detail_data(
 
 #[cfg(feature = "online")]
 #[allow(clippy::too_many_arguments)]
-fn publish_detail(
+async fn publish_detail(
     cache: &mut OnlineLibraryCache,
     key: &DetailKey,
     ready: &ReadyDetail,
@@ -9632,7 +11063,9 @@ fn publish_detail(
     }
     let data = &ready.data;
     let extras = Arc::clone(&ready.extras);
-    cache.remember_visible_detail(data);
+    if ready.complete {
+        cache.remember_visible_detail(data, ready.complete);
+    }
     let current = queue.current_track().map(|track| track.id.as_str());
     let update = match data {
         DetailData::Collection(collection) => {
@@ -9699,7 +11132,7 @@ fn publish_detail(
         }
         DetailData::EmptyFavorites => UiUpdate::FavoriteSongsEmpty(request),
     };
-    let _ = ui.try_send(update);
+    let _ = ui.send(update).await;
 }
 
 #[cfg(feature = "online")]
@@ -9746,6 +11179,10 @@ struct OnlineLibraryCache {
     #[cfg(feature = "online")]
     visible_details: Vec<DetailData>,
     #[cfg(feature = "online")]
+    complete_visible_collections: HashSet<String>,
+    #[cfg(feature = "online")]
+    playlist_removals_pending: HashSet<String>,
+    #[cfg(feature = "online")]
     active_detail: Option<(DetailKey, u64, SidebarPage)>,
     #[cfg(feature = "online")]
     detail_in_flight: HashMap<DetailKey, DetailLoad>,
@@ -9782,6 +11219,8 @@ impl OnlineLibraryCache {
         self.sidebar_seq = self.sidebar_seq.wrapping_add(1);
         self.details.clear();
         self.visible_details.clear();
+        self.complete_visible_collections.clear();
+        self.playlist_removals_pending.clear();
         self.active_detail = None;
         self.album_membership_writes.clear();
         for (_, load) in self.detail_in_flight.drain() {
@@ -9983,7 +11422,11 @@ fn spawn_sidebar_playlists_fetch(
                 .map(|p| SidebarPlaylistItem {
                     id: p.id,
                     name: p.name,
+                    description: p.description,
                     is_favorite_songs: p.is_favorite_songs,
+                    can_edit: p.can_edit,
+                    can_delete: p.can_delete,
+                    catalog_id: p.catalog_id,
                 })
                 .collect())
         }
@@ -10019,9 +11462,14 @@ async fn handle_auth_state_update(
     if was_signed_in != next_signed_in || force_refresh {
         amp.invalidate_library_catalog_index();
     }
-    if was_signed_in != next_signed_in {
+    if was_signed_in != next_signed_in || force_refresh {
         lib_cache.discovery.invalidate_for_auth();
-        let _ = ui_tx.send(UiUpdate::SignedInChanged(next_signed_in)).await;
+        let _ = ui_tx
+            .send(UiUpdate::SignedInChanged {
+                signed_in: next_signed_in,
+                auth_generation: amp.auth_generation(),
+            })
+            .await;
         if config.last_page.is_none() {
             let _ = ui_tx
                 .send(UiUpdate::SyncDefaultStartupPage {
@@ -11101,6 +12549,18 @@ fn track_to_list_item(
         is_autoplay,
         row_metadata: Default::default(),
     }
+}
+
+fn queue_reorder_snapshot_matches<'a>(
+    expected: &[(usize, String)],
+    actual: impl IntoIterator<Item = (usize, &'a str)>,
+) -> bool {
+    let mut actual = actual.into_iter();
+    expected.iter().all(|(index, id)| {
+        actual
+            .next()
+            .is_some_and(|(actual_index, actual_id)| *index == actual_index && id == actual_id)
+    }) && actual.next().is_none()
 }
 
 async fn push_queue(
@@ -12389,6 +13849,10 @@ fn collection_to_ui(
         title: col.name.clone(),
         subtitle: col.subtitle.clone(),
         description: col.description.clone(),
+        can_edit: col.can_edit,
+        can_delete: col.can_delete,
+        catalog_id: col.catalog_id.clone(),
+        is_favorite_songs: col.is_favorite_songs,
         artwork_url: col.artwork_url.clone(),
         album: col.album.as_ref().map(|album| AlbumDetailViewModel {
             artists: artist_links(&album.artists),
@@ -13471,5 +14935,32 @@ mod live_tests {
             parsed.timing_mode,
             parsed.lines.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod queue_reorder_snapshot_tests {
+    use super::queue_reorder_snapshot_matches;
+
+    #[test]
+    fn accepts_the_unchanged_queue_including_duplicate_tracks() {
+        let snapshot = vec![(1, "one".into()), (2, "one".into()), (3, "two".into())];
+        assert!(queue_reorder_snapshot_matches(
+            &snapshot,
+            [(1, "one"), (2, "one"), (3, "two")]
+        ));
+    }
+
+    #[test]
+    fn rejects_queue_changes_before_the_ui_consumes_a_refresh() {
+        let snapshot = vec![(1, "one".into()), (2, "two".into())];
+        for actual in [
+            vec![(1, "two"), (2, "one")],
+            vec![(1, "one")],
+            vec![(1, "one"), (2, "two"), (3, "three")],
+            vec![(2, "one"), (3, "two")],
+        ] {
+            assert!(!queue_reorder_snapshot_matches(&snapshot, actual));
+        }
     }
 }

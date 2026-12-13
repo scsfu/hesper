@@ -31,6 +31,8 @@ template $HesperWindow: Adw.ApplicationWindow {
       show-sidebar: false;
       min-sidebar-width: 300;
       max-sidebar-width: 360;
+      sidebar-width-unit: px;
+      sidebar-width-fraction: 0.45;
       styles ["hesper-queue-split"]
 
       content: Gtk.Stack root_view_stack {
@@ -1150,7 +1152,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                             Gtk.StackPage {
                               name: "tabs";
-                              // 6 个独立资料库/歌单子页各自保有独立 GtkStack + ScrolledWindow，切换 0ms 响应并保留滚动位置
+                              // 6 个独立资料库/播放列表子页各自保有独立 GtkStack + ScrolledWindow，切换 0ms 响应并保留滚动位置
                               child: Gtk.Stack library_tabs_stack {
                                 vexpand: true;
                                 hhomogeneous: false;
@@ -1725,6 +1727,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               icon-name: "view-more-symbolic";
                                               tooltip-text: "More Actions";
                                               focus-on-click: false;
+                                              visible: false;
                                               styles ["circular", "hesper-collection-circle"]
                                             }
                                           }

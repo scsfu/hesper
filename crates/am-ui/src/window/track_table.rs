@@ -195,18 +195,33 @@ pub(in crate::window) struct TrackTableState {
     artist_picker: OnceCell<gtk::Popover>,
 }
 
+impl TrackTableState {
+    #[cfg(test)]
+    pub(in crate::window) fn playlist_popover_valign(&self) -> Option<gtk::Align> {
+        self.menu.get().map(|menu| menu.playlist_popover.valign())
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::window) struct TrackMenuTarget {
     pub id: String,
     pub fallback_library_id: Option<String>,
     pub artist_action: Option<UiAction>,
     pub album_action: Option<UiAction>,
+    pub playlist_remove: Option<(String, usize)>,
 }
 
 struct TrackMenu {
     popover: gtk::Popover,
+    playlist_popover: gtk::Popover,
     stack: gtk::Stack,
     playlists: gtk::Box,
+    cascading_playlists: gtk::Box,
+    add_playlist_btn: gtk::Button,
+    remove_from_playlist_btn: gtk::Button,
+    remove_from_playlist_label: gtk::Label,
+    pin_song_btn: gtk::Button,
+    pin_song_label: gtk::Label,
     back_label: gtk::Label,
     play_next_label: gtk::Label,
     play_last_label: gtk::Label,
@@ -224,6 +239,8 @@ struct TrackMenu {
     album_label: gtk::Label,
     track_info_label: gtk::Label,
     copy_label: gtk::Label,
+    embed_btn: gtk::Button,
+    embed_label: gtk::Label,
     target: RefCell<Option<TrackMenuTarget>>,
     anchor: glib::WeakRef<gtk::Widget>,
     active_hover_hold: RefCell<Option<RowHoverHold>>,
@@ -231,6 +248,8 @@ struct TrackMenu {
 
 #[derive(Clone, Copy)]
 enum TrackMenuEntry {
+    RemoveFromPlaylist,
+    PinSong,
     Next,
     Last,
     Playlist,
@@ -242,6 +261,7 @@ enum TrackMenuEntry {
     GoToAlbum,
     TrackInfo,
     Copy,
+    Embed,
 }
 
 #[derive(Copy, Clone)]
@@ -768,6 +788,17 @@ impl HesperWindow {
             sync: Rc::clone(&sync_hover),
         };
         let mut target = self.track_menu_target(&track);
+        if let UiAction::PlayCollectionTrack {
+            collection_id,
+            track_index,
+        } = &activate_action
+            && self.imp().current_collection_is_playlist.get()
+            && self.imp().current_collection_id.borrow().as_deref() == Some(collection_id)
+            && self.imp().current_collection_can_edit.get() == Some(true)
+            && !self.imp().current_collection_is_favorite_songs.get()
+        {
+            target.playlist_remove = Some((collection_id.clone(), *track_index));
+        }
         if matches!(layout, TrackTableLayout::Album { .. }) {
             // 专辑详情页内的曲目行不再展示冗余的“前往专辑”
             target.album_action = None;
@@ -1219,6 +1250,7 @@ impl HesperWindow {
             }),
             artist_action,
             album_action,
+            playlist_remove: None,
         }
     }
 
@@ -1306,6 +1338,17 @@ impl HesperWindow {
     }
 
     #[cfg(test)]
+    pub(super) fn track_menu_cascade_playlists(&self) -> gtk::Box {
+        let menu = self
+            .imp()
+            .track_table_state
+            .menu
+            .get_or_init(|| TrackMenu::new(self));
+        menu.set_playlists(self);
+        menu.cascading_playlists.clone()
+    }
+
+    #[cfg(test)]
     pub(super) fn track_artist_picker(&self) -> Option<&gtk::Popover> {
         self.imp().track_table_state.artist_picker.get()
     }
@@ -1323,6 +1366,39 @@ impl TrackMenu {
             .build();
         let actions = gtk::Box::new(gtk::Orientation::Vertical, 0);
         actions.add_css_class("hesper-context-menu");
+        let remove_from_playlist_label =
+            context_menu::context_menu_label(am_core::tr("Remove from Playlist"));
+        let remove_icon = context_menu::context_menu_icon("list-remove-symbolic");
+        let remove_from_playlist_btn =
+            context_menu::context_menu_action_button(&remove_from_playlist_label, &remove_icon);
+        remove_from_playlist_btn.set_visible(false);
+        remove_from_playlist_btn.connect_clicked({
+            let weak = win.downgrade();
+            move |_| {
+                if let Some(win) = weak.upgrade()
+                    && let Some(menu) = win.imp().track_table_state.menu.get()
+                {
+                    menu.activate(&win, TrackMenuEntry::RemoveFromPlaylist);
+                }
+            }
+        });
+        actions.append(&remove_from_playlist_btn);
+        let pin_song_label = context_menu::context_menu_label(am_core::tr("Pin Song"));
+        let pin_song_icon = context_menu::context_menu_icon("view-pin-symbolic");
+        let pin_song_btn =
+            context_menu::context_menu_action_button(&pin_song_label, &pin_song_icon);
+        pin_song_btn.set_visible(false);
+        pin_song_btn.connect_clicked({
+            let weak = win.downgrade();
+            move |_| {
+                if let Some(win) = weak.upgrade()
+                    && let Some(menu) = win.imp().track_table_state.menu.get()
+                {
+                    menu.activate(&win, TrackMenuEntry::PinSong);
+                }
+            }
+        });
+        actions.append(&pin_song_btn);
         let play_next_label = context_menu::context_menu_label(am_core::tr("Play Next"));
         let play_last_label = context_menu::context_menu_label(am_core::tr("Play Last"));
         let add_playlist_label = context_menu::context_menu_label(am_core::tr("Add to Playlist"));
@@ -1336,9 +1412,12 @@ impl TrackMenu {
         let album_label = context_menu::context_menu_label(am_core::tr("Go to Album"));
         let track_info_label = context_menu::context_menu_label(am_core::tr("Track Info"));
         let copy_label = context_menu::context_menu_label(am_core::tr("Copy Link"));
+        let embed_label = context_menu::context_menu_label(am_core::tr("Copy Embed Code"));
         let mut suggest_less_btn = None;
+        let mut add_playlist_btn = None;
         let mut artist_btn = None;
         let mut album_btn = None;
+        let mut embed_btn = None;
         // 对齐 Apple Music 官方单曲菜单顺序（无水平分割线，紧凑连贯）：
         // 资料库 → 歌单与队列 → 电台、偏好与信息 → 导航与拷贝链接
         for (entry, label, icon) in [
@@ -1397,6 +1476,11 @@ impl TrackMenu {
                 copy_label.clone(),
                 context_menu::context_menu_icon("hesper-link-symbolic"),
             ),
+            (
+                TrackMenuEntry::Embed,
+                embed_label.clone(),
+                context_menu::context_menu_icon("code-symbolic"),
+            ),
         ] {
             let button = context_menu::context_menu_action_button(&label, &icon);
             let weak = win.downgrade();
@@ -1409,10 +1493,30 @@ impl TrackMenu {
             });
             if matches!(entry, TrackMenuEntry::SuggestLess) {
                 suggest_less_btn = Some(button.clone());
+            } else if matches!(entry, TrackMenuEntry::Playlist) {
+                add_playlist_btn = Some(button.clone());
+                let weak = win.downgrade();
+                let motion = gtk::EventControllerMotion::new();
+                motion.connect_enter(move |_, _, _| {
+                    if let Some(win) = weak.upgrade()
+                        && let Some(menu) = win.imp().track_table_state.menu.get()
+                    {
+                        context_menu::show_playlist_picker(
+                            &win,
+                            &menu.popover,
+                            &menu.playlist_popover,
+                            &menu.stack,
+                            &menu.add_playlist_btn,
+                        );
+                    }
+                });
+                button.add_controller(motion);
             } else if matches!(entry, TrackMenuEntry::GoToArtist) {
                 artist_btn = Some(button.clone());
             } else if matches!(entry, TrackMenuEntry::GoToAlbum) {
                 album_btn = Some(button.clone());
+            } else if matches!(entry, TrackMenuEntry::Embed) {
+                embed_btn = Some(button.clone());
             }
             actions.append(&button);
         }
@@ -1439,7 +1543,30 @@ impl TrackMenu {
             .build();
         picker.append(&scroll);
         stack.add_named(&picker, Some("playlists"));
-        popover.set_child(Some(&stack));
+        let playlist_popover = gtk::Popover::new();
+        playlist_popover.set_has_arrow(false);
+        playlist_popover.set_position(gtk::PositionType::Right);
+        playlist_popover.set_valign(gtk::Align::Start);
+        playlist_popover.add_css_class("hesper-context-menu");
+        let cascading_playlists = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        cascading_playlists.add_css_class("hesper-context-menu");
+        let cascade_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(260)
+            .propagate_natural_height(true)
+            .child(&cascading_playlists)
+            .build();
+        playlist_popover.set_child(Some(&cascade_scroll));
+        let menu_overlay = gtk::Overlay::new();
+        menu_overlay.set_child(Some(&stack));
+        menu_overlay.add_overlay(&playlist_popover);
+        popover.set_child(Some(&menu_overlay));
+        let cascade_weak = playlist_popover.downgrade();
+        popover.connect_closed(move |_| {
+            if let Some(popover) = cascade_weak.upgrade() {
+                popover.popdown();
+            }
+        });
         let win_weak = win.downgrade();
         popover.connect_closed(move |_| {
             if let Some(win) = win_weak.upgrade()
@@ -1459,8 +1586,15 @@ impl TrackMenu {
         win.imp().track_menu_overlay.add_overlay(&popover);
         let menu = Self {
             popover,
+            playlist_popover,
             stack,
             playlists,
+            cascading_playlists,
+            add_playlist_btn: add_playlist_btn.expect("add playlist button"),
+            remove_from_playlist_btn,
+            remove_from_playlist_label,
+            pin_song_btn,
+            pin_song_label,
             back_label,
             play_next_label,
             play_last_label,
@@ -1478,6 +1612,8 @@ impl TrackMenu {
             album_label,
             track_info_label,
             copy_label,
+            embed_btn: embed_btn.expect("embed button"),
+            embed_label,
             target: Default::default(),
             anchor: Default::default(),
             active_hover_hold: RefCell::new(None),
@@ -1529,7 +1665,8 @@ impl TrackMenu {
         }
         let state = &win.imp().track_table_state;
         let favorite = state.favorites.borrow().contains(&target.id);
-        let in_library = target.library_id(state).is_some();
+        let library_id = target.library_id(state);
+        let in_library = library_id.is_some();
         self.play_next_label.set_label(am_core::tr("Play Next"));
         self.play_last_label.set_label(am_core::tr("Play Last"));
         self.add_playlist_label
@@ -1564,10 +1701,29 @@ impl TrackMenu {
         self.album_btn.set_visible(target.album_action.is_some());
         self.track_info_label.set_label(am_core::tr("Track Info"));
         self.copy_label.set_label(am_core::tr("Copy Link"));
+        self.embed_label.set_label(am_core::tr("Copy Embed Code"));
+        self.embed_btn
+            .set_visible(target.public_catalog_id(state).is_some());
+        self.remove_from_playlist_label
+            .set_label(am_core::tr("Remove from Playlist"));
+        self.remove_from_playlist_btn
+            .set_visible(target.playlist_remove.is_some());
+        self.pin_song_btn.set_visible(in_library);
+        self.pin_song_label.set_label(am_core::tr(
+            if library_id
+                .as_deref()
+                .is_some_and(|id| win.is_song_pinned(id))
+            {
+                "Unpin Song"
+            } else {
+                "Pin Song"
+            },
+        ));
         self.back_label.set_label(am_core::tr("‹  Track Actions"));
         self.stack.set_visible_child_name("actions");
         *self.target.borrow_mut() = Some(target.clone());
         self.anchor.set(anchor);
+        self.set_playlists(win);
         self.popover.set_pointing_to(Some(&rect));
         self.popover.popup();
     }
@@ -1576,13 +1732,81 @@ impl TrackMenu {
         while let Some(child) = self.playlists.first_child() {
             self.playlists.remove(&child);
         }
+        while let Some(child) = self.cascading_playlists.first_child() {
+            self.cascading_playlists.remove(&child);
+        }
+        let new_playlist = context_menu::context_menu_action_button(
+            &context_menu::context_menu_label(am_core::tr("New Playlist")),
+            &context_menu::context_menu_icon("list-add-symbolic"),
+        );
+        let win_weak = win.downgrade();
+        new_playlist.connect_clicked(move |_| {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let track_id = win.imp().track_table_state.menu.get().and_then(|menu| {
+                menu.target
+                    .borrow()
+                    .as_ref()
+                    .map(|target| target.id.clone())
+            });
+            let Some(track_id) = track_id else {
+                return;
+            };
+            context_menu::present_new_playlist_dialog(&win, move |name, description| {
+                UiAction::CreatePlaylistWithTracks {
+                    name,
+                    description,
+                    track_ids: vec![track_id],
+                }
+            });
+        });
+        self.playlists.append(&new_playlist);
+        let cascade_new_playlist = context_menu::context_menu_action_button(
+            &context_menu::context_menu_label(am_core::tr("New Playlist")),
+            &context_menu::context_menu_icon("list-add-symbolic"),
+        );
+        let win_weak = win.downgrade();
+        let playlist_popover_weak = self.playlist_popover.downgrade();
+        cascade_new_playlist.connect_clicked(move |_| {
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let track_id = win.imp().track_table_state.menu.get().and_then(|menu| {
+                menu.target
+                    .borrow()
+                    .as_ref()
+                    .map(|target| target.id.clone())
+            });
+            let Some(track_id) = track_id else {
+                return;
+            };
+            let popover_weak = playlist_popover_weak.clone();
+            context_menu::present_new_playlist_dialog(&win, move |name, description| {
+                if let Some(popover) = popover_weak.upgrade() {
+                    popover.popdown();
+                }
+                UiAction::CreatePlaylistWithTracks {
+                    name,
+                    description,
+                    track_ids: vec![track_id],
+                }
+            });
+        });
+        self.cascading_playlists.append(&cascade_new_playlist);
         let playlists = win.imp().sidebar_playlists.borrow();
-        if playlists.is_empty() {
+        let editable_playlists = playlists
+            .iter()
+            .filter(|playlist| playlist.can_edit == Some(true) && !playlist.is_favorite_songs);
+        if editable_playlists.clone().next().is_none() {
             let label = track_menu_label(am_core::tr("No playlists available"));
             label.add_css_class("dim-label");
             self.playlists.append(&label);
+            let cascade_label = track_menu_label(am_core::tr("No playlists available"));
+            cascade_label.add_css_class("dim-label");
+            self.cascading_playlists.append(&cascade_label);
         }
-        for playlist in playlists.iter() {
+        for playlist in editable_playlists {
             let label = track_menu_label(&playlist.name);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_max_width_chars(30);
@@ -1604,6 +1828,31 @@ impl TrackMenu {
                 }
             });
             self.playlists.append(&button);
+            let cascade_label = track_menu_label(&playlist.name);
+            cascade_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            cascade_label.set_max_width_chars(30);
+            let cascade_button = track_menu_button(&cascade_label);
+            let playlist_id = playlist.id.clone();
+            let playlist_name = playlist.name.clone();
+            let weak = win.downgrade();
+            let popover_weak = self.playlist_popover.downgrade();
+            cascade_button.connect_clicked(move |_| {
+                if let Some(win) = weak.upgrade()
+                    && let Some(menu) = win.imp().track_table_state.menu.get()
+                    && let Some(target) = menu.target.borrow().as_ref()
+                {
+                    win.emit_action(UiAction::AddTrackToPlaylistTarget {
+                        track_id: target.id.clone(),
+                        playlist_id: playlist_id.clone(),
+                        playlist_name: playlist_name.clone(),
+                    });
+                    menu.popover.popdown();
+                    if let Some(popover) = popover_weak.upgrade() {
+                        popover.popdown();
+                    }
+                }
+            });
+            self.cascading_playlists.append(&cascade_button);
         }
     }
 
@@ -1615,10 +1864,37 @@ impl TrackMenu {
         let state = &win.imp().track_table_state;
         let track_id = target.id.clone();
         let action = match entry {
+            TrackMenuEntry::RemoveFromPlaylist => {
+                let Some((playlist_id, position)) = target.playlist_remove.as_ref() else {
+                    self.popover.popdown();
+                    return;
+                };
+                UiAction::RemoveTrackFromPlaylist {
+                    playlist_id: playlist_id.clone(),
+                    track_id,
+                    position: *position,
+                }
+            }
+            TrackMenuEntry::PinSong => {
+                let Some(song_id) = target.library_id(state) else {
+                    self.popover.popdown();
+                    return;
+                };
+                UiAction::TogglePinSong {
+                    pinned: !win.is_song_pinned(&song_id),
+                    song_id,
+                }
+            }
             TrackMenuEntry::Next => UiAction::EnqueueTrackNext { track_id },
             TrackMenuEntry::Last => UiAction::EnqueueTrack { track_id },
             TrackMenuEntry::Playlist => {
-                self.stack.set_visible_child_name("playlists");
+                context_menu::show_playlist_picker(
+                    win,
+                    &self.popover,
+                    &self.playlist_popover,
+                    &self.stack,
+                    &self.add_playlist_btn,
+                );
                 return;
             }
             TrackMenuEntry::Station => UiAction::CreateTrackStation { track_id },
@@ -1653,6 +1929,13 @@ impl TrackMenu {
             }
             TrackMenuEntry::TrackInfo => UiAction::OpenTrackInfo { track_id },
             TrackMenuEntry::Copy => UiAction::CopyTrackLink { track_id },
+            TrackMenuEntry::Embed => {
+                let Some(track_id) = target.public_catalog_id(state) else {
+                    self.popover.popdown();
+                    return;
+                };
+                UiAction::CopyTrackEmbedCode { track_id }
+            }
         };
         win.emit_action(action);
         self.popover.popdown();
@@ -1667,6 +1950,26 @@ impl TrackMenuTarget {
             .get(&self.id)
             .cloned()
             .unwrap_or_else(|| self.fallback_library_id.clone())
+    }
+
+    fn public_catalog_id(&self, state: &TrackTableState) -> Option<String> {
+        if !self.id.is_empty() && self.id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Some(self.id.clone());
+        }
+        if !self.id.starts_with("i.") {
+            return None;
+        }
+        let mappings = state.library_ids.borrow();
+        let mut matches = mappings
+            .iter()
+            .filter(|(catalog_id, library_id)| {
+                library_id.as_deref() == Some(self.id.as_str())
+                    && !catalog_id.is_empty()
+                    && catalog_id.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .map(|(catalog_id, _)| catalog_id.clone());
+        let catalog_id = matches.next()?;
+        matches.next().is_none().then_some(catalog_id)
     }
 }
 
@@ -1783,5 +2086,38 @@ mod column_layout_tests {
             (compact.lead, compact.song, compact.duration, compact.menu),
             (LEAD_COLUMN, SONG_COLUMN, None, MENU_COLUMN)
         );
+    }
+
+    #[test]
+    fn library_track_embed_requires_a_unique_public_catalog_mapping() {
+        let state = TrackTableState::default();
+        let target = |id: &str| TrackMenuTarget {
+            id: id.to_owned(),
+            fallback_library_id: Some(id.to_owned()),
+            artist_action: None,
+            album_action: None,
+            playlist_remove: None,
+        };
+
+        assert_eq!(
+            target("12345").public_catalog_id(&state).as_deref(),
+            Some("12345")
+        );
+        assert_eq!(target("").public_catalog_id(&state), None);
+        assert_eq!(target("i.private").public_catalog_id(&state), None);
+
+        state
+            .library_ids
+            .borrow_mut()
+            .insert("67890".to_owned(), Some("i.public-song".to_owned()));
+        assert_eq!(
+            target("i.public-song").public_catalog_id(&state).as_deref(),
+            Some("67890")
+        );
+        state
+            .library_ids
+            .borrow_mut()
+            .insert("67891".to_owned(), Some("i.public-song".to_owned()));
+        assert_eq!(target("i.public-song").public_catalog_id(&state), None);
     }
 }

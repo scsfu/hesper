@@ -88,6 +88,7 @@
   transition: background-color 380ms ease-in-out, border-color 380ms ease-in-out;
 }
 
+overlay-split-view.hesper-queue-split,
 .hesper-navigation-split.collapsed,
 .hesper-navigation-split.hesper-sidebar-collapsed {
   --sidebar-bg-color: var(--hesper-drawer-bg);
@@ -96,6 +97,7 @@
   --shade-color: rgba(0, 0, 0, 0.24);
 }
 
+.hesper-light overlay-split-view.hesper-queue-split,
 .hesper-light .hesper-navigation-split.collapsed,
 .hesper-light .hesper-navigation-split.hesper-sidebar-collapsed {
   --sidebar-bg-color: var(--hesper-drawer-bg);
@@ -104,30 +106,27 @@
   --shade-color: rgba(0, 0, 0, 0.14);
 }
 
+overlay-split-view.hesper-queue-split > dimming,
 overlay-split-view.hesper-navigation-split > dimming {
   background-color: rgba(0, 0, 0, 0.24);
   background-image: none;
 }
 
+.hesper-light overlay-split-view.hesper-queue-split > dimming,
 .hesper-light overlay-split-view.hesper-navigation-split > dimming {
   background-color: rgba(0, 0, 0, 0.14);
   background-image: none;
 }
 
-.hesper-navigation-split.collapsed > .sidebar-pane,
-.hesper-navigation-split.collapsed > .sidebar-pane:backdrop,
-.hesper-navigation-split.hesper-sidebar-collapsed > .sidebar-pane,
-.hesper-navigation-split.hesper-sidebar-collapsed > .sidebar-pane:backdrop {
+overlay-split-view.hesper-queue-split > .overlay-pane,
+overlay-split-view.hesper-navigation-split > .overlay-pane {
   background-color: var(--hesper-drawer-bg);
-  box-shadow: 4px 0px 24px rgba(0, 0, 0, 0.38), 1px 0px 6px rgba(0, 0, 0, 0.22);
+  box-shadow: 0px 0px 24px rgba(0, 0, 0, 0.38), 0px 0px 6px rgba(0, 0, 0, 0.22);
 }
 
-.hesper-light .hesper-navigation-split.collapsed > .sidebar-pane,
-.hesper-light .hesper-navigation-split.collapsed > .sidebar-pane:backdrop,
-.hesper-light .hesper-navigation-split.hesper-sidebar-collapsed > .sidebar-pane,
-.hesper-light .hesper-navigation-split.hesper-sidebar-collapsed > .sidebar-pane:backdrop {
-  background-color: var(--hesper-drawer-bg);
-  box-shadow: 4px 0px 20px rgba(0, 0, 0, 0.16), 1px 0px 4px rgba(0, 0, 0, 0.08);
+.hesper-light overlay-split-view.hesper-queue-split > .overlay-pane,
+.hesper-light overlay-split-view.hesper-navigation-split > .overlay-pane {
+  box-shadow: 0px 0px 20px rgba(0, 0, 0, 0.16), 0px 0px 4px rgba(0, 0, 0, 0.08);
 }
 
 .hesper-navigation-split.collapsed .hesper-sidebar-surface,
@@ -377,7 +376,7 @@ headerbar.hesper-content-header button.hesper-content-back > image {
   transform: translateX(-0.5px);
 }
 
-/* 侧边栏官方三大分组、胶囊行与用户歌单列表 */
+/* 侧边栏官方三大分组、胶囊行与用户播放列表 */
 .hesper-nav-section-header {
   padding: 10px 20px 2px 20px;
   font-size: 11px;
@@ -1800,20 +1799,18 @@ scrollbar.hesper-library-artists-scrollbar {
   padding: 4px 0px;
 }
 
-/* 右侧柔和半透明播放列表抽屉（消除 Adwaita 边栏外框与内部盒子双层色差，统一单层连贯半透明面板） */
-overlay-split-view.hesper-queue-split {
-  --sidebar-bg-color: transparent;
-  --sidebar-border-color: transparent;
-  --sidebar-shade-color: rgba(0, 0, 0, 0.16);
-}
-
+/* 待播清单与播放历史沿用主导航抽屉的全不透明 M3 表面。 */
 .hesper-queue-drawer {
-  background-color: alpha(var(--hesper-surface-container), 0.94);
+  background-color: var(--hesper-drawer-bg);
   border: none;
-  border-left: 1px solid alpha(currentColor, 0.08);
+  border-left: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 0px;
   padding: 14px 12px 12px 12px;
   backdrop-filter: none;
+}
+
+.hesper-light .hesper-queue-drawer {
+  border-left-color: rgba(0, 0, 0, 0.10);
 }
 
 .hesper-queue-drawer button.hesper-drawer-close > image {
@@ -1920,13 +1917,28 @@ button.hesper-drawer-mode-pill.hesper-mode-active {
 }
 
 .hesper-window .hesper-drawer-list > row:hover > .hesper-drawer-row-content {
-  background-color: alpha(currentColor, 0.06);
+  background-color: var(--hesper-surface-container-high);
   border-radius: 12px;
 }
 
 .hesper-window .hesper-drawer-row-current > .hesper-drawer-row-content {
-  background-color: alpha(var(--accent-bg-color), 0.15);
+  background-color: var(--hesper-secondary-container);
   border-radius: 12px;
+}
+
+.hesper-queue-drag-handle {
+  color: var(--hesper-on-surface-muted);
+  margin-left: 2px;
+  margin-right: 2px;
+}
+
+.hesper-drawer-row-drop-target > .hesper-drawer-row-content {
+  background-color: var(--hesper-secondary-container);
+  box-shadow: inset 0px 2px 0px var(--accent-bg-color);
+}
+
+.hesper-drawer-row-drop-target.hesper-drawer-row-drop-below > .hesper-drawer-row-content {
+  box-shadow: inset 0px -2px 0px var(--accent-bg-color);
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider {

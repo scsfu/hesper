@@ -124,7 +124,7 @@ pub fn tr_for(lang: ResolvedLanguage, msgid: &'static str) -> &'static str {
 
 /// 双向 UI 文本翻译：若 `current` 命中中英词典中的任一侧，则返回目标语言文案。
 ///
-/// 对于未收录的动态内容（曲目名、艺人名、歌单名、路径等）返回 `None`，确保永不误改用户数据。
+/// 对于未收录的动态内容（曲目名、艺人名、播放列表名、路径等）返回 `None`，确保永不误改用户数据。
 pub fn translate_ui_text(current: &str, target: ResolvedLanguage) -> Option<&'static str> {
     if current.is_empty() {
         return None;
@@ -209,7 +209,7 @@ pub fn format_count_for(unit: CountUnit, count: usize, lang: ResolvedLanguage) -
                 format!("{count} mixes")
             }
         }
-        (CountUnit::Mixes, ResolvedLanguage::ZhCn) => format!("{count} 个专属歌单"),
+        (CountUnit::Mixes, ResolvedLanguage::ZhCn) => format!("{count} 个专属播放列表"),
         (CountUnit::Items, ResolvedLanguage::En) => {
             if count == 1 {
                 "1 item".to_owned()
@@ -261,7 +261,7 @@ pub fn translate_count_text(current: &str, target: ResolvedLanguage) -> Option<S
             CountUnit::Playlists,
             &[" playlists", " playlist", " 个播放列表"],
         ),
-        (CountUnit::Mixes, &[" mixes", " mix", " 个专属歌单"]),
+        (CountUnit::Mixes, &[" mixes", " mix", " 个专属播放列表"]),
         (CountUnit::Items, &[" items", " item", " 项内容"]),
         (CountUnit::Stations, &[" stations", " station", " 个电台"]),
         (CountUnit::Shelves, &[" sections", " section", " 个栏目"]),
@@ -346,7 +346,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Sign In for Personalized Home", "登录以查看个性化主页"),
     (
         "Open Account & Wrapper to access personalized picks, recently played items, and personal mixes, or browse New and Search.",
-        "打开“账号与 Wrapper”登录后可查看个性化推荐、最近播放与专属歌单，也可先浏览“新发现”与“搜索”。",
+        "打开“账号与 Wrapper”登录后可查看个性化推荐、最近播放与专属播放列表，也可先浏览“新发现”与“搜索”。",
     ),
     ("Account & Wrapper", "账号与 Wrapper"),
     ("Explore New", "探索新发现"),
@@ -414,10 +414,10 @@ pub const CATALOG: &[(&str, &str)] = &[
         "No saved songs were returned for your library.",
         "你的资料库中暂未返回已保存的歌曲。",
     ),
-    ("No Made For You Mixes", "暂无专属推荐歌单"),
+    ("No Made For You Mixes", "暂无专属推荐播放列表"),
     (
         "Personal mix playlists will appear here when available.",
-        "专属推荐歌单可用后将显示在这里。",
+        "专属推荐播放列表可用后将显示在这里。",
     ),
     ("No Saved Playlists", "暂无已保存播放列表"),
     (
@@ -464,6 +464,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     // Queue Drawer & Player Bar & Lyrics Page
     ("Up Next", "待播清单"),
     ("History", "播放历史"),
+    ("Drag to reorder Up Next", "拖动以调整待播顺序"),
     ("Clear current list", "清空当前列表"),
     ("Close Playlist Drawer (Esc)", "关闭待播抽屉（Esc）"),
     ("Shuffle: Off", "随机播放：关"),
@@ -624,7 +625,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Play Next", "插播"),
     ("Play Last", "最后播放"),
     ("Play Later", "稍后播放"),
-    ("Add to Playlist", "添加到歌单"),
+    ("Add to Playlist", "添加到播放列表"),
+    ("Choose a playlist for", "选择要加入播放列表的曲目："),
     ("No playlists available", "暂无可用播放列表"),
     ("‹  Track Actions", "‹  曲目操作"),
     ("‹  Back", "‹  返回"),
@@ -633,10 +635,32 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Go to Artist", "前往艺人"),
     ("Go to Album", "前往专辑"),
     ("Open Playlist", "打开播放列表"),
+    ("Edit Playlist", "编辑播放列表"),
+    ("Delete Playlist", "删除播放列表"),
+    ("Remove Playlist", "移除播放列表"),
+    ("Removed playlist from Library", "已从资料库中移除播放列表"),
+    ("Playlist updated", "播放列表已更新"),
+    ("Playlist deleted", "播放列表已删除"),
+    ("Name", "名称"),
+    ("Description", "描述"),
+    ("New Playlist", "新建播放列表"),
+    ("Playlist Name", "播放列表名称"),
+    ("Create", "创建"),
+    (
+        "Delete playlist from your library?",
+        "确定从资料库中删除此播放列表吗？",
+    ),
+    (
+        "Remove playlist from your library?",
+        "确定从资料库中移除此播放列表吗？",
+    ),
+    ("Delete", "删除"),
     ("Pin Playlist", "置顶播放列表"),
     ("Unpin Playlist", "取消置顶播放列表"),
     ("Add to Library", "添加到资料库"),
-    ("Add to Playlist…", "添加到歌单…"),
+    ("Add to Playlist…", "添加到播放列表…"),
+    ("Remove from Playlist", "从播放列表中移除"),
+    ("Copy Embed Code", "拷贝嵌入代码"),
     ("Copy Link", "拷贝链接"),
     ("Track Info", "歌曲信息"),
     ("Create Station", "创建电台"),
@@ -654,6 +678,11 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Unpinned artist", "已取消置顶艺人"),
     ("Pin Album", "置顶专辑"),
     ("Unpin Album", "取消置顶专辑"),
+    ("Updating playlist…", "正在更新播放列表…"),
+    ("Pin Song", "置顶歌曲"),
+    ("Unpin Song", "取消置顶歌曲"),
+    ("Pinned song", "已置顶歌曲"),
+    ("Unpinned song", "已取消置顶歌曲"),
     ("Pinned album", "已置顶专辑"),
     ("Unpinned album", "已取消置顶专辑"),
     ("Added to Favorites", "已添加到喜爱"),
@@ -1094,8 +1123,25 @@ mod tests {
             "Go to Artist",
             "Go to Album",
             "Open Playlist",
+            "Edit Playlist",
+            "Delete Playlist",
+            "Remove Playlist",
+            "Removed playlist from Library",
+            "Playlist updated",
+            "Playlist deleted",
+            "Delete playlist from your library?",
+            "Remove playlist from your library?",
+            "Delete",
+            "Name",
+            "Description",
+            "New Playlist",
+            "Playlist Name",
+            "Create",
+            "Save",
             "Track Info",
             "Copy Link",
+            "Copy Embed Code",
+            "Remove from Playlist",
             "More Artist Actions",
             "Explicit",
             "No public Apple Music station link available",

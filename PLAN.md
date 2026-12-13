@@ -462,6 +462,12 @@ pub struct DynamicPalette {
 
 ---
 
+## Issue #18 的非破坏性契约扩展
+
+- `HesperConfig` 增加默认空的 `pinned_song_ids`，与既有播放列表、艺人和专辑置顶一样，仅保存本机资料库排序偏好。旧配置通过 `serde(default)` 兼容，不调用 Apple Music 置顶写接口。
+- `QueueEngine::move_at(from_idx, to_idx)` 允许调整当前曲目之后的手动待播项。保持当前曲目、播放位置和自动推荐边界不变，随机播放时拒绝重排，返回值表示是否实际变更。
+- 保持既有音频、时钟、解密及歌词渲染契约不变。上述扩展以离线单元测试和完整 workspace 门禁验收。
+
 ## 5. 审批门禁
 
 > [!IMPORTANT]

@@ -72,6 +72,7 @@ struct CollectionPendingRows {
     collection_id: String,
     album_number_width: Option<i32>,
     tracks: Vec<TrackListItem>,
+    base_index: usize,
     next_index: usize,
 }
 
@@ -270,7 +271,11 @@ impl LibraryTab {
 pub struct SidebarPlaylistItem {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
     pub is_favorite_songs: bool,
+    pub can_edit: Option<bool>,
+    pub can_delete: Option<bool>,
+    pub catalog_id: Option<String>,
 }
 
 /// 个人资料库页面视图模型。
@@ -421,6 +426,10 @@ pub struct CollectionViewModel {
     pub title: String,
     pub subtitle: String,
     pub description: Option<String>,
+    pub can_edit: Option<bool>,
+    pub can_delete: Option<bool>,
+    pub catalog_id: Option<String>,
+    pub is_favorite_songs: bool,
     pub artwork_url: Option<String>,
     pub album: Option<AlbumDetailViewModel>,
     pub tracks: Vec<TrackListItem>,
@@ -581,7 +590,34 @@ pub enum UiAction {
         playlist_id: String,
         playlist_name: String,
     },
+    CreatePlaylistAndAdd {
+        name: String,
+        description: String,
+        source_collection_id: String,
+        is_playlist: bool,
+    },
+    CreatePlaylistWithTracks {
+        name: String,
+        description: String,
+        track_ids: Vec<String>,
+    },
+    RemoveTrackFromPlaylist {
+        playlist_id: String,
+        track_id: String,
+        position: usize,
+    },
     AddPlaylistToLibrary {
+        playlist_id: String,
+    },
+    SavePlaylistEdits {
+        playlist_id: String,
+        name: String,
+        description: String,
+    },
+    DeletePlaylist {
+        playlist_id: String,
+    },
+    RemovePlaylistFromLibrary {
         playlist_id: String,
     },
     TogglePinPlaylist {
@@ -592,6 +628,16 @@ pub enum UiAction {
         collection_id: String,
         is_playlist: bool,
     },
+    CopyCollectionEmbedCode {
+        collection_id: String,
+        is_playlist: bool,
+    },
+    CopyTrackEmbedCode {
+        track_id: String,
+    },
+    ViewTrackCredits {
+        track_id: String,
+    },
     PlayArtistContext {
         artist_id: String,
         name: String,
@@ -600,6 +646,10 @@ pub enum UiAction {
     ToggleArtistFavoriteContext {
         artist_id: String,
         favorite: bool,
+    },
+    LoadArtistFavorite {
+        artist_id: String,
+        catalog_id: Option<String>,
     },
     CopyArtistLink {
         artist_id: String,
@@ -616,6 +666,10 @@ pub enum UiAction {
     },
     TogglePinAlbum {
         album_id: String,
+        pinned: bool,
+    },
+    TogglePinSong {
+        song_id: String,
         pinned: bool,
     },
     SetEntityFavorite {
@@ -772,6 +826,11 @@ pub enum UiAction {
     SetAutoplay(bool),
     PlayQueueIndex(usize),
     RemoveQueueIndex(usize),
+    MoveQueueIndex {
+        from: usize,
+        to: usize,
+        expected: Vec<(usize, String)>,
+    },
     ReplayHistoryTrack {
         track_id: String,
     },
@@ -890,8 +949,58 @@ impl fmt::Debug for UiAction {
                 .field("is_playlist", is_playlist)
                 .field("playlist_id", playlist_id)
                 .finish(),
+            Self::CreatePlaylistAndAdd {
+                name,
+                description,
+                source_collection_id,
+                is_playlist,
+            } => f
+                .debug_struct("CreatePlaylistAndAdd")
+                .field("name", name)
+                .field("description_len", &description.len())
+                .field("source_collection_id", source_collection_id)
+                .field("is_playlist", is_playlist)
+                .finish(),
+            Self::CreatePlaylistWithTracks {
+                name,
+                description,
+                track_ids,
+            } => f
+                .debug_struct("CreatePlaylistWithTracks")
+                .field("name", name)
+                .field("description_len", &description.len())
+                .field("track_count", &track_ids.len())
+                .finish(),
+            Self::RemoveTrackFromPlaylist {
+                playlist_id,
+                track_id,
+                position,
+            } => f
+                .debug_struct("RemoveTrackFromPlaylist")
+                .field("playlist_id", playlist_id)
+                .field("track_id", track_id)
+                .field("position", position)
+                .finish(),
             Self::AddPlaylistToLibrary { playlist_id } => f
                 .debug_struct("AddPlaylistToLibrary")
+                .field("playlist_id", playlist_id)
+                .finish(),
+            Self::RemovePlaylistFromLibrary { playlist_id } => f
+                .debug_struct("RemovePlaylistFromLibrary")
+                .field("playlist_id", playlist_id)
+                .finish(),
+            Self::SavePlaylistEdits {
+                playlist_id,
+                name,
+                description,
+            } => f
+                .debug_struct("SavePlaylistEdits")
+                .field("playlist_id", playlist_id)
+                .field("name", name)
+                .field("description_len", &description.len())
+                .finish(),
+            Self::DeletePlaylist { playlist_id } => f
+                .debug_struct("DeletePlaylist")
                 .field("playlist_id", playlist_id)
                 .finish(),
             Self::TogglePinPlaylist {
@@ -910,6 +1019,22 @@ impl fmt::Debug for UiAction {
                 .field("collection_id", collection_id)
                 .field("is_playlist", is_playlist)
                 .finish(),
+            Self::CopyCollectionEmbedCode {
+                collection_id,
+                is_playlist,
+            } => f
+                .debug_struct("CopyCollectionEmbedCode")
+                .field("collection_id", collection_id)
+                .field("is_playlist", is_playlist)
+                .finish(),
+            Self::CopyTrackEmbedCode { track_id } => f
+                .debug_struct("CopyTrackEmbedCode")
+                .field("track_id", track_id)
+                .finish(),
+            Self::ViewTrackCredits { track_id } => f
+                .debug_struct("ViewTrackCredits")
+                .field("track_id", track_id)
+                .finish(),
             Self::PlayArtistContext {
                 artist_id,
                 name,
@@ -927,6 +1052,14 @@ impl fmt::Debug for UiAction {
                 .debug_struct("ToggleArtistFavoriteContext")
                 .field("artist_id", artist_id)
                 .field("favorite", favorite)
+                .finish(),
+            Self::LoadArtistFavorite {
+                artist_id,
+                catalog_id,
+            } => f
+                .debug_struct("LoadArtistFavorite")
+                .field("artist_id", artist_id)
+                .field("catalog_id", catalog_id)
                 .finish(),
             Self::CopyArtistLink { artist_id } => f
                 .debug_struct("CopyArtistLink")
@@ -948,6 +1081,11 @@ impl fmt::Debug for UiAction {
             Self::TogglePinAlbum { album_id, pinned } => f
                 .debug_struct("TogglePinAlbum")
                 .field("album_id", album_id)
+                .field("pinned", pinned)
+                .finish(),
+            Self::TogglePinSong { song_id, pinned } => f
+                .debug_struct("TogglePinSong")
+                .field("song_id", song_id)
                 .field("pinned", pinned)
                 .finish(),
             Self::SetEntityFavorite { kind, id, favorite } => f
@@ -1137,6 +1275,11 @@ impl fmt::Debug for UiAction {
             Self::SetAutoplay(v) => f.debug_tuple("SetAutoplay").field(v).finish(),
             Self::PlayQueueIndex(idx) => f.debug_tuple("PlayQueueIndex").field(idx).finish(),
             Self::RemoveQueueIndex(idx) => f.debug_tuple("RemoveQueueIndex").field(idx).finish(),
+            Self::MoveQueueIndex { from, to, .. } => f
+                .debug_struct("MoveQueueIndex")
+                .field("from", from)
+                .field("to", to)
+                .finish(),
             Self::ReplayHistoryTrack { track_id } => f
                 .debug_struct("ReplayHistoryTrack")
                 .field("track_id", track_id)
@@ -1709,12 +1852,20 @@ mod imp {
         pub current_collection_id: RefCell<Option<String>>,
         pub current_collection_is_playlist: Cell<bool>,
         pub current_collection_in_library: Cell<bool>,
+        pub current_collection_can_edit: Cell<Option<bool>>,
+        pub current_collection_can_delete: Cell<Option<bool>>,
+        pub current_collection_catalog_id: RefCell<Option<String>>,
+        pub current_collection_description: RefCell<Option<String>>,
+        pub current_collection_is_favorite_songs: Cell<bool>,
         pub pinned_playlist_ids: RefCell<HashSet<String>>,
         pub current_artist_id: RefCell<Option<String>>,
         pub current_artist_catalog_id: RefCell<Option<String>>,
         pub loaded_artist_history_id: Cell<Option<u64>>,
         pub artist_top_songs_restore_request: Cell<Option<u64>>,
         pub current_artist_favorite: Cell<Option<bool>>,
+        pub artist_favorite_states: RefCell<HashMap<String, bool>>,
+        pub artist_catalog_mappings: RefCell<HashMap<String, String>>,
+        pub artist_favorite_pending: RefCell<HashSet<String>>,
         pub current_artist_top_songs: RefCell<Vec<TrackListItem>>,
         pub artist_top_songs_page: RefCell<Option<gtk::Box>>,
         pub artist_top_songs_scroll: RefCell<Option<gtk::ScrolledWindow>>,
@@ -1769,6 +1920,7 @@ mod imp {
             RefCell<HashMap<String, Vec<glib::WeakRef<HesperArtworkFrame>>>>,
         pub pinned_artist_ids: RefCell<HashSet<String>>,
         pub pinned_album_ids: RefCell<HashSet<String>>,
+        pub pinned_song_ids: RefCell<HashSet<String>>,
         pub favorited_collection_ids: RefCell<HashSet<String>>,
         pub track_row_indicators:
             RefCell<HashMap<String, Vec<glib::WeakRef<crate::HesperEqIndicator>>>>,
@@ -2032,12 +2184,20 @@ mod imp {
                 current_collection_id: RefCell::new(None),
                 current_collection_is_playlist: Cell::new(false),
                 current_collection_in_library: Cell::new(false),
+                current_collection_can_edit: Cell::new(None),
+                current_collection_can_delete: Cell::new(None),
+                current_collection_catalog_id: RefCell::new(None),
+                current_collection_description: RefCell::new(None),
+                current_collection_is_favorite_songs: Cell::new(false),
                 pinned_playlist_ids: RefCell::new(HashSet::new()),
                 current_artist_id: RefCell::new(None),
                 current_artist_catalog_id: RefCell::new(None),
                 loaded_artist_history_id: Cell::new(None),
                 artist_top_songs_restore_request: Cell::new(None),
                 current_artist_favorite: Cell::new(None),
+                artist_favorite_states: RefCell::default(),
+                artist_catalog_mappings: RefCell::default(),
+                artist_favorite_pending: RefCell::default(),
                 current_artist_top_songs: RefCell::new(Vec::new()),
                 artist_top_songs_page: RefCell::new(None),
                 artist_top_songs_scroll: RefCell::new(None),
@@ -2091,6 +2251,7 @@ mod imp {
                 collection_thumb_slots: RefCell::new(HashMap::new()),
                 pinned_artist_ids: RefCell::new(HashSet::new()),
                 pinned_album_ids: RefCell::new(HashSet::new()),
+                pinned_song_ids: RefCell::new(HashSet::new()),
                 favorited_collection_ids: RefCell::new(HashSet::new()),
                 track_row_indicators: RefCell::new(HashMap::new()),
                 track_row_widgets: RefCell::new(HashMap::new()),
@@ -2391,6 +2552,7 @@ impl HesperWindow {
         if imp.split_view.is_collapsed() {
             imp.split_view.add_css_class("hesper-sidebar-collapsed");
         }
+        self.sync_navigation_drawer_width();
         let win_weak = self.downgrade();
         imp.split_view.connect_collapsed_notify(move |split| {
             if split.is_collapsed() {
@@ -2399,7 +2561,20 @@ impl HesperWindow {
                 split.remove_css_class("hesper-sidebar-collapsed");
             }
             if let Some(win) = win_weak.upgrade() {
+                win.sync_navigation_drawer_width();
+                if split.is_collapsed() && win.is_queue_drawer_open() {
+                    split.set_show_sidebar(false);
+                }
                 win.sync_content_header();
+            }
+        });
+        let queue_split = imp.queue_drawer_split.downgrade();
+        imp.split_view.connect_show_sidebar_notify(move |split| {
+            if split.is_collapsed()
+                && split.shows_sidebar()
+                && let Some(queue_split) = queue_split.upgrade()
+            {
+                queue_split.set_show_sidebar(false);
             }
         });
         let split = imp.split_view.downgrade();
@@ -2783,6 +2958,12 @@ impl HesperWindow {
             .connect_show_sidebar_notify(move |split| {
                 if let Some(win) = win_weak.upgrade() {
                     let open = split.shows_sidebar();
+                    if open
+                        && win.imp().split_view.is_collapsed()
+                        && win.imp().split_view.shows_sidebar()
+                    {
+                        win.imp().split_view.set_show_sidebar(false);
+                    }
                     let prev = win.imp().suppress_drawer_sync.replace(true);
                     win.imp().player_bar.set_queue_drawer_open(open);
                     win.imp().lyrics_page.set_queue_drawer_open(open);
@@ -3362,6 +3543,22 @@ impl HesperWindow {
             } else {
                 &vm.items
             }
+        } else if vm.tab == LibraryTab::Songs {
+            let pinned = imp.pinned_song_ids.borrow();
+            if !pinned.is_empty() {
+                ordered_items = vm.items.clone();
+                ordered_items.sort_by_key(|item| {
+                    let library_id = item
+                        .track_row
+                        .as_ref()
+                        .and_then(|row| row.row_metadata.library_id.as_deref())
+                        .unwrap_or(&item.id);
+                    !pinned.contains(library_id)
+                });
+                &ordered_items
+            } else {
+                &vm.items
+            }
         } else {
             &vm.items
         };
@@ -3476,6 +3673,9 @@ impl HesperWindow {
     pub fn set_signed_in(&self, signed_in: bool) {
         let imp = self.imp();
         let was_signed_in = imp.signed_in.replace(signed_in);
+        if was_signed_in != signed_in {
+            self.clear_artist_menu_state();
+        }
         if signed_in {
             if imp.home_shelves_box.first_child().is_some() || !imp.home_loaded_once.get() {
                 imp.home_stack.set_visible_child_name("content");
@@ -3737,7 +3937,11 @@ impl HesperWindow {
             user_items.push(SidebarPlaylistItem {
                 id: trimmed_id.to_string(),
                 name: it.name.clone(),
+                description: it.description.clone(),
                 is_favorite_songs: false,
+                can_edit: it.can_edit,
+                can_delete: it.can_delete,
+                catalog_id: it.catalog_id.clone(),
             });
         }
         {
@@ -3806,10 +4010,31 @@ impl HesperWindow {
         });
         let weak = self.downgrade();
         imp.collection_library_btn.connect_clicked(move |_| {
-            if let Some(window) = weak.upgrade()
-                && let Some(album_id) = window.imp().current_collection_id.borrow().clone()
-            {
-                window.emit_album_library_action(&window.imp().collection_library_btn, album_id);
+            let Some(window) = weak.upgrade() else { return };
+            let imp = window.imp();
+            let Some(collection_id) = imp.current_collection_id.borrow().clone() else {
+                return;
+            };
+            if imp.current_collection_is_playlist.get() {
+                if imp.current_collection_is_favorite_songs.get() {
+                    return;
+                }
+                if imp.current_collection_in_library.get() {
+                    if imp.current_collection_can_delete.get() == Some(true) {
+                        window.emit_action(UiAction::RemovePlaylistFromLibrary {
+                            playlist_id: collection_id,
+                        });
+                    }
+                } else {
+                    let playlist_id = imp
+                        .current_collection_catalog_id
+                        .borrow()
+                        .clone()
+                        .unwrap_or(collection_id);
+                    window.emit_action(UiAction::AddPlaylistToLibrary { playlist_id });
+                }
+            } else {
+                window.emit_album_library_action(&imp.collection_library_btn, collection_id);
             }
         });
         let weak = self.downgrade();
@@ -3890,9 +4115,13 @@ impl HesperWindow {
         });
         let weak = self.downgrade();
         imp.artist_more_btn.connect_clicked(move |btn| {
-            if let Some(window) = weak.upgrade()
-                && let Some(target) = window.current_artist_context_target()
-            {
+            let Some(window) = weak.upgrade() else { return };
+            let target = match window.imp().content_stack.visible_child_name().as_deref() {
+                Some("collection") => window.current_collection_context_target(),
+                Some("artist") => window.current_artist_context_target(),
+                _ => None,
+            };
+            if let Some(target) = target {
                 window.open_entity_context_menu_for_widget(btn, target);
             }
         });
@@ -3986,11 +4215,19 @@ impl HesperWindow {
             .set_label(&metadata.join(" · "));
         imp.collection_subtitle_label
             .set_visible(!metadata.is_empty());
-        imp.collection_library_btn.set_visible(col.album.is_some());
-        self.set_album_in_library(
-            &col.id,
-            col.album.as_ref().is_some_and(|album| album.in_library),
-        );
+        if let Some(album) = &col.album {
+            imp.collection_library_btn.set_visible(true);
+            imp.collection_library_btn.set_sensitive(true);
+            Self::sync_album_library_button(&imp.collection_library_btn, album.in_library);
+        } else {
+            let in_library = imp.current_collection_in_library.get();
+            let is_fav_playlist = imp.current_collection_is_favorite_songs.get();
+            let can_remove = col.can_delete == Some(true) && !is_fav_playlist;
+            imp.collection_library_btn.set_visible(!is_fav_playlist);
+            imp.collection_library_btn
+                .set_sensitive(!in_library || can_remove);
+            Self::sync_playlist_library_button(&imp.collection_library_btn, in_library, can_remove);
+        }
 
         imp.collection_artwork_color
             .set(col.album.as_ref().and_then(|album| {
@@ -4138,6 +4375,25 @@ impl HesperWindow {
         }));
         if in_library {
             button.add_css_class("is-in-library");
+        } else {
+            button.remove_css_class("is-in-library");
+        }
+    }
+
+    fn sync_playlist_library_button(button: &gtk::Button, in_library: bool, can_remove: bool) {
+        button.set_icon_name(if in_library {
+            "object-select-symbolic"
+        } else {
+            "list-add-symbolic"
+        });
+        button.set_tooltip_text(Some(if in_library {
+            "Remove Playlist from Library"
+        } else {
+            "Add Playlist to Library"
+        }));
+        if in_library {
+            button.add_css_class("is-in-library");
+            button.set_sensitive(can_remove);
         } else {
             button.remove_css_class("is-in-library");
         }
@@ -4294,12 +4550,146 @@ impl HesperWindow {
     /// Update the artist favorite control when the corresponding result arrives.
     pub fn set_artist_favorite(&self, artist_id: &str, favorite: Option<bool>) {
         let imp = self.imp();
-        if imp.library_artist_catalog_id.borrow().as_deref() == Some(artist_id) {
+        let catalog_id = self.artist_catalog_id_for_menu(artist_id);
+        let favorite = favorite
+            .or_else(|| self.artist_favorite_for_menu(artist_id, catalog_id.as_deref(), None));
+        if let Some(favorite) = favorite {
+            let aliases = imp
+                .artist_catalog_mappings
+                .borrow()
+                .iter()
+                .filter(|(_, mapped)| Some(mapped.as_str()) == catalog_id.as_deref())
+                .map(|(alias, _)| alias.clone())
+                .collect::<Vec<_>>();
+            let mut states = imp.artist_favorite_states.borrow_mut();
+            states.insert(artist_id.to_owned(), favorite);
+            if let Some(catalog_id) = &catalog_id {
+                states.insert(catalog_id.clone(), favorite);
+            }
+            for alias in aliases {
+                states.insert(alias, favorite);
+            }
+        }
+        if imp.library_artist_catalog_id.borrow().as_deref() == catalog_id.as_deref()
+            && catalog_id.is_some()
+        {
             self.set_library_artist_favorite(favorite);
         }
-        if imp.current_artist_catalog_id.borrow().as_deref() == Some(artist_id) {
+        if imp.current_artist_catalog_id.borrow().as_deref() == catalog_id.as_deref()
+            && catalog_id.is_some()
+        {
             self.sync_artist_favorite_button(favorite);
         }
+        self.refresh_artist_context_menu(artist_id, catalog_id.as_deref());
+    }
+
+    pub fn set_artist_favorite_state(
+        &self,
+        artist_id: &str,
+        catalog_id: Option<&str>,
+        favorite: Option<bool>,
+    ) {
+        let imp = self.imp();
+        imp.artist_favorite_pending.borrow_mut().remove(artist_id);
+        if let Some(catalog_id) = catalog_id {
+            imp.artist_favorite_pending.borrow_mut().remove(catalog_id);
+        }
+        if favorite.is_none() {
+            return;
+        }
+        if let Some(catalog_id) =
+            catalog_id.filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            imp.artist_favorite_pending.borrow_mut().remove(catalog_id);
+            imp.artist_catalog_mappings
+                .borrow_mut()
+                .insert(artist_id.to_owned(), catalog_id.to_owned());
+        }
+        self.set_artist_favorite(artist_id, favorite);
+    }
+
+    pub fn clear_artist_menu_state(&self) {
+        let imp = self.imp();
+        imp.artist_favorite_states.borrow_mut().clear();
+        imp.artist_catalog_mappings.borrow_mut().clear();
+        imp.artist_favorite_pending.borrow_mut().clear();
+        self.sync_artist_favorite_button(None);
+        self.set_library_artist_favorite(None);
+        self.refresh_artist_context_menu("", None);
+    }
+
+    pub(super) fn artist_catalog_id_for_menu(&self, artist_id: &str) -> Option<String> {
+        if !artist_id.is_empty() && artist_id.bytes().all(|byte| byte.is_ascii_digit()) {
+            Some(artist_id.to_owned())
+        } else {
+            self.imp()
+                .artist_catalog_mappings
+                .borrow()
+                .get(artist_id)
+                .cloned()
+        }
+    }
+
+    pub(super) fn artist_favorite_for_menu(
+        &self,
+        artist_id: &str,
+        catalog_id: Option<&str>,
+        fallback: Option<bool>,
+    ) -> Option<bool> {
+        let imp = self.imp();
+        let mapped = self.artist_catalog_id_for_menu(artist_id);
+        let catalog_id = catalog_id.or(mapped.as_deref());
+        let states = imp.artist_favorite_states.borrow();
+        let favorite = catalog_id
+            .and_then(|id| states.get(id))
+            .or_else(|| states.get(artist_id))
+            .copied();
+        drop(states);
+        favorite
+            .or_else(|| {
+                (catalog_id.is_some()
+                    && imp.library_artist_catalog_id.borrow().as_deref() == catalog_id)
+                    .then(|| imp.library_artist_is_favorite.get())
+                    .flatten()
+            })
+            .or_else(|| {
+                (catalog_id.is_some()
+                    && imp.current_artist_catalog_id.borrow().as_deref() == catalog_id)
+                    .then(|| imp.current_artist_favorite.get())
+                    .flatten()
+            })
+            .or(fallback)
+    }
+
+    pub(super) fn ensure_artist_favorite_state(&self, artist_id: &str, catalog_id: Option<&str>) {
+        let imp = self.imp();
+        if !imp.signed_in.get() || artist_id.is_empty() || artist_id.contains(['/', '?', '#']) {
+            return;
+        }
+        let catalog_id = catalog_id
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+            .map(ToOwned::to_owned)
+            .or_else(|| self.artist_catalog_id_for_menu(artist_id));
+        if let Some(catalog_id) = &catalog_id {
+            imp.artist_catalog_mappings
+                .borrow_mut()
+                .insert(artist_id.to_owned(), catalog_id.clone());
+        }
+        if self
+            .artist_favorite_for_menu(artist_id, catalog_id.as_deref(), None)
+            .is_some()
+            || (catalog_id.is_none() && !artist_id.starts_with("r."))
+        {
+            return;
+        }
+        let key = catalog_id.as_deref().unwrap_or(artist_id).to_owned();
+        if !imp.artist_favorite_pending.borrow_mut().insert(key) {
+            return;
+        }
+        self.emit_action(UiAction::LoadArtistFavorite {
+            artist_id: artist_id.to_owned(),
+            catalog_id,
+        });
     }
 
     fn sync_artist_favorite_button(&self, favorite: Option<bool>) {
@@ -4553,6 +4943,14 @@ impl HesperWindow {
         let Some(col) = collection else {
             *imp.current_collection_id.borrow_mut() = None;
             imp.current_collection_is_playlist.set(false);
+            imp.current_collection_in_library.set(false);
+            imp.current_collection_can_edit.set(None);
+            imp.current_collection_can_delete.set(None);
+            *imp.current_collection_catalog_id.borrow_mut() = None;
+            *imp.current_collection_description.borrow_mut() = None;
+            imp.current_collection_is_favorite_songs.set(false);
+            imp.collection_library_btn.set_visible(false);
+            imp.collection_more_btn.set_visible(false);
             self.bind_static_artwork_url(&imp.collection_artwork, None);
             imp.collection_play_all_btn.set_sensitive(false);
             imp.collection_shuffle_btn.set_sensitive(false);
@@ -4571,12 +4969,20 @@ impl HesperWindow {
                 || col.id.starts_with("p.")
                 || col.album.as_ref().is_some_and(|a| a.in_library),
         );
-        self.bind_static_artwork_url(&imp.collection_artwork, col.artwork_url.as_deref());
-        let is_fav_playlist = imp.favorite_playlist_id.borrow().as_deref() == Some(col.id.as_str())
+        imp.current_collection_can_edit.set(col.can_edit);
+        imp.current_collection_can_delete.set(col.can_delete);
+        *imp.current_collection_catalog_id.borrow_mut() = col.catalog_id.clone();
+        *imp.current_collection_description.borrow_mut() = col.description.clone();
+        let is_fav_playlist = col.is_favorite_songs
+            || imp.favorite_playlist_id.borrow().as_deref() == Some(col.id.as_str())
             || matches!(
                 col.title.trim().to_ascii_lowercase().as_str(),
                 "favorite songs" | "favourite songs" | "喜爱歌曲" | "喜爱的歌曲" | "喜愛的歌曲"
             );
+        imp.current_collection_is_favorite_songs
+            .set(is_fav_playlist);
+        imp.collection_more_btn.set_visible(false);
+        self.bind_static_artwork_url(&imp.collection_artwork, col.artwork_url.as_deref());
         let display_title = if is_fav_playlist {
             am_core::tr("Favorite Songs")
         } else {
@@ -4630,10 +5036,76 @@ impl HesperWindow {
                 collection_id: col.id.clone(),
                 album_number_width,
                 tracks: col.tracks.clone(),
+                base_index: 0,
                 next_index: initial_end,
             });
         }
         switch_stack_page(&imp.collection_stack, "loaded", 140);
+    }
+
+    /// Append a fetched collection page without clearing mounted rows or moving
+    /// the collection scroll position. The existing idle batcher still mounts
+    /// rows in fixed-size groups.
+    pub fn append_collection_tracks(
+        &self,
+        collection_id: &str,
+        start_index: usize,
+        tracks: &[TrackListItem],
+    ) {
+        let imp = self.imp();
+        if imp.current_collection_id.borrow().as_deref() != Some(collection_id) {
+            return;
+        }
+        if tracks.is_empty() {
+            return;
+        }
+        let mapped_start = imp
+            .collection_pending_rows
+            .borrow()
+            .as_ref()
+            .filter(|pending| pending.collection_id == collection_id)
+            .map_or(start_index, |pending| {
+                pending.base_index + pending.tracks.len()
+            });
+        if mapped_start != start_index {
+            return;
+        }
+        let album_number_width = if imp.current_collection_is_playlist.get() {
+            None
+        } else {
+            let max_number = tracks
+                .iter()
+                .enumerate()
+                .map(|(offset, track)| album_track_number(track, start_index + offset))
+                .max()
+                .unwrap_or_default();
+            Some(self.album_number_width(max_number))
+        };
+        {
+            let mut pending = imp.collection_pending_rows.borrow_mut();
+            if let Some(pending) = pending.as_mut()
+                && pending.collection_id == collection_id
+                && pending.base_index + pending.tracks.len() == start_index
+            {
+                pending.tracks.extend_from_slice(tracks);
+            } else {
+                if imp.collection_tracks_list.first_child().is_none() {
+                    if let Some(width) = album_number_width {
+                        self.append_album_track_table_header(&imp.collection_tracks_list, width);
+                    } else {
+                        self.append_track_table_header(&imp.collection_tracks_list);
+                    }
+                }
+                *pending = Some(CollectionPendingRows {
+                    collection_id: collection_id.to_owned(),
+                    album_number_width,
+                    tracks: tracks.to_vec(),
+                    base_index: start_index,
+                    next_index: 0,
+                });
+            }
+        }
+        self.schedule_collection_rows_append();
     }
 
     fn schedule_collection_rows_append(&self) {
@@ -4668,7 +5140,7 @@ impl HesperWindow {
 
     fn append_next_collection_rows_batch(&self) -> usize {
         let imp = self.imp();
-        let (collection_id, album_number_width, start_idx, batch) = {
+        let (collection_id, album_number_width, base_index, start_idx, batch) = {
             let mut slot = imp.collection_pending_rows.borrow_mut();
             let Some(pending) = slot.as_mut() else {
                 return 0;
@@ -4679,14 +5151,15 @@ impl HesperWindow {
             pending.next_index = end;
             let cid = pending.collection_id.clone();
             let width = pending.album_number_width;
+            let base_index = pending.base_index;
             if pending.next_index >= pending.tracks.len() {
                 *slot = None;
             }
-            (cid, width, start, batch)
+            (cid, width, base_index, start, batch)
         };
         let list = &imp.collection_tracks_list;
         for (offset, track) in batch.iter().enumerate() {
-            let global_idx = start_idx + offset;
+            let global_idx = base_index + start_idx + offset;
             let row = self.build_track_table_row(
                 track.into(),
                 album_number_width.map_or(TrackTableLayout::Songs, |width| {
@@ -5010,6 +5483,12 @@ impl HesperWindow {
         if tracks.is_empty() {
             imp.drawer_up_next_stack.set_visible_child_name("empty");
         } else {
+            let drag_group = Rc::new(QueueDragGroup {
+                snapshot: tracks
+                    .iter()
+                    .map(|track| (track.queue_index, track.track_id.clone()))
+                    .collect(),
+            });
             let mut autoplay_divider_inserted = false;
             for track in tracks {
                 if track.is_autoplay && !autoplay_divider_inserted {
@@ -5022,7 +5501,7 @@ impl HesperWindow {
                     40,
                     "hesper-drawer-thumb",
                 );
-                let drawer_row = build_drawer_queue_row(track, self, thumb);
+                let drawer_row = build_drawer_queue_row(track, self, thumb, &drag_group);
                 imp.drawer_up_next_list.append(&drawer_row);
             }
             imp.drawer_up_next_stack.set_visible_child_name("list");
@@ -5072,17 +5551,16 @@ impl HesperWindow {
         {
             let mut cache = imp.thumbnail_cache.borrow_mut();
             let mut order = imp.thumbnail_order.borrow_mut();
-            if !cache.contains_key(&cache_key) {
-                while cache.len() >= 256 {
-                    if let Some(oldest) = order.pop_front() {
-                        cache.remove(&oldest);
-                        imp.artwork_luminance.borrow_mut().remove(&oldest);
-                    } else {
-                        break;
-                    }
+            order.retain(|key| key != &cache_key);
+            while !cache.contains_key(&cache_key) && cache.len() >= 256 {
+                if let Some(oldest) = order.pop_front() {
+                    cache.remove(&oldest);
+                    imp.artwork_luminance.borrow_mut().remove(&oldest);
+                } else {
+                    break;
                 }
-                order.push_back(cache_key.clone());
             }
+            order.push_back(cache_key.clone());
             cache.insert(cache_key.clone(), texture.clone());
         }
         if let Some(luminance) = luminance {
@@ -5188,7 +5666,12 @@ impl HesperWindow {
     fn bind_frame_to_url(&self, frame: &HesperArtworkFrame, url: &str, target_px: u32) {
         let imp = self.imp();
         let cache_key = thumb_cache_key(url, target_px);
-        if let Some(tex) = imp.thumbnail_cache.borrow().get(&cache_key).cloned() {
+        let cached = imp.thumbnail_cache.borrow().get(&cache_key).cloned();
+        if let Some(tex) = cached {
+            let mut order = imp.thumbnail_order.borrow_mut();
+            order.retain(|key| key != &cache_key);
+            order.push_back(cache_key.clone());
+            drop(order);
             frame.set_texture(Some(&tex));
         } else {
             imp.thumb_slots
@@ -5590,6 +6073,19 @@ impl HesperWindow {
         }
     }
 
+    fn sync_navigation_drawer_width(&self) {
+        let imp = self.imp();
+        let split = &imp.split_view;
+        if split.is_collapsed() {
+            split.set_min_sidebar_width(imp.queue_drawer_split.min_sidebar_width());
+            split.set_max_sidebar_width(imp.queue_drawer_split.max_sidebar_width());
+            split.set_sidebar_width_fraction(0.45);
+        } else {
+            split.set_min_sidebar_width(272.0);
+            split.set_max_sidebar_width(272.0);
+        }
+    }
+
     fn sync_content_header(&self) {
         let imp = self.imp();
         let settings_visible =
@@ -5632,7 +6128,18 @@ impl HesperWindow {
         let artist_loaded = imp.content_stack.visible_child_name().as_deref() == Some("artist")
             && imp.artist_stack.visible_child_name().as_deref() == Some("loaded")
             && imp.current_artist_id.borrow().is_some();
-        imp.artist_more_btn.set_visible(artist_loaded);
+        let collection_loaded = imp.content_stack.visible_child_name().as_deref()
+            == Some("collection")
+            && imp.collection_stack.visible_child_name().as_deref() == Some("loaded")
+            && imp.current_collection_id.borrow().is_some();
+        imp.artist_more_btn
+            .set_visible(artist_loaded || collection_loaded);
+        imp.artist_more_btn
+            .set_tooltip_text(Some(if collection_loaded {
+                am_core::tr("More Actions")
+            } else {
+                am_core::tr("More Artist Actions")
+            }));
         if let Some(tooltip) = self.active_page_refresh_tooltip() {
             imp.content_refresh_btn.set_tooltip_text(Some(tooltip));
             imp.content_refresh_btn.set_visible(true);
@@ -5748,11 +6255,91 @@ impl HesperWindow {
                 full.push(SidebarPlaylistItem {
                     id: fav_id,
                     name: "Favorite Songs".to_string(),
+                    description: None,
                     is_favorite_songs: true,
+                    can_edit: Some(false),
+                    can_delete: Some(false),
+                    catalog_id: None,
                 });
             }
             full.extend(existing);
             self.set_sidebar_playlists(&full);
+        }
+    }
+
+    pub(super) fn playlist_metadata(
+        &self,
+        playlist_id: &str,
+    ) -> Option<(Option<bool>, Option<bool>, Option<String>)> {
+        let imp = self.imp();
+        if imp.current_collection_is_playlist.get()
+            && imp.current_collection_id.borrow().as_deref() == Some(playlist_id)
+        {
+            return Some((
+                imp.current_collection_can_edit.get(),
+                imp.current_collection_can_delete.get(),
+                imp.current_collection_catalog_id.borrow().clone(),
+            ));
+        }
+        imp.sidebar_playlists
+            .borrow()
+            .iter()
+            .find(|item| item.id == playlist_id)
+            .map(|item| (item.can_edit, item.can_delete, item.catalog_id.clone()))
+    }
+
+    pub(super) fn playlist_description(&self, playlist_id: &str) -> Option<String> {
+        let imp = self.imp();
+        if imp.current_collection_is_playlist.get()
+            && imp.current_collection_id.borrow().as_deref() == Some(playlist_id)
+        {
+            return imp.current_collection_description.borrow().clone();
+        }
+        imp.sidebar_playlists
+            .borrow()
+            .iter()
+            .find(|item| item.id == playlist_id)
+            .and_then(|item| item.description.clone())
+    }
+
+    pub(super) fn current_collection_catalog_id(&self) -> Option<String> {
+        self.imp().current_collection_catalog_id.borrow().clone()
+    }
+
+    pub fn apply_playlist_edit(&self, playlist_id: &str, name: &str, description: &str) {
+        let imp = self.imp();
+        let mut items = imp.sidebar_playlists.borrow().clone();
+        if let Some(item) = items.iter_mut().find(|item| item.id == playlist_id) {
+            item.name = name.to_owned();
+            item.description = Some(description.to_owned());
+        }
+        self.set_sidebar_playlists(&items);
+        if imp.current_collection_id.borrow().as_deref() == Some(playlist_id) {
+            imp.collection_title_label.set_label(name);
+            *imp.current_collection_description.borrow_mut() = Some(description.to_owned());
+        }
+    }
+
+    pub fn remove_playlist_from_library(&self, playlist_id: &str) {
+        let imp = self.imp();
+        let items: Vec<_> = imp
+            .sidebar_playlists
+            .borrow()
+            .iter()
+            .filter(|item| item.id != playlist_id)
+            .cloned()
+            .collect();
+        let pinned: Vec<_> = imp
+            .pinned_playlist_ids
+            .borrow()
+            .iter()
+            .filter(|id| id.as_str() != playlist_id)
+            .cloned()
+            .collect();
+        self.set_pinned_playlists(&pinned);
+        self.set_sidebar_playlists(&items);
+        if imp.current_collection_id.borrow().as_deref() == Some(playlist_id) {
+            self.navigate_to(SidebarPage::PlaylistsAll);
         }
     }
 
@@ -5828,6 +6415,37 @@ impl HesperWindow {
         self.imp().pinned_album_ids.borrow().contains(album_id)
     }
 
+    pub fn set_pinned_songs(&self, ids: &[String]) {
+        let imp = self.imp();
+        *imp.pinned_song_ids.borrow_mut() = ids.iter().cloned().collect();
+        let mut items = imp.library_tab_caches.borrow()[LibraryTab::Songs.index()]
+            .items
+            .clone();
+        if items.is_empty() {
+            return;
+        }
+        {
+            let pinned = imp.pinned_song_ids.borrow();
+            items.sort_by_key(|item| {
+                let library_id = item
+                    .track_row
+                    .as_ref()
+                    .and_then(|row| row.row_metadata.library_id.as_deref())
+                    .unwrap_or(&item.id);
+                !pinned.contains(library_id)
+            });
+        }
+        imp.library_tab_caches.borrow_mut()[LibraryTab::Songs.index()].items = items.clone();
+        imp.library_songs_pending_rows.borrow_mut().clear();
+        clear_list_box(&imp.library_songs_list);
+        self.prune_dead_thumb_slots();
+        self.enqueue_library_track_rows(&imp.library_songs_list, &items);
+    }
+
+    pub fn is_song_pinned(&self, song_id: &str) -> bool {
+        self.imp().pinned_song_ids.borrow().contains(song_id)
+    }
+
     /// 更新专辑/歌单的个人喜爱状态，供右键与 `...` 菜单同步显示「喜爱 / 取消喜爱」。
     pub fn set_collection_favorite(&self, id: &str, favorite: bool) {
         let mut set = self.imp().favorited_collection_ids.borrow_mut();
@@ -5865,8 +6483,8 @@ impl HesperWindow {
         let title = imp.collection_title_label.label().to_string();
         let subtitle = imp.collection_subtitle_label.label().to_string();
         if imp.current_collection_is_playlist.get() {
-            let is_favorite_songs =
-                imp.favorite_playlist_id.borrow().as_deref() == Some(id.as_str());
+            let is_favorite_songs = imp.current_collection_is_favorite_songs.get()
+                || imp.favorite_playlist_id.borrow().as_deref() == Some(id.as_str());
             Some(EntityContextTarget::Playlist {
                 is_library_playlist: id.starts_with("p."),
                 is_favorite_songs,
@@ -7290,25 +7908,6 @@ impl HesperWindow {
                     win.open_track_menu_at(anchor.as_ref(), rect, &target);
                 });
             } else {
-                let more_btn = gtk::Button::builder()
-                    .icon_name("view-more-symbolic")
-                    .tooltip_text(am_core::tr("More Actions"))
-                    .valign(gtk::Align::Center)
-                    .focus_on_click(false)
-                    .width_request(32)
-                    .build();
-                more_btn.add_css_class("flat");
-                more_btn.add_css_class("hesper-track-menu");
-                let ctx_item_btn = item.clone();
-                let win_weak = self.downgrade();
-                more_btn.connect_clicked(move |btn| {
-                    if let Some(win) = win_weak.upgrade()
-                        && let Some(target) = win.entity_target_from_item(&ctx_item_btn)
-                    {
-                        win.open_entity_context_menu_for_widget(btn, target);
-                    }
-                });
-                row.add_suffix(&more_btn);
                 let ctx_item = item.clone();
                 self.attach_right_click_menu(&row, move |win, rect| {
                     if let Some(target) = win.entity_target_from_item(&ctx_item) {
@@ -7860,6 +8459,7 @@ fn build_drawer_track_row(
     track: &TrackListItem,
     win: &HesperWindow,
     thumb: HesperArtworkFrame,
+    drag_group: Option<&Rc<QueueDragGroup>>,
     actions_widget: &impl IsA<gtk::Widget>,
     on_activate: impl Fn() + 'static,
 ) -> gtk::ListBoxRow {
@@ -7876,6 +8476,25 @@ fn build_drawer_track_row(
     outer.set_valign(gtk::Align::Center);
     thumb.set_valign(gtk::Align::Center);
     outer.append(&thumb);
+
+    if let Some(drag_group) = drag_group {
+        let can_reorder =
+            !track.is_current && !track.is_autoplay && !win.imp().playback_controls.get().shuffle;
+        if can_reorder {
+            let drag_handle = gtk::Image::from_icon_name("list-drag-handle-symbolic");
+            drag_handle.set_pixel_size(14);
+            drag_handle.set_tooltip_text(Some(am_core::tr("Drag to reorder Up Next")));
+            drag_handle.add_css_class("hesper-queue-drag-handle");
+            outer.append(&drag_handle);
+            attach_queue_reorder_drag(
+                &row,
+                &drag_handle,
+                track.queue_index,
+                drag_group,
+                &win.imp().action_tx,
+            );
+        }
+    }
 
     let meta_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     meta_box.add_css_class("hesper-drawer-meta");
@@ -7969,6 +8588,7 @@ fn build_drawer_queue_row(
     track: &TrackListItem,
     win: &HesperWindow,
     thumb: HesperArtworkFrame,
+    drag_group: &Rc<QueueDragGroup>,
 ) -> gtk::ListBoxRow {
     let remove_btn = gtk::Button::builder()
         .icon_name("list-remove-symbolic")
@@ -7989,9 +8609,16 @@ fn build_drawer_queue_row(
 
     let activate_tx = win.imp().action_tx.clone();
     let activate_idx = track.queue_index;
-    build_drawer_track_row(track, win, thumb, &remove_btn, move || {
-        let _ = activate_tx.try_send(UiAction::PlayQueueIndex(activate_idx));
-    })
+    build_drawer_track_row(
+        track,
+        win,
+        thumb,
+        Some(drag_group),
+        &remove_btn,
+        move || {
+            let _ = activate_tx.try_send(UiAction::PlayQueueIndex(activate_idx));
+        },
+    )
 }
 
 fn build_drawer_history_row(
@@ -8039,11 +8666,278 @@ fn build_drawer_history_row(
     actions_box.append(&remove_btn);
 
     let tid_row = track.track_id.clone();
-    build_drawer_track_row(track, win, thumb, &actions_box, move || {
+    build_drawer_track_row(track, win, thumb, None, &actions_box, move || {
         let _ = tx.try_send(UiAction::ReplayHistoryTrack {
             track_id: tid_row.clone(),
         });
     })
+}
+
+fn queue_drop_destination(from: usize, target: usize, drop_below: bool) -> Option<usize> {
+    let insertion = target.checked_add(usize::from(drop_below))?;
+    let destination = if from < insertion {
+        insertion.checked_sub(1)?
+    } else {
+        insertion
+    };
+    (destination != from).then_some(destination)
+}
+
+#[derive(Default)]
+struct QueueDragGroup {
+    snapshot: Vec<(usize, String)>,
+}
+
+struct QueueDragPayload {
+    group: Rc<QueueDragGroup>,
+    index: usize,
+}
+
+impl QueueDragPayload {
+    fn destination(
+        &self,
+        group: &Rc<QueueDragGroup>,
+        target: usize,
+        drop_below: bool,
+    ) -> Option<usize> {
+        if !Rc::ptr_eq(&self.group, group) {
+            return None;
+        }
+        queue_drop_destination(self.index, target, drop_below)
+    }
+}
+
+fn set_queue_drop_indicator(row: &gtk::ListBoxRow, y: f64) {
+    row.add_css_class("hesper-drawer-row-drop-target");
+    if y >= f64::from(row.height()) / 2.0 {
+        row.add_css_class("hesper-drawer-row-drop-below");
+    } else {
+        row.remove_css_class("hesper-drawer-row-drop-below");
+    }
+}
+
+#[cfg(test)]
+mod queue_drag_tests {
+    use super::*;
+    use am_core::AtomicClockStore;
+
+    #[test]
+    fn queue_drop_destination_accounts_for_row_half_and_removed_source() {
+        assert_eq!(queue_drop_destination(4, 1, false), Some(1));
+        assert_eq!(queue_drop_destination(4, 1, true), Some(2));
+        assert_eq!(queue_drop_destination(1, 4, false), Some(3));
+        assert_eq!(queue_drop_destination(1, 2, true), Some(2));
+        assert_eq!(queue_drop_destination(2, 2, false), None);
+        assert_eq!(queue_drop_destination(2, 2, true), None);
+        assert_eq!(queue_drop_destination(1, usize::MAX, true), None);
+    }
+
+    #[test]
+    fn queue_drop_destination_matches_before_and_after_insertion() {
+        for count in 1..16 {
+            for from in 0..count {
+                for target in 0..count {
+                    for below in [false, true] {
+                        let mut expected = (0..count).collect::<Vec<_>>();
+                        if from != target {
+                            let source = expected.remove(from);
+                            let insertion = expected.iter().position(|&i| i == target).unwrap()
+                                + usize::from(below);
+                            expected.insert(insertion, source);
+                        }
+                        let mut actual = (0..count).collect::<Vec<_>>();
+                        if let Some(destination) = queue_drop_destination(from, target, below) {
+                            let source = actual.remove(from);
+                            actual.insert(destination, source);
+                        }
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queue_drag_payload_rejects_replaced_queue_rows() {
+        let group = Rc::new(QueueDragGroup::default());
+        let payload = QueueDragPayload {
+            group: Rc::clone(&group),
+            index: 4,
+        };
+        assert_eq!(payload.destination(&group, 1, false), Some(1));
+        assert_eq!(
+            payload.destination(&Rc::new(QueueDragGroup::default()), 1, false),
+            None
+        );
+    }
+
+    #[test]
+    fn artist_favorite_menu_state_loads_once_and_tracks_catalog_aliases() {
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperArtistMenuFavoriteTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            win.set_signed_in(true);
+            while win.action_receiver().try_recv().is_ok() {}
+            win.ensure_artist_favorite_state("r.artist1", Some("12345"));
+            assert_eq!(
+                win.action_receiver().try_recv().ok(),
+                Some(UiAction::LoadArtistFavorite {
+                    artist_id: "r.artist1".into(),
+                    catalog_id: Some("12345".into()),
+                })
+            );
+            win.ensure_artist_favorite_state("r.artist1", Some("12345"));
+            assert!(win.action_receiver().try_recv().is_err());
+
+            win.set_artist_favorite_state("r.artist1", Some("12345"), Some(true));
+            assert_eq!(
+                win.artist_favorite_for_menu("r.artist1", Some("12345"), None),
+                Some(true)
+            );
+            win.set_artist_favorite("12345", Some(false));
+            assert_eq!(
+                win.artist_favorite_for_menu("r.artist1", Some("12345"), None),
+                Some(false)
+            );
+            win.clear_artist_menu_state();
+            assert_eq!(
+                win.artist_favorite_for_menu("r.artist1", Some("12345"), None),
+                None
+            );
+            win.close();
+        });
+    }
+
+    #[test]
+    fn artist_favorite_from_library_lookup_is_kept_without_public_mapping() {
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperArtistPrivateFavoriteTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            win.set_signed_in(true);
+            win.set_artist_favorite_state("r.private", None, Some(true));
+            assert_eq!(
+                win.artist_favorite_for_menu("r.private", None, None),
+                Some(true)
+            );
+            assert!(win.artist_catalog_id_for_menu("r.private").is_none());
+            win.close();
+        });
+    }
+
+    #[test]
+    fn narrow_navigation_and_playback_drawers_share_bounds_and_close_mutually() {
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperNarrowDrawerParity")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            imp.split_view.set_collapsed(true);
+            assert_eq!(
+                imp.split_view.min_sidebar_width(),
+                imp.queue_drawer_split.min_sidebar_width()
+            );
+            assert_eq!(
+                imp.split_view.max_sidebar_width(),
+                imp.queue_drawer_split.max_sidebar_width()
+            );
+            imp.split_view.set_show_sidebar(true);
+            assert!(!win.is_queue_drawer_open());
+            win.set_queue_drawer_open(true);
+            assert!(!imp.split_view.shows_sidebar());
+            imp.split_view.set_show_sidebar(true);
+            assert!(!win.is_queue_drawer_open());
+            imp.split_view.set_collapsed(false);
+            imp.split_view.set_show_sidebar(true);
+            win.set_queue_drawer_open(true);
+            assert!(imp.split_view.shows_sidebar());
+            imp.split_view.set_collapsed(true);
+            assert!(!imp.split_view.shows_sidebar());
+            assert!(win.is_queue_drawer_open());
+            win.close();
+        });
+    }
+}
+
+fn attach_queue_reorder_drag(
+    row: &gtk::ListBoxRow,
+    handle: &gtk::Image,
+    target_index: usize,
+    group: &Rc<QueueDragGroup>,
+    action_tx: &async_channel::Sender<UiAction>,
+) {
+    let drag_source = gtk::DragSource::new();
+    drag_source.set_actions(gdk::DragAction::MOVE);
+    let payload = glib::BoxedAnyObject::new(QueueDragPayload {
+        group: Rc::clone(group),
+        index: target_index,
+    });
+    let value = payload.to_value();
+    let provider = gdk::ContentProvider::for_value(&value);
+    drag_source.set_content(Some(&provider));
+    handle.add_controller(drag_source);
+
+    let drop_target =
+        gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
+    let row_weak = row.downgrade();
+    drop_target.connect_enter(move |_, _, y| {
+        if let Some(row) = row_weak.upgrade() {
+            set_queue_drop_indicator(&row, y);
+        }
+        gdk::DragAction::MOVE
+    });
+    let row_weak = row.downgrade();
+    drop_target.connect_motion(move |_, _, y| {
+        if let Some(row) = row_weak.upgrade() {
+            set_queue_drop_indicator(&row, y);
+        }
+        gdk::DragAction::MOVE
+    });
+    let row_weak = row.downgrade();
+    drop_target.connect_leave(move |_| {
+        if let Some(row) = row_weak.upgrade() {
+            row.remove_css_class("hesper-drawer-row-drop-target");
+            row.remove_css_class("hesper-drawer-row-drop-below");
+        }
+    });
+    let tx = action_tx.clone();
+    let row_weak = row.downgrade();
+    let group = Rc::clone(group);
+    drop_target.connect_drop(move |_, value, _, y| {
+        let Ok(payload) = value.get::<glib::BoxedAnyObject>() else {
+            return false;
+        };
+        let Ok(payload) = payload.try_borrow::<QueueDragPayload>() else {
+            return false;
+        };
+        let Some(row) = row_weak.upgrade() else {
+            return false;
+        };
+        row.remove_css_class("hesper-drawer-row-drop-target");
+        row.remove_css_class("hesper-drawer-row-drop-below");
+        let destination =
+            payload.destination(&group, target_index, y >= f64::from(row.height()) / 2.0);
+        let Some(to) = destination else {
+            return false;
+        };
+        tx.try_send(UiAction::MoveQueueIndex {
+            from: payload.index,
+            to,
+            expected: payload.group.snapshot.clone(),
+        })
+        .is_ok()
+    });
+    row.add_controller(drop_target);
 }
 
 #[cfg(test)]
@@ -8253,6 +9147,10 @@ mod tests {
                     title: "Album".into(),
                     subtitle: "Artist".into(),
                     description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
+                    is_favorite_songs: false,
                     artwork_url: Some(album_url.into()),
                     album: Some(AlbumDetailViewModel::default()),
                     tracks: Vec::new(),
@@ -8335,7 +9233,8 @@ mod tests {
             imp.content_menu_button.emit_clicked();
             win.allocate(500, 740, -1, None);
             assert!(imp.split_view.shows_sidebar());
-            assert_eq!(imp.split_view.sidebar().unwrap().width(), 272);
+            let drawer_width = imp.split_view.sidebar().unwrap().width();
+            assert!((300..=360).contains(&drawer_width));
             assert_eq!(imp.content_nav_page.width(), imp.split_view.width());
             assert_eq!(
                 imp.library_tabs_stack.visible_child_name().as_deref(),
@@ -8454,6 +9353,10 @@ mod tests {
             win.set_sidebar_playlists(&[SidebarPlaylistItem {
                 id: "p.cached".into(),
                 name: "Cached Playlist".into(),
+                description: None,
+                can_edit: Some(true),
+                can_delete: Some(true),
+                catalog_id: None,
                 is_favorite_songs: false,
             }]);
             win.set_library(&LibraryViewModel {
@@ -8516,20 +9419,30 @@ mod tests {
                     assert_eq!(win.track_menu_popover(), popover);
                     assert!(!popover.has_arrow());
                     assert!(popover.is_mapped());
-                    let stack = popover.child().and_downcast::<gtk::Stack>().unwrap();
+                    let stack = context_menu::popover_stack(&popover);
                     let mut entry = stack.visible_child().unwrap().first_child();
-                    let mut expected = vec![
+                    let mut expected = Vec::new();
+                    if library_label == "Remove from Library" {
+                        expected.push("Pin Song");
+                    }
+                    expected.extend([
                         library_label,
                         "Add to Playlist",
                         "Play Next",
                         "Play Last",
                         "Create Station",
                         favorite_label,
-                    ];
+                    ]);
                     if expect_suggest_less {
                         expected.push("Suggest Less");
                     }
-                    expected.extend(["Track Info", "Go to Artist", "Go to Album", "Copy Link"]);
+                    expected.extend([
+                        "Track Info",
+                        "Go to Artist",
+                        "Go to Album",
+                        "Copy Link",
+                        "Copy Embed Code",
+                    ]);
                     for text in expected {
                         while let Some(w) = entry.as_ref() {
                             if w.is::<gtk::Button>() && w.get_visible() {
@@ -8570,6 +9483,29 @@ mod tests {
             assert!(
                 matches!(win.action_receiver().try_recv(), Ok(UiAction::RemoveTrackFromLibrary { track_id, library_id }) if track_id == "456" && library_id == "i.saved")
             );
+            win.set_pinned_songs(&["i.saved".into()]);
+            drain();
+            let row = win.imp().library_songs_list.row_at_index(1).unwrap();
+            let grid = track_row_grid(&row);
+            grid.child_at(6, 0)
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            drain();
+            let stack = context_menu::popover_stack(&popover);
+            let mut child = stack.visible_child().unwrap().first_child();
+            let mut first_visible = None;
+            while let Some(widget) = child {
+                if let Some(button) = widget.downcast_ref::<gtk::Button>()
+                    && button.get_visible()
+                {
+                    first_visible = context_menu::button_menu_label(button);
+                    break;
+                }
+                child = widget.next_sibling();
+            }
+            assert_eq!(first_visible.as_deref(), Some("Unpin Song"));
+            popover.popdown();
             let other_row = win.imp().library_songs_list.row_at_index(2).unwrap();
             let other_grid = track_row_grid(&other_row);
             let other_menu = other_grid
@@ -8578,28 +9514,19 @@ mod tests {
                 .unwrap();
             other_menu.emit_clicked();
             assert_eq!(win.track_menu_popover(), popover);
-            let stack = popover.child().and_downcast::<gtk::Stack>().unwrap();
-            let actions = stack.visible_child().unwrap();
-            let button = actions
-                .observe_children()
-                .item(1)
-                .and_downcast::<gtk::Button>()
-                .unwrap();
-            button.emit_clicked();
-            assert_eq!(stack.visible_child_name().as_deref(), Some("playlists"));
-            let scroll = stack
-                .visible_child()
-                .unwrap()
-                .last_child()
-                .and_downcast::<gtk::ScrolledWindow>()
-                .unwrap();
-            let viewport = scroll.child().and_downcast::<gtk::Viewport>().unwrap();
-            let playlist = viewport
-                .child()
-                .unwrap()
-                .first_child()
-                .and_downcast::<gtk::Button>()
-                .unwrap();
+            let playlist_box = win.track_menu_cascade_playlists();
+            let mut playlist_child = playlist_box.first_child();
+            let playlist = loop {
+                let Some(widget) = playlist_child else {
+                    panic!("Cached Playlist target missing from cascade");
+                };
+                playlist_child = widget.next_sibling();
+                if let Some(button) = widget.downcast_ref::<gtk::Button>()
+                    && context_menu::button_menu_label(button).as_deref() == Some("Cached Playlist")
+                {
+                    break button.clone();
+                }
+            };
             playlist.emit_clicked();
             assert!(matches!(win.action_receiver().try_recv(),
                 Ok(UiAction::AddTrackToPlaylistTarget { track_id, playlist_id, playlist_name })
@@ -8658,6 +9585,10 @@ mod tests {
                 title: "Favorite Songs".into(),
                 subtitle: "Apple Music".into(),
                 description: None,
+                can_edit: None,
+                can_delete: None,
+                catalog_id: None,
+                is_favorite_songs: false,
                 artwork_url: None,
                 album: None,
                 tracks: vec![TrackListItem {
@@ -10322,21 +11253,37 @@ mod tests {
                 SidebarPlaylistItem {
                     id: "p.fav".to_string(),
                     name: "Favorite Songs".to_string(),
+                    description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
                     is_favorite_songs: true,
                 },
                 SidebarPlaylistItem {
                     id: "p.u1".to_string(),
                     name: "Late Night & Chill".to_string(),
+                    description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
                     is_favorite_songs: false,
                 },
                 SidebarPlaylistItem {
                     id: "p.u1".to_string(),
                     name: "Late Night & Chill".to_string(),
+                    description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
                     is_favorite_songs: false,
                 },
                 SidebarPlaylistItem {
                     id: "p.u2".to_string(),
                     name: "Focus Mix".to_string(),
+                    description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
                     is_favorite_songs: false,
                 },
             ]);
@@ -10677,6 +11624,10 @@ mod tests {
                     title: "Saved Album".to_string(),
                     subtitle: "Artist & Co".to_string(),
                     description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
+                    is_favorite_songs: false,
                     artwork_url: None,
                     album: Some(AlbumDetailViewModel {
                         artists: vec![
@@ -10969,6 +11920,14 @@ mod tests {
                 is_autoplay: false,
                 row_metadata: TrackRowMetadata::default(),
             };
+            let upcoming_track = TrackListItem {
+                track_id: "upcoming".to_string(),
+                title: "Upcoming Track".to_string(),
+                queue_index: 1,
+                is_current: false,
+                is_playing: false,
+                ..manual_track.clone()
+            };
             let autoplay_track = TrackListItem {
                 track_id: "124".to_string(),
                 title: "Related & Echo".to_string(),
@@ -10981,18 +11940,18 @@ mod tests {
                 is_playing: false,
                 is_current: false,
                 artwork_url: None,
-                queue_index: 1,
+                queue_index: 2,
                 is_autoplay: true,
                 row_metadata: TrackRowMetadata::default(),
             };
             win.set_queue(
-                &[manual_track.clone(), autoplay_track],
+                &[manual_track.clone(), upcoming_track, autoplay_track],
                 Some("来自 喜爱歌曲"),
             );
             win.set_history(std::slice::from_ref(&manual_track));
             assert!(win.imp().drawer_source_label.property::<bool>("visible"));
             assert_eq!(win.imp().drawer_source_label.label(), "来自 喜爱歌曲");
-            assert_eq!(win.imp().drawer_subtitle_label.label(), " · 2 tracks");
+            assert_eq!(win.imp().drawer_subtitle_label.label(), " · 3 tracks");
             let drawer_meta = win
                 .imp()
                 .drawer_source_label
@@ -11010,7 +11969,7 @@ mod tests {
                 win.imp().drawer_subtitle_label.ellipsize(),
                 gtk::pango::EllipsizeMode::None
             );
-            // row 0 = manual_track, row 1 = `正在自动播放类似音乐` 分割行, row 2 = autoplay_track
+            // row 0 = current, row 1 = reorderable manual, row 2 = autoplay divider, row 3 = autoplay.
             assert!(
                 win.imp()
                     .drawer_up_next_list
@@ -11018,14 +11977,33 @@ mod tests {
                     .expect("manual drawer row")
                     .has_css_class("hesper-drawer-row-current")
             );
+            let reorderable_row = win
+                .imp()
+                .drawer_up_next_list
+                .row_at_index(1)
+                .expect("upcoming manual row");
+            let row_content = reorderable_row
+                .child()
+                .and_downcast::<gtk::Box>()
+                .expect("queue row content");
+            let drag_handle = row_content
+                .first_child()
+                .and_then(|child| child.next_sibling())
+                .and_downcast::<gtk::Image>()
+                .expect("queue drag handle");
+            assert_eq!(
+                drag_handle.icon_name().as_deref(),
+                Some("list-drag-handle-symbolic")
+            );
+            assert_eq!(drag_handle.observe_controllers().n_items(), 1);
             assert!(
                 win.imp()
                     .drawer_up_next_list
-                    .row_at_index(1)
+                    .row_at_index(2)
                     .expect("autoplay divider row")
                     .has_css_class("hesper-drawer-divider")
             );
-            assert!(win.imp().drawer_up_next_list.row_at_index(2).is_some());
+            assert!(win.imp().drawer_up_next_list.row_at_index(3).is_some());
             assert!(
                 win.imp()
                     .drawer_history_list
@@ -12007,6 +12985,10 @@ mod tests {
                 title: "Big Playlist".into(),
                 subtitle: "120 songs".into(),
                 description: None,
+                can_edit: None,
+                can_delete: None,
+                catalog_id: None,
+                is_favorite_songs: false,
                 artwork_url: None,
                 album: None,
                 tracks: (0..120).map(make_track).collect(),
@@ -12104,6 +13086,10 @@ mod tests {
                 title: "Aligned Album".into(),
                 subtitle: "Artist".into(),
                 description: None,
+                can_edit: None,
+                can_delete: None,
+                catalog_id: None,
+                is_favorite_songs: false,
                 artwork_url: None,
                 album: Some(AlbumDetailViewModel::default()),
                 tracks: (0..5).map(make_track).collect(),
@@ -12225,6 +13211,50 @@ mod tests {
             assert_eq!(
                 imp.library_tab_caches.borrow()[LibraryTab::Albums.index()].items[0].id,
                 "l.alb2"
+            );
+
+            let mk_song = |id: &str, library_id: &str| SearchResultItem {
+                id: id.into(),
+                kind: SearchResultKind::Song,
+                title: id.into(),
+                subtitle: "Artist".into(),
+                artwork_url: None,
+                audio_traits: Vec::new(),
+                duration_ms: None,
+                preview_only: false,
+                track_row: Some(LibraryTrackRowMetadata {
+                    album: String::new(),
+                    row_metadata: TrackRowMetadata {
+                        library_id: Some(library_id.into()),
+                        ..Default::default()
+                    },
+                }),
+            };
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::Songs,
+                signed_in: true,
+                items: vec![mk_song("100", "i.first"), mk_song("200", "i.second")],
+                ..Default::default()
+            });
+            win.set_pinned_songs(&["i.second".into()]);
+            assert_eq!(
+                imp.library_tab_caches.borrow()[LibraryTab::Songs.index()].items[0].id,
+                "200"
+            );
+            // A paginated refresh retains the local order using the library mapping.
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::Songs,
+                signed_in: true,
+                items: vec![
+                    mk_song("100", "i.first"),
+                    mk_song("200", "i.second"),
+                    mk_song("300", "i.third"),
+                ],
+                ..Default::default()
+            });
+            assert_eq!(
+                imp.library_tab_caches.borrow()[LibraryTab::Songs.index()].items[0].id,
+                "200"
             );
 
             win.close();
@@ -12389,6 +13419,10 @@ mod tests {
                     title: "Delight".into(),
                     subtitle: "伯贤".into(),
                     description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
+                    is_favorite_songs: false,
                     artwork_url: None,
                     album: Some(AlbumDetailViewModel::default()),
                     tracks: (0..6).map(mk_track).collect(),
@@ -12432,6 +13466,10 @@ mod tests {
                     title: "喜爱歌曲".into(),
                     subtitle: "Library Playlist".into(),
                     description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
+                    is_favorite_songs: false,
                     artwork_url: None,
                     album: None,
                     tracks: (0..2).map(mk_track).collect(),
@@ -12679,11 +13717,19 @@ mod tests {
                 SidebarPlaylistItem {
                     id: "p.u1".into(),
                     name: "User Playlist 1".into(),
+                    description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
                     is_favorite_songs: false,
                 },
                 SidebarPlaylistItem {
                     id: "p.u2".into(),
                     name: "User Playlist 2".into(),
+                    description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
                     is_favorite_songs: false,
                 },
             ]);
@@ -12813,7 +13859,7 @@ mod tests {
             imp.library_artist_more.emit_clicked();
             drain();
             let artist_pop = win.entity_context_menu_popover().expect("artist popover");
-            let stack = artist_pop.child().and_downcast::<gtk::Stack>().unwrap();
+            let stack = context_menu::popover_stack(&artist_pop);
             let actions = stack.visible_child().unwrap();
             let mut lib_artist_labels = Vec::new();
             let mut cur = actions.first_child();
@@ -12840,6 +13886,10 @@ mod tests {
                     title: "Hover Test Album".into(),
                     subtitle: "伯贤".into(),
                     description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
+                    is_favorite_songs: false,
                     artwork_url: None,
                     album: Some(AlbumDetailViewModel::default()),
                     tracks: (0..4).map(mk_track).collect(),
@@ -12865,7 +13915,7 @@ mod tests {
             assert_eq!(num0.opacity(), 0.0);
             // Verify Album track menu hides Go to Album.
             let tpop = win.track_menu_popover();
-            let tstack = tpop.child().and_downcast::<gtk::Stack>().unwrap();
+            let tstack = context_menu::popover_stack(&tpop);
             let tactions = tstack.visible_child().unwrap();
             let mut track_labels = Vec::new();
             let mut cur = tactions.first_child();
@@ -12886,7 +13936,7 @@ mod tests {
                 track_labels,
                 vec![
                     "添加到资料库",
-                    "添加到歌单",
+                    "添加到播放列表",
                     "插播",
                     "最后播放",
                     "创建电台",
@@ -13073,6 +14123,10 @@ mod tests {
                     title: "Align Playlist".into(),
                     subtitle: "Curator".into(),
                     description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
+                    is_favorite_songs: false,
                     artwork_url: None,
                     album: None,
                     tracks: (0..3).map(mk_track).collect(),
@@ -13599,7 +14653,7 @@ mod tests {
                 ch_nat <= 340,
                 "context menu popover height should stay compact <= 340px, got {ch_nat}px"
             );
-            let stack = pop.child().and_downcast::<gtk::Stack>().unwrap();
+            let stack = context_menu::popover_stack(&pop);
             let actions = stack.visible_child().unwrap();
             let mut item_count = 0usize;
             let mut c = actions.first_child();
@@ -13617,7 +14671,7 @@ mod tests {
                 item_count += 1;
                 c = child.next_sibling();
             }
-            assert_eq!(item_count, 10);
+            assert_eq!(item_count, 6);
             pop.popdown();
             win.set_language(am_core::AppLanguage::En);
 

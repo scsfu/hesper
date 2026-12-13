@@ -594,6 +594,39 @@ where
         outcome
     }
 
+    /// Move an upcoming manual queue entry to its final index after removal.
+    /// The active track, shuffled playback order, and autoplay recommendation
+    /// segments are intentionally kept fixed.
+    pub fn move_at(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        if from_idx >= self.queue.len()
+            || to_idx >= self.queue.len()
+            || from_idx == to_idx
+            || self.controls.shuffle
+            || self
+                .current_index
+                .is_some_and(|current| from_idx <= current || to_idx <= current)
+        {
+            return false;
+        }
+
+        let origin = self.origins.get(from_idx).copied().unwrap_or_default();
+        if origin != QueueEntryOrigin::Manual {
+            return false;
+        }
+        let start = from_idx.min(to_idx);
+        let end = from_idx.max(to_idx);
+        if (start..=end).any(|index| self.origins.get(index).copied().unwrap_or_default() != origin)
+        {
+            return false;
+        }
+
+        let track = self.queue.remove(from_idx);
+        self.queue.insert(to_idx, track);
+        let moved_origin = self.origins.remove(from_idx);
+        self.origins.insert(to_idx, moved_origin);
+        true
+    }
+
     /// 计算当前位置之后的剩余待播曲目数（尊重 `Shuffle` 游标）。
     pub fn remaining_up_next_count(&self) -> usize {
         if self.queue.is_empty() {
@@ -989,6 +1022,42 @@ mod tests {
             assert_eq!(queue.step_next(), QueueAdvance::PlayIndex(0));
             assert_eq!(queue.current_track().unwrap().track_id(), "first");
         }
+    }
+
+    #[test]
+    fn moving_upcoming_manual_entries_preserves_active_track_and_origin_boundaries() {
+        let mut queue = PlaybackQueueEngine::default();
+        queue.replace_queue(tracks(&["active", "one", "two", "three"]), Some(0));
+        assert!(queue.move_at(3, 1));
+        assert_eq!(
+            queue
+                .queue()
+                .iter()
+                .map(|track| track.track_id())
+                .collect::<Vec<_>>(),
+            ["active", "three", "one", "two"]
+        );
+        assert_eq!(queue.current_index(), Some(0));
+        assert_eq!(queue.current_track().unwrap().track_id(), "active");
+
+        queue.extend_autoplay(tracks(&["auto-one", "auto-two"]));
+        assert!(!queue.move_at(1, 4));
+        assert!(!queue.move_at(4, 5));
+        assert!(queue.move_at(2, 3));
+        assert_eq!(queue.origin_at(4), QueueEntryOrigin::Autoplay);
+        assert_eq!(queue.origin_at(5), QueueEntryOrigin::Autoplay);
+    }
+
+    #[test]
+    fn queue_reordering_rejects_active_or_shuffled_positions() {
+        let mut queue = PlaybackQueueEngine::default();
+        queue.replace_queue(tracks(&["previous", "active", "one", "two"]), Some(1));
+        assert!(!queue.move_at(0, 2));
+        assert!(!queue.move_at(2, 1));
+        assert!(!queue.move_at(2, 9));
+
+        queue.set_shuffle(true);
+        assert!(!queue.move_at(2, 3));
     }
 
     #[test]
