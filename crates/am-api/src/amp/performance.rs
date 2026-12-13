@@ -207,7 +207,7 @@ impl<S: SecretStorage> AmpClient<S> {
         let id = catalog_id
             .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
         let catalog_url = format!(
-            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,artistBio&l={lang}",
+            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,artistBio&l={lang}",
             self.base_url
         );
         let library_future = async {
@@ -237,33 +237,52 @@ impl<S: SecretStorage> AmpClient<S> {
             }
         };
         let catalog_future = self.get_json_with_auth(&catalog_url, false);
+        // The individual top-songs view is already used and contract-tested by
+        // the discovery flow. Fetch it alongside the aggregate artist views so
+        // a slow catalog response does not serialize the most visible section.
+        let top_songs_future = self.fetch_artist_top_songs(sf, &id, 12);
         tokio::pin!(library_future);
         tokio::pin!(catalog_future);
-        let (catalog_json, library_albums) = tokio::select! {
-            result = &mut catalog_future => {
-                let json = result?;
-                let mut partial = parse_catalog_artist_detail_json(&json, &id, Vec::new())?;
+        tokio::pin!(top_songs_future);
+        let mut catalog_json = None;
+        let mut library_albums = None;
+        let mut top_songs = None;
+        while catalog_json.is_none() || library_albums.is_none() || top_songs.is_none() {
+            tokio::select! {
+                result = &mut catalog_future, if catalog_json.is_none() => {
+                    catalog_json = Some(result?);
+                }
+                albums = &mut library_future, if library_albums.is_none() => {
+                    library_albums = Some(albums);
+                }
+                songs = &mut top_songs_future, if top_songs.is_none() => {
+                    // This section is optional in Apple Music responses. Keep
+                    // the rest of the artist page useful when its view fails.
+                    top_songs = Some(songs.unwrap_or_default());
+                }
+            }
+
+            if let Some(json) = catalog_json.as_ref() {
+                let mut partial = parse_catalog_artist_detail_json(
+                    json,
+                    &id,
+                    library_albums.clone().unwrap_or_default(),
+                )?;
+                partial.top_songs = top_songs.clone().unwrap_or_default();
                 if partial.name == "Unknown Artist"
                     && let Some(name) = fallback_name.as_ref()
                 {
                     partial.name.clone_from(name);
                 }
                 on_progress(&partial);
-                (json, library_future.await)
             }
-            library_albums = &mut library_future => {
-                let json = catalog_future.await?;
-                let mut partial = parse_catalog_artist_detail_json(&json, &id, Vec::new())?;
-                if partial.name == "Unknown Artist"
-                    && let Some(name) = fallback_name.as_ref()
-                {
-                    partial.name.clone_from(name);
-                }
-                on_progress(&partial);
-                (json, library_albums)
-            }
-        };
-        let mut detail = parse_catalog_artist_detail_json(&catalog_json, &id, library_albums)?;
+        }
+        let mut detail = parse_catalog_artist_detail_json(
+            catalog_json.as_ref().expect("catalog request completed"),
+            &id,
+            library_albums.expect("library request completed"),
+        )?;
+        detail.top_songs = top_songs.unwrap_or_default();
         if let Some(release) = detail.latest_release.as_mut() {
             release.in_library = self.catalog_album_is_in_library(&release.album.id).await;
         }
@@ -390,5 +409,103 @@ mod tests {
             ["101", "102"]
         );
         assert_eq!(progress, [(0, 1, false), (1, 2, false), (2, 2, true)]);
+    }
+
+    #[tokio::test]
+    async fn artist_top_songs_fetches_concurrently_and_publishes_progress() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let target = str::from_utf8(&request)
+                    .unwrap()
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_owned();
+                requests.push((socket, target));
+            }
+
+            let top_songs = requests
+                .iter()
+                .position(|(_, target)| {
+                    target.starts_with("/v1/catalog/us/artists/123/view/top-songs?")
+                })
+                .unwrap();
+            let catalog = requests
+                .iter()
+                .position(|(_, target)| {
+                    target.starts_with("/v1/catalog/us/artists/123?")
+                        && target.contains("views=latest-release")
+                        && !target.contains("top-songs")
+                })
+                .unwrap();
+
+            // Both requests must have reached the server before either reply,
+            // proving the visible section is fetched concurrently.
+            let replies = [
+                (
+                    top_songs,
+                    serde_json::json!({"data": [{
+                        "id": "song-1",
+                        "type": "songs",
+                        "attributes": {
+                            "name": "Song",
+                            "artistName": "Artist",
+                            "durationInMillis": 180000
+                        }
+                    }]}),
+                ),
+                (
+                    catalog,
+                    serde_json::json!({"data": [{
+                        "id": "123",
+                        "type": "artists",
+                        "attributes": {"name": "Artist", "genreNames": []}
+                    }]}),
+                ),
+            ];
+            for (index, json) in replies {
+                let body = json.to_string();
+                requests[index]
+                    .0
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len(),
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let http = default_http_client().unwrap();
+        let developer = Arc::new(DeveloperTokenProvider::with_custom_endpoints(
+            http.clone(),
+            &base_url,
+            Some("test.dev.jwt".into()),
+            None,
+        ));
+        let auth = Arc::new(AuthSessionManager::new(developer, Arc::new(GuestStore)));
+        let amp = AmpClient::with_base_url(http, auth, base_url);
+        let mut progress = Vec::new();
+        let detail = amp
+            .fetch_artist_detail_progressive("us", None, Some("123"), |detail| {
+                progress.push(detail.top_songs.len());
+            })
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(detail.top_songs.len(), 1);
+        assert!(progress.contains(&1));
     }
 }
