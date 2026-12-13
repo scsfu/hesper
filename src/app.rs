@@ -379,6 +379,13 @@ enum BackendAction {
         deleted: bool,
         auth_generation: u64,
     },
+    PlaylistAddedToLibrary {
+        auth_generation: u64,
+    },
+    PlaylistLibraryMutationFailed {
+        message: String,
+        auth_generation: u64,
+    },
     PlaylistTracksMutationCommitted {
         playlist_id: String,
         auth_generation: u64,
@@ -4906,6 +4913,8 @@ async fn run_backend_coordinator(
                     let generation = match &action {
                         BackendAction::PlaylistEditCommitted { auth_generation, .. } => Some(*auth_generation),
                         BackendAction::PlaylistDeleteCommitted { auth_generation, .. } => Some(*auth_generation),
+                        BackendAction::PlaylistAddedToLibrary { auth_generation }
+                        | BackendAction::PlaylistLibraryMutationFailed { auth_generation, .. } => Some(*auth_generation),
                         BackendAction::PlaylistTracksMutationCommitted { auth_generation, .. } => Some(*auth_generation),
                         BackendAction::PlaylistRemovalFailed { auth_generation, .. } => Some(*auth_generation),
                         BackendAction::CollectionContextActionReady { auth_generation, .. } => Some(*auth_generation),
@@ -6625,23 +6634,26 @@ async fn run_backend_coordinator(
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
                             let amp = Arc::clone(amp);
-                            let ui = ui_tx.clone();
                             let backend = backend_tx.clone();
                             tokio::spawn(async move {
                                 if amp.auth_generation() != auth_generation { return; }
-                                match amp.add_playlist_to_library(&playlist_id).await {
+                                let result = amp.add_playlist_to_library(&playlist_id).await;
+                                if amp.auth_generation() != auth_generation { return; }
+                                match result {
                                     Ok(()) => {
-                                        if amp.auth_generation() != auth_generation { return; }
-                                        let _ = ui
-                                            .send(UiUpdate::Toast(
-                                                am_core::tr("Added playlist to Library").to_string(),
-                                            ))
+                                        let _ = backend
+                                            .send(BackendAction::PlaylistAddedToLibrary {
+                                                auth_generation,
+                                            })
                                             .await;
-                                        let _ = backend.try_send(BackendAction::RefreshSidebarPlaylists);
                                     }
                                     Err(err) => {
-                                        if amp.auth_generation() != auth_generation { return; }
-                                        let _ = ui.send(UiUpdate::Toast(err.user_toast_message())).await;
+                                        let _ = backend
+                                            .send(BackendAction::PlaylistLibraryMutationFailed {
+                                                message: err.user_toast_message(),
+                                                auth_generation,
+                                            })
+                                            .await;
                                     }
                                 }
                             });
@@ -6657,7 +6669,6 @@ async fn run_backend_coordinator(
                         #[cfg(feature = "online")]
                         if let Some(amp) = amp_client.as_ref().filter(|_| library_signed_in) {
                             let amp = Arc::clone(amp);
-                            let ui = ui_tx.clone();
                             let backend = backend_tx.clone();
                             let id = playlist_id.clone();
                             tokio::spawn(async move {
@@ -6674,8 +6685,11 @@ async fn run_backend_coordinator(
                                             .await;
                                     }
                                     Err(err) => {
-                                        let _ = ui
-                                            .send(UiUpdate::Toast(err.user_toast_message()))
+                                        let _ = backend
+                                            .send(BackendAction::PlaylistLibraryMutationFailed {
+                                                message: err.user_toast_message(),
+                                                auth_generation,
+                                            })
                                             .await;
                                     }
                                 }
@@ -6829,6 +6843,19 @@ async fn run_backend_coordinator(
                                 config.pinned_playlist_ids.clone(),
                             ))
                             .await;
+                    }
+                    BackendAction::PlaylistAddedToLibrary { .. } => {
+                        let _ = ui_tx
+                            .send(UiUpdate::Toast(
+                                am_core::tr("Added playlist to Library").to_string(),
+                            ))
+                            .await;
+                        let _ = backend_tx
+                            .send(BackendAction::RefreshSidebarPlaylists)
+                            .await;
+                    }
+                    BackendAction::PlaylistLibraryMutationFailed { message, .. } => {
+                        let _ = ui_tx.send(UiUpdate::Toast(message)).await;
                     }
                     BackendAction::PlaylistRemovalFailed { playlist_id, .. } => {
                         #[cfg(feature = "online")]
