@@ -3,5 +3,7 @@
 pub mod amp;
 pub mod auth;
 pub mod decrypt;
+pub mod editorial_video;
+pub mod radio;
 pub mod stream;
 pub mod wrapper;
