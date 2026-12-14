@@ -806,121 +806,182 @@ impl UiBridgeState {
     }
 }
 
+/// 主实例专用后端运行时，仅在 `GApplication::startup` 确认获得单实例所有权后启动。
+struct PrimaryBackend {
+    runtime: tokio::runtime::Runtime,
+    backend_task: tokio::task::JoinHandle<()>,
+    controller: am_core::PlaybackController,
+    clock_reader: Arc<dyn AudioClockReader>,
+    backend_tx: async_channel::Sender<BackendAction>,
+    ui_rx: Option<async_channel::Receiver<UiUpdate>>,
+}
+
+impl PrimaryBackend {
+    fn start() -> anyhow::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("hesper-tokio")
+            .build()?;
+
+        let mut engine_raw = LocalPlaybackEngine::new(false, 1.0)
+            .map_err(|e| anyhow::anyhow!("初始化 PipeWire 播放引擎失败: {e}"))?;
+        let cmd_rx = engine_raw
+            .take_command_receiver()
+            .ok_or_else(|| anyhow::anyhow!("PlaybackController 接收端已被占用"))?;
+        let controller = engine_raw.controller();
+        let clock_reader = engine_raw.clock_reader();
+        let engine = Arc::new(engine_raw);
+
+        let (backend_tx, backend_rx) = async_channel::unbounded::<BackendAction>();
+        let (ui_tx, ui_rx) = async_channel::unbounded::<UiUpdate>();
+        let (mpris_upd_tx, mpris_upd_rx) = async_channel::unbounded::<MprisUpdate>();
+        let (mpris_ctrl_tx, mpris_ctrl_rx) = async_channel::unbounded::<MprisUiControl>();
+
+        // 启动 Tokio 后端协调器、MPRIS2 服务与快照监听器（零主线程阻塞）
+        let rt_handle = runtime.handle().clone();
+        let engine_coord = Arc::clone(&engine);
+        let ui_tx_coord = ui_tx.clone();
+        let backend_tx_coord = backend_tx.clone();
+        let mpris_upd_coord = mpris_upd_tx.clone();
+        let backend_task = rt_handle.spawn(async move {
+            run_backend_coordinator(
+                engine_coord,
+                cmd_rx,
+                backend_rx,
+                backend_tx_coord,
+                ui_tx_coord,
+                mpris_upd_coord,
+            )
+            .await;
+        });
+
+        rt_handle.spawn(run_mpris_service(
+            controller.clone(),
+            Arc::clone(&clock_reader),
+            mpris_ctrl_tx,
+            mpris_upd_rx,
+        ));
+
+        let backend_tx_mpris = backend_tx.clone();
+        let ui_tx_mpris = ui_tx.clone();
+        rt_handle.spawn(async move {
+            while let Ok(ctrl) = mpris_ctrl_rx.recv().await {
+                match ctrl {
+                    MprisUiControl::RaiseWindow => {
+                        let _ = ui_tx_mpris.send(UiUpdate::RaiseWindow).await;
+                    }
+                    MprisUiControl::QuitApp => {
+                        let _ = ui_tx_mpris.send(UiUpdate::QuitApp).await;
+                    }
+                    MprisUiControl::ResumeOrStartQueue => {
+                        let _ = backend_tx_mpris
+                            .send(BackendAction::ResumeOrStartQueue)
+                            .await;
+                    }
+                    MprisUiControl::SetRepeatMode(repeat) => {
+                        let _ = backend_tx_mpris
+                            .send(BackendAction::SetRepeatMode(repeat))
+                            .await;
+                    }
+                    MprisUiControl::SetShuffle(shuffle) => {
+                        let _ = backend_tx_mpris
+                            .send(BackendAction::SetShuffle(shuffle))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let mut snap_rx = controller.subscribe_snapshots();
+        let ui_tx_snap = ui_tx.clone();
+        let mpris_upd_snap = mpris_upd_tx.clone();
+        rt_handle.spawn(async move {
+            loop {
+                let current = snap_rx.borrow_and_update().clone();
+                let _ = mpris_upd_snap
+                    .send(MprisUpdate::Snapshot(current.clone()))
+                    .await;
+                if ui_tx_snap
+                    .send(UiUpdate::PlaybackSnapshot(current))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if snap_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(Self {
+            runtime,
+            backend_task,
+            controller,
+            clock_reader,
+            backend_tx,
+            ui_rx: Some(ui_rx),
+        })
+    }
+
+    fn shutdown(self) {
+        let _ = self.backend_tx.try_send(BackendAction::Shutdown(None));
+        self.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.backend_task).await;
+        });
+        self.runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+}
+
 /// 启动 Hesper GTK4 + libadwaita 桌面客户端（三域闭环总装入口）。
 pub fn run_gui() -> anyhow::Result<()> {
-    am_ui::init_resources();
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("hesper-tokio")
-        .build()?;
-
-    let mut engine_raw = LocalPlaybackEngine::new(false, 1.0)
-        .map_err(|e| anyhow::anyhow!("初始化 PipeWire 播放引擎失败: {e}"))?;
-    let cmd_rx = engine_raw
-        .take_command_receiver()
-        .ok_or_else(|| anyhow::anyhow!("PlaybackController 接收端已被占用"))?;
-    let controller = engine_raw.controller();
-    let clock_reader = engine_raw.clock_reader();
-    let engine = Arc::new(engine_raw);
-
-    let (backend_tx, backend_rx) = async_channel::unbounded::<BackendAction>();
-    let (ui_tx, ui_rx) = async_channel::unbounded::<UiUpdate>();
-    let (mpris_upd_tx, mpris_upd_rx) = async_channel::unbounded::<MprisUpdate>();
-    let (mpris_ctrl_tx, mpris_ctrl_rx) = async_channel::unbounded::<MprisUiControl>();
-
-    // 启动 Tokio 后端协调器、MPRIS2 服务与快照监听器（零主线程阻塞）
-    let rt_handle = runtime.handle().clone();
-    let engine_coord = Arc::clone(&engine);
-    let ui_tx_coord = ui_tx.clone();
-    let backend_tx_coord = backend_tx.clone();
-    let mpris_upd_coord = mpris_upd_tx.clone();
-    let backend_task = rt_handle.spawn(async move {
-        run_backend_coordinator(
-            engine_coord,
-            cmd_rx,
-            backend_rx,
-            backend_tx_coord,
-            ui_tx_coord,
-            mpris_upd_coord,
-        )
-        .await;
-    });
-
-    rt_handle.spawn(run_mpris_service(
-        controller.clone(),
-        Arc::clone(&clock_reader),
-        mpris_ctrl_tx,
-        mpris_upd_rx,
-    ));
-
-    let backend_tx_mpris = backend_tx.clone();
-    let ui_tx_mpris = ui_tx.clone();
-    rt_handle.spawn(async move {
-        while let Ok(ctrl) = mpris_ctrl_rx.recv().await {
-            match ctrl {
-                MprisUiControl::RaiseWindow => {
-                    let _ = ui_tx_mpris.send(UiUpdate::RaiseWindow).await;
-                }
-                MprisUiControl::QuitApp => {
-                    let _ = ui_tx_mpris.send(UiUpdate::QuitApp).await;
-                }
-                MprisUiControl::ResumeOrStartQueue => {
-                    let _ = backend_tx_mpris
-                        .send(BackendAction::ResumeOrStartQueue)
-                        .await;
-                }
-                MprisUiControl::SetRepeatMode(repeat) => {
-                    let _ = backend_tx_mpris
-                        .send(BackendAction::SetRepeatMode(repeat))
-                        .await;
-                }
-                MprisUiControl::SetShuffle(shuffle) => {
-                    let _ = backend_tx_mpris
-                        .send(BackendAction::SetShuffle(shuffle))
-                        .await;
-                }
-            }
-        }
-    });
-
-    let mut snap_rx = controller.subscribe_snapshots();
-    let ui_tx_snap = ui_tx.clone();
-    let mpris_upd_snap = mpris_upd_tx.clone();
-    rt_handle.spawn(async move {
-        loop {
-            let current = snap_rx.borrow_and_update().clone();
-            let _ = mpris_upd_snap
-                .send(MprisUpdate::Snapshot(current.clone()))
-                .await;
-            if ui_tx_snap
-                .send(UiUpdate::PlaybackSnapshot(current))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            if snap_rx.changed().await.is_err() {
-                break;
-            }
-        }
-    });
-
     let app = adw::Application::builder()
         .application_id(am_ui::APP_ID)
         .build();
 
-    let controller_ui = controller.clone();
-    let clock_ui = Arc::clone(&clock_reader);
-    let backend_tx_ui = backend_tx.clone();
-    let ui_rx_shared = std::cell::RefCell::new(Some(ui_rx));
+    let backend_slot: std::rc::Rc<std::cell::RefCell<Option<PrimaryBackend>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let startup_error: std::rc::Rc<std::cell::RefCell<Option<anyhow::Error>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
     let wired_once = std::cell::Cell::new(false);
 
+    // 仅主实例会触发 `startup`；二次拉起的从属进程会在 D-Bus 转发 `activate` 后直接退出，
+    // 避免重复初始化 Tokio、PipeWire 音频流或 MPRIS2 服务。
+    let backend_startup = std::rc::Rc::clone(&backend_slot);
+    let startup_error_slot = std::rc::Rc::clone(&startup_error);
+    app.connect_startup(move |app| {
+        am_ui::init_resources();
+        match PrimaryBackend::start() {
+            Ok(backend) => {
+                *backend_startup.borrow_mut() = Some(backend);
+            }
+            Err(err) => {
+                tracing::error!("主实例后端初始化失败: {err:#}");
+                *startup_error_slot.borrow_mut() = Some(err);
+                app.quit();
+            }
+        }
+    });
+
+    let backend_activate = std::rc::Rc::clone(&backend_slot);
     app.connect_activate(move |app| {
         if let Some(existing) = app.active_window() {
             existing.present();
             return;
         }
+
+        let Some((controller_ui, clock_ui, backend_tx_ui, ui_rx)) =
+            backend_activate.borrow_mut().as_mut().map(|backend| {
+                (
+                    backend.controller.clone(),
+                    Arc::clone(&backend.clock_reader),
+                    backend.backend_tx.clone(),
+                    backend.ui_rx.take(),
+                )
+            })
+        else {
+            return;
+        };
 
         am_ui::load_base_stylesheet();
         let window = HesperWindow::new(app, Arc::clone(&clock_ui));
@@ -934,7 +995,7 @@ pub fn run_gui() -> anyhow::Result<()> {
         });
 
         if !wired_once.replace(true)
-            && let Some(ui_rx) = ui_rx_shared.borrow_mut().take()
+            && let Some(ui_rx) = ui_rx
         {
             wire_glib_event_loops(&window, &controller_ui, &clock_ui, &backend_tx_ui, ui_rx);
         }
@@ -961,11 +1022,12 @@ pub fn run_gui() -> anyhow::Result<()> {
     });
 
     let exit_code = app.run_with_args::<&str>(&[]);
-    let _ = backend_tx.try_send(BackendAction::Shutdown(None));
-    runtime.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(2), backend_task).await;
-    });
-    runtime.shutdown_timeout(Duration::from_secs(2));
+    if let Some(backend) = backend_slot.borrow_mut().take() {
+        backend.shutdown();
+    }
+    if let Some(err) = startup_error.borrow_mut().take() {
+        return Err(err);
+    }
 
     if exit_code == glib::ExitCode::SUCCESS {
         Ok(())
