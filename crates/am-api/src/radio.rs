@@ -78,7 +78,10 @@ pub fn parse_amp_station_resource(resource: &Value) -> Option<LiveRadioStation> 
         .map(str::trim)
         .filter(|s| !s.is_empty())?
         .to_owned();
-    let is_live = attrs.get("isLive").and_then(Value::as_bool).unwrap_or(false);
+    let is_live = attrs
+        .get("isLive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let tagline = attrs
         .get("editorialNotes")
         .and_then(Value::as_object)
@@ -91,7 +94,11 @@ pub fn parse_amp_station_resource(resource: &Value) -> Option<LiveRadioStation> 
         .get("artwork")
         .and_then(|a| a.get("url"))
         .and_then(Value::as_str)
-        .map(|u| u.replace("{w}", "600").replace("{h}", "600").replace("{f}", "jpg"));
+        .map(|u| {
+            u.replace("{w}", "600")
+                .replace("{h}", "600")
+                .replace("{f}", "jpg")
+        });
     let hls_stream_url = attrs
         .get("playParams")
         .and_then(|p| p.get("streamUrl").or_else(|| p.get("hlsUrl")))
@@ -156,11 +163,18 @@ pub fn parse_live_radio_now_playing(payload: &Value) -> Option<LiveRadioNowPlayi
         .get("artwork")
         .and_then(|a| a.get("url"))
         .and_then(Value::as_str)
-        .map(|u| u.replace("{w}", "600").replace("{h}", "600").replace("{f}", "jpg"));
+        .map(|u| {
+            u.replace("{w}", "600")
+                .replace("{h}", "600")
+                .replace("{f}", "jpg")
+        });
 
     let poll_secs = payload
         .get("meta")
-        .and_then(|m| m.get("pollAfterSeconds").or_else(|| m.get("refreshIntervalSeconds")))
+        .and_then(|m| {
+            m.get("pollAfterSeconds")
+                .or_else(|| m.get("refreshIntervalSeconds"))
+        })
         .and_then(Value::as_u64)
         .unwrap_or(15)
         .clamp(5, 120);
@@ -286,14 +300,12 @@ impl LiveSegmentTracker {
     ///
     /// 首次接入直播窗口时，默认从末尾最多 3 个分片切入以贴近直播边缘（Live Edge）。
     pub fn ingest_window(&mut self, window: &LiveHlsWindow) -> (Vec<LiveHlsSegment>, Duration) {
-        let candidates: &[LiveHlsSegment] = if self.last_sequence.is_none()
-            && window.is_live
-            && window.segments.len() > 3
-        {
-            &window.segments[window.segments.len() - 3..]
-        } else {
-            &window.segments
-        };
+        let candidates: &[LiveHlsSegment] =
+            if self.last_sequence.is_none() && window.is_live && window.segments.len() > 3 {
+                &window.segments[window.segments.len() - 3..]
+            } else {
+                &window.segments
+            };
 
         let mut fresh = Vec::new();
         for seg in candidates {
