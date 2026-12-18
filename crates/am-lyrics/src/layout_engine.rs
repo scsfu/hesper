@@ -102,20 +102,24 @@ pub struct CachedLineVisuals {
     pub main_layout: pango::Layout,
     pub(crate) main_ink_offset_x: f32,
     pub main_height: f32,
+    pub main_ink_y: (f32, f32),
     pub main_words: Vec<WordUnit>,
     pub main_wave_spans: Vec<WaveWordSpan>,
     pub main_words_built: bool,
 
     pub bg_layout: Option<pango::Layout>,
     pub bg_height: f32,
+    pub bg_ink_y: Option<(f32, f32)>,
     pub bg_words: Vec<WordUnit>,
     pub bg_wave_spans: Vec<WaveWordSpan>,
     pub bg_words_built: bool,
 
     pub trans_layout: Option<pango::Layout>,
     pub trans_height: f32,
+    pub trans_ink_y: Option<(f32, f32)>,
     pub roman_layout: Option<pango::Layout>,
     pub roman_height: f32,
+    pub roman_ink_y: Option<(f32, f32)>,
 
     pub base_height: f32,
     pub bg_extra_height: f32,
@@ -578,7 +582,8 @@ impl LyricsLayoutEngine {
             main_layout.set_wrap(pango::WrapMode::WordChar);
             main_layout.set_width((max_w * (pango::SCALE as f32)).round() as i32);
             main_layout.set_text(&line.main_text);
-            let (mx0, mx1, main_h) = measure_layout_bounds(&main_layout, self.main_font_px * 1.15);
+            let (mx0, mx1, main_h, main_ink_y) =
+                measure_layout_bounds(&main_layout, self.main_font_px * 1.15);
             let main_ink_offset_x =
                 if self.calculator.narrow_fullscreen_layout && align == pango::Alignment::Left {
                     // Align the visible glyph edge with the cover, accounting for
@@ -591,7 +596,7 @@ impl LyricsLayoutEngine {
             let mut raw_min_x = mx0 + main_ink_offset_x;
             let mut raw_max_x = mx1 + main_ink_offset_x;
 
-            let (trans_layout, trans_h) =
+            let (trans_layout, trans_h, trans_ink_y) =
                 if show_translations && let Some(ref tr) = line.translation {
                     let l = pango::Layout::new(pango_ctx);
                     l.set_font_description(Some(&sub_desc));
@@ -599,15 +604,15 @@ impl LyricsLayoutEngine {
                     l.set_wrap(pango::WrapMode::WordChar);
                     l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
                     l.set_text(tr);
-                    let (tx0, tx1, th) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
+                    let (tx0, tx1, th, ty) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
                     raw_min_x = raw_min_x.min(tx0);
                     raw_max_x = raw_max_x.max(tx1);
-                    (Some(l), th)
+                    (Some(l), th, Some(ty))
                 } else {
-                    (None, 0.0)
+                    (None, 0.0, None)
                 };
 
-            let (roman_layout, roman_h) =
+            let (roman_layout, roman_h, roman_ink_y) =
                 if show_translations && let Some(ref rm) = line.transliteration {
                     let l = pango::Layout::new(pango_ctx);
                     l.set_font_description(Some(&sub_desc));
@@ -615,27 +620,27 @@ impl LyricsLayoutEngine {
                     l.set_wrap(pango::WrapMode::WordChar);
                     l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
                     l.set_text(rm);
-                    let (rx0, rx1, rh) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
+                    let (rx0, rx1, rh, ry) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
                     raw_min_x = raw_min_x.min(rx0);
                     raw_max_x = raw_max_x.max(rx1);
-                    (Some(l), rh)
+                    (Some(l), rh, Some(ry))
                 } else {
-                    (None, 0.0)
+                    (None, 0.0, None)
                 };
 
-            let (bg_layout, bg_h) = if let Some(ref bt) = line.bg_text {
+            let (bg_layout, bg_h, bg_ink_y) = if let Some(ref bt) = line.bg_text {
                 let l = pango::Layout::new(pango_ctx);
                 l.set_font_description(Some(&bg_desc));
                 l.set_alignment(align);
                 l.set_wrap(pango::WrapMode::WordChar);
                 l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
                 l.set_text(bt);
-                let (bx0, bx1, bh) = measure_layout_bounds(&l, self.bg_font_px * 1.15);
+                let (bx0, bx1, bh, by) = measure_layout_bounds(&l, self.bg_font_px * 1.15);
                 raw_min_x = raw_min_x.min(bx0);
                 raw_max_x = raw_max_x.max(bx1);
-                (Some(l), bh)
+                (Some(l), bh, Some(by))
             } else {
-                (None, 0.0)
+                (None, 0.0, None)
             };
 
             let sub_gap = self.main_font_px * 0.16;
@@ -673,18 +678,22 @@ impl LyricsLayoutEngine {
                 main_layout,
                 main_ink_offset_x,
                 main_height: main_h,
+                main_ink_y,
                 main_words: Vec::new(),
                 main_wave_spans: Vec::new(),
                 main_words_built: false,
                 bg_layout,
                 bg_height: bg_h,
+                bg_ink_y,
                 bg_words: Vec::new(),
                 bg_wave_spans: Vec::new(),
                 bg_words_built: false,
                 trans_layout,
                 trans_height: trans_h,
+                trans_ink_y,
                 roman_layout,
                 roman_height: roman_h,
+                roman_ink_y,
                 base_height: base_h,
                 bg_extra_height,
                 ink_bounds,
@@ -818,7 +827,7 @@ impl LyricsLayoutEngine {
     }
 }
 
-fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32) {
+fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32, (f32, f32)) {
     let scale = pango::SCALE as f32;
     let (ink, log) = layout.extents();
     let mut min_x = (log.x() as f32) / scale;
@@ -828,7 +837,20 @@ fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32) 
         max_x = max_x.max(((ink.x() + ink.width()) as f32) / scale);
     }
     let h = ((log.height() as f32) / scale).max(min_h);
-    (min_x, max_x, h)
+    let ink_y = if ink.height() > 0 {
+        (
+            (ink.y() as f32) / scale,
+            ((ink.y() + ink.height()) as f32) / scale,
+        )
+    } else if log.height() > 0 {
+        (
+            (log.y() as f32) / scale,
+            ((log.y() + log.height()) as f32) / scale,
+        )
+    } else {
+        (0.0, h)
+    };
+    (min_x, max_x, h, ink_y)
 }
 
 fn extract_visual_lines(layout: &pango::Layout) -> Vec<VisualLineMetrics> {
