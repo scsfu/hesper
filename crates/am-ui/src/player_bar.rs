@@ -168,6 +168,91 @@ glib::wrapper! {
         @extends gtk::LayoutManager;
 }
 
+pub(crate) fn compute_pango_optical_dy(label: &gtk::Label) -> f32 {
+    let (ink, logical) = label.layout().extents();
+    if ink.height() <= 0 || logical.height() <= 0 {
+        return 0.0;
+    }
+    let logical_mid = logical.y() as f32 + logical.height() as f32 * 0.5;
+    let ink_mid = ink.y() as f32 + ink.height() as f32 * 0.5;
+    ((logical_mid - ink_mid) / gtk::pango::SCALE as f32).clamp(-6.0, 6.0)
+}
+
+mod optical_center_layout_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct OpticalCenterLayout {
+        pub last_dy: Cell<f32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for OpticalCenterLayout {
+        const NAME: &'static str = "HesperOpticalCenterLayout";
+        type Type = super::OpticalCenterLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for OpticalCenterLayout {}
+
+    impl LayoutManagerImpl for OpticalCenterLayout {
+        fn measure(
+            &self,
+            widget: &gtk::Widget,
+            orientation: gtk::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
+                return (0, 0, -1, -1);
+            };
+            let (minimum, natural, _, _) = child.measure(orientation, for_size);
+            (minimum, natural, -1, -1)
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
+            if width > 0
+                && height > 0
+                && let Some(child) = widget.first_child().filter(WidgetExt::should_layout)
+            {
+                let (_, child_nat_h, _, _) = child.measure(gtk::Orientation::Vertical, width);
+                let child_h = child_nat_h.max(1);
+                let (dy, y_offset) = if let Some(label) = child.downcast_ref::<gtk::Label>() {
+                    let dy = compute_pango_optical_dy(label);
+                    let (_, logical) = label.layout().extents();
+                    let scale = gtk::pango::SCALE as f32;
+                    let logical_mid_local =
+                        (logical.y() as f32 + logical.height() as f32 * 0.5) / scale;
+                    let y_offset = (height as f32 * 0.5) - logical_mid_local + dy;
+                    (dy, y_offset)
+                } else {
+                    (0.0, (height - child_h) as f32 * 0.5)
+                };
+                self.last_dy.set(dy);
+                if y_offset.abs() > 1e-3 {
+                    let transform = gtk::gsk::Transform::new()
+                        .translate(&gtk::graphene::Point::new(0.0, y_offset));
+                    child.allocate(width, child_h, -1, Some(transform));
+                } else {
+                    child.allocate(width, child_h, -1, None);
+                }
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// Centers a single label's visible Pango `ink_rect` vertically within its allocated logical box
+    /// without altering widget margins or capsule height.
+    pub struct OpticalCenterLayout(ObjectSubclass<optical_center_layout_imp::OpticalCenterLayout>)
+        @extends gtk::LayoutManager;
+}
+
+impl OpticalCenterLayout {
+    pub fn last_dy(&self) -> f32 {
+        self.imp().last_dy.get()
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -220,6 +305,8 @@ mod imp {
         pub quality_popover: TemplateChild<gtk::Popover>,
         #[template_child]
         pub quality_dot: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub badge_label_slot: TemplateChild<gtk::Box>,
         #[template_child]
         pub badge_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -294,6 +381,7 @@ mod imp {
                 quality_menu_button: Default::default(),
                 quality_popover: Default::default(),
                 quality_dot: Default::default(),
+                badge_label_slot: Default::default(),
                 badge_label: Default::default(),
                 quality_headline_label: Default::default(),
                 quality_explanation_label: Default::default(),
@@ -350,6 +438,8 @@ mod imp {
             self.artwork_frame.set_fixed_size(52);
             self.track_trigger_slot
                 .set_layout_manager(Some(glib::Object::new::<TrackTriggerLayout>()));
+            self.badge_label_slot
+                .set_layout_manager(Some(glib::Object::new::<OpticalCenterLayout>()));
             self.obj().wire_signals();
         }
 
@@ -823,14 +913,7 @@ impl HesperPlayerBar {
             .add_css_class(quality_btn_css_class(details.tone));
 
         imp.badge_label.set_label(compact_label);
-        if label_contains_cjk(compact_label) {
-            imp.badge_label
-                .remove_css_class("hesper-quality-label-latin");
-            imp.badge_label.add_css_class("hesper-quality-label-cjk");
-        } else {
-            imp.badge_label.remove_css_class("hesper-quality-label-cjk");
-            imp.badge_label.add_css_class("hesper-quality-label-latin");
-        }
+        imp.badge_label_slot.queue_allocate();
         imp.quality_headline_label.set_label(&details.headline);
         imp.quality_explanation_label
             .set_label(&details.explanation);
@@ -1092,20 +1175,6 @@ impl HesperPlayerBar {
     }
 }
 
-fn label_contains_cjk(text: &str) -> bool {
-    text.chars().any(|c| {
-        matches!(
-            c,
-            '\u{3000}'..='\u{303F}'
-                | '\u{3040}'..='\u{30FF}'
-                | '\u{3400}'..='\u{4DBF}'
-                | '\u{4E00}'..='\u{9FFF}'
-                | '\u{AC00}'..='\u{D7AF}'
-                | '\u{F900}'..='\u{FAFF}'
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,58 +1272,121 @@ mod tests {
     }
 
     #[test]
-    fn quality_badge_distinguishes_cjk_and_latin_baseline_classes() {
-        assert!(label_contains_cjk("音频"));
-        assert!(label_contains_cjk("无损"));
-        assert!(!label_contains_cjk("Audio"));
-        assert!(!label_contains_cjk("24/48"));
-        assert!(!label_contains_cjk("Hi-Res"));
+    fn quality_badge_optically_centers_ink_rect_and_keeps_24px_capsule_height() {
+        use am_core::NonBitPerfectReason;
 
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
+            let win = gtk::Window::new();
             let bar = HesperPlayerBar::new();
+            win.set_child(Some(&bar));
+            win.set_default_size(960, 120);
+            win.present();
+            let ctx = glib::MainContext::default();
+            let drain = || {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            };
+            drain();
+
             let prev_lang = am_core::active_language();
+            let btn = bar.quality_menu_button();
+            assert_eq!(bar.track_meta_box().margin_top(), 1);
+            let dot = &*bar.imp().quality_dot;
+            let label = &*bar.imp().badge_label;
+            let slot = &*bar.imp().badge_label_slot;
+
+            let layout_bar = || {
+                drain();
+                let _ = bar.measure(gtk::Orientation::Horizontal, -1);
+                let _ = bar.measure(gtk::Orientation::Vertical, 960);
+                bar.allocate(960, 84, -1, None);
+            };
+
+            let assert_centered = |case: &str| {
+                layout_bar();
+                assert!(!label.has_css_class("hesper-quality-label-latin"));
+                assert!(!label.has_css_class("hesper-quality-label-cjk"));
+                assert_eq!(label.margin_top(), 0);
+                assert_eq!(label.margin_bottom(), 0);
+
+                let btn_b = btn.compute_bounds(&bar).unwrap();
+                assert!(
+                    (btn_b.height() - 24.0).abs() <= 0.5,
+                    "{case}: expected 24px capsule height, got {}px",
+                    btn_b.height()
+                );
+
+                let dot_b = dot.compute_bounds(btn).unwrap();
+                let lbl_b = label.compute_bounds(btn).unwrap();
+                let (ink, logical) = label.layout().extents();
+                let scale = gtk::pango::SCALE as f32;
+                let expected_dy = ((logical.y() as f32 + logical.height() as f32 * 0.5)
+                    - (ink.y() as f32 + ink.height() as f32 * 0.5))
+                    / scale;
+                let lm = slot
+                    .layout_manager()
+                    .and_downcast::<OpticalCenterLayout>()
+                    .expect("OpticalCenterLayout on badge_label_slot");
+                assert!(
+                    (lm.last_dy() - expected_dy).abs() <= 0.05,
+                    "{case}: expected optical dy={expected_dy}, got {}",
+                    lm.last_dy()
+                );
+
+                let (_, layout_off_y) = label.layout_offsets();
+                let ink_center_in_btn = lbl_b.y()
+                    + layout_off_y as f32
+                    + (ink.y() as f32 + ink.height() as f32 * 0.5) / scale;
+                let dot_center_in_btn = dot_b.y() + dot_b.height() * 0.5;
+                let capsule_center = btn_b.height() * 0.5;
+                assert!(
+                    (ink_center_in_btn - dot_center_in_btn).abs() <= 0.5,
+                    "{case}: ink center ({ink_center_in_btn}) must match dot center ({dot_center_in_btn})"
+                );
+                assert!(
+                    (ink_center_in_btn - capsule_center).abs() <= 0.5,
+                    "{case}: ink center ({ink_center_in_btn}) must match 24px capsule center ({capsule_center})"
+                );
+            };
 
             am_core::set_active_language(am_core::AppLanguage::ZhCn);
             bar.set_badge(&BitPerfectBadge::Inactive);
-            assert!(
-                bar.imp()
-                    .badge_label
-                    .has_css_class("hesper-quality-label-cjk")
-            );
-            assert!(
-                !bar.imp()
-                    .badge_label
-                    .has_css_class("hesper-quality-label-latin")
-            );
+            assert_eq!(bar.compact_badge_text(), "音频");
+            assert_centered("音频");
+
+            am_core::set_active_language(am_core::AppLanguage::En);
+            bar.set_badge(&BitPerfectBadge::Inactive);
+            assert_eq!(bar.compact_badge_text(), "Audio");
+            assert_centered("Audio");
 
             bar.set_badge(&BitPerfectBadge::BitPerfect {
                 bit_depth: 24,
                 rate_hz: 48_000,
             });
-            assert!(
-                bar.imp()
-                    .badge_label
-                    .has_css_class("hesper-quality-label-latin")
-            );
-            assert!(
-                !bar.imp()
-                    .badge_label
-                    .has_css_class("hesper-quality-label-cjk")
-            );
+            assert_eq!(bar.compact_badge_text(), "24/48");
+            assert_centered("24/48");
 
-            am_core::set_active_language(am_core::AppLanguage::En);
-            bar.set_badge(&BitPerfectBadge::Inactive);
-            assert!(
-                bar.imp()
-                    .badge_label
-                    .has_css_class("hesper-quality-label-latin")
-            );
+            bar.set_badge(&BitPerfectBadge::NonBitPerfect {
+                track_hz: 44_100,
+                output_hz: 48_000,
+                reason: NonBitPerfectReason::AllowedRatesNotConfigured,
+            });
+            assert_eq!(bar.compact_badge_text(), "44.1→48");
+            assert_centered("44.1→48");
+
+            bar.set_badge(&BitPerfectBadge::AtmosRendered {
+                renderer: "orender".to_string(),
+            });
+            assert_eq!(bar.compact_badge_text(), "Atmos");
+            assert_centered("Atmos");
 
             am_core::set_active_language(match prev_lang {
                 am_core::ResolvedLanguage::ZhCn => am_core::AppLanguage::ZhCn,
                 am_core::ResolvedLanguage::En => am_core::AppLanguage::En,
             });
+            win.close();
         });
     }
 }

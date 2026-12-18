@@ -52,6 +52,7 @@ template $HesperPlayerBar: Gtk.Box {
               hexpand: true;
               halign: fill;
               valign: center;
+              margin-top: 1;
               spacing: 2;
 
               Gtk.Label track_title_label {
@@ -184,7 +185,7 @@ template $HesperPlayerBar: Gtk.Box {
           child: Gtk.Box {
             orientation: horizontal;
             spacing: 5;
-            valign: center;
+            valign: fill;
 
             Gtk.Box quality_dot {
               width-request: 6;
@@ -194,10 +195,14 @@ template $HesperPlayerBar: Gtk.Box {
               styles ["hesper-quality-dot", "hesper-dot-neutral"]
             }
 
-            Gtk.Label badge_label {
-              label: "Audio";
-              valign: center;
-              styles ["caption-heading", "numeric", "hesper-quality-badge-label", "hesper-quality-label-latin"]
+            Gtk.Box badge_label_slot {
+              valign: fill;
+
+              Gtk.Label badge_label {
+                label: "Audio";
+                valign: fill;
+                styles ["caption-heading", "numeric", "hesper-quality-badge-label"]
+              }
             }
           };
 

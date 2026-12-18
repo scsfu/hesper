@@ -318,6 +318,12 @@ headerbar.hesper-content-header.over-artist.on-light label {
   text-shadow: 0 1px 3px alpha(white, 0.64);
 }
 
+headerbar.hesper-content-header > windowhandle > box box.start,
+headerbar.hesper-content-header > windowhandle > box box.end,
+headerbar.hesper-content-header windowcontrols {
+  border-spacing: 8px;
+}
+
 headerbar.hesper-content-header button.hesper-content-back,
 headerbar.hesper-content-header button.hesper-content-action,
 headerbar.hesper-content-header windowcontrols button {
@@ -361,6 +367,10 @@ headerbar.hesper-content-header button.hesper-content-back > image,
 headerbar.hesper-content-header button.hesper-content-action > image,
 headerbar.hesper-content-header windowcontrols button > image {
   -gtk-icon-size: 16px;
+}
+
+headerbar.hesper-content-header windowcontrols button.close > image {
+  -gtk-icon-size: 18px;
 }
 
 headerbar.hesper-content-header button.hesper-content-back > image {
@@ -1148,14 +1158,6 @@ scale.hesper-top-seek-scale.dragging trough slider {
   margin-bottom: 0px;
 }
 
-.hesper-quality-button label.hesper-quality-badge-label.hesper-quality-label-latin {
-  margin-top: 1px;
-}
-
-.hesper-quality-button label.hesper-quality-badge-label.hesper-quality-label-cjk {
-  margin-top: 0px;
-}
-
 .hesper-quality-button > button:hover {
   background-color: alpha(currentColor, 0.10);
 }
@@ -1814,6 +1816,10 @@ overlay-split-view.hesper-queue-split {
   backdrop-filter: none;
 }
 
+.hesper-queue-drawer button.hesper-drawer-close > image {
+  -gtk-icon-size: 18px;
+}
+
 .hesper-queue-drawer scrolledwindow,
 .hesper-queue-drawer scrolledwindow > viewport,
 .hesper-queue-drawer stack,
@@ -1824,16 +1830,17 @@ overlay-split-view.hesper-queue-split {
 }
 
 .hesper-drawer-segments {
-  padding: 3px;
-  border: 1px solid alpha(currentColor, 0.06);
+  padding: 0px;
+  margin: 0px;
+  border: none;
+  border-spacing: 0px;
   border-radius: 9999px;
-  background-color: alpha(currentColor, 0.07);
+  background-color: alpha(currentColor, 0.06);
 }
 
 .hesper-drawer-segments > button,
 button.hesper-drawer-mode-pill {
-  min-height: 28px;
-  padding: 2px 8px;
+  margin: 0px;
   border-radius: 9999px;
   border: none;
   box-shadow: none;
@@ -1841,16 +1848,29 @@ button.hesper-drawer-mode-pill {
 }
 
 .hesper-drawer-segments > button {
+  min-height: 28px;
+  padding: 4px 12px;
   background: none;
   color: var(--hesper-on-surface-muted);
   transition: background-color 240ms ease, color 240ms ease;
 }
 
 button.hesper-drawer-mode-pill {
+  min-height: 28px;
+  padding: 4px 8px;
   background-color: alpha(currentColor, 0.06);
 }
 
-.hesper-drawer-segments > button:hover,
+button.hesper-drawer-mode-pill label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.hesper-drawer-segments > button:hover {
+  background-color: alpha(currentColor, 0.05);
+  color: var(--hesper-on-surface);
+}
+
 button.hesper-drawer-mode-pill:hover {
   background-color: alpha(currentColor, 0.11);
 }
@@ -1885,6 +1905,20 @@ button.hesper-drawer-mode-pill.hesper-mode-active {
   transition: background-color 120ms ease;
 }
 
+.hesper-window .hesper-drawer-meta label.heading {
+  font-size: 13px;
+  line-height: 1.05;
+  padding: 0px;
+  margin: 0px;
+}
+
+.hesper-window .hesper-drawer-meta label.caption {
+  font-size: 11.5px;
+  line-height: 1.05;
+  padding: 0px;
+  margin: 0px;
+}
+
 .hesper-window .hesper-drawer-list > row:hover > .hesper-drawer-row-content {
   background-color: alpha(currentColor, 0.06);
   border-radius: 12px;
@@ -1896,12 +1930,17 @@ button.hesper-drawer-mode-pill.hesper-mode-active {
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider {
-  padding: 6px 8px 2px 8px;
-  margin-top: 2px;
+  padding: 14px 0px 6px 0px;
+  margin: 0px;
   border-radius: 0px;
   border: none;
   background-color: transparent;
   box-shadow: none;
+}
+
+.hesper-drawer-list > row.hesper-drawer-divider:first-child {
+  padding-top: 0px;
+  margin-top: -2px;
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider:hover {

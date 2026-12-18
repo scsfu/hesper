@@ -309,9 +309,9 @@ mod tests {
             "artist latest release explicit badge should adapt 1px baseline nudge to Zh vs En"
         );
         assert!(
-            css.contains("label.hesper-quality-badge-label.hesper-quality-label-latin")
-                && css.contains("label.hesper-quality-badge-label.hesper-quality-label-cjk"),
-            "player bar quality badge should distinguish CJK vs Latin vertical baseline"
+            !css.contains(".hesper-quality-label-latin")
+                && !css.contains(".hesper-quality-label-cjk"),
+            "player bar quality badge must rely on Pango ink_rect dynamic optical centering rather than hardcoded CJK/Latin CSS overrides"
         );
         assert!(
             !css.contains("margin-start") && !css.contains("margin-end"),

@@ -2295,18 +2295,19 @@ template $HesperWindow: Adw.ApplicationWindow {
 
       sidebar: Gtk.Box queue_drawer_box {
         orientation: vertical;
-        spacing: 12;
+        spacing: 0;
         styles ["hesper-queue-drawer"]
 
         Gtk.Box drawer_header_box {
           orientation: horizontal;
           spacing: 8;
+          margin-bottom: 12;
 
           Gtk.Box {
             orientation: horizontal;
             homogeneous: true;
             hexpand: true;
-            spacing: 3;
+            spacing: 0;
             styles ["hesper-drawer-segments"]
 
             Gtk.ToggleButton drawer_tab_up_next {
@@ -2337,14 +2338,14 @@ template $HesperWindow: Adw.ApplicationWindow {
             tooltip-text: "Close Playlist Drawer (Esc)";
             valign: center;
             focus-on-click: false;
-            styles ["flat", "circular"]
+            styles ["flat", "circular", "hesper-drawer-close"]
           }
         }
 
         // 顶部三颗独立播控胶囊：🔀 Shuffle · 🔁 Repeat · ∞ Autoplay
         Gtk.Box drawer_modes_box {
           orientation: horizontal;
-          spacing: 8;
+          spacing: 12;
           homogeneous: true;
 
           Gtk.ToggleButton drawer_shuffle_btn {
@@ -2360,7 +2361,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
               Gtk.Image {
                 icon-name: "media-playlist-shuffle-symbolic";
-                pixel-size: 14;
+                pixel-size: 16;
               }
               Gtk.Label {
                 label: "Shuffle";
@@ -2382,7 +2383,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
               Gtk.Image drawer_repeat_icon {
                 icon-name: "media-playlist-repeat-symbolic";
-                pixel-size: 14;
+                pixel-size: 16;
               }
               Gtk.Label drawer_repeat_label {
                 label: "Repeat";
@@ -2404,7 +2405,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
               Gtk.Image {
                 icon-name: "hesper-autoplay-symbolic";
-                pixel-size: 14;
+                pixel-size: 16;
               }
               Gtk.Label {
                 label: "Autoplay";
@@ -2419,9 +2420,10 @@ template $HesperWindow: Adw.ApplicationWindow {
           spacing: 0;
           halign: fill;
           hexpand: true;
-          margin-start: 3;
-          margin-end: 3;
-          margin-top: 2;
+          margin-start: 0;
+          margin-end: 0;
+          margin-top: 12;
+          margin-bottom: 6;
 
           Gtk.Label drawer_source_label {
             label: "";
@@ -2473,6 +2475,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                   Gtk.ListBox drawer_up_next_list {
                     selection-mode: none;
+                    activate-on-single-click: false;
                     styles ["hesper-drawer-list"]
                   }
                 };
@@ -2503,6 +2506,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                   Gtk.ListBox drawer_history_list {
                     selection-mode: none;
+                    activate-on-single-click: false;
                     styles ["hesper-drawer-list"]
                   }
                 };
