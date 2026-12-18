@@ -6679,7 +6679,7 @@ async fn run_backend_coordinator(
                         }
                     }
                     BackendAction::PlayQueueIndex(idx) => {
-                        if let Some(track) = queue_engine.select_index(idx).cloned() {
+                        if let Some(track) = queue_engine.play_queue_index(idx).cloned() {
                             push_queue(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                             #[cfg(feature = "online")]
                             {
@@ -6831,7 +6831,7 @@ async fn run_backend_coordinator(
                             .or_else(|| search_song_cache.get(&track_id).cloned());
                         if let Some(track) = track_opt {
                             search_song_cache.insert(track.id.clone(), track.clone());
-                            queue_engine.enqueue_or_focus(track.clone());
+                            queue_engine.replay_history_track(track.clone());
                             push_queue(&ui_tx, &mpris_upd_tx, &queue_engine, true).await;
                             #[cfg(feature = "online")]
                             {

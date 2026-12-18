@@ -489,6 +489,7 @@ where
         }
         self.current_index = Some(idx);
         if self.controls.shuffle {
+            self.ensure_shuffle_valid();
             if let Some(pos) = self.shuffle_order.iter().position(|&q| q == idx) {
                 self.shuffle_cursor = Some(pos);
             } else {
@@ -496,6 +497,30 @@ where
             }
         }
         self.queue.get(idx)
+    }
+
+    /// Double-click / activate an entry in Up Next: skip earlier upcoming entries
+    /// and jump directly to `idx` while keeping all remaining tracks after `idx` intact.
+    pub fn play_queue_index(&mut self, idx: usize) -> Option<&T> {
+        self.select_index(idx)
+    }
+
+    /// Double-click / activate a track from Playback History: skip the current track
+    /// (preserving it in history) and insert `track` at the current playback position
+    /// so the remaining Up Next tracks continue seamlessly after `track`.
+    pub fn replay_history_track(&mut self, track: T) -> usize {
+        if let Some(cur_idx) = self.current_index
+            && self
+                .queue
+                .get(cur_idx)
+                .is_some_and(|cur| cur.track_id() == track.track_id())
+        {
+            return cur_idx;
+        }
+        let inserted_idx = self.current_index.map_or(0, |index| index + 1);
+        self.push_next(track);
+        self.select_index(inserted_idx);
+        inserted_idx
     }
 
     /// 将曲目记录到历史列表头部（若队头已是同 `track_id` 则跳过连续重复，最多保留 100 条）。
@@ -1193,5 +1218,127 @@ mod tests {
         assert!(eng.controls().shuffle);
         assert_eq!(eng.controls().repeat, RepeatMode::All);
         assert_eq!(eng.controls().repeat.mpris_loop_status(), "Playlist");
+    }
+
+    #[test]
+    fn play_queue_index_skips_preceding_and_keeps_following_in_sequential_and_shuffle() {
+        // Sequential mode with manual + autoplay tracks
+        let mut eng = PlaybackQueueEngine::new(PlaybackControlState {
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            autoplay: true,
+        });
+        eng.replace_queue(tracks(&["a", "b", "c"]), Some(0));
+        eng.extend_autoplay(tracks(&["ap1", "ap2"]));
+        assert_eq!(eng.ordered_display_indices(), vec![0, 1, 2, 3, 4]);
+
+        let picked = eng.play_queue_index(2).expect("valid queue index");
+        assert_eq!(picked.track_id(), "c");
+        assert_eq!(eng.current_index(), Some(2));
+        // "a" and "b" are skipped; "c", "ap1", "ap2" stay in order with autoplay origins preserved
+        assert_eq!(eng.ordered_display_indices(), vec![2, 3, 4]);
+        assert_eq!(eng.origin_at(3), QueueEntryOrigin::Autoplay);
+        assert_eq!(eng.origin_at(4), QueueEntryOrigin::Autoplay);
+        assert_eq!(eng.advance_on_complete(), QueueAdvance::PlayIndex(3));
+        assert_eq!(eng.current_track().unwrap().track_id(), "ap1");
+        assert_eq!(eng.advance_on_complete(), QueueAdvance::PlayIndex(4));
+        assert_eq!(eng.current_track().unwrap().track_id(), "ap2");
+        assert_eq!(eng.play_queue_index(99), None);
+
+        // Shuffle mode: jumping to an upcoming shuffled track syncs shuffle_cursor and preserves tail
+        let mut shuf = PlaybackQueueEngine::new(PlaybackControlState {
+            shuffle: true,
+            repeat: RepeatMode::Off,
+            autoplay: true,
+        });
+        shuf.restore_queue(
+            vec![
+                (DummyTrack("a".into()), QueueEntryOrigin::Manual),
+                (DummyTrack("b".into()), QueueEntryOrigin::Manual),
+                (DummyTrack("c".into()), QueueEntryOrigin::Manual),
+                (DummyTrack("ap1".into()), QueueEntryOrigin::Autoplay),
+            ],
+            Some(0),
+            QueueSource::Playlist("Mix".into()),
+            vec![0, 2, 1, 3],
+        );
+        assert_eq!(shuf.ordered_display_indices(), vec![0, 2, 1, 3]);
+        assert_eq!(shuf.play_queue_index(1).unwrap().track_id(), "b");
+        assert_eq!(shuf.current_index(), Some(1));
+        assert_eq!(shuf.ordered_display_indices(), vec![1, 3]);
+        assert_eq!(shuf.step_next(), QueueAdvance::PlayIndex(3));
+        assert_eq!(shuf.current_track().unwrap().track_id(), "ap1");
+    }
+
+    #[test]
+    fn replay_history_track_inserts_at_current_and_preserves_up_next_tail() {
+        // Sequential mode: playing "b" with ["c", "d"] up next; replay "h" skips "b" and keeps ["c", "d"]
+        let mut eng = PlaybackQueueEngine::new(PlaybackControlState::default());
+        eng.replace_queue(tracks(&["a", "b", "c", "d"]), Some(1));
+        eng.record_history(DummyTrack("a".into()));
+        eng.record_history(DummyTrack("b".into()));
+
+        let idx = eng.replay_history_track(DummyTrack("h".into()));
+        assert_eq!(eng.current_index(), Some(idx));
+        assert_eq!(eng.current_track().unwrap().track_id(), "h");
+        let upcoming_ids: Vec<&str> = eng
+            .ordered_display_indices()
+            .into_iter()
+            .map(|i| eng.queue()[i].track_id())
+            .collect();
+        assert_eq!(upcoming_ids, vec!["h", "c", "d"]);
+        // Old current track "b" remains in history
+        assert_eq!(eng.history()[0].track_id(), "b");
+        assert_eq!(eng.advance_on_complete(), QueueAdvance::PlayIndex(idx + 1));
+        assert_eq!(eng.current_track().unwrap().track_id(), "c");
+        assert_eq!(eng.advance_on_complete(), QueueAdvance::PlayIndex(idx + 2));
+        assert_eq!(eng.current_track().unwrap().track_id(), "d");
+
+        // Replaying the already-current track does not duplicate it
+        eng.replay_history_track(DummyTrack("d".into()));
+        assert_eq!(eng.ordered_display_indices().len(), 1);
+
+        // Shuffle mode: preserves exact remaining shuffled order after replayed history track
+        let mut shuf = PlaybackQueueEngine::new(PlaybackControlState {
+            shuffle: true,
+            repeat: RepeatMode::Off,
+            autoplay: false,
+        });
+        shuf.restore_queue(
+            vec![
+                (DummyTrack("a".into()), QueueEntryOrigin::Manual),
+                (DummyTrack("b".into()), QueueEntryOrigin::Manual),
+                (DummyTrack("c".into()), QueueEntryOrigin::Manual),
+                (DummyTrack("d".into()), QueueEntryOrigin::Manual),
+            ],
+            Some(1),
+            QueueSource::Album("Album".into()),
+            vec![1, 3, 0, 2],
+        );
+        shuf.replay_history_track(DummyTrack("h".into()));
+        let shuf_upcoming: Vec<&str> = shuf
+            .ordered_display_indices()
+            .into_iter()
+            .map(|i| shuf.queue()[i].track_id())
+            .collect();
+        assert_eq!(shuf_upcoming, vec!["h", "d", "a", "c"]);
+        assert_eq!(shuf.current_track().unwrap().track_id(), "h");
+        let QueueAdvance::PlayIndex(next_i) = shuf.step_next() else {
+            panic!("expected PlayIndex");
+        };
+        assert_eq!(shuf.queue()[next_i].track_id(), "d");
+
+        // Empty queue boundary case (normal + shuffle)
+        for shuffle in [false, true] {
+            let mut empty = PlaybackQueueEngine::new(PlaybackControlState {
+                shuffle,
+                ..Default::default()
+            });
+            let idx = empty.replay_history_track(DummyTrack("h".into()));
+            assert_eq!(idx, 0);
+            assert_eq!(empty.current_index(), Some(0));
+            assert_eq!(empty.current_track().unwrap().track_id(), "h");
+            assert_eq!(empty.ordered_display_indices(), vec![0]);
+        }
     }
 }
