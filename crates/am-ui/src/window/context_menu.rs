@@ -364,7 +364,8 @@ impl EntityContextMenu {
                         },
                     );
                 }
-                // 组 2（播放队列）：添加到播放列表 → 插播 → 最后播放
+                // 组 2（歌单与播放队列）：添加到歌单 → 插播 → 最后播放
+                self.append_group_separator();
                 self.append_playlist_picker_trigger(win, id, false);
                 self.append_action(
                     win,
@@ -384,6 +385,7 @@ impl EntityContextMenu {
                     },
                 );
                 // 组 3（个人偏好）：个人收藏/取消收藏；已收藏时对齐官方隐藏「减少推荐」
+                self.append_group_separator();
                 let album_favorited = win.is_collection_favorited(id);
                 self.append_action(
                     win,
@@ -414,15 +416,17 @@ impl EntityContextMenu {
                         },
                     );
                 }
-                // 组 4（分享）。目录映射未知时不显示复制入口。
-                let catalog_id = if id.bytes().all(|byte| byte.is_ascii_digit()) {
+                // 组 4（分享）：仅公开目录 ID 展示拷贝链接与嵌入代码。
+                let catalog_id = if is_public_numeric_catalog_id(id) {
                     Some(id.clone())
                 } else if !*show_go_to_album {
                     win.current_collection_catalog_id()
+                        .filter(|cid| is_public_numeric_catalog_id(cid))
                 } else {
                     None
                 };
                 if let Some(catalog_id) = catalog_id {
+                    self.append_group_separator();
                     self.append_action(
                         win,
                         am_core::tr("Copy Link"),
@@ -452,12 +456,10 @@ impl EntityContextMenu {
             } => {
                 let (can_edit, can_delete, mapped_catalog_id) =
                     win.playlist_metadata(id).unwrap_or((None, None, None));
-                let catalog_id = mapped_catalog_id.or_else(|| {
-                    id.bytes()
-                        .all(|byte| byte.is_ascii_digit())
-                        .then(|| id.clone())
-                });
-                // Edit and delete have separate server permissions.
+                let catalog_id = mapped_catalog_id
+                    .filter(|cid| is_public_playlist_catalog_id(cid))
+                    .or_else(|| is_public_playlist_catalog_id(id).then(|| id.clone()));
+                // 组 1（管理与资料库）：编辑、置顶与删除权限独立判定。
                 if *is_library_playlist && !*is_favorite_songs && can_edit == Some(true) {
                     self.append_edit_playlist_action(win, id, title);
                 }
@@ -499,7 +501,8 @@ impl EntityContextMenu {
                     };
                     self.append_confirmed_delete_action(win, action, owned_playlist);
                 }
-                // 组 2（播放队列）：添加到播放列表 → 插播 → 最后播放
+                // 组 2（歌单与播放队列）：添加到歌单 → 插播 → 最后播放
+                self.append_group_separator();
                 self.append_playlist_picker_trigger(win, id, true);
                 self.append_action(
                     win,
@@ -518,7 +521,9 @@ impl EntityContextMenu {
                         collection_id: id.clone(),
                     },
                 );
+                // 组 3（个人偏好）
                 if !is_favorite_songs {
+                    self.append_group_separator();
                     let playlist_favorited = win.is_collection_favorited(id);
                     self.append_action(
                         win,
@@ -550,7 +555,9 @@ impl EntityContextMenu {
                         );
                     }
                 }
+                // 组 4（分享）：无公开目录 ID 的个人资料库歌单不显示分享/嵌入项。
                 if let Some(catalog_id) = catalog_id {
+                    self.append_group_separator();
                     self.append_action(
                         win,
                         am_core::tr("Copy Link"),
@@ -577,7 +584,12 @@ impl EntityContextMenu {
                 is_favorite,
                 ..
             } => {
-                let canonical_artist_id = catalog_id.clone().unwrap_or_else(|| id.clone());
+                let public_catalog_id = catalog_id
+                    .as_deref()
+                    .filter(|cid| is_public_numeric_catalog_id(cid))
+                    .map(ToOwned::to_owned)
+                    .or_else(|| is_public_numeric_catalog_id(id).then(|| id.clone()));
+                let canonical_artist_id = public_catalog_id.clone().unwrap_or_else(|| id.clone());
                 let is_library_artist = id.starts_with("r.");
                 let resolved_favorite =
                     win.artist_favorite_for_menu(id, catalog_id.as_deref(), *is_favorite);
@@ -598,16 +610,22 @@ impl EntityContextMenu {
                         },
                     );
                 }
-                // 电台、收藏与分享只显示已具备权限或公开目录标识的操作。
+                // 组 2（电台与偏好）：仅具备目录 ID 或收藏状态时展示对应操作。
                 if win.imp().signed_in.get() {
-                    self.append_action(
-                        win,
-                        am_core::tr("Create Station"),
-                        "hesper-station-symbolic",
-                        UiAction::CreateArtistStation {
-                            artist_id: canonical_artist_id.clone(),
-                        },
-                    );
+                    let show_station = public_catalog_id.is_some();
+                    if show_station || resolved_favorite.is_some() {
+                        self.append_group_separator();
+                    }
+                    if show_station {
+                        self.append_action(
+                            win,
+                            am_core::tr("Create Station"),
+                            "hesper-station-symbolic",
+                            UiAction::CreateArtistStation {
+                                artist_id: canonical_artist_id.clone(),
+                            },
+                        );
+                    }
                     if let Some(favorited) = resolved_favorite {
                         self.append_action(
                             win,
@@ -628,40 +646,67 @@ impl EntityContextMenu {
                         );
                     }
                 }
-                if catalog_id.as_deref().is_some_and(|id| {
-                    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
-                }) {
+                // 组 3（分享）：仅公开目录艺人展示拷贝链接。
+                if let Some(public_id) = public_catalog_id {
+                    self.append_group_separator();
                     self.append_action(
                         win,
                         am_core::tr("Copy Link"),
                         "hesper-link-symbolic",
                         UiAction::CopyArtistLink {
-                            artist_id: canonical_artist_id,
+                            artist_id: public_id,
                         },
                     );
                 }
             }
             EntityContextTarget::Station { item } => {
-                self.append_action(
-                    win,
-                    am_core::tr("Copy Link"),
-                    "hesper-link-symbolic",
-                    UiAction::CopyStationLink {
-                        station_id: item.id.clone(),
-                    },
-                );
+                if is_public_station_catalog_id(&item.id) {
+                    self.append_action(
+                        win,
+                        am_core::tr("Copy Link"),
+                        "hesper-link-symbolic",
+                        UiAction::CopyStationLink {
+                            station_id: item.id.clone(),
+                        },
+                    );
+                }
             }
         }
 
+        if self.actions.first_child().is_none() {
+            return;
+        }
         self.stack.set_visible_child_name("actions");
         self.popover.set_pointing_to(Some(&rect));
         self.popover.popup();
+    }
+
+    fn append_group_separator(&self) {
+        if let Some(last) = self.actions.last_child()
+            && !last.is::<gtk::Separator>()
+        {
+            self.actions.append(&context_menu_separator());
+        }
+    }
+
+    fn attach_submenu_dismiss(&self, button: &gtk::Button) {
+        let picker_weak = self.playlist_popover.downgrade();
+        let motion = gtk::EventControllerMotion::new();
+        motion.connect_enter(move |_, _, _| {
+            if let Some(picker) = picker_weak.upgrade()
+                && picker.is_visible()
+            {
+                picker.popdown();
+            }
+        });
+        button.add_controller(motion);
     }
 
     fn append_action(&self, win: &HesperWindow, text: &str, icon_name: &str, action: UiAction) {
         let label = context_menu_label(text);
         let icon = context_menu_icon(icon_name);
         let button = context_menu_action_button(&label, &icon);
+        self.attach_submenu_dismiss(&button);
         let win_weak = win.downgrade();
         let pop_weak = self.popover.downgrade();
         button.connect_clicked(move |_| {
@@ -684,6 +729,7 @@ impl EntityContextMenu {
         let label = context_menu_label(am_core::tr("Remove from Library"));
         let icon = context_menu_icon("user-trash-symbolic");
         let button = context_menu_action_button(&label, &icon);
+        self.attach_submenu_dismiss(&button);
         let win_weak = win.downgrade();
         let pop_weak = self.popover.downgrade();
         let heading = am_core::tr(if owned_playlist {
@@ -729,14 +775,19 @@ impl EntityContextMenu {
     }
 
     fn append_edit_playlist_action(&self, win: &HesperWindow, playlist_id: &str, title: &str) {
-        let label = context_menu_label(am_core::tr("Edit Playlist"));
+        let label = context_menu_label(am_core::tr("Edit"));
         let icon = context_menu_icon("document-edit-symbolic");
         let button = context_menu_action_button(&label, &icon);
+        self.attach_submenu_dismiss(&button);
         let win_weak = win.downgrade();
+        let pop_weak = self.popover.downgrade();
         let playlist_id = playlist_id.to_owned();
         let title = title.to_owned();
         let description = win.playlist_description(&playlist_id).unwrap_or_default();
         button.connect_clicked(move |_| {
+            if let Some(pop) = pop_weak.upgrade() {
+                pop.popdown();
+            }
             let Some(win) = win_weak.upgrade() else {
                 return;
             };
@@ -866,14 +917,18 @@ impl EntityContextMenu {
         while let Some(child) = self.cascading_playlists.first_child() {
             self.cascading_playlists.remove(&child);
         }
-        let playlists = win.imp().sidebar_playlists.borrow();
+        let editable_targets = collect_editable_playlist_targets(win);
         let new_playlist = context_menu_action_button(
             &context_menu_label(am_core::tr("New Playlist")),
             &context_menu_icon("list-add-symbolic"),
         );
         let win_weak = win.downgrade();
+        let main_pop_weak = self.popover.downgrade();
         let collection_id_owned = collection_id.to_owned();
         new_playlist.connect_clicked(move |_| {
+            if let Some(pop) = main_pop_weak.upgrade() {
+                pop.popdown();
+            }
             if let Some(win) = win_weak.upgrade() {
                 let collection_id_owned = collection_id_owned.clone();
                 present_new_playlist_dialog(&win, move |name, description| {
@@ -893,15 +948,18 @@ impl EntityContextMenu {
         );
         let win_weak = win.downgrade();
         let collection_id_owned = collection_id.to_owned();
+        let main_pop_weak = self.popover.downgrade();
         let pop_weak = self.playlist_popover.downgrade();
         cascade_new_playlist.connect_clicked(move |_| {
+            if let Some(popover) = pop_weak.upgrade() {
+                popover.popdown();
+            }
+            if let Some(main_pop) = main_pop_weak.upgrade() {
+                main_pop.popdown();
+            }
             if let Some(win) = win_weak.upgrade() {
                 let collection_id_owned = collection_id_owned.clone();
-                let pop_weak = pop_weak.clone();
                 present_new_playlist_dialog(&win, move |name, description| {
-                    if let Some(popover) = pop_weak.upgrade() {
-                        popover.popdown();
-                    }
                     UiAction::CreatePlaylistAndAdd {
                         name,
                         description,
@@ -912,45 +970,57 @@ impl EntityContextMenu {
             }
         });
         self.cascading_playlists.append(&cascade_new_playlist);
-        let mut added = 0usize;
-        for playlist in playlists
-            .iter()
-            .filter(|playlist| playlist.can_edit == Some(true) && !playlist.is_favorite_songs)
-        {
-            if is_playlist && playlist.id == collection_id {
-                continue;
-            }
-            let label = context_menu_label(&playlist.name);
+        self.playlists.append(&context_menu_separator());
+        self.cascading_playlists.append(&context_menu_separator());
+
+        if editable_targets.is_empty() {
+            self.playlists
+                .append(&context_menu_placeholder_label(am_core::tr(
+                    "No playlists available",
+                )));
+            self.cascading_playlists
+                .append(&context_menu_placeholder_label(am_core::tr(
+                    "No playlists available",
+                )));
+            return;
+        }
+
+        for (pid, pname) in editable_targets {
+            let label = context_menu_label(&pname);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_max_width_chars(30);
             let button = context_menu_plain_button(&label);
             let col_id = collection_id.to_owned();
-            let pid = playlist.id.clone();
-            let pname = playlist.name.clone();
+            let pid_clone = pid.clone();
+            let pname_clone = pname.clone();
             let win_weak = win.downgrade();
+            let main_pop_weak = self.popover.downgrade();
             let pop_weak = self.playlist_popover.downgrade();
             button.connect_clicked(move |_| {
                 if let Some(win) = win_weak.upgrade() {
                     win.emit_action(UiAction::AddCollectionToPlaylist {
                         collection_id: col_id.clone(),
                         is_playlist,
-                        playlist_id: pid.clone(),
-                        playlist_name: pname.clone(),
+                        playlist_id: pid_clone.clone(),
+                        playlist_name: pname_clone.clone(),
                     });
                 }
                 if let Some(pop) = pop_weak.upgrade() {
                     pop.popdown();
                 }
+                if let Some(main_pop) = main_pop_weak.upgrade() {
+                    main_pop.popdown();
+                }
             });
             self.playlists.append(&button);
-            let cascade_label = context_menu_label(&playlist.name);
+
+            let cascade_label = context_menu_label(&pname);
             cascade_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             cascade_label.set_max_width_chars(30);
             let cascade_button = context_menu_plain_button(&cascade_label);
             let col_id = collection_id.to_owned();
-            let pid = playlist.id.clone();
-            let pname = playlist.name.clone();
             let win_weak = win.downgrade();
+            let main_pop_weak = self.popover.downgrade();
             let pop_weak = self.playlist_popover.downgrade();
             cascade_button.connect_clicked(move |_| {
                 if let Some(win) = win_weak.upgrade() {
@@ -964,17 +1034,11 @@ impl EntityContextMenu {
                 if let Some(pop) = pop_weak.upgrade() {
                     pop.popdown();
                 }
+                if let Some(main_pop) = main_pop_weak.upgrade() {
+                    main_pop.popdown();
+                }
             });
             self.cascading_playlists.append(&cascade_button);
-            added += 1;
-        }
-        if added == 0 {
-            let label = context_menu_label(am_core::tr("No playlists available"));
-            label.add_css_class("dim-label");
-            self.playlists.append(&label);
-            let cascade_label = context_menu_label(am_core::tr("No playlists available"));
-            cascade_label.add_css_class("dim-label");
-            self.cascading_playlists.append(&cascade_label);
         }
     }
 }
@@ -1165,6 +1229,44 @@ where
     dialog.present(Some(win));
 }
 
+pub(super) fn is_public_numeric_catalog_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub(super) fn is_public_playlist_catalog_id(id: &str) -> bool {
+    !id.is_empty() && (id.starts_with("pl.") || is_public_numeric_catalog_id(id))
+}
+
+pub(super) fn is_public_station_catalog_id(id: &str) -> bool {
+    !id.is_empty() && (id.starts_with("ra.") || is_public_numeric_catalog_id(id))
+}
+
+/// 收集所有可写入的目标播放列表（严格对齐 Apple Music Web 的 `canEdit` 过滤；
+/// 若当前已打开某可编辑歌单而侧栏缓存尚未完成，也补齐当前歌单，避免误报「暂无可用歌单」）。
+pub(super) fn collect_editable_playlist_targets(win: &HesperWindow) -> Vec<(String, String)> {
+    let imp = win.imp();
+    let mut targets: Vec<(String, String)> = imp
+        .sidebar_playlists
+        .borrow()
+        .iter()
+        .filter(|playlist| playlist.can_edit == Some(true) && !playlist.is_favorite_songs)
+        .map(|playlist| (playlist.id.clone(), playlist.name.clone()))
+        .collect();
+    if imp.current_collection_is_playlist.get()
+        && imp.current_collection_can_edit.get() == Some(true)
+        && !imp.current_collection_is_favorite_songs.get()
+        && let Some(cur_id) = imp.current_collection_id.borrow().clone()
+        && !cur_id.is_empty()
+        && !targets.iter().any(|(id, _)| id == &cur_id)
+    {
+        let title = imp.collection_title_label.label().to_string();
+        if !title.trim().is_empty() {
+            targets.push((cur_id, title));
+        }
+    }
+    targets
+}
+
 pub(super) fn context_menu_label(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
@@ -1172,6 +1274,23 @@ pub(super) fn context_menu_label(text: &str) -> gtk::Label {
         .hexpand(true)
         .valign(gtk::Align::Center)
         .build()
+}
+
+pub(super) fn context_menu_placeholder_label(text: &str) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    label.add_css_class("hesper-context-menu-placeholder");
+    label
+}
+
+pub(super) fn context_menu_separator() -> gtk::Separator {
+    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    sep.add_css_class("hesper-context-menu-sep");
+    sep
 }
 
 pub(super) fn context_menu_icon(icon_name: &str) -> gtk::Image {
@@ -1363,7 +1482,7 @@ mod tests {
             );
             let pop = win.entity_context_menu_popover().unwrap();
             let labels = collect_menu_labels(&pop);
-            assert!(!labels.contains(&"Edit Playlist".to_string()));
+            assert!(!labels.contains(&"Edit".to_string()));
             assert!(labels.contains(&"Pin Playlist".to_string()));
             assert!(labels.contains(&"Remove from Library".to_string()));
             assert!(labels.contains(&"Copy Link".to_string()));
@@ -1392,9 +1511,47 @@ mod tests {
             let labels = collect_menu_labels(&pop);
             assert_eq!(
                 &labels[..3],
-                &["Edit Playlist", "Pin Playlist", "Remove from Library"]
+                &["Edit", "Pin Playlist", "Remove from Library"]
             );
-            assert_eq!(collect_box_labels(&menu.playlists), vec!["New Playlist"]);
+            assert_eq!(
+                collect_box_labels(&menu.playlists),
+                vec!["New Playlist", "Editable"],
+                "opening an editable playlist's menu must still list editable playlists instead of showing an empty placeholder"
+            );
+            assert_eq!(
+                collect_box_labels(&menu.cascading_playlists),
+                vec!["New Playlist", "Editable"]
+            );
+
+            // Verify menu separators have no leading, trailing, or consecutive dividers.
+            let assert_clean_separators = |container: &gtk::Box| {
+                let mut visible_kinds = Vec::new();
+                let mut w = container.first_child();
+                while let Some(child) = w {
+                    if child.get_visible() {
+                        visible_kinds.push(child.is::<gtk::Separator>());
+                    }
+                    w = child.next_sibling();
+                }
+                assert!(
+                    !visible_kinds.first().copied().unwrap_or(false),
+                    "menu must not start with a separator"
+                );
+                assert!(
+                    !visible_kinds.last().copied().unwrap_or(false),
+                    "menu must not end with a separator"
+                );
+                assert!(
+                    !visible_kinds.windows(2).any(|pair| pair[0] && pair[1]),
+                    "menu must not contain consecutive separators"
+                );
+                assert!(
+                    visible_kinds.iter().any(|&is_sep| is_sep),
+                    "multi-group menu should render group separators"
+                );
+            };
+            assert_clean_separators(&menu.actions);
+            assert_clean_separators(&menu.cascading_playlists);
 
             let track_target = track_table::TrackMenuTarget {
                 id: "track.1".into(),
@@ -1450,7 +1607,7 @@ mod tests {
                 },
             );
             let labels = collect_menu_labels(&pop);
-            assert!(!labels.contains(&"Edit Playlist".to_string()));
+            assert!(!labels.contains(&"Edit".to_string()));
             assert!(!labels.contains(&"Pin Playlist".to_string()));
             assert!(!labels.contains(&"Remove from Library".to_string()));
             assert!(!collect_box_labels(&menu.playlists).contains(&"Favorite Songs".to_string()));
@@ -1506,7 +1663,36 @@ mod tests {
                 .unwrap();
             let track_labels = collect_box_labels(&track_actions);
             assert!(!track_labels.contains(&"Remove from Playlist".to_string()));
+            assert!(!track_labels.contains(&"Create Station".to_string()));
+            assert!(!track_labels.contains(&"Copy Link".to_string()));
             assert!(!track_labels.contains(&"Copy Embed Code".to_string()));
+            assert_clean_separators(&track_actions);
+
+            // When truly zero editable playlists exist, placeholder uses dedicated uniform menu CSS.
+            win.set_sidebar_playlists(&[]);
+            win.open_entity_context_menu_at(
+                gdk::Rectangle::new(10, 10, 1, 1),
+                EntityContextTarget::Playlist {
+                    id: "pl.editorial1".into(),
+                    title: "Editorial".into(),
+                    is_library_playlist: false,
+                    is_favorite_songs: false,
+                    show_open_playlist: false,
+                },
+            );
+            let ed_labels = collect_menu_labels(&pop);
+            assert!(
+                ed_labels.contains(&"Copy Link".to_string())
+                    && ed_labels.contains(&"Copy Embed Code".to_string()),
+                "public catalog playlist `pl.*` must expose Copy Link and Copy Embed Code: {ed_labels:?}"
+            );
+            let placeholder = menu
+                .cascading_playlists
+                .last_child()
+                .and_downcast::<gtk::Label>()
+                .expect("empty playlist submenu placeholder");
+            assert!(placeholder.has_css_class("hesper-context-menu-placeholder"));
+            assert!(!placeholder.has_css_class("dim-label"));
 
             win.set_track_row_library_id("67890", Some("i.private"));
             win.open_track_menu_at(None, gdk::Rectangle::new(10, 10, 1, 1), &nonpublic_track);
@@ -1611,7 +1797,7 @@ mod tests {
                 zh_pl_labels,
                 vec![
                     "取消置顶播放列表",
-                    "添加到播放列表",
+                    "添加到歌单",
                     "插播",
                     "最后播放",
                     "个人收藏",
@@ -1786,6 +1972,67 @@ mod tests {
                 vec!["取消置顶艺人", "创建电台", "取消收藏", "拷贝链接"]
             );
             pop.popdown();
+            am_core::set_active_language(am_core::AppLanguage::En);
+            win.close();
+        });
+    }
+
+    #[test]
+    fn playlist_submenu_placeholder_matches_action_item_alignment_and_metrics() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            am_core::set_active_language(am_core::AppLanguage::ZhCn);
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperSubmenuPlaceholderAlign")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            win.set_signed_in(true);
+            win.set_sidebar_playlists(&[]);
+
+            let sub_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            sub_box.add_css_class("hesper-context-menu");
+            let new_lbl = context_menu_label(am_core::tr("New Playlist"));
+            let new_btn =
+                context_menu_action_button(&new_lbl, &context_menu_icon("list-add-symbolic"));
+            sub_box.append(&new_btn);
+            sub_box.append(&context_menu_separator());
+            let empty_lbl = context_menu_placeholder_label(am_core::tr("No playlists available"));
+            sub_box.append(&empty_lbl);
+
+            let pop = gtk::Popover::builder()
+                .child(&sub_box)
+                .has_arrow(false)
+                .build();
+            pop.add_css_class("hesper-context-menu");
+            pop.set_parent(&win);
+            sub_box.size_allocate(&gtk::Allocation::new(0, 0, 180, 72), -1);
+            while glib::MainContext::default().pending() {
+                glib::MainContext::default().iteration(false);
+            }
+
+            let new_btn_b = new_btn.compute_bounds(&sub_box).unwrap();
+            let new_lbl_b = new_lbl.compute_bounds(&sub_box).unwrap();
+            let empty_b = empty_lbl.compute_bounds(&sub_box).unwrap();
+            assert!(
+                (new_lbl_b.x() - (empty_b.x() + 8.0)).abs() <= 1.0,
+                "placeholder text start ({}) must align with action label x ({})",
+                empty_b.x() + 8.0,
+                new_lbl_b.x()
+            );
+            assert!(
+                (empty_b.height() - new_btn_b.height()).abs() <= 2.0,
+                "placeholder height ({}) should match action item height ({})",
+                empty_b.height(),
+                new_btn_b.height()
+            );
+            assert!(
+                empty_b.height() <= 30.0,
+                "placeholder height ({}) must stay compact",
+                empty_b.height()
+            );
+            pop.unparent();
             am_core::set_active_language(am_core::AppLanguage::En);
             win.close();
         });

@@ -41,7 +41,7 @@ mod library_artists;
 mod library_pagination;
 mod track_table;
 use context_menu::{EntityContextMenuState, EntityContextTarget};
-use cover_grid::CoverGrid;
+use cover_grid::{CoverGrid, CoverRail};
 pub(crate) use track_table::track_table_header_text;
 use track_table::{
     TRACK_TABLE_CONTENT_MARGIN, TRACK_TABLE_DIVIDER_END_IN_ROW, TRACK_TABLE_DIVIDER_START_IN_ROW,
@@ -67,6 +67,90 @@ const COVER_CARD_SPACING: i32 = 16;
 const COLLECTION_INITIAL_BATCH: usize = 36;
 const COLLECTION_SCROLL_BATCH: usize = 36;
 const TRACK_SCROLL_PREFETCH_PX: f64 = 640.0;
+
+fn compute_pango_cap_top_inset(label: &gtk::Label) -> f32 {
+    let ref_layout = label.create_pango_layout(Some("H汉"));
+    let (ink, logical) = ref_layout.extents();
+    if ink.height() <= 0 || logical.height() <= 0 {
+        return 0.0;
+    }
+    ((ink.y() - logical.y()) as f32 / gtk::pango::SCALE as f32).clamp(0.0, 14.0)
+}
+
+mod optical_top_align_layout_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct OpticalTopAlignLayout;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for OpticalTopAlignLayout {
+        const NAME: &'static str = "HesperOpticalTopAlignLayout";
+        type Type = super::OpticalTopAlignLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for OpticalTopAlignLayout {}
+
+    impl LayoutManagerImpl for OpticalTopAlignLayout {
+        fn request_mode(&self, _widget: &gtk::Widget) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(
+            &self,
+            widget: &gtk::Widget,
+            orientation: gtk::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
+                return (0, 0, -1, -1);
+            };
+            let (min, nat, _, _) = child.measure(orientation, for_size);
+            if orientation == gtk::Orientation::Horizontal {
+                return (min, nat, -1, -1);
+            }
+            let trim = child
+                .downcast_ref::<gtk::Label>()
+                .map_or(0, |label| compute_pango_cap_top_inset(label).round() as i32);
+            ((min - trim).max(1), (nat - trim).max(1), -1, -1)
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
+                return;
+            };
+            let (min_h, nat_h, _, _) = child.measure(gtk::Orientation::Vertical, width);
+            let child_h = nat_h.max(min_h).max(1);
+            let trim = child
+                .downcast_ref::<gtk::Label>()
+                .map_or(0.0, compute_pango_cap_top_inset);
+            if trim > 1e-3 {
+                let transform =
+                    gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(0.0, -trim));
+                child.allocate(width, child_h, -1, Some(transform));
+            } else {
+                child.allocate(width, child_h, -1, None);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// Aligns a display title label's visible Pango cap-height top edge flush with
+    /// adjacent artwork so playlist and album detail headers share an identical top axis.
+    pub struct OpticalTopAlignLayout(ObjectSubclass<optical_top_align_layout_imp::OpticalTopAlignLayout>)
+        @extends gtk::LayoutManager;
+}
+
+impl OpticalTopAlignLayout {
+    fn new() -> Self {
+        glib::Object::new()
+    }
+}
 
 struct CollectionPendingRows {
     collection_id: String,
@@ -1539,7 +1623,7 @@ mod imp {
         #[template_child]
         pub new_top_albums_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
-        pub new_top_albums_box: TemplateChild<gtk::Box>,
+        pub new_top_albums_box: TemplateChild<CoverRail>,
         #[template_child]
         pub new_top_playlists_section: TemplateChild<gtk::Box>,
         #[template_child]
@@ -1547,7 +1631,7 @@ mod imp {
         #[template_child]
         pub new_top_playlists_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
-        pub new_top_playlists_box: TemplateChild<gtk::Box>,
+        pub new_top_playlists_box: TemplateChild<CoverRail>,
         #[template_child]
         pub radio_stack: TemplateChild<gtk::Stack>,
         #[template_child]
@@ -1694,6 +1778,8 @@ mod imp {
         pub collection_artwork: TemplateChild<HesperArtworkFrame>,
         #[template_child]
         pub collection_artwork_row: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub collection_title_slot: TemplateChild<gtk::Box>,
         #[template_child]
         pub collection_title_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -2099,6 +2185,7 @@ mod imp {
                 collection_copyright: Default::default(),
                 collection_artwork: Default::default(),
                 collection_artwork_row: Default::default(),
+                collection_title_slot: Default::default(),
                 collection_title_label: Default::default(),
                 collection_subtitle_label: Default::default(),
                 collection_play_all_btn: Default::default(),
@@ -2276,6 +2363,7 @@ mod imp {
         fn class_init(klass: &mut Self::Class) {
             HesperArtworkFrame::ensure_type();
             CoverGrid::ensure_type();
+            CoverRail::ensure_type();
             HesperPlayerBar::ensure_type();
             HesperLyricsPage::ensure_type();
             HesperSettingsPage::ensure_type();
@@ -2364,6 +2452,8 @@ impl HesperWindow {
         header_height_group.add_widget(&*imp.sidebar_header);
         header_height_group.add_widget(&*imp.content_header);
         imp.collection_artwork.set_fixed_size(224);
+        imp.collection_title_slot
+            .set_layout_manager(Some(OpticalTopAlignLayout::new()));
         imp.collection_header_content
             .set_margin_start(TRACK_TABLE_CONTENT_MARGIN);
         imp.collection_header_content
@@ -2797,11 +2887,15 @@ impl HesperWindow {
             &imp.new_top_albums_scroll,
             false,
         );
+        imp.new_top_albums_box
+            .bind_scrolled_window(&imp.new_top_albums_scroll);
         attach_horizontal_edge_pagers(
             &imp.new_top_playlists_overlay,
             &imp.new_top_playlists_scroll,
             false,
         );
+        imp.new_top_playlists_box
+            .bind_scrolled_window(&imp.new_top_playlists_scroll);
 
         let wire_jump_btn = |btn: &gtk::Button, target: SidebarPage| {
             let win_weak = self.downgrade();
@@ -3784,24 +3878,24 @@ impl HesperWindow {
             imp.new_top_songs_list.append(&row);
         }
 
-        clear_box_children(&imp.new_top_albums_box);
+        clear_box_children(imp.new_top_albums_box.upcast_ref());
         imp.new_top_albums_section
             .set_visible(!vm.top_albums.is_empty());
         if !vm.top_albums.is_empty() {
             self.append_horizontal_discovery_cards(
-                &imp.new_top_albums_box,
+                imp.new_top_albums_box.upcast_ref(),
                 &vm.top_albums,
                 false,
                 false,
             );
         }
 
-        clear_box_children(&imp.new_top_playlists_box);
+        clear_box_children(imp.new_top_playlists_box.upcast_ref());
         imp.new_top_playlists_section
             .set_visible(!vm.top_playlists.is_empty());
         if !vm.top_playlists.is_empty() {
             self.append_horizontal_discovery_cards(
-                &imp.new_top_playlists_box,
+                imp.new_top_playlists_box.upcast_ref(),
                 &vm.top_playlists,
                 false,
                 false,
@@ -4973,6 +5067,31 @@ impl HesperWindow {
         imp.current_collection_can_delete.set(col.can_delete);
         *imp.current_collection_catalog_id.borrow_mut() = col.catalog_id.clone();
         *imp.current_collection_description.borrow_mut() = col.description.clone();
+        if col.album.is_none() {
+            let mut updated = false;
+            if let Some(entry) = imp
+                .sidebar_playlists
+                .borrow_mut()
+                .iter_mut()
+                .find(|item| item.id == col.id)
+            {
+                if col.can_edit.is_some() && entry.can_edit != col.can_edit {
+                    entry.can_edit = col.can_edit;
+                    updated = true;
+                }
+                if col.can_delete.is_some() && entry.can_delete != col.can_delete {
+                    entry.can_delete = col.can_delete;
+                    updated = true;
+                }
+                if col.catalog_id.is_some() && entry.catalog_id != col.catalog_id {
+                    entry.catalog_id.clone_from(&col.catalog_id);
+                    updated = true;
+                }
+            }
+            if updated {
+                self.refresh_track_menu_playlists();
+            }
+        }
         let is_fav_playlist = col.is_favorite_songs
             || imp.favorite_playlist_id.borrow().as_deref() == Some(col.id.as_str())
             || matches!(
@@ -5980,6 +6099,9 @@ impl HesperWindow {
         match imp.active_drawer_tab.get() {
             DrawerTab::UpNext => {
                 let n = imp.queue_count.get();
+                imp.drawer_clear_btn.set_sensitive(n > 0);
+                imp.drawer_clear_btn
+                    .set_tooltip_text(Some(am_core::tr("Clear Up Next")));
                 let count_label = if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
                     format!("{n} 首歌曲")
                 } else {
@@ -5999,6 +6121,9 @@ impl HesperWindow {
             DrawerTab::History => {
                 imp.drawer_source_label.set_visible(false);
                 let n = imp.history_count.get();
+                imp.drawer_clear_btn.set_sensitive(n > 0);
+                imp.drawer_clear_btn
+                    .set_tooltip_text(Some(am_core::tr("Clear History")));
                 let label = if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
                     format!("{n} 条播放历史")
                 } else {
@@ -7246,7 +7371,6 @@ fn clear_box_children(container: &gtk::Box) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CardGeometry {
-    Square,
     GridSquare,
     HeroPoster,
     HeroSquareComposite,
@@ -7974,9 +8098,7 @@ impl HesperWindow {
         F: Fn() -> UiAction + 'static,
     {
         let (art_w, art_h, art_css, max_chars) = match geometry {
-            CardGeometry::Square | CardGeometry::GridSquare => {
-                (COVER_CARD_PX, COVER_CARD_PX, "hesper-cover-card-art", 18)
-            }
+            CardGeometry::GridSquare => (COVER_CARD_PX, COVER_CARD_PX, "hesper-cover-card-art", 18),
             CardGeometry::HeroPoster => (224, 298, "hesper-hero-card-art", 22),
             CardGeometry::HeroSquareComposite => (224, 224, "hesper-hero-composite-art", 20),
             CardGeometry::WideHero => (340, 195, "hesper-wide-hero-art", 32),
@@ -8056,7 +8178,7 @@ impl HesperWindow {
         btn.add_css_class("flat");
         btn.add_css_class("hesper-cover-card");
         match geometry {
-            CardGeometry::Square | CardGeometry::GridSquare => {}
+            CardGeometry::GridSquare => {}
             CardGeometry::HeroPoster | CardGeometry::WideHero => {
                 btn.add_css_class("hesper-cover-card-hero");
             }
@@ -8261,7 +8383,7 @@ impl HesperWindow {
                     CardGeometry::HeroSquareComposite
                 }
             } else {
-                CardGeometry::Square
+                CardGeometry::GridSquare
             };
             let item_clone = item.clone();
             let btn = self.build_cover_card_button(
@@ -8297,20 +8419,37 @@ impl HesperWindow {
             title_lbl.add_css_class("hesper-shelf-title");
             section.append(&title_lbl);
 
-            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, COVER_CARD_SPACING);
-            self.append_horizontal_discovery_cards(
-                &row_box,
-                &shelf.items,
-                shelf.is_hero,
-                shelf.is_wide_hero,
-            );
-
-            let scroll = gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::External)
-                .vscrollbar_policy(gtk::PolicyType::Never)
-                .propagate_natural_height(true)
-                .child(&row_box)
-                .build();
+            let scroll = if shelf.is_hero || shelf.is_wide_hero {
+                let row_box = gtk::Box::new(gtk::Orientation::Horizontal, COVER_CARD_SPACING);
+                self.append_horizontal_discovery_cards(
+                    &row_box,
+                    &shelf.items,
+                    shelf.is_hero,
+                    shelf.is_wide_hero,
+                );
+                gtk::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk::PolicyType::External)
+                    .vscrollbar_policy(gtk::PolicyType::Never)
+                    .propagate_natural_height(true)
+                    .child(&row_box)
+                    .build()
+            } else {
+                let rail = CoverRail::new();
+                self.append_horizontal_discovery_cards(
+                    rail.upcast_ref(),
+                    &shelf.items,
+                    false,
+                    false,
+                );
+                let scroll = gtk::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk::PolicyType::External)
+                    .vscrollbar_policy(gtk::PolicyType::Never)
+                    .propagate_natural_height(true)
+                    .child(&rail)
+                    .build();
+                rail.bind_scrolled_window(&scroll);
+                scroll
+            };
             let overlay = build_horizontal_edge_pager_overlay(&scroll, false);
             overlay.add_css_class("hesper-cover-rail");
             section.append(&overlay);
@@ -8444,13 +8583,18 @@ fn build_drawer_autoplay_divider_row() -> gtk::ListBoxRow {
     box_row.set_valign(gtk::Align::Center);
     let icon = gtk::Image::from_icon_name("hesper-autoplay-symbolic");
     icon.set_pixel_size(14);
-    icon.add_css_class("dim-label");
-    let label = gtk::Label::new(Some("正在自动播放类似音乐"));
+    icon.add_css_class("hesper-drawer-autoplay-icon");
+    let label = gtk::Label::new(Some(am_core::tr("Continue Playing Similar Music")));
     label.set_xalign(0.0);
     label.add_css_class("caption-heading");
     label.add_css_class("dim-label");
+    let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
+    rule.set_hexpand(true);
+    rule.set_valign(gtk::Align::Center);
+    rule.add_css_class("hesper-drawer-divider-rule");
     box_row.append(&icon);
     box_row.append(&label);
+    box_row.append(&rule);
     row.set_child(Some(&box_row));
     row
 }
@@ -8477,26 +8621,7 @@ fn build_drawer_track_row(
     thumb.set_valign(gtk::Align::Center);
     outer.append(&thumb);
 
-    if let Some(drag_group) = drag_group {
-        let can_reorder =
-            !track.is_current && !track.is_autoplay && !win.imp().playback_controls.get().shuffle;
-        if can_reorder {
-            let drag_handle = gtk::Image::from_icon_name("list-drag-handle-symbolic");
-            drag_handle.set_pixel_size(14);
-            drag_handle.set_tooltip_text(Some(am_core::tr("Drag to reorder Up Next")));
-            drag_handle.add_css_class("hesper-queue-drag-handle");
-            outer.append(&drag_handle);
-            attach_queue_reorder_drag(
-                &row,
-                &drag_handle,
-                track.queue_index,
-                drag_group,
-                &win.imp().action_tx,
-            );
-        }
-    }
-
-    let meta_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let meta_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
     meta_box.add_css_class("hesper-drawer-meta");
     meta_box.set_hexpand(true);
     meta_box.set_valign(gtk::Align::Center);
@@ -8528,6 +8653,7 @@ fn build_drawer_track_row(
     dur_label.add_css_class("caption");
     dur_label.add_css_class("numeric");
     dur_label.add_css_class("dim-label");
+    dur_label.add_css_class("hesper-drawer-duration");
     trail_stack.add_named(&dur_label, Some("duration"));
 
     actions_widget.as_ref().set_halign(gtk::Align::End);
@@ -8535,27 +8661,86 @@ fn build_drawer_track_row(
     trail_stack.set_visible_child_name("duration");
     outer.append(&trail_stack);
 
+    if let Some(drag_group) = drag_group {
+        let can_reorder =
+            !track.is_current && !track.is_autoplay && !win.imp().playback_controls.get().shuffle;
+        if can_reorder {
+            outer.set_cursor_from_name(Some("grab"));
+            attach_queue_reorder_drag(
+                &row,
+                &outer,
+                track.queue_index,
+                drag_group,
+                &win.imp().action_tx,
+            );
+        }
+    }
+
     let motion = gtk::EventControllerMotion::new();
-    let stack_enter = trail_stack.downgrade();
-    motion.connect_enter(move |_, _, _| {
-        if let Some(s) = stack_enter.upgrade() {
-            s.set_visible_child_name("actions");
+    let menu_open = Rc::new(Cell::new(false));
+    let pointer_inside = Rc::new(Cell::new(false));
+    let sync_hover: Rc<dyn Fn()> = Rc::new({
+        let row_weak = row.downgrade();
+        let stack_weak = trail_stack.downgrade();
+        let menu_open = Rc::clone(&menu_open);
+        let pointer_inside = Rc::clone(&pointer_inside);
+        move || {
+            let held = menu_open.get();
+            let hovered = pointer_inside.get();
+            let active = held || hovered;
+            if let Some(row) = row_weak.upgrade() {
+                if hovered {
+                    row.add_css_class("is-hovered");
+                } else {
+                    row.remove_css_class("is-hovered");
+                }
+                if held {
+                    row.add_css_class("is-menu-open");
+                } else {
+                    row.remove_css_class("is-menu-open");
+                }
+            }
+            if let Some(s) = stack_weak.upgrade() {
+                s.set_visible_child_name(if active { "actions" } else { "duration" });
+            }
         }
     });
-    let stack_leave = trail_stack.downgrade();
-    motion.connect_leave(move |_| {
-        if let Some(s) = stack_leave.upgrade() {
-            s.set_visible_child_name("duration");
+    motion.connect_enter({
+        let pointer_inside = Rc::clone(&pointer_inside);
+        let sync = Rc::clone(&sync_hover);
+        move |_, _, _| {
+            pointer_inside.set(true);
+            sync();
         }
     });
+    motion.connect_leave({
+        let pointer_inside = Rc::clone(&pointer_inside);
+        let sync = Rc::clone(&sync_hover);
+        move |_| {
+            pointer_inside.set(false);
+            sync();
+        }
+    });
+    let motion_weak = motion.downgrade();
     row.add_controller(motion);
 
     row.set_child(Some(&outer));
+    let hover_hold = track_table::RowHoverHold {
+        menu_open,
+        pointer_inside,
+        motion: motion_weak,
+        sync: sync_hover,
+    };
     let menu_target = win.track_menu_target(&track.into());
     let row_weak = row.downgrade();
     win.attach_right_click_menu(&row, move |win, rect| {
         let anchor = row_weak.upgrade().map(|r| r.upcast::<gtk::Widget>());
-        win.open_track_menu_at(anchor.as_ref(), rect, &menu_target);
+        win.open_track_menu_at_with_hold(
+            anchor.as_ref(),
+            rect,
+            &menu_target,
+            Some(hover_hold.clone()),
+        );
     });
 
     let activate_cb = std::rc::Rc::new(on_activate);
@@ -8601,11 +8786,29 @@ fn build_drawer_queue_row(
         .build();
     remove_btn.add_css_class("flat");
     remove_btn.add_css_class("circular");
+    remove_btn.set_cursor_from_name(Some("default"));
     let queue_index = track.queue_index;
     let tx_rm = win.imp().action_tx.clone();
     remove_btn.connect_clicked(move |_| {
         let _ = tx_rm.try_send(UiAction::RemoveQueueIndex(queue_index));
     });
+
+    let can_reorder =
+        !track.is_current && !track.is_autoplay && !win.imp().playback_controls.get().shuffle;
+    let actions_widget: gtk::Widget = if can_reorder {
+        let actions_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        actions_box.set_halign(gtk::Align::End);
+        let drag_handle = gtk::Image::from_icon_name("list-drag-handle-symbolic");
+        drag_handle.set_pixel_size(14);
+        drag_handle.set_valign(gtk::Align::Center);
+        drag_handle.set_tooltip_text(Some(am_core::tr("Drag to reorder Up Next")));
+        drag_handle.add_css_class("hesper-queue-drag-handle");
+        actions_box.append(&drag_handle);
+        actions_box.append(&remove_btn);
+        actions_box.upcast()
+    } else {
+        remove_btn.upcast()
+    };
 
     let activate_tx = win.imp().action_tx.clone();
     let activate_idx = track.queue_index;
@@ -8614,7 +8817,7 @@ fn build_drawer_queue_row(
         win,
         thumb,
         Some(drag_group),
-        &remove_btn,
+        &actions_widget,
         move || {
             let _ = activate_tx.try_send(UiAction::PlayQueueIndex(activate_idx));
         },
@@ -8659,6 +8862,7 @@ fn build_drawer_history_row(
         .build();
     remove_btn.add_css_class("flat");
     remove_btn.add_css_class("circular");
+    remove_btn.set_cursor_from_name(Some("default"));
     let tx_rm = tx.clone();
     remove_btn.connect_clicked(move |_| {
         let _ = tx_rm.try_send(UiAction::RemoveHistoryIndex(index));
@@ -8871,7 +9075,7 @@ mod queue_drag_tests {
 
 fn attach_queue_reorder_drag(
     row: &gtk::ListBoxRow,
-    handle: &gtk::Image,
+    drag_surface: &impl IsA<gtk::Widget>,
     target_index: usize,
     group: &Rc<QueueDragGroup>,
     action_tx: &async_channel::Sender<UiAction>,
@@ -8885,7 +9089,24 @@ fn attach_queue_reorder_drag(
     let value = payload.to_value();
     let provider = gdk::ContentProvider::for_value(&value);
     drag_source.set_content(Some(&provider));
-    handle.add_controller(drag_source);
+    let row_begin = row.downgrade();
+    let surface_begin = drag_surface.as_ref().downgrade();
+    drag_source.connect_drag_begin(move |source, _| {
+        if let Some(surface) = surface_begin.upgrade() {
+            let paintable = gtk::WidgetPaintable::new(Some(&surface));
+            source.set_icon(Some(&paintable), 16, 16);
+        }
+        if let Some(row) = row_begin.upgrade() {
+            row.add_css_class("is-dragging");
+        }
+    });
+    let row_end = row.downgrade();
+    drag_source.connect_drag_end(move |_, _, _| {
+        if let Some(row) = row_end.upgrade() {
+            row.remove_css_class("is-dragging");
+        }
+    });
+    drag_surface.as_ref().add_controller(drag_source);
 
     let drop_target =
         gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
@@ -9439,7 +9660,7 @@ mod tests {
                     expected.extend([
                         "Track Info",
                         "Go to Artist",
-                        "Go to Album",
+                        "Show Album",
                         "Copy Link",
                         "Copy Embed Code",
                     ]);
@@ -9641,6 +9862,17 @@ mod tests {
                     .collection_artwork
                     .compute_bounds(&*imp.collection_scroll)
                     .unwrap();
+                let title_bounds = imp
+                    .collection_title_label
+                    .compute_bounds(&*imp.collection_scroll)
+                    .unwrap();
+                let cap_inset = compute_pango_cap_top_inset(&imp.collection_title_label);
+                assert!(
+                    (title_bounds.y() + cap_inset - cover.y()).abs() <= 1.0,
+                    "playlist title cap top ({} + {cap_inset}) must align with cover top ({}) at {width}px",
+                    title_bounds.y(),
+                    cover.y()
+                );
                 let table = list.compute_bounds(&*imp.collection_scroll).unwrap();
                 assert_eq!(cover.width(), cover.height());
                 let gap = table.y() - cover.y() - cover.height();
@@ -9741,6 +9973,17 @@ mod tests {
                 .collection_artwork
                 .compute_bounds(&*imp.collection_scroll)
                 .unwrap();
+            let album_title_bounds = imp
+                .collection_title_label
+                .compute_bounds(&*imp.collection_scroll)
+                .unwrap();
+            let album_cap_inset = compute_pango_cap_top_inset(&imp.collection_title_label);
+            assert!(
+                (album_title_bounds.y() + album_cap_inset - cover.y()).abs() <= 1.0,
+                "album title cap top ({} + {album_cap_inset}) must align with cover top ({})",
+                album_title_bounds.y(),
+                cover.y()
+            );
             for metadata in [
                 imp.collection_release_date.upcast_ref::<gtk::Widget>(),
                 imp.collection_track_summary.upcast_ref(),
@@ -11986,16 +12229,23 @@ mod tests {
                 .child()
                 .and_downcast::<gtk::Box>()
                 .expect("queue row content");
-            let drag_handle = row_content
+            let trail_stack = row_content
+                .last_child()
+                .and_downcast::<gtk::Stack>()
+                .expect("queue trailing stack");
+            let trail_actions = trail_stack
+                .child_by_name("actions")
+                .and_downcast::<gtk::Box>()
+                .expect("queue reorderable trailing actions");
+            let drag_handle = trail_actions
                 .first_child()
-                .and_then(|child| child.next_sibling())
                 .and_downcast::<gtk::Image>()
                 .expect("queue drag handle");
             assert_eq!(
                 drag_handle.icon_name().as_deref(),
                 Some("list-drag-handle-symbolic")
             );
-            assert_eq!(drag_handle.observe_controllers().n_items(), 1);
+            assert_eq!(row_content.observe_controllers().n_items(), 1);
             assert!(
                 win.imp()
                     .drawer_up_next_list
@@ -12746,14 +12996,13 @@ mod tests {
                 None,
                 "Album Title",
                 "Artist Subtitle",
-                CardGeometry::Square,
+                CardGeometry::GridSquare,
                 || UiAction::OpenFavoriteSongs,
             );
             let (_, nat_w, _, _) = card.measure(gtk::Orientation::Horizontal, -1);
             let (_, nat_h, _, _) = card.measure(gtk::Orientation::Vertical, nat_w);
             card.allocate(nat_w, nat_h, -1, None);
-            let clamped = card.child().unwrap();
-            let card_box = clamped.first_child().unwrap();
+            let card_box = card.child().unwrap();
             let art = card_box.first_child().unwrap();
             let text_box = card_box.last_child().unwrap();
             let title_lbl = text_box.first_child().unwrap();
@@ -13929,14 +14178,15 @@ mod tests {
                 cur = w.next_sibling();
             }
             assert!(
-                !track_labels.contains(&"前往专辑".to_string()),
-                "album track menu must omit redundant Go to Album: {track_labels:?}"
+                !track_labels.contains(&"显示专辑".to_string())
+                    && !track_labels.contains(&"前往专辑".to_string()),
+                "album track menu must omit redundant Show Album: {track_labels:?}"
             );
             assert_eq!(
                 track_labels,
                 vec![
                     "添加到资料库",
-                    "添加到播放列表",
+                    "添加到歌单",
                     "插播",
                     "最后播放",
                     "创建电台",
@@ -13944,9 +14194,8 @@ mod tests {
                     "减少推荐",
                     "歌曲信息",
                     "前往艺人",
-                    "拷贝链接",
                 ],
-                "album track menu must match Apple Music Web order and official zh-CN labels"
+                "album track menu must match Apple Music Web order, official zh-CN labels, and omit share links for non-catalog track IDs"
             );
             assert!(win.has_css_class(crate::LANG_CLASS_ZH));
             assert!(!win.has_css_class(crate::LANG_CLASS_EN));
@@ -14656,22 +14905,24 @@ mod tests {
             let stack = context_menu::popover_stack(&pop);
             let actions = stack.visible_child().unwrap();
             let mut item_count = 0usize;
+            let mut sep_count = 0usize;
             let mut c = actions.first_child();
             while let Some(child) = c {
-                assert!(
-                    !child.is::<gtk::Separator>(),
-                    "context menu must not contain horizontal group separators"
-                );
-                let (_, nw, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
-                let (_, nh, _, _) = child.measure(gtk::Orientation::Vertical, nw);
-                assert!(
-                    nh <= 30,
-                    "each zh-CN context menu row must stay compact <= 30px, got {nh}px"
-                );
-                item_count += 1;
+                if child.is::<gtk::Separator>() {
+                    sep_count += 1;
+                } else {
+                    let (_, nw, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                    let (_, nh, _, _) = child.measure(gtk::Orientation::Vertical, nw);
+                    assert!(
+                        nh <= 30,
+                        "each zh-CN context menu row must stay compact <= 30px, got {nh}px"
+                    );
+                    item_count += 1;
+                }
                 c = child.next_sibling();
             }
             assert_eq!(item_count, 6);
+            assert_eq!(sep_count, 2);
             pop.popdown();
             win.set_language(am_core::AppLanguage::En);
 
@@ -15373,6 +15624,319 @@ mod tests {
             assert_eq!(rx.try_recv(), Ok(UiAction::RemoveHistoryIndex(0)));
             assert!(rx.try_recv().is_err());
             let _ = (q_stack, h_stack);
+
+            win.close();
+        });
+    }
+
+    #[test]
+    fn drawer_reorderable_alignment_clear_state_and_menu_hold() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            am_core::set_active_language(am_core::AppLanguage::En);
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperDrawerReorderAlignTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            win.set_queue_drawer_open(true);
+            win.set_playback_controls(am_core::PlaybackControlState {
+                shuffle: false,
+                repeat: am_core::RepeatMode::Off,
+                autoplay: true,
+            });
+
+            // Empty Up Next & History disable Clear button with tab-specific tooltips
+            win.set_queue(&[], None);
+            win.set_history(&[]);
+            assert!(!imp.drawer_clear_btn.is_sensitive());
+            assert_eq!(
+                imp.drawer_clear_btn.tooltip_text().as_deref(),
+                Some("Clear Up Next")
+            );
+            imp.drawer_tab_history.set_active(true);
+            assert!(!imp.drawer_clear_btn.is_sensitive());
+            assert_eq!(
+                imp.drawer_clear_btn.tooltip_text().as_deref(),
+                Some("Clear History")
+            );
+            imp.drawer_tab_up_next.set_active(true);
+
+            let make_track =
+                |id: &str, idx: usize, is_current: bool, is_autoplay: bool| TrackListItem {
+                    track_id: id.into(),
+                    title: format!("Track {id}"),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    artwork_url: None,
+                    duration_ms: 185_000,
+                    codec: "ALAC".into(),
+                    sample_rate_hz: 44_100,
+                    bit_depth: 16,
+                    is_playing: is_current,
+                    queue_index: idx,
+                    is_current,
+                    is_autoplay,
+                    row_metadata: Default::default(),
+                };
+            win.set_queue(
+                &[
+                    make_track("cur", 0, true, false),
+                    make_track("manual", 1, false, false),
+                    make_track("auto", 2, false, true),
+                ],
+                Some("From Album"),
+            );
+            assert!(imp.drawer_clear_btn.is_sensitive());
+
+            win.present();
+            let drawer_box = imp.queue_drawer_split.sidebar().expect("drawer sidebar");
+            let layout_drawer = || {
+                while glib::MainContext::default().pending() {
+                    glib::MainContext::default().iteration(false);
+                }
+                let _ = drawer_box.measure(gtk::Orientation::Horizontal, -1);
+                let _ = drawer_box.measure(gtk::Orientation::Vertical, 360);
+                drawer_box.allocate(360, 600, -1, None);
+            };
+            layout_drawer();
+
+            // Row 0 = current, Row 1 = reorderable manual, Row 2 = autoplay divider, Row 3 = autoplay
+            let r_cur = imp.drawer_up_next_list.row_at_index(0).unwrap();
+            let r_man = imp.drawer_up_next_list.row_at_index(1).unwrap();
+            let r_div = imp.drawer_up_next_list.row_at_index(2).unwrap();
+            let r_ap = imp.drawer_up_next_list.row_at_index(3).unwrap();
+            assert!(r_div.has_css_class("hesper-drawer-divider"));
+
+            let thumb_and_meta_x = |row: &gtk::ListBoxRow| -> (f32, f32) {
+                let outer = row.child().and_downcast::<gtk::Box>().unwrap();
+                let thumb = outer
+                    .first_child()
+                    .and_downcast::<HesperArtworkFrame>()
+                    .expect("direct artwork frame without left drag-handle shift");
+                let meta = thumb.next_sibling().and_downcast::<gtk::Box>().unwrap();
+                (
+                    thumb.compute_bounds(&drawer_box).unwrap().x(),
+                    meta.compute_bounds(&drawer_box).unwrap().x(),
+                )
+            };
+            let (cur_tx, cur_mx) = thumb_and_meta_x(&r_cur);
+            let (man_tx, man_mx) = thumb_and_meta_x(&r_man);
+            let (ap_tx, ap_mx) = thumb_and_meta_x(&r_ap);
+            assert!(
+                (man_tx - cur_tx).abs() <= 0.5 && (ap_tx - cur_tx).abs() <= 0.5,
+                "thumb X must align across current ({cur_tx}), manual ({man_tx}), and autoplay ({ap_tx})"
+            );
+            assert!(
+                (man_mx - cur_mx).abs() <= 0.5 && (ap_mx - cur_mx).abs() <= 0.5,
+                "meta X must align across current ({cur_mx}), manual ({man_mx}), and autoplay ({ap_mx})"
+            );
+
+            // Reorderable manual row exposes drag handle + remove button in trailing hover actions
+            let man_outer = r_man.child().and_downcast::<gtk::Box>().unwrap();
+            let man_stack = man_outer.last_child().and_downcast::<gtk::Stack>().unwrap();
+            let man_actions = man_stack
+                .child_by_name("actions")
+                .and_downcast::<gtk::Box>()
+                .expect("reorderable row trailing actions box");
+            assert!(
+                man_actions
+                    .first_child()
+                    .and_downcast::<gtk::Image>()
+                    .is_some_and(|img| img.has_css_class("hesper-queue-drag-handle")),
+                "reorderable row should show drag grip icon in trailing hover actions"
+            );
+
+            // Divider includes localized label and trailing hairline separator
+            let div_box = r_div.child().and_downcast::<gtk::Box>().unwrap();
+            let div_lbl = div_box
+                .first_child()
+                .and_then(|w| w.next_sibling())
+                .and_downcast::<gtk::Label>()
+                .unwrap();
+            assert_eq!(div_lbl.label().as_str(), "Continue Playing Similar Music");
+            assert!(div_box.last_child().unwrap().is::<gtk::Separator>());
+
+            win.close();
+        });
+    }
+
+    #[test]
+    fn square_cards_match_size_and_pitch_across_home_new_radio_and_albums() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperCardParityTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            let ctx = glib::MainContext::default();
+            let drain = || {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            };
+
+            let make_discovery = |prefix: &str| -> Vec<DiscoveryCardItem> {
+                (0..8)
+                    .map(|idx| DiscoveryCardItem {
+                        id: format!("{prefix}.{idx}"),
+                        kind: DiscoveryCardKind::Album,
+                        title: format!("Square Card {idx}"),
+                        subtitle: "Artist".to_string(),
+                        artwork_url: None,
+                        is_library: false,
+                        has_portrait_artwork: false,
+                        has_wide_artwork: false,
+                    })
+                    .collect()
+            };
+            let make_shelf = |prefix: &str| DiscoveryShelfViewModel {
+                id: format!("shelf-{prefix}"),
+                title: format!("Shelf {prefix}"),
+                is_hero: false,
+                is_wide_hero: false,
+                items: make_discovery(prefix),
+            };
+
+            win.set_signed_in(true);
+            win.set_home_data(&HomePageViewModel {
+                signed_in: true,
+                shelves: vec![make_shelf("home")],
+                status_message: "1 section".into(),
+            });
+            win.set_new_data(&NewPageViewModel {
+                genres: Vec::new(),
+                selected_genre_id: None,
+                shelves: vec![make_shelf("new")],
+                top_songs: Vec::new(),
+                top_albums: make_discovery("top-alb"),
+                top_playlists: Vec::new(),
+                status_message: "1 section".into(),
+            });
+            win.set_radio_data(&RadioPageViewModel {
+                signed_in: true,
+                shelves: vec![make_shelf("radio")],
+                status_message: "1 section".into(),
+            });
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::Albums,
+                signed_in: true,
+                items: (0..12)
+                    .map(|idx| SearchResultItem {
+                        id: format!("l.alb.{idx}"),
+                        kind: SearchResultKind::Album,
+                        title: format!("Saved Album {idx}"),
+                        subtitle: "Artist".to_string(),
+                        artwork_url: None,
+                        audio_traits: Vec::new(),
+                        duration_ms: None,
+                        preview_only: false,
+                        track_row: None,
+                    })
+                    .collect(),
+                total: Some(12),
+                has_more: false,
+                page_failed: false,
+                status_message: "12 albums".into(),
+            });
+            let measure_first_two = |container: &gtk::Widget, ref_widget: &gtk::Widget| {
+                let first = container.first_child().expect("first square card");
+                let second = first.next_sibling().expect("second square card");
+                let art0 = first
+                    .first_child()
+                    .and_then(|box_w| box_w.first_child())
+                    .expect("card artwork");
+                let b0 = first.compute_bounds(ref_widget).unwrap();
+                let b1 = second.compute_bounds(ref_widget).unwrap();
+                let a0 = art0.compute_bounds(ref_widget).unwrap();
+                (a0.width(), a0.height(), b0.width(), b1.x() - b0.x())
+            };
+
+            let allocate_content = |width: i32| {
+                let _ = imp.content_stack.measure(gtk::Orientation::Horizontal, -1);
+                let _ = imp.content_stack.measure(gtk::Orientation::Vertical, width);
+                imp.content_stack.allocate(width, 800, -1, None);
+                drain();
+                let _ = imp.content_stack.measure(gtk::Orientation::Horizontal, -1);
+                let _ = imp.content_stack.measure(gtk::Orientation::Vertical, width);
+                imp.content_stack.allocate(width, 800, -1, None);
+            };
+
+            for content_w in [848, 1120, 1328] {
+                win.navigate_to(SidebarPage::LibraryAlbums);
+                allocate_content(content_w);
+                let albums_metrics = measure_first_two(
+                    imp.library_albums_grid.upcast_ref(),
+                    imp.library_albums_scroll.upcast_ref(),
+                );
+                assert!(
+                    (albums_metrics.0 - albums_metrics.1).abs() <= 0.5,
+                    "albums artwork must remain square at {content_w}px: {albums_metrics:?}"
+                );
+
+                for (name, page, shelf_box, scroll_ref) in [
+                    (
+                        "home",
+                        SidebarPage::Home,
+                        imp.home_shelves_box.upcast_ref::<gtk::Widget>(),
+                        imp.home_scroll.upcast_ref::<gtk::Widget>(),
+                    ),
+                    (
+                        "new",
+                        SidebarPage::New,
+                        imp.new_shelves_box.upcast_ref::<gtk::Widget>(),
+                        imp.new_scroll.upcast_ref::<gtk::Widget>(),
+                    ),
+                    (
+                        "radio",
+                        SidebarPage::Radio,
+                        imp.radio_shelves_box.upcast_ref::<gtk::Widget>(),
+                        imp.radio_scroll.upcast_ref::<gtk::Widget>(),
+                    ),
+                ] {
+                    win.navigate_to(page);
+                    allocate_content(content_w);
+                    let section = shelf_box.first_child().expect("shelf section");
+                    let overlay = section
+                        .last_child()
+                        .and_downcast::<gtk::Overlay>()
+                        .expect("shelf overlay");
+                    let scroll = overlay
+                        .child()
+                        .and_downcast::<gtk::ScrolledWindow>()
+                        .expect("shelf scroll");
+                    let rail = scroll
+                        .child()
+                        .and_then(|vp| vp.first_child())
+                        .expect("cover rail");
+                    let rail_metrics = measure_first_two(&rail, scroll_ref);
+                    assert!(
+                        (rail_metrics.0 - albums_metrics.0).abs() <= 1.0
+                            && (rail_metrics.1 - albums_metrics.1).abs() <= 1.0
+                            && (rail_metrics.2 - albums_metrics.2).abs() <= 1.0
+                            && (rail_metrics.3 - albums_metrics.3).abs() <= 1.0,
+                        "{name} square cards ({rail_metrics:?}) must match library albums ({albums_metrics:?}) at {content_w}px"
+                    );
+                }
+
+                // Also verify New -> Top Albums rail matches Library Albums.
+                win.navigate_to(SidebarPage::New);
+                allocate_content(content_w);
+                let top_albums_metrics = measure_first_two(
+                    imp.new_top_albums_box.upcast_ref(),
+                    imp.new_scroll.upcast_ref(),
+                );
+                assert!(
+                    (top_albums_metrics.0 - albums_metrics.0).abs() <= 1.0
+                        && (top_albums_metrics.3 - albums_metrics.3).abs() <= 1.0,
+                    "new top albums rail ({top_albums_metrics:?}) must match library albums ({albums_metrics:?}) at {content_w}px"
+                );
+            }
 
             win.close();
         });

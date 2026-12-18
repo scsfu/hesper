@@ -4157,6 +4157,12 @@ pub fn parse_library_collections_page_json(
             arr.iter()
                 .filter_map(|item| {
                     let resolved = resolve_map_node(v, item);
+                    if kind == CatalogCollectionKind::Playlist
+                        && resolved.get("type").and_then(Value::as_str)
+                            == Some("library-playlist-folders")
+                    {
+                        return None;
+                    }
                     parse_library_collection_summary_node(v, resolved, kind, default_sub)
                 })
                 .collect()

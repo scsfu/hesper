@@ -905,9 +905,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       vscrollbar-policy: never;
                                       propagate-natural-height: true;
 
-                                      Gtk.Box new_top_albums_box {
-                                        orientation: horizontal;
-                                        spacing: 16;
+                                      $HesperCoverRail new_top_albums_box {
+                                        column-spacing: 12;
+                                        max-columns: 10;
                                       }
                                     }
                                   }
@@ -932,9 +932,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       vscrollbar-policy: never;
                                       propagate-natural-height: true;
 
-                                      Gtk.Box new_top_playlists_box {
-                                        orientation: horizontal;
-                                        spacing: 16;
+                                      $HesperCoverRail new_top_playlists_box {
+                                        column-spacing: 12;
+                                        max-columns: 10;
                                       }
                                     }
                                   }
@@ -1637,7 +1637,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                       Gtk.Box collection_artwork_row {
                                         orientation: horizontal;
-                                        spacing: 16;
+                                        spacing: 20;
 
                                         $HesperArtworkFrame collection_artwork {
                                           valign: start;
@@ -1649,14 +1649,21 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           spacing: 6;
                                           hexpand: true;
 
-                                          Gtk.Label collection_title_label {
-                                            xalign: 0.0;
-                                            ellipsize: end;
-                                            width-chars: 1;
-                                            max-width-chars: 40;
-                                            wrap: true;
-                                            lines: 2;
-                                            styles ["hesper-album-title"]
+                                          Gtk.Box collection_title_slot {
+                                            hexpand: true;
+                                            valign: start;
+
+                                            Gtk.Label collection_title_label {
+                                              xalign: 0.0;
+                                              yalign: 0.0;
+                                              valign: start;
+                                              ellipsize: end;
+                                              width-chars: 1;
+                                              max-width-chars: 40;
+                                              wrap: true;
+                                              lines: 2;
+                                              styles ["hesper-album-title"]
+                                            }
                                           }
 
                                           Gtk.FlowBox collection_artist_links {
@@ -2104,7 +2111,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                         $HesperCoverGrid artist_library_albums_grid {
                                           column-spacing: 12;
-                                          max-columns: 6;
+                                          max-columns: 10;
                                         }
                                       }
 
@@ -2121,7 +2128,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                         $HesperCoverGrid artist_catalog_albums_grid {
                                           column-spacing: 12;
-                                          max-columns: 6;
+                                          max-columns: 10;
                                         }
                                       }
 
@@ -2138,7 +2145,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                         $HesperCoverGrid artist_singles_grid {
                                           column-spacing: 12;
-                                          max-columns: 6;
+                                          max-columns: 10;
                                         }
                                       }
 
@@ -2155,7 +2162,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                         $HesperCoverGrid artist_appears_on_grid {
                                           column-spacing: 12;
-                                          max-columns: 6;
+                                          max-columns: 10;
                                         }
                                       }
 
@@ -2436,7 +2443,7 @@ template $HesperWindow: Adw.ApplicationWindow {
             halign: start;
             ellipsize: end;
             single-line-mode: true;
-            styles ["caption", "dim-label"]
+            styles ["caption", "dim-label", "hesper-drawer-source"]
           }
 
           Gtk.Label drawer_subtitle_label {
@@ -2446,7 +2453,7 @@ template $HesperWindow: Adw.ApplicationWindow {
             halign: start;
             ellipsize: none;
             single-line-mode: true;
-            styles ["caption", "dim-label"]
+            styles ["caption", "dim-label", "hesper-drawer-count"]
           }
         }
 
@@ -2467,6 +2474,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                   icon-name: "view-list-symbolic";
                   title: "Up Next is Empty";
                   description: "Play or queue tracks to build your Up Next list.";
+                  styles ["compact"]
                 };
               }
 
@@ -2498,6 +2506,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                   icon-name: "document-open-recent-symbolic";
                   title: "No Playback History";
                   description: "Played tracks will appear here for one-click replay.";
+                  styles ["compact"]
                 };
               }
 

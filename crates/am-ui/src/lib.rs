@@ -113,6 +113,7 @@ pub(crate) fn run_gtk_test(test: impl FnOnce() + Send + 'static) {
     let result = thread
         .push(move || {
             if *GTK_AVAILABLE.get_or_init(|| gtk4::init().is_ok()) {
+                init_resources();
                 test();
             } else {
                 eprintln!("Skipping GTK test: no graphical display available");

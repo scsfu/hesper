@@ -1942,25 +1942,37 @@ impl HesperLyricsPage {
         ] {
             btn.set_sensitive(has_track);
         }
+        self.apply_menu_capabilities();
     }
 
     fn apply_menu_capabilities(&self) {
         let imp = self.imp();
         let caps = imp.menu_capabilities.get();
+        let track_id = imp.current_track_id.borrow();
+        let is_nonpublic_library_track = track_id.as_deref().is_some_and(|id| id.starts_with("i."));
+
+        let show_library_group = caps.add_to_library || caps.add_to_playlist;
+        let show_copy_link = caps.copy_link && !is_nonpublic_library_track;
+        let show_create_station = caps.create_station && !is_nonpublic_library_track;
+        let show_middle_group =
+            show_copy_link || caps.track_info || show_create_station || caps.sleep_timer;
+        let show_taste_group = caps.favorite || caps.suggest_less;
 
         imp.menu_add_to_library_btn.set_visible(caps.add_to_library);
         imp.menu_add_to_playlist_btn
             .set_visible(caps.add_to_playlist);
-        imp.menu_sep_library.set_visible(false);
-        imp.menu_copy_link_btn.set_visible(caps.copy_link);
+        imp.menu_sep_library
+            .set_visible(show_library_group && (show_middle_group || show_taste_group));
+        imp.menu_copy_link_btn.set_visible(show_copy_link);
         imp.menu_track_info_btn.set_visible(caps.track_info);
-        imp.menu_create_station_btn.set_visible(caps.create_station);
+        imp.menu_create_station_btn.set_visible(show_create_station);
         imp.menu_sleep_timer_btn.set_visible(caps.sleep_timer);
-        imp.menu_sep_taste.set_visible(false);
+        imp.menu_sep_taste
+            .set_visible(show_middle_group && show_taste_group);
         imp.menu_favorite_btn.set_visible(caps.favorite);
         imp.menu_suggest_less_btn.set_visible(caps.suggest_less);
 
-        let any_enabled = caps.any_enabled();
+        let any_enabled = show_library_group || show_middle_group || show_taste_group;
         imp.track_more_button.set_visible(any_enabled);
         if !any_enabled {
             imp.track_more_popover.popdown();
