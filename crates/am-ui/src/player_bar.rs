@@ -820,7 +820,7 @@ impl HesperPlayerBar {
 
         imp.quality_switcher_heading
             .set_label(am_core::tr("Current Track Quality"));
-        imp.quality_switcher_sep.set_visible(true);
+        imp.quality_switcher_sep.set_visible(false);
         imp.quality_switcher_section.set_visible(true);
 
         for opt in &state.options {

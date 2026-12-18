@@ -215,7 +215,6 @@ struct TrackMenu {
     popover: gtk::Popover,
     playlist_popover: gtk::Popover,
     stack: gtk::Stack,
-    actions: gtk::Box,
     playlists: gtk::Box,
     cascading_playlists: gtk::Box,
     add_playlist_btn: gtk::Button,
@@ -235,15 +234,9 @@ struct TrackMenu {
     suggest_less_label: gtk::Label,
     library: gtk::Label,
     library_icon: gtk::Image,
-    artist_btn: gtk::Button,
-    artist_label: gtk::Label,
-    album_btn: gtk::Button,
-    album_label: gtk::Label,
-    track_info_label: gtk::Label,
+    credits_label: gtk::Label,
     copy_btn: gtk::Button,
     copy_label: gtk::Label,
-    embed_btn: gtk::Button,
-    embed_label: gtk::Label,
     target: RefCell<Option<TrackMenuTarget>>,
     anchor: glib::WeakRef<gtk::Widget>,
     active_hover_hold: RefCell<Option<RowHoverHold>>,
@@ -260,11 +253,8 @@ enum TrackMenuEntry {
     Favorite,
     SuggestLess,
     Library,
-    GoToArtist,
-    GoToAlbum,
-    TrackInfo,
+    ViewCredits,
     Copy,
-    Embed,
 }
 
 #[derive(Copy, Clone)]
@@ -1434,20 +1424,14 @@ impl TrackMenu {
         let suggest_less_label = context_menu::context_menu_label(am_core::tr("Suggest Less"));
         let library = context_menu::context_menu_label(am_core::tr("Add to Library"));
         let library_icon = context_menu::context_menu_icon("list-add-symbolic");
-        let artist_label = context_menu::context_menu_label(am_core::tr("Go to Artist"));
-        let album_label = context_menu::context_menu_label(am_core::tr("Show Album"));
-        let track_info_label = context_menu::context_menu_label(am_core::tr("Track Info"));
+        let credits_label = context_menu::context_menu_label(am_core::tr("View Credits"));
         let copy_label = context_menu::context_menu_label(am_core::tr("Copy Link"));
-        let embed_label = context_menu::context_menu_label(am_core::tr("Copy Embed Code"));
         let mut station_btn = None;
         let mut suggest_less_btn = None;
         let mut add_playlist_btn = None;
-        let mut artist_btn = None;
-        let mut album_btn = None;
         let mut copy_btn = None;
-        let mut embed_btn = None;
-        // 对齐 Apple Music 官方单曲菜单顺序与分组：
-        // 组 1（资料库/置顶）→ 组 2（歌单与队列）→ 组 3（电台与偏好）→ 组 4（信息与跳转）→ 组 5（公开分享）
+        // 严格对齐 Apple Music 官网曲目菜单顺序（零分割线）：
+        // [从播放列表移除] → [置顶歌曲] → 添加到/从资料库删除 → 添加到歌单 → 插播 → 最后播放 → 创建电台 → 个人收藏/取消收藏 → [减少推荐] → 查看制作人员 → [拷贝链接]
         for (entry, label, icon) in [
             (
                 TrackMenuEntry::Library,
@@ -1485,40 +1469,16 @@ impl TrackMenu {
                 context_menu::context_menu_icon("hesper-suggest-less-symbolic"),
             ),
             (
-                TrackMenuEntry::TrackInfo,
-                track_info_label.clone(),
-                context_menu::context_menu_icon("dialog-information-symbolic"),
-            ),
-            (
-                TrackMenuEntry::GoToArtist,
-                artist_label.clone(),
-                context_menu::context_menu_icon("audio-input-microphone-symbolic"),
-            ),
-            (
-                TrackMenuEntry::GoToAlbum,
-                album_label.clone(),
-                context_menu::context_menu_icon("media-optical-symbolic"),
+                TrackMenuEntry::ViewCredits,
+                credits_label.clone(),
+                context_menu::context_menu_icon("hesper-credits-symbolic"),
             ),
             (
                 TrackMenuEntry::Copy,
                 copy_label.clone(),
                 context_menu::context_menu_icon("hesper-link-symbolic"),
             ),
-            (
-                TrackMenuEntry::Embed,
-                embed_label.clone(),
-                context_menu::context_menu_icon("code-symbolic"),
-            ),
         ] {
-            if matches!(
-                entry,
-                TrackMenuEntry::Playlist
-                    | TrackMenuEntry::Station
-                    | TrackMenuEntry::TrackInfo
-                    | TrackMenuEntry::Copy
-            ) {
-                actions.append(&context_menu::context_menu_separator());
-            }
             let button = context_menu::context_menu_action_button(&label, &icon);
             let weak = win.downgrade();
             button.connect_clicked(move |_| {
@@ -1552,17 +1512,8 @@ impl TrackMenu {
                     }
                 });
                 button.add_controller(motion);
-            } else if matches!(entry, TrackMenuEntry::GoToArtist) {
-                artist_btn = Some(button.clone());
-                dismiss_submenu_on_hover(&button);
-            } else if matches!(entry, TrackMenuEntry::GoToAlbum) {
-                album_btn = Some(button.clone());
-                dismiss_submenu_on_hover(&button);
             } else if matches!(entry, TrackMenuEntry::Copy) {
                 copy_btn = Some(button.clone());
-                dismiss_submenu_on_hover(&button);
-            } else if matches!(entry, TrackMenuEntry::Embed) {
-                embed_btn = Some(button.clone());
                 dismiss_submenu_on_hover(&button);
             } else {
                 dismiss_submenu_on_hover(&button);
@@ -1632,7 +1583,6 @@ impl TrackMenu {
             popover,
             playlist_popover,
             stack,
-            actions,
             playlists,
             cascading_playlists,
             add_playlist_btn: add_playlist_btn.expect("add playlist button"),
@@ -1652,15 +1602,9 @@ impl TrackMenu {
             suggest_less_label,
             library,
             library_icon,
-            artist_btn: artist_btn.expect("artist button"),
-            artist_label,
-            album_btn: album_btn.expect("album button"),
-            album_label,
-            track_info_label,
+            credits_label,
             copy_btn: copy_btn.expect("copy button"),
             copy_label,
-            embed_btn: embed_btn.expect("embed button"),
-            embed_label,
             target: Default::default(),
             anchor: Default::default(),
             active_hover_hold: RefCell::new(None),
@@ -1736,7 +1680,9 @@ impl TrackMenu {
         }));
         self.suggest_less_label
             .set_label(am_core::tr("Suggest Less"));
-        self.suggest_less_btn.set_visible(!favorite);
+        // 资料库歌曲严格保留官网 8 项（置顶、删除、添加到歌单、插播、最后播放、创建电台、收藏/取消收藏、查看制作人员）；
+        // 目录歌曲在未收藏时显示「减少推荐」，有公开目录 ID 时显示「拷贝链接」。
+        self.suggest_less_btn.set_visible(!in_library && !favorite);
         self.library.set_label(if in_library {
             am_core::tr("Remove from Library")
         } else {
@@ -1747,15 +1693,10 @@ impl TrackMenu {
         } else {
             "list-add-symbolic"
         }));
-        self.artist_label.set_label(am_core::tr("Go to Artist"));
-        self.artist_btn.set_visible(target.artist_action.is_some());
-        self.album_label.set_label(am_core::tr("Show Album"));
-        self.album_btn.set_visible(target.album_action.is_some());
-        self.track_info_label.set_label(am_core::tr("Track Info"));
+        self.credits_label.set_label(am_core::tr("View Credits"));
         self.copy_label.set_label(am_core::tr("Copy Link"));
-        self.copy_btn.set_visible(public_catalog_id.is_some());
-        self.embed_label.set_label(am_core::tr("Copy Embed Code"));
-        self.embed_btn.set_visible(public_catalog_id.is_some());
+        self.copy_btn
+            .set_visible(!in_library && public_catalog_id.is_some());
         self.remove_from_playlist_label
             .set_label(am_core::tr("Remove from Playlist"));
         self.remove_from_playlist_btn
@@ -1771,7 +1712,6 @@ impl TrackMenu {
                 "Pin Song"
             },
         ));
-        sync_menu_separators(&self.actions);
         self.back_label.set_label(am_core::tr("‹  Track Actions"));
         self.stack.set_visible_child_name("actions");
         *self.target.borrow_mut() = Some(target.clone());
@@ -1854,10 +1794,6 @@ impl TrackMenu {
             });
         });
         self.cascading_playlists.append(&cascade_new_playlist);
-        self.playlists
-            .append(&context_menu::context_menu_separator());
-        self.cascading_playlists
-            .append(&context_menu::context_menu_separator());
         let editable_playlists = context_menu::collect_editable_playlist_targets(win);
         if editable_playlists.is_empty() {
             self.playlists
@@ -1975,34 +1911,13 @@ impl TrackMenu {
                 },
                 None => UiAction::AddTrackToLibrary { track_id },
             },
-            TrackMenuEntry::GoToArtist => {
-                let Some(action) = target.artist_action.clone() else {
-                    self.popover.popdown();
-                    return;
-                };
-                action
-            }
-            TrackMenuEntry::GoToAlbum => {
-                let Some(action) = target.album_action.clone() else {
-                    self.popover.popdown();
-                    return;
-                };
-                action
-            }
-            TrackMenuEntry::TrackInfo => UiAction::OpenTrackInfo { track_id },
+            TrackMenuEntry::ViewCredits => UiAction::OpenTrackInfo { track_id },
             TrackMenuEntry::Copy => {
                 let Some(track_id) = target.public_catalog_id(state) else {
                     self.popover.popdown();
                     return;
                 };
                 UiAction::CopyTrackLink { track_id }
-            }
-            TrackMenuEntry::Embed => {
-                let Some(track_id) = target.public_catalog_id(state) else {
-                    self.popover.popdown();
-                    return;
-                };
-                UiAction::CopyTrackEmbedCode { track_id }
             }
         };
         win.emit_action(action);
@@ -2038,30 +1953,6 @@ impl TrackMenuTarget {
             .map(|(catalog_id, _)| catalog_id.clone());
         let catalog_id = matches.next()?;
         matches.next().is_none().then_some(catalog_id)
-    }
-}
-
-fn sync_menu_separators(container: &gtk::Box) {
-    let mut children = Vec::new();
-    let mut cur = container.first_child();
-    while let Some(w) = cur {
-        cur = w.next_sibling();
-        children.push(w);
-    }
-    let mut seen_visible_item = false;
-    let mut pending_sep: Option<gtk::Widget> = None;
-    for widget in children {
-        if widget.is::<gtk::Separator>() {
-            widget.set_visible(false);
-            if seen_visible_item && pending_sep.is_none() {
-                pending_sep = Some(widget);
-            }
-        } else if widget.get_visible() {
-            if let Some(sep) = pending_sep.take() {
-                sep.set_visible(true);
-            }
-            seen_visible_item = true;
-        }
     }
 }
 

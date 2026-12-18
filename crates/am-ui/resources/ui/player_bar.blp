@@ -248,7 +248,6 @@ template $HesperPlayerBar: Gtk.Box {
 
               Gtk.Separator quality_switcher_sep {
                 visible: false;
-                styles ["hesper-context-menu-sep"]
               }
 
               Gtk.Box quality_switcher_section {
@@ -270,14 +269,11 @@ template $HesperPlayerBar: Gtk.Box {
                 }
               }
 
-              Gtk.Separator {
-                styles ["hesper-context-menu-sep"]
-              }
-
               Gtk.Box {
                 orientation: horizontal;
                 spacing: 10;
                 valign: center;
+                margin-top: 6;
                 margin-start: 8;
                 margin-end: 8;
 

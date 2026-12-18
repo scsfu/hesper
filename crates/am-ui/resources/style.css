@@ -686,13 +686,13 @@ button.hesper-category-card:focus:not(:focus-visible) {
 }
 
 .hesper-detail-artwork {
-  border-radius: 10px;
+  border-radius: 12px;
   background-color: alpha(currentColor, 0.06);
-  box-shadow: 0px 0px 0px 1px rgba(255, 255, 255, 0.08), 0px 4px 12px rgba(0, 0, 0, 0.22);
+  box-shadow: 0px 0px 0px 1px rgba(255, 255, 255, 0.10), 0px 10px 28px rgba(0, 0, 0, 0.34), 0px 2px 8px rgba(0, 0, 0, 0.20);
 }
 
 .hesper-light .hesper-detail-artwork {
-  box-shadow: 0px 0px 0px 1px rgba(20, 20, 28, 0.08), 0px 4px 12px rgba(0, 0, 0, 0.14);
+  box-shadow: 0px 0px 0px 1px rgba(20, 20, 28, 0.10), 0px 10px 24px rgba(0, 0, 0, 0.16), 0px 2px 6px rgba(0, 0, 0, 0.10);
 }
 
 .hesper-album-title {
@@ -721,7 +721,8 @@ flowbox.hesper-album-artist-links > flowboxchild {
 }
 
 button.hesper-collection-circle,
-button.hesper-collection-play {
+button.hesper-collection-play,
+button.hesper-collection-shuffle {
   min-height: 36px;
   border: none;
 }
@@ -730,15 +731,46 @@ button.hesper-collection-circle {
   min-width: 36px;
   padding: 0;
   color: var(--window-fg-color);
+  background-color: alpha(currentColor, 0.08);
+  transition: background-color 140ms ease;
+}
+
+button.hesper-collection-circle:hover {
+  background-color: alpha(currentColor, 0.14);
 }
 
 button.hesper-collection-play {
-  min-width: 52px;
-  padding: 0 12px;
+  min-width: 0px;
+  padding: 0px 12px;
+  border-radius: 9999px;
+  font-weight: 600;
+}
+
+button.hesper-collection-shuffle {
+  min-width: 0px;
+  padding: 0px 12px;
+  border-radius: 9999px;
+  font-weight: 600;
+  color: var(--window-fg-color);
+  background-color: alpha(currentColor, 0.08);
+  transition: background-color 140ms ease;
+}
+
+button.hesper-collection-shuffle:hover {
+  background-color: alpha(currentColor, 0.14);
 }
 
 .hesper-collection-metadata {
-  font-size: 0.9em;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+}
+
+.hesper-collection-description {
+  font-size: 13px;
+  line-height: 1.38;
+  opacity: 0.72;
+  margin-top: 2px;
 }
 
 button.hesper-complete-album {
@@ -1805,16 +1837,6 @@ button.hesper-track-menu-item:hover .hesper-context-menu-icon {
   opacity: 0.96;
 }
 
-separator.hesper-context-menu-sep {
-  margin: 4px 6px;
-  min-height: 1px;
-  background-color: rgba(255, 255, 255, 0.10);
-}
-
-.hesper-light separator.hesper-context-menu-sep {
-  background-color: rgba(15, 26, 46, 0.10);
-}
-
 scrollbar.hesper-library-artists-scrollbar {
   background: transparent;
   padding: 4px 0px;
@@ -1826,12 +1848,55 @@ scrollbar.hesper-library-artists-scrollbar {
   border: none;
   border-left: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 0px;
-  padding: 14px 12px 12px 12px;
+  padding: 14px 0px 0px 0px;
   backdrop-filter: none;
 }
 
 .hesper-light .hesper-queue-drawer {
   border-left-color: rgba(0, 0, 0, 0.10);
+}
+
+/* 编辑 / 新建播放列表弹窗：统一 M3 表面容器、圆角与边框，消除默认黑底直角 TextView */
+label.hesper-dialog-field-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  opacity: 0.78;
+}
+
+entry.hesper-dialog-entry,
+scrolledwindow.hesper-dialog-textarea-wrap {
+  background-color: var(--hesper-surface-container-high, alpha(currentColor, 0.08));
+  border: 1px solid alpha(currentColor, 0.12);
+  border-radius: 10px;
+  box-shadow: none;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+entry.hesper-dialog-entry {
+  min-height: 38px;
+  padding: 2px 12px;
+}
+
+entry.hesper-dialog-entry > text {
+  border-radius: 0px;
+  padding: 0px 2px;
+}
+
+entry.hesper-dialog-entry:focus-within,
+scrolledwindow.hesper-dialog-textarea-wrap:focus-within {
+  border-color: var(--accent-bg-color);
+}
+
+scrolledwindow.hesper-dialog-textarea-wrap > viewport,
+textview.hesper-dialog-textarea,
+textview.hesper-dialog-textarea > text {
+  background-color: transparent;
+  color: inherit;
+}
+
+textview.hesper-dialog-textarea {
+  font-size: 13.5px;
+  line-height: 1.4;
 }
 
 .hesper-queue-drawer button.hesper-drawer-close > image {
@@ -1928,6 +1993,38 @@ label.hesper-drawer-count {
 
 .hesper-drawer-list {
   background-color: transparent;
+  padding: 0px 12px 12px 12px;
+}
+
+.hesper-drawer-scroll > scrollbar.vertical {
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 4px 0px;
+  margin-left: 0px;
+  margin-right: 2px;
+  transition: opacity 220ms ease;
+}
+
+.hesper-drawer-scroll > scrollbar.vertical trough {
+  background-color: transparent;
+  border: none;
+  min-width: 4px;
+}
+
+.hesper-drawer-scroll > scrollbar.vertical slider {
+  min-width: 3px;
+  min-height: 28px;
+  border-radius: 9999px;
+  background-color: alpha(currentColor, 0.24);
+  transition: background-color 140ms ease, min-width 140ms ease;
+}
+
+.hesper-drawer-scroll > scrollbar.vertical:hover slider,
+.hesper-drawer-scroll > scrollbar.vertical.hovering slider,
+.hesper-drawer-scroll > scrollbar.vertical slider:active {
+  min-width: 4px;
+  background-color: alpha(currentColor, 0.44);
 }
 
 .hesper-window .hesper-drawer-row-content {
@@ -1973,7 +2070,7 @@ label.hesper-drawer-count {
 }
 
 .hesper-window .hesper-drawer-list > row.is-dragging > .hesper-drawer-row-content {
-  opacity: 0.45;
+  opacity: 0.34;
 }
 
 .hesper-window .hesper-drawer-row-current > .hesper-drawer-row-content {
@@ -1998,21 +2095,10 @@ label.hesper-drawer-count {
   opacity: 0.78;
 }
 
-.hesper-queue-drag-handle {
-  color: var(--hesper-on-surface-muted);
-  opacity: 0.68;
-  margin-left: 2px;
-  margin-right: 2px;
-  transition: opacity 120ms ease, color 120ms ease;
-}
-
-.hesper-drawer-list > row:hover .hesper-queue-drag-handle {
-  opacity: 0.92;
-}
-
 .hesper-drawer-row-drop-target > .hesper-drawer-row-content {
-  background-color: var(--hesper-secondary-container);
+  background-color: alpha(var(--accent-bg-color), 0.10);
   box-shadow: inset 0px 2px 0px var(--accent-bg-color);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .hesper-drawer-row-drop-target.hesper-drawer-row-drop-below > .hesper-drawer-row-content {
@@ -2026,11 +2112,16 @@ label.hesper-drawer-count {
   border: none;
   background-color: transparent;
   box-shadow: none;
+  transition: box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.hesper-drawer-list > row.hesper-drawer-divider.hesper-drawer-row-drop-target {
+  box-shadow: inset 0px 2px 0px var(--accent-bg-color);
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider:first-child {
   padding-top: 0px;
-  margin-top: -2px;
+  margin-top: 0px;
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider:hover {
@@ -2077,8 +2168,8 @@ separator.hesper-drawer-divider-rule {
   background-image: linear-gradient(
     to right,
     transparent 24px,
-    alpha(currentColor, 0.08) 24px,
-    alpha(currentColor, 0.08) calc(100% - 12px),
+    alpha(currentColor, 0.06) 24px,
+    alpha(currentColor, 0.06) calc(100% - 12px),
     transparent calc(100% - 12px)
   );
   background-size: 100% 1px;
@@ -2090,8 +2181,8 @@ separator.hesper-drawer-divider-rule {
   background-image: linear-gradient(
     to right,
     transparent 24px,
-    alpha(currentColor, 0.07) 24px,
-    alpha(currentColor, 0.07) calc(100% - 12px),
+    alpha(currentColor, 0.03) 24px,
+    alpha(currentColor, 0.03) calc(100% - 12px),
     transparent calc(100% - 12px)
   );
   background-size: 100% 1px;

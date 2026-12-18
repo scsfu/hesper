@@ -594,13 +594,24 @@ where
         outcome
     }
 
-    /// Move an upcoming manual queue entry to its final index after removal.
-    /// The active track, shuffled playback order, and autoplay recommendation
-    /// segments are intentionally kept fixed.
+    /// Move an upcoming queue entry (manual or autoplay) to `to_idx`.
+    /// - Reordering within manual Up Next keeps `Manual`.
+    /// - Reordering within autoplay recommendations keeps `Autoplay`.
+    /// - Dragging an autoplay entry up into the manual Up Next region promotes it to `Manual`.
+    /// - Active/past entries, shuffled playback, and demoting manual tracks into autoplay are rejected.
     pub fn move_at(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        self.move_at_inner(from_idx, to_idx, false)
+    }
+
+    /// Move an upcoming autoplay entry to `to_idx` and explicitly promote it to `Manual`
+    /// (used when dropping an autoplay row onto the autoplay divider or directly below the active track).
+    pub fn promote_autoplay_at(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        self.move_at_inner(from_idx, to_idx, true)
+    }
+
+    fn move_at_inner(&mut self, from_idx: usize, to_idx: usize, force_promote: bool) -> bool {
         if from_idx >= self.queue.len()
             || to_idx >= self.queue.len()
-            || from_idx == to_idx
             || self.controls.shuffle
             || self
                 .current_index
@@ -609,21 +620,60 @@ where
             return false;
         }
 
-        let origin = self.origins.get(from_idx).copied().unwrap_or_default();
-        if origin != QueueEntryOrigin::Manual {
-            return false;
-        }
-        let start = from_idx.min(to_idx);
-        let end = from_idx.max(to_idx);
-        if (start..=end).any(|index| self.origins.get(index).copied().unwrap_or_default() != origin)
-        {
-            return false;
-        }
+        let from_origin = self.origins.get(from_idx).copied().unwrap_or_default();
+        let min_upcoming = self.current_index.map_or(0, |c| c + 1);
+        let first_autoplay = self
+            .origins
+            .iter()
+            .enumerate()
+            .skip(min_upcoming)
+            .find_map(|(idx, &origin)| (origin == QueueEntryOrigin::Autoplay).then_some(idx));
 
-        let track = self.queue.remove(from_idx);
-        self.queue.insert(to_idx, track);
-        let moved_origin = self.origins.remove(from_idx);
-        self.origins.insert(to_idx, moved_origin);
+        let new_origin = match from_origin {
+            QueueEntryOrigin::Manual => {
+                if force_promote || from_idx == to_idx {
+                    return false;
+                }
+                // Keep manual Up Next entries contiguous ahead of autoplay recommendations.
+                if let Some(boundary) = first_autoplay
+                    && to_idx >= boundary
+                {
+                    return false;
+                }
+                QueueEntryOrigin::Manual
+            }
+            QueueEntryOrigin::Autoplay => {
+                if force_promote {
+                    // Promote into the manual zone (must land at or before the autoplay boundary).
+                    if let Some(boundary) = first_autoplay
+                        && to_idx > boundary
+                    {
+                        return false;
+                    }
+                    QueueEntryOrigin::Manual
+                } else {
+                    if from_idx == to_idx {
+                        return false;
+                    }
+                    if let Some(boundary) = first_autoplay
+                        && to_idx < boundary
+                    {
+                        QueueEntryOrigin::Manual
+                    } else {
+                        QueueEntryOrigin::Autoplay
+                    }
+                }
+            }
+        };
+
+        if from_idx != to_idx {
+            let track = self.queue.remove(from_idx);
+            self.queue.insert(to_idx, track);
+            self.origins.remove(from_idx);
+            self.origins.insert(to_idx, new_origin);
+        } else if let Some(slot) = self.origins.get_mut(from_idx) {
+            *slot = new_origin;
+        }
         true
     }
 
@@ -1041,11 +1091,24 @@ mod tests {
         assert_eq!(queue.current_track().unwrap().track_id(), "active");
 
         queue.extend_autoplay(tracks(&["auto-one", "auto-two"]));
+        // Demoting a manual entry into autoplay is still rejected.
         assert!(!queue.move_at(1, 4));
-        assert!(!queue.move_at(4, 5));
-        assert!(queue.move_at(2, 3));
+        // Reordering within autoplay succeeds and keeps Autoplay origin.
+        assert!(queue.move_at(4, 5));
+        assert_eq!(queue.queue()[4].track_id(), "auto-two");
+        assert_eq!(queue.queue()[5].track_id(), "auto-one");
         assert_eq!(queue.origin_at(4), QueueEntryOrigin::Autoplay);
         assert_eq!(queue.origin_at(5), QueueEntryOrigin::Autoplay);
+        // Dragging an autoplay entry up into manual Up Next promotes it to Manual.
+        assert!(queue.move_at(5, 2));
+        assert_eq!(queue.queue()[2].track_id(), "auto-one");
+        assert_eq!(queue.origin_at(2), QueueEntryOrigin::Manual);
+        assert_eq!(queue.origin_at(5), QueueEntryOrigin::Autoplay);
+        // Promoting the first remaining autoplay entry in-place into Up Next succeeds.
+        assert!(queue.promote_autoplay_at(5, 5));
+        assert_eq!(queue.origin_at(5), QueueEntryOrigin::Manual);
+        // Manual-to-manual reorder continues to work.
+        assert!(queue.move_at(2, 3));
     }
 
     #[test]

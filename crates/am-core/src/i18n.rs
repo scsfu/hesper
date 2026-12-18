@@ -668,6 +668,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Copy Embed Code", "拷贝嵌入代码"),
     ("Copy Link", "拷贝链接"),
     ("Track Info", "歌曲信息"),
+    ("View Credits", "查看制作人员"),
+    ("Credits", "制作人员"),
     ("Create Station", "创建电台"),
     ("Sleep Timer", "定时关闭"),
     ("Favorite", "个人收藏"),

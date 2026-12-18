@@ -1961,14 +1961,12 @@ impl HesperLyricsPage {
         imp.menu_add_to_library_btn.set_visible(caps.add_to_library);
         imp.menu_add_to_playlist_btn
             .set_visible(caps.add_to_playlist);
-        imp.menu_sep_library
-            .set_visible(show_library_group && (show_middle_group || show_taste_group));
+        imp.menu_sep_library.set_visible(false);
         imp.menu_copy_link_btn.set_visible(show_copy_link);
         imp.menu_track_info_btn.set_visible(caps.track_info);
         imp.menu_create_station_btn.set_visible(show_create_station);
         imp.menu_sleep_timer_btn.set_visible(caps.sleep_timer);
-        imp.menu_sep_taste
-            .set_visible(show_middle_group && show_taste_group);
+        imp.menu_sep_taste.set_visible(false);
         imp.menu_favorite_btn.set_visible(caps.favorite);
         imp.menu_suggest_less_btn.set_visible(caps.suggest_less);
 

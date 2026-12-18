@@ -152,6 +152,136 @@ impl OpticalTopAlignLayout {
     }
 }
 
+mod wrap_row_layout_imp {
+    use gtk4 as gtk;
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use gtk4::subclass::prelude::*;
+
+    const H_GAP: i32 = 6;
+    const V_GAP: i32 = 8;
+
+    #[derive(Default)]
+    pub struct WrapRowLayout;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for WrapRowLayout {
+        const NAME: &'static str = "HesperWrapRowLayout";
+        type Type = super::WrapRowLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for WrapRowLayout {}
+
+    impl LayoutManagerImpl for WrapRowLayout {
+        fn request_mode(&self, _widget: &gtk::Widget) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(
+            &self,
+            widget: &gtk::Widget,
+            orientation: gtk::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let mut children = Vec::new();
+            let mut cur = widget.first_child();
+            while let Some(child) = cur {
+                cur = child.next_sibling();
+                if child.should_layout() {
+                    children.push(child);
+                }
+            }
+            if children.is_empty() {
+                return (0, 0, -1, -1);
+            }
+            if orientation == gtk::Orientation::Horizontal {
+                let mut min_w = 0;
+                let mut nat_w = 0;
+                for (idx, child) in children.iter().enumerate() {
+                    let (c_min, c_nat, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                    min_w = min_w.max(c_min);
+                    if idx > 0 {
+                        nat_w += H_GAP;
+                    }
+                    nat_w += c_nat;
+                }
+                // Ensure the wrapped action bar requests at least ~176px (capped by natural width)
+                // so it never collapses to a 3-row stack taller than the 224px cover at 500px tiles,
+                // while keeping total page min-width well under the 500px Hyprland narrow budget.
+                let bounded_min = min_w.max(176).min(nat_w.max(min_w));
+                return (bounded_min, nat_w.max(bounded_min), -1, -1);
+            }
+            let max_width = if for_size > 0 { for_size } else { i32::MAX };
+            let mut x = 0;
+            let mut total_h = 0;
+            let mut line_h = 0;
+            for child in &children {
+                let (c_min_w, c_nat_w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                let cw = c_nat_w.max(c_min_w).min(max_width);
+                let (c_min_h, c_nat_h, _, _) = child.measure(gtk::Orientation::Vertical, cw);
+                let ch = c_nat_h.max(c_min_h);
+                if x > 0 && x + H_GAP + cw > max_width {
+                    total_h += line_h + V_GAP;
+                    x = cw;
+                    line_h = ch;
+                } else {
+                    if x > 0 {
+                        x += H_GAP;
+                    }
+                    x += cw;
+                    line_h = line_h.max(ch);
+                }
+            }
+            total_h += line_h;
+            (total_h, total_h, -1, -1)
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let mut cur = widget.first_child();
+            let mut x = 0;
+            let mut y = 0;
+            let mut line_h = 0;
+            while let Some(child) = cur {
+                cur = child.next_sibling();
+                if !child.should_layout() {
+                    continue;
+                }
+                let (c_min_w, c_nat_w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                let cw = c_nat_w.max(c_min_w).min(width);
+                let (c_min_h, c_nat_h, _, _) = child.measure(gtk::Orientation::Vertical, cw);
+                let ch = c_nat_h.max(c_min_h);
+                if x > 0 && x + H_GAP + cw > width {
+                    y += line_h + V_GAP;
+                    x = 0;
+                    line_h = 0;
+                }
+                let transform = gtk::gsk::Transform::new()
+                    .translate(&gtk::graphene::Point::new(x as f32, y as f32));
+                child.allocate(cw, ch, -1, Some(transform));
+                x += cw + H_GAP;
+                line_h = line_h.max(ch);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// Non-uniform horizontal wrap layout that keeps action pills and circular icons
+    /// on one row whenever width permits, while keeping minimum width bounded to a single button.
+    pub struct WrapRowLayout(ObjectSubclass<wrap_row_layout_imp::WrapRowLayout>)
+        @extends gtk::LayoutManager;
+}
+
+impl WrapRowLayout {
+    fn new() -> Self {
+        glib::Object::new()
+    }
+}
+
 struct CollectionPendingRows {
     collection_id: String,
     album_number_width: Option<i32>,
@@ -913,6 +1043,7 @@ pub enum UiAction {
     MoveQueueIndex {
         from: usize,
         to: usize,
+        promote_to_manual: bool,
         expected: Vec<(usize, String)>,
     },
     ReplayHistoryTrack {
@@ -1359,10 +1490,16 @@ impl fmt::Debug for UiAction {
             Self::SetAutoplay(v) => f.debug_tuple("SetAutoplay").field(v).finish(),
             Self::PlayQueueIndex(idx) => f.debug_tuple("PlayQueueIndex").field(idx).finish(),
             Self::RemoveQueueIndex(idx) => f.debug_tuple("RemoveQueueIndex").field(idx).finish(),
-            Self::MoveQueueIndex { from, to, .. } => f
+            Self::MoveQueueIndex {
+                from,
+                to,
+                promote_to_manual,
+                ..
+            } => f
                 .debug_struct("MoveQueueIndex")
                 .field("from", from)
                 .field("to", to)
+                .field("promote_to_manual", promote_to_manual)
                 .finish(),
             Self::ReplayHistoryTrack { track_id } => f
                 .debug_struct("ReplayHistoryTrack")
@@ -1565,9 +1702,15 @@ mod imp {
         #[template_child]
         pub search_categories_section: TemplateChild<gtk::Box>,
         #[template_child]
+        pub search_categories_heading: TemplateChild<gtk::Label>,
+        #[template_child]
         pub search_categories_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
+        pub search_results_songs_section: TemplateChild<gtk::Box>,
+        #[template_child]
         pub search_results_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub search_results_cards_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub home_stack: TemplateChild<gtk::Stack>,
         #[template_child]
@@ -1785,6 +1928,10 @@ mod imp {
         #[template_child]
         pub collection_subtitle_label: TemplateChild<gtk::Label>,
         #[template_child]
+        pub collection_description_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub collection_actions_box: TemplateChild<gtk::Box>,
+        #[template_child]
         pub collection_play_all_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub collection_shuffle_btn: TemplateChild<gtk::Button>,
@@ -1911,6 +2058,8 @@ mod imp {
         #[template_child]
         pub drawer_autoplay_btn: TemplateChild<gtk::ToggleButton>,
         #[template_child]
+        pub drawer_meta_box: TemplateChild<gtk::Box>,
+        #[template_child]
         pub drawer_source_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub drawer_subtitle_label: TemplateChild<gtk::Label>,
@@ -1964,6 +2113,7 @@ mod imp {
         pub current_artist_latest_album: RefCell<Option<SearchResultItem>>,
         pub collection_complete_album: RefCell<Option<String>>,
         pub collection_artwork_color: Cell<Option<(f64, f64, f64)>>,
+        pub last_submitted_search_query: RefCell<String>,
         pub active_library_tab: Cell<LibraryTab>,
         pub signed_in: Cell<bool>,
         pub home_loaded_once: Cell<bool>,
@@ -1994,6 +2144,8 @@ mod imp {
         pub applying_language: Cell<bool>,
         pub playback_controls: Cell<PlaybackControlState>,
         pub queue_source_header: RefCell<Option<String>>,
+        pub queue_has_manual: Cell<bool>,
+        pub queue_has_autoplay: Cell<bool>,
         pub active_drawer_tab: Cell<DrawerTab>,
         pub queue_count: Cell<usize>,
         pub history_count: Cell<usize>,
@@ -2075,8 +2227,11 @@ mod imp {
                 search_results_scroll: Default::default(),
                 search_landing_status_label: Default::default(),
                 search_categories_section: Default::default(),
+                search_categories_heading: Default::default(),
                 search_categories_grid: Default::default(),
+                search_results_songs_section: Default::default(),
                 search_results_list: Default::default(),
+                search_results_cards_box: Default::default(),
                 home_stack: Default::default(),
                 home_scroll: Default::default(),
                 home_sign_in_btn: Default::default(),
@@ -2188,6 +2343,8 @@ mod imp {
                 collection_title_slot: Default::default(),
                 collection_title_label: Default::default(),
                 collection_subtitle_label: Default::default(),
+                collection_description_label: Default::default(),
+                collection_actions_box: Default::default(),
                 collection_play_all_btn: Default::default(),
                 collection_shuffle_btn: Default::default(),
                 collection_queue_all_btn: Default::default(),
@@ -2251,6 +2408,7 @@ mod imp {
                 drawer_repeat_icon: Default::default(),
                 drawer_repeat_label: Default::default(),
                 drawer_autoplay_btn: Default::default(),
+                drawer_meta_box: Default::default(),
                 drawer_source_label: Default::default(),
                 drawer_subtitle_label: Default::default(),
                 drawer_stack: Default::default(),
@@ -2297,6 +2455,7 @@ mod imp {
                 current_artist_latest_album: RefCell::new(None),
                 collection_complete_album: RefCell::new(None),
                 collection_artwork_color: Cell::new(None),
+                last_submitted_search_query: RefCell::new(String::new()),
                 active_library_tab: Cell::new(LibraryTab::Songs),
                 signed_in: Cell::new(false),
                 home_loaded_once: Cell::new(false),
@@ -2327,6 +2486,8 @@ mod imp {
                 applying_language: Cell::new(false),
                 playback_controls: Cell::new(PlaybackControlState::default()),
                 queue_source_header: RefCell::new(None),
+                queue_has_manual: Cell::new(false),
+                queue_has_autoplay: Cell::new(false),
                 active_drawer_tab: Cell::new(DrawerTab::UpNext),
                 queue_count: Cell::new(0),
                 history_count: Cell::new(0),
@@ -2917,28 +3078,44 @@ impl HesperWindow {
         wire_jump_btn(&imp.collection_jump_new_btn, SidebarPage::New);
         wire_jump_btn(&imp.collection_jump_search_btn, SidebarPage::Search);
 
-        // 搜索提交与清空回切「探索发现空态」
+        // 搜索防抖输入、回车即时提交与清空回切「探索发现空态」
         let win_weak = self.downgrade();
         imp.search_entry.connect_search_changed(move |entry| {
-            if let Some(win) = win_weak.upgrade()
-                && entry.text().trim().is_empty()
-            {
-                let imp = win.imp();
+            let Some(win) = win_weak.upgrade() else {
+                return;
+            };
+            let imp = win.imp();
+            let query = entry.text().trim().to_string();
+            if query.is_empty() {
+                imp.last_submitted_search_query.borrow_mut().clear();
                 clear_list_box(&imp.search_results_list);
+                clear_box_children(&imp.search_results_cards_box);
+                imp.search_results_songs_section.set_visible(false);
+                imp.search_results_cards_box.set_visible(false);
                 imp.search_results_stack.set_visible_child_name("landing");
+            } else if *imp.last_submitted_search_query.borrow() != query {
+                *imp.last_submitted_search_query.borrow_mut() = query.clone();
+                win.emit_action(UiAction::SearchSubmitted {
+                    query,
+                    request_id: Uuid::new_v4(),
+                });
             }
         });
 
         let win_weak = self.downgrade();
         imp.search_entry.connect_activate(move |entry| {
             if let Some(win) = win_weak.upgrade() {
+                let imp = win.imp();
                 let query = entry.text().trim().to_string();
                 if query.is_empty() {
-                    clear_list_box(&win.imp().search_results_list);
-                    win.imp()
-                        .search_results_stack
-                        .set_visible_child_name("landing");
+                    imp.last_submitted_search_query.borrow_mut().clear();
+                    clear_list_box(&imp.search_results_list);
+                    clear_box_children(&imp.search_results_cards_box);
+                    imp.search_results_songs_section.set_visible(false);
+                    imp.search_results_cards_box.set_visible(false);
+                    imp.search_results_stack.set_visible_child_name("landing");
                 } else {
+                    *imp.last_submitted_search_query.borrow_mut() = query.clone();
                     win.emit_action(UiAction::SearchSubmitted {
                         query,
                         request_id: Uuid::new_v4(),
@@ -2950,13 +3127,17 @@ impl HesperWindow {
         let win_weak = self.downgrade();
         imp.search_submit_button.connect_clicked(move |_| {
             if let Some(win) = win_weak.upgrade() {
-                let query = win.imp().search_entry.text().trim().to_string();
+                let imp = win.imp();
+                let query = imp.search_entry.text().trim().to_string();
                 if query.is_empty() {
-                    clear_list_box(&win.imp().search_results_list);
-                    win.imp()
-                        .search_results_stack
-                        .set_visible_child_name("landing");
+                    imp.last_submitted_search_query.borrow_mut().clear();
+                    clear_list_box(&imp.search_results_list);
+                    clear_box_children(&imp.search_results_cards_box);
+                    imp.search_results_songs_section.set_visible(false);
+                    imp.search_results_cards_box.set_visible(false);
+                    imp.search_results_stack.set_visible_child_name("landing");
                 } else {
+                    *imp.last_submitted_search_query.borrow_mut() = query.clone();
                     win.emit_action(UiAction::SearchSubmitted {
                         query,
                         request_id: Uuid::new_v4(),
@@ -3423,6 +3604,7 @@ impl HesperWindow {
         if let Some(css_mgr) = imp.css_manager.get() {
             css_mgr.apply_palette(palette);
         }
+        imp.collection_tint.queue_draw();
         self.sync_content_header_foreground();
     }
 
@@ -3508,21 +3690,67 @@ impl HesperWindow {
         imp.lyrics_page.set_artwork_texture(texture);
     }
 
-    /// 更新搜索结果列表。
+    /// 更新搜索结果列表（歌曲沿用曲目行，专辑/歌单/艺人接入全站 CoverGrid 统一卡片尺寸）。
     pub fn set_search_results(&self, items: &[SearchResultItem]) {
         let imp = self.imp();
         clear_list_box(&imp.search_results_list);
+        clear_box_children(&imp.search_results_cards_box);
         self.prune_dead_thumb_slots();
         if items.is_empty() {
+            imp.search_results_songs_section.set_visible(false);
+            imp.search_results_cards_box.set_visible(false);
             imp.search_results_stack.set_visible_child_name("empty");
             return;
         }
 
-        self.append_catalog_result_rows(
-            &imp.search_results_list,
-            items,
-            UiAction::OpenSearchResult,
-        );
+        let mut songs = Vec::new();
+        let mut artists = Vec::new();
+        let mut albums = Vec::new();
+        let mut playlists = Vec::new();
+        for item in items {
+            match item.kind {
+                SearchResultKind::Song => songs.push(item.clone()),
+                SearchResultKind::Artist => artists.push(item.clone()),
+                SearchResultKind::Album => albums.push(item.clone()),
+                SearchResultKind::Playlist => playlists.push(item.clone()),
+            }
+        }
+
+        imp.search_results_songs_section
+            .set_visible(!songs.is_empty());
+        if !songs.is_empty() {
+            self.append_catalog_result_rows(
+                &imp.search_results_list,
+                &songs,
+                UiAction::OpenSearchResult,
+            );
+        }
+
+        let mut has_cards = false;
+        for (heading, group) in [
+            ("Artists", artists),
+            ("Albums", albums),
+            ("Playlists", playlists),
+        ] {
+            if group.is_empty() {
+                continue;
+            }
+            has_cards = true;
+            let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
+            let title = gtk::Label::builder()
+                .label(am_core::tr(heading))
+                .xalign(0.0)
+                .build();
+            title.add_css_class("hesper-shelf-title");
+            let grid: CoverGrid = glib::Object::new();
+            grid.set_column_spacing(cover_grid::COVER_CARD_COLUMN_SPACING);
+            grid.set_max_columns(cover_grid::COVER_CARD_MAX_COLUMNS);
+            self.append_square_cover_cards(&grid, &group, UiAction::OpenSearchResult);
+            section.append(&title);
+            section.append(&grid);
+            imp.search_results_cards_box.append(&section);
+        }
+        imp.search_results_cards_box.set_visible(has_cards);
         imp.search_results_stack.set_visible_child_name("list");
     }
 
@@ -4084,12 +4312,43 @@ impl HesperWindow {
                     return;
                 }
                 let Some(window) = weak.upgrade() else { return };
-                let Some((r, g, b)) = window.imp().collection_artwork_color.get() else {
+                let imp = window.imp();
+                let palette = imp.global_palette.borrow();
+                let is_dark = palette
+                    .as_ref()
+                    .map_or_else(|| adw::StyleManager::default().is_dark(), |p| p.is_dark);
+                let base = palette
+                    .as_ref()
+                    .map(page_background)
+                    .unwrap_or_else(|| page_background(&default_palette_for_scheme(is_dark)));
+                let tint = imp.collection_artwork_color.get().or_else(|| {
+                    palette.as_ref().map(|p| {
+                        let c = p.accent;
+                        (f64::from(c.r), f64::from(c.g), f64::from(c.b))
+                    })
+                });
+                let Some((tr, tg, tb)) = tint else {
                     return;
                 };
+                let (top_mix, mid_mix) = if is_dark { (0.24, 0.09) } else { (0.16, 0.06) };
+                let blend = |mix: f64| -> (f64, f64, f64) {
+                    (
+                        f64::from(base.r) + (tr - f64::from(base.r)) * mix,
+                        f64::from(base.g) + (tg - f64::from(base.g)) * mix,
+                        f64::from(base.b) + (tb - f64::from(base.b)) * mix,
+                    )
+                };
+                let (r0, g0, b0) = blend(top_mix);
+                let (r1, g1, b1) = blend(mid_mix);
                 let gradient = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, f64::from(height));
-                gradient.add_color_stop_rgba(0.0, r, g, b, 0.16);
-                gradient.add_color_stop_rgba(1.0, r, g, b, 0.0);
+                gradient.add_color_stop_rgb(0.0, r0, g0, b0);
+                gradient.add_color_stop_rgb(0.55, r1, g1, b1);
+                gradient.add_color_stop_rgb(
+                    1.0,
+                    f64::from(base.r),
+                    f64::from(base.g),
+                    f64::from(base.b),
+                );
                 if context.set_source(&gradient).is_ok() {
                     let _ = context.paint();
                 }
@@ -4131,6 +4390,8 @@ impl HesperWindow {
                 window.emit_album_library_action(&imp.collection_library_btn, collection_id);
             }
         });
+        imp.collection_actions_box
+            .set_layout_manager(Some(WrapRowLayout::new()));
         let weak = self.downgrade();
         imp.collection_more_btn.connect_clicked(move |btn| {
             if let Some(window) = weak.upgrade()
@@ -4298,17 +4559,51 @@ impl HesperWindow {
             }
         }
         if let Some(album) = col.album.as_ref() {
-            if let Some(genre) = album.genre.as_deref() {
-                metadata.push(genre.to_owned());
+            if let Some(genre) = album.genre.as_deref()
+                && !genre.trim().is_empty()
+            {
+                metadata.push(genre.trim().to_owned());
             }
-            if let Some(year) = album.year.as_deref() {
-                metadata.push(year.to_owned());
+            if let Some(year) = album.year.as_deref()
+                && !year.trim().is_empty()
+            {
+                metadata.push(year.trim().to_owned());
             }
+            if let Some(quality) = collection_audio_quality_label(&col.tracks) {
+                metadata.push(quality.to_owned());
+            }
+        }
+        let track_count = col
+            .album
+            .as_ref()
+            .and_then(|album| album.track_count)
+            .map_or(col.tracks.len(), |count| count as usize);
+        if track_count > 0 {
+            metadata.push(am_core::format_song_count(track_count));
+        }
+        let total_duration_ms = col.tracks.iter().try_fold(0_u64, |total, track| {
+            (track.duration_ms > 0).then(|| total.saturating_add(track.duration_ms))
+        });
+        if track_count == col.tracks.len()
+            && let Some(duration_ms) = total_duration_ms.filter(|&d| d > 0)
+        {
+            metadata.push(format_collection_duration_ms(duration_ms));
         }
         imp.collection_subtitle_label
             .set_label(&metadata.join(" · "));
         imp.collection_subtitle_label
             .set_visible(!metadata.is_empty());
+
+        let description = col
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        imp.collection_description_label
+            .set_label(description.unwrap_or_default());
+        imp.collection_description_label
+            .set_visible(description.is_some());
+
         if let Some(album) = &col.album {
             imp.collection_library_btn.set_visible(true);
             imp.collection_library_btn.set_sensitive(true);
@@ -5045,6 +5340,7 @@ impl HesperWindow {
             imp.current_collection_is_favorite_songs.set(false);
             imp.collection_library_btn.set_visible(false);
             imp.collection_more_btn.set_visible(false);
+            imp.collection_description_label.set_visible(false);
             self.bind_static_artwork_url(&imp.collection_artwork, None);
             imp.collection_play_all_btn.set_sensitive(false);
             imp.collection_shuffle_btn.set_sensitive(false);
@@ -5100,7 +5396,7 @@ impl HesperWindow {
             );
         imp.current_collection_is_favorite_songs
             .set(is_fav_playlist);
-        imp.collection_more_btn.set_visible(false);
+        imp.collection_more_btn.set_visible(true);
         self.bind_static_artwork_url(&imp.collection_artwork, col.artwork_url.as_deref());
         let display_title = if is_fav_playlist {
             am_core::tr("Favorite Songs")
@@ -5591,11 +5887,19 @@ impl HesperWindow {
     /// 同步待播队列至右侧柔和抽屉 Up Next 视图（含来源标题与 `∞` 自动推荐分割行）。
     pub fn set_queue(&self, tracks: &[TrackListItem], source_header: Option<&str>) {
         let imp = self.imp();
+        let has_manual = tracks.iter().any(|track| !track.is_autoplay);
+        let has_autoplay = tracks.iter().any(|track| track.is_autoplay);
         imp.queue_count.set(tracks.len());
-        *imp.queue_source_header.borrow_mut() = source_header
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+        imp.queue_has_manual.set(has_manual);
+        imp.queue_has_autoplay.set(has_autoplay);
+        *imp.queue_source_header.borrow_mut() = if has_manual {
+            source_header
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
         clear_list_box(&imp.drawer_up_next_list);
         self.prune_dead_thumb_slots();
 
@@ -5608,12 +5912,25 @@ impl HesperWindow {
                     .map(|track| (track.queue_index, track.track_id.clone()))
                     .collect(),
             });
+            let first_autoplay_index = tracks
+                .iter()
+                .find(|track| track.is_autoplay && !track.is_current)
+                .map(|track| track.queue_index);
+            let can_drag = !imp.playback_controls.get().shuffle;
             let mut autoplay_divider_inserted = false;
             for track in tracks {
                 if track.is_autoplay && !autoplay_divider_inserted {
                     autoplay_divider_inserted = true;
-                    imp.drawer_up_next_list
-                        .append(&build_drawer_autoplay_divider_row());
+                    let divider = build_drawer_autoplay_divider_row();
+                    if can_drag && let Some(boundary_idx) = first_autoplay_index {
+                        attach_autoplay_divider_drop(
+                            &divider,
+                            boundary_idx,
+                            &drag_group,
+                            &imp.action_tx,
+                        );
+                    }
+                    imp.drawer_up_next_list.append(&divider);
                 }
                 let thumb = self.create_bound_thumb(
                     track.artwork_url.as_deref(),
@@ -6099,26 +6416,36 @@ impl HesperWindow {
         match imp.active_drawer_tab.get() {
             DrawerTab::UpNext => {
                 let n = imp.queue_count.get();
+                let autoplay_only =
+                    n > 0 && !imp.queue_has_manual.get() && imp.queue_has_autoplay.get();
                 imp.drawer_clear_btn.set_sensitive(n > 0);
                 imp.drawer_clear_btn
                     .set_tooltip_text(Some(am_core::tr("Clear Up Next")));
-                let count_label = if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
-                    format!("{n} 首歌曲")
-                } else {
-                    let noun = if n == 1 { "track" } else { "tracks" };
-                    format!("{n} {noun}")
-                };
-                if let Some(src) = src_header {
-                    imp.drawer_source_label.set_label(&src);
-                    imp.drawer_source_label.set_visible(true);
-                    imp.drawer_subtitle_label
-                        .set_label(&format!(" · {count_label}"));
-                } else {
+                if autoplay_only {
+                    imp.drawer_meta_box.set_visible(false);
                     imp.drawer_source_label.set_visible(false);
-                    imp.drawer_subtitle_label.set_label(&count_label);
+                } else {
+                    imp.drawer_meta_box.set_visible(true);
+                    let count_label =
+                        if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
+                            format!("{n} 首歌曲")
+                        } else {
+                            let noun = if n == 1 { "track" } else { "tracks" };
+                            format!("{n} {noun}")
+                        };
+                    if let Some(src) = src_header {
+                        imp.drawer_source_label.set_label(&src);
+                        imp.drawer_source_label.set_visible(true);
+                        imp.drawer_subtitle_label
+                            .set_label(&format!(" · {count_label}"));
+                    } else {
+                        imp.drawer_source_label.set_visible(false);
+                        imp.drawer_subtitle_label.set_label(&count_label);
+                    }
                 }
             }
             DrawerTab::History => {
+                imp.drawer_meta_box.set_visible(true);
                 imp.drawer_source_label.set_visible(false);
                 let n = imp.history_count.get();
                 imp.drawer_clear_btn.set_sensitive(n > 0);
@@ -8573,6 +8900,44 @@ fn build_track_list_row(
     row
 }
 
+fn collection_audio_quality_label(tracks: &[TrackListItem]) -> Option<&'static str> {
+    let mut has_lossless = false;
+    for track in tracks {
+        let codec_upper = track.codec.to_ascii_uppercase();
+        if track.sample_rate_hz > 48_000 || codec_upper.contains("HI-RES") {
+            return Some(am_core::tr("Hi-Res Lossless"));
+        }
+        if codec_upper.contains("ALAC") || codec_upper.contains("LOSSLESS") {
+            has_lossless = true;
+        }
+    }
+    has_lossless.then(|| am_core::tr("Lossless"))
+}
+
+fn format_collection_duration_ms(ms: u64) -> String {
+    let total_mins = (ms + 30_000) / 60_000;
+    if total_mins == 0 {
+        return format_duration_ms(ms);
+    }
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
+        if hours > 0 && mins > 0 {
+            format!("{hours} 小时 {mins} 分钟")
+        } else if hours > 0 {
+            format!("{hours} 小时")
+        } else {
+            format!("{mins} 分钟")
+        }
+    } else if hours > 0 && mins > 0 {
+        format!("{hours} hr {mins} min")
+    } else if hours > 0 {
+        format!("{hours} hr")
+    } else {
+        format!("{mins} min")
+    }
+}
+
 fn build_drawer_autoplay_divider_row() -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.set_activatable(false);
@@ -8661,18 +9026,21 @@ fn build_drawer_track_row(
     trail_stack.set_visible_child_name("duration");
     outer.append(&trail_stack);
 
-    if let Some(drag_group) = drag_group {
-        let can_reorder =
-            !track.is_current && !track.is_autoplay && !win.imp().playback_controls.get().shuffle;
-        if can_reorder {
+    if let Some(drag_group) = drag_group
+        && !win.imp().playback_controls.get().shuffle
+    {
+        if !track.is_current {
             outer.set_cursor_from_name(Some("grab"));
             attach_queue_reorder_drag(
                 &row,
                 &outer,
                 track.queue_index,
+                track.is_autoplay,
                 drag_group,
                 &win.imp().action_tx,
             );
+        } else {
+            attach_current_row_drop(&row, track.queue_index, drag_group, &win.imp().action_tx);
         }
     }
 
@@ -8793,23 +9161,6 @@ fn build_drawer_queue_row(
         let _ = tx_rm.try_send(UiAction::RemoveQueueIndex(queue_index));
     });
 
-    let can_reorder =
-        !track.is_current && !track.is_autoplay && !win.imp().playback_controls.get().shuffle;
-    let actions_widget: gtk::Widget = if can_reorder {
-        let actions_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        actions_box.set_halign(gtk::Align::End);
-        let drag_handle = gtk::Image::from_icon_name("list-drag-handle-symbolic");
-        drag_handle.set_pixel_size(14);
-        drag_handle.set_valign(gtk::Align::Center);
-        drag_handle.set_tooltip_text(Some(am_core::tr("Drag to reorder Up Next")));
-        drag_handle.add_css_class("hesper-queue-drag-handle");
-        actions_box.append(&drag_handle);
-        actions_box.append(&remove_btn);
-        actions_box.upcast()
-    } else {
-        remove_btn.upcast()
-    };
-
     let activate_tx = win.imp().action_tx.clone();
     let activate_idx = track.queue_index;
     build_drawer_track_row(
@@ -8817,7 +9168,7 @@ fn build_drawer_queue_row(
         win,
         thumb,
         Some(drag_group),
-        &actions_widget,
+        &remove_btn,
         move || {
             let _ = activate_tx.try_send(UiAction::PlayQueueIndex(activate_idx));
         },
@@ -8877,6 +9228,7 @@ fn build_drawer_history_row(
     })
 }
 
+#[cfg(test)]
 fn queue_drop_destination(from: usize, target: usize, drop_below: bool) -> Option<usize> {
     let insertion = target.checked_add(usize::from(drop_below))?;
     let destination = if from < insertion {
@@ -8895,6 +9247,7 @@ struct QueueDragGroup {
 struct QueueDragPayload {
     group: Rc<QueueDragGroup>,
     index: usize,
+    is_autoplay: bool,
 }
 
 impl QueueDragPayload {
@@ -8903,12 +9256,38 @@ impl QueueDragPayload {
         group: &Rc<QueueDragGroup>,
         target: usize,
         drop_below: bool,
+        allow_same_index: bool,
     ) -> Option<usize> {
         if !Rc::ptr_eq(&self.group, group) {
             return None;
         }
-        queue_drop_destination(self.index, target, drop_below)
+        let insertion = target.checked_add(usize::from(drop_below))?;
+        let destination = if self.index < insertion {
+            insertion.checked_sub(1)?
+        } else {
+            insertion
+        };
+        if destination == self.index && !allow_same_index {
+            None
+        } else {
+            Some(destination)
+        }
     }
+}
+
+fn build_queue_drag_preview(surface: &gtk::Widget) -> Option<gdk::Paintable> {
+    let w = surface.width().max(1) as f32;
+    let h = surface.height().max(1) as f32;
+    let widget_paintable = gtk::WidgetPaintable::new(Some(surface));
+    let snapshot = gtk::Snapshot::new();
+    let bounds = gtk::graphene::Rect::new(0.0, 0.0, w, h);
+    let rounded = gtk::gsk::RoundedRect::from_rect(bounds, 12.0);
+    snapshot.push_opacity(0.84);
+    snapshot.push_rounded_clip(&rounded);
+    widget_paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+    snapshot.pop();
+    snapshot.pop();
+    snapshot.to_paintable(Some(&gtk::graphene::Size::new(w, h)))
 }
 
 fn set_queue_drop_indicator(row: &gtk::ListBoxRow, y: f64) {
@@ -8967,10 +9346,11 @@ mod queue_drag_tests {
         let payload = QueueDragPayload {
             group: Rc::clone(&group),
             index: 4,
+            is_autoplay: false,
         };
-        assert_eq!(payload.destination(&group, 1, false), Some(1));
+        assert_eq!(payload.destination(&group, 1, false, false), Some(1));
         assert_eq!(
-            payload.destination(&Rc::new(QueueDragGroup::default()), 1, false),
+            payload.destination(&Rc::new(QueueDragGroup::default()), 1, false, false),
             None
         );
     }
@@ -9077,6 +9457,7 @@ fn attach_queue_reorder_drag(
     row: &gtk::ListBoxRow,
     drag_surface: &impl IsA<gtk::Widget>,
     target_index: usize,
+    target_is_autoplay: bool,
     group: &Rc<QueueDragGroup>,
     action_tx: &async_channel::Sender<UiAction>,
 ) {
@@ -9085,6 +9466,7 @@ fn attach_queue_reorder_drag(
     let payload = glib::BoxedAnyObject::new(QueueDragPayload {
         group: Rc::clone(group),
         index: target_index,
+        is_autoplay: target_is_autoplay,
     });
     let value = payload.to_value();
     let provider = gdk::ContentProvider::for_value(&value);
@@ -9093,15 +9475,23 @@ fn attach_queue_reorder_drag(
     let surface_begin = drag_surface.as_ref().downgrade();
     drag_source.connect_drag_begin(move |source, _| {
         if let Some(surface) = surface_begin.upgrade() {
-            let paintable = gtk::WidgetPaintable::new(Some(&surface));
-            source.set_icon(Some(&paintable), 16, 16);
+            surface.set_cursor_from_name(Some("grabbing"));
+            if let Some(preview) = build_queue_drag_preview(&surface) {
+                let hot_x = (surface.width() / 5).max(16);
+                let hot_y = (surface.height() / 2).max(16);
+                source.set_icon(Some(&preview), hot_x, hot_y);
+            }
         }
         if let Some(row) = row_begin.upgrade() {
             row.add_css_class("is-dragging");
         }
     });
     let row_end = row.downgrade();
+    let surface_end = drag_surface.as_ref().downgrade();
     drag_source.connect_drag_end(move |_, _, _| {
+        if let Some(surface) = surface_end.upgrade() {
+            surface.set_cursor_from_name(Some("grab"));
+        }
         if let Some(row) = row_end.upgrade() {
             row.remove_css_class("is-dragging");
         }
@@ -9146,19 +9536,125 @@ fn attach_queue_reorder_drag(
         };
         row.remove_css_class("hesper-drawer-row-drop-target");
         row.remove_css_class("hesper-drawer-row-drop-below");
-        let destination =
-            payload.destination(&group, target_index, y >= f64::from(row.height()) / 2.0);
+        let promote_to_manual = payload.is_autoplay && !target_is_autoplay;
+        let destination = payload.destination(
+            &group,
+            target_index,
+            y >= f64::from(row.height()) / 2.0,
+            promote_to_manual,
+        );
         let Some(to) = destination else {
             return false;
         };
         tx.try_send(UiAction::MoveQueueIndex {
             from: payload.index,
             to,
+            promote_to_manual,
             expected: payload.group.snapshot.clone(),
         })
         .is_ok()
     });
     row.add_controller(drop_target);
+}
+
+fn attach_current_row_drop(
+    row: &gtk::ListBoxRow,
+    current_index: usize,
+    group: &Rc<QueueDragGroup>,
+    action_tx: &async_channel::Sender<UiAction>,
+) {
+    let drop_target =
+        gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
+    let row_weak = row.downgrade();
+    drop_target.connect_enter(move |_, _, _| {
+        if let Some(row) = row_weak.upgrade() {
+            row.add_css_class("hesper-drawer-row-drop-target");
+            row.add_css_class("hesper-drawer-row-drop-below");
+        }
+        gdk::DragAction::MOVE
+    });
+    let row_weak = row.downgrade();
+    drop_target.connect_leave(move |_| {
+        if let Some(row) = row_weak.upgrade() {
+            row.remove_css_class("hesper-drawer-row-drop-target");
+            row.remove_css_class("hesper-drawer-row-drop-below");
+        }
+    });
+    let tx = action_tx.clone();
+    let row_weak = row.downgrade();
+    let group = Rc::clone(group);
+    drop_target.connect_drop(move |_, value, _, _| {
+        let Ok(payload) = value.get::<glib::BoxedAnyObject>() else {
+            return false;
+        };
+        let Ok(payload) = payload.try_borrow::<QueueDragPayload>() else {
+            return false;
+        };
+        if let Some(row) = row_weak.upgrade() {
+            row.remove_css_class("hesper-drawer-row-drop-target");
+            row.remove_css_class("hesper-drawer-row-drop-below");
+        }
+        let promote_to_manual = payload.is_autoplay;
+        let Some(to) = payload.destination(&group, current_index, true, promote_to_manual) else {
+            return false;
+        };
+        tx.try_send(UiAction::MoveQueueIndex {
+            from: payload.index,
+            to,
+            promote_to_manual,
+            expected: payload.group.snapshot.clone(),
+        })
+        .is_ok()
+    });
+    row.add_controller(drop_target);
+}
+
+fn attach_autoplay_divider_drop(
+    divider_row: &gtk::ListBoxRow,
+    first_autoplay_index: usize,
+    group: &Rc<QueueDragGroup>,
+    action_tx: &async_channel::Sender<UiAction>,
+) {
+    let drop_target =
+        gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
+    let row_weak = divider_row.downgrade();
+    drop_target.connect_enter(move |_, _, _| {
+        if let Some(row) = row_weak.upgrade() {
+            row.add_css_class("hesper-drawer-row-drop-target");
+        }
+        gdk::DragAction::MOVE
+    });
+    let row_weak = divider_row.downgrade();
+    drop_target.connect_leave(move |_| {
+        if let Some(row) = row_weak.upgrade() {
+            row.remove_css_class("hesper-drawer-row-drop-target");
+        }
+    });
+    let tx = action_tx.clone();
+    let row_weak = divider_row.downgrade();
+    let group = Rc::clone(group);
+    drop_target.connect_drop(move |_, value, _, _| {
+        let Ok(payload) = value.get::<glib::BoxedAnyObject>() else {
+            return false;
+        };
+        let Ok(payload) = payload.try_borrow::<QueueDragPayload>() else {
+            return false;
+        };
+        if let Some(row) = row_weak.upgrade() {
+            row.remove_css_class("hesper-drawer-row-drop-target");
+        }
+        if !Rc::ptr_eq(&payload.group, &group) || !payload.is_autoplay {
+            return false;
+        }
+        tx.try_send(UiAction::MoveQueueIndex {
+            from: payload.index,
+            to: first_autoplay_index,
+            promote_to_manual: true,
+            expected: payload.group.snapshot.clone(),
+        })
+        .is_ok()
+    });
+    divider_row.add_controller(drop_target);
 }
 
 #[cfg(test)]
@@ -9642,8 +10138,9 @@ mod tests {
                     assert!(popover.is_mapped());
                     let stack = context_menu::popover_stack(&popover);
                     let mut entry = stack.visible_child().unwrap().first_child();
+                    let is_library = library_label == "Remove from Library";
                     let mut expected = Vec::new();
-                    if library_label == "Remove from Library" {
+                    if is_library {
                         expected.push("Pin Song");
                     }
                     expected.extend([
@@ -9654,18 +10151,19 @@ mod tests {
                         "Create Station",
                         favorite_label,
                     ]);
-                    if expect_suggest_less {
+                    if !is_library && expect_suggest_less {
                         expected.push("Suggest Less");
                     }
-                    expected.extend([
-                        "Track Info",
-                        "Go to Artist",
-                        "Show Album",
-                        "Copy Link",
-                        "Copy Embed Code",
-                    ]);
+                    expected.push("View Credits");
+                    if !is_library {
+                        expected.push("Copy Link");
+                    }
                     for text in expected {
                         while let Some(w) = entry.as_ref() {
+                            assert!(
+                                !w.is::<gtk::Separator>(),
+                                "track menu must have zero separators"
+                            );
                             if w.is::<gtk::Button>() && w.get_visible() {
                                 break;
                             }
@@ -9676,6 +10174,12 @@ mod tests {
                             context_menu::button_menu_label(&button).as_deref(),
                             Some(text)
                         );
+                        if text == "View Credits" {
+                            assert_eq!(
+                                context_menu::button_menu_icon_name(&button).as_deref(),
+                                Some("hesper-credits-symbolic")
+                            );
+                        }
                         assert!(
                             context_menu::button_menu_icon_name(&button).is_some(),
                             "track menu entry `{text}` should carry a right-aligned symbolic icon"
@@ -9889,9 +10393,33 @@ mod tests {
                     .compute_bounds(&*imp.collection_scroll)
                     .unwrap();
                 assert!(!imp.collection_queue_all_btn.get_visible());
-                assert_eq!(play.y(), shuffle.y());
-                assert_eq!(play.y() + play.height(), cover.y() + cover.height());
-                assert_eq!(shuffle.width(), shuffle.height());
+                assert!(imp.collection_more_btn.get_visible());
+                assert_eq!(play.height(), shuffle.height());
+                assert!(shuffle.width() > shuffle.height());
+                let title_b = imp
+                    .collection_title_label
+                    .compute_bounds(&*imp.collection_scroll)
+                    .unwrap();
+                assert!(
+                    (play.x() - title_b.x()).abs() <= 0.5,
+                    "Play button x ({}) must left-align strictly with title x ({})",
+                    play.x(),
+                    title_b.x()
+                );
+                let actions_b = imp
+                    .collection_actions_box
+                    .compute_bounds(&*imp.collection_scroll)
+                    .unwrap();
+                assert_eq!(
+                    actions_b.y() + actions_b.height(),
+                    cover.y() + cover.height(),
+                    "at {width}px: actions={actions_b:?} play={play:?} shuffle={shuffle:?} cover={cover:?}"
+                );
+                if width >= 650 {
+                    assert_eq!(play.y(), shuffle.y());
+                    assert!(shuffle.x() > play.x() + play.width());
+                    assert_eq!(play.y() + play.height(), cover.y() + cover.height());
+                }
                 let song_heading = header.child_at(2, 0).unwrap().first_child().unwrap();
                 let row_cover = row.child_at(1, 0).unwrap();
                 let row_title = row
@@ -11907,7 +12435,10 @@ mod tests {
                 col_min_w <= 500,
                 "collection page min width {col_min_w}px exceeds 500px"
             );
-            assert_eq!(win.imp().collection_subtitle_label.label(), "Electronic · 2024");
+            assert_eq!(
+                win.imp().collection_subtitle_label.label(),
+                "Electronic · 2024 · Hi-Res Lossless · 9 songs"
+            );
             assert!(win.imp().collection_complete_btn.get_visible());
             assert!(win.imp().collection_library_btn.get_sensitive());
             assert_eq!(
@@ -12233,17 +12764,13 @@ mod tests {
                 .last_child()
                 .and_downcast::<gtk::Stack>()
                 .expect("queue trailing stack");
-            let trail_actions = trail_stack
+            let remove_btn = trail_stack
                 .child_by_name("actions")
-                .and_downcast::<gtk::Box>()
-                .expect("queue reorderable trailing actions");
-            let drag_handle = trail_actions
-                .first_child()
-                .and_downcast::<gtk::Image>()
-                .expect("queue drag handle");
+                .and_downcast::<gtk::Button>()
+                .expect("queue trailing remove button without 6-dot grip");
             assert_eq!(
-                drag_handle.icon_name().as_deref(),
-                Some("list-drag-handle-symbolic")
+                remove_btn.icon_name().as_deref(),
+                Some("list-remove-symbolic")
             );
             assert_eq!(row_content.observe_controllers().n_items(), 1);
             assert!(
@@ -13726,7 +14253,10 @@ mod tests {
                 SidebarPage::PlaylistsFavorites,
             );
             assert_eq!(imp.collection_title_label.label(), "喜爱的歌曲");
-            assert_eq!(imp.collection_subtitle_label.label(), "资料库播放列表");
+            assert_eq!(
+                imp.collection_subtitle_label.label(),
+                "资料库播放列表 · 2 首歌曲 · 7 分钟"
+            );
 
             // Check Songs table headers translated to Chinese & proportions at 1000px.
             win.navigate_to(SidebarPage::LibrarySongs);
@@ -14192,8 +14722,7 @@ mod tests {
                     "创建电台",
                     "个人收藏",
                     "减少推荐",
-                    "歌曲信息",
-                    "前往艺人",
+                    "查看制作人员",
                 ],
                 "album track menu must match Apple Music Web order, official zh-CN labels, and omit share links for non-catalog track IDs"
             );
@@ -14922,7 +15451,7 @@ mod tests {
                 c = child.next_sibling();
             }
             assert_eq!(item_count, 6);
-            assert_eq!(sep_count, 2);
+            assert_eq!(sep_count, 0);
             pop.popdown();
             win.set_language(am_core::AppLanguage::En);
 
@@ -15486,16 +16015,20 @@ mod tests {
                 h_outer_b.y() - (h_meta_box_b.y() + h_meta_box_b.height())
             );
 
-            // 3. Divider as first item in Up Next (compact 4px gap from subtitle, 8px below divider)
+            // 3. Autoplay-only Up Next hides stale source row (drawer_meta_box) and keeps unified 12px top gap + 8px below divider
             imp.drawer_tab_up_next.set_active(true);
             win.set_queue(&[q_ap], Some("来自 Radio"));
             layout_drawer();
 
+            assert!(
+                !imp.drawer_meta_box.is_visible(),
+                "autoplay-only Up Next must hide stale source row"
+            );
             let first_div = imp.drawer_up_next_list.row_at_index(0).unwrap();
             let first_ap_row = imp.drawer_up_next_list.row_at_index(1).unwrap();
             let (first_ap_outer, _, _, _, _) = row_parts(&first_ap_row);
             assert!(first_div.has_css_class("hesper-drawer-divider"));
-            let meta_b2 = drawer_meta_box.compute_bounds(drawer_ref).unwrap();
+            let modes_b2 = modes_box.compute_bounds(drawer_ref).unwrap();
             let first_div_row_b = first_div.compute_bounds(drawer_ref).unwrap();
             let first_div_child_b = first_div
                 .child()
@@ -15503,16 +16036,16 @@ mod tests {
                 .compute_bounds(drawer_ref)
                 .unwrap();
             let first_ap_outer_b = first_ap_outer.compute_bounds(drawer_ref).unwrap();
-            assert!((first_div_child_b.x() - meta_b2.x()).abs() <= 0.5);
+            assert!((first_div_child_b.x() - modes_b2.x()).abs() <= 0.5);
             assert!(
                 (first_div_child_b.y() - first_div_row_b.y()).abs() <= 0.5,
                 "first-child divider must have 0px top padding, got {}px",
                 first_div_child_b.y() - first_div_row_b.y()
             );
-            let gap_meta_to_first_div = first_div_child_b.y() - (meta_b2.y() + meta_b2.height());
+            let gap_modes_to_first_div = first_div_child_b.y() - (modes_b2.y() + modes_b2.height());
             assert!(
-                (gap_meta_to_first_div - 4.0).abs() <= 0.5,
-                "expected compact 4px gap from drawer_meta_box to leading autoplay divider, got {gap_meta_to_first_div}px"
+                (gap_modes_to_first_div - 12.0).abs() <= 0.5,
+                "expected unified 12px gap from mode pills to leading autoplay divider when source row is hidden, got {gap_modes_to_first_div}px"
             );
             let gap_first_div_to_ap =
                 first_ap_outer_b.y() - (first_div_child_b.y() + first_div_child_b.height());
@@ -15734,19 +16267,31 @@ mod tests {
                 "meta X must align across current ({cur_mx}), manual ({man_mx}), and autoplay ({ap_mx})"
             );
 
-            // Reorderable manual row exposes drag handle + remove button in trailing hover actions
+            // Both manual and autoplay upcoming rows drag directly from row body (no 6-dot grip icon) and show only remove button on hover
             let man_outer = r_man.child().and_downcast::<gtk::Box>().unwrap();
+            let ap_outer = r_ap.child().and_downcast::<gtk::Box>().unwrap();
+            assert_eq!(man_outer.observe_controllers().n_items(), 1);
+            assert_eq!(ap_outer.observe_controllers().n_items(), 1);
             let man_stack = man_outer.last_child().and_downcast::<gtk::Stack>().unwrap();
-            let man_actions = man_stack
+            let man_remove = man_stack
                 .child_by_name("actions")
-                .and_downcast::<gtk::Box>()
-                .expect("reorderable row trailing actions box");
+                .and_downcast::<gtk::Button>()
+                .expect("reorderable row hover shows only remove button");
+            assert_eq!(
+                man_remove.icon_name().as_deref(),
+                Some("list-remove-symbolic")
+            );
+
+            // ScrolledWindow spans full drawer width while list rows keep symmetric 12px left/right margins
+            let scroll_parent = imp.drawer_up_next_list.parent().unwrap().parent().unwrap();
+            let scroll_b = scroll_parent.compute_bounds(&drawer_box).unwrap();
+            let man_outer_b = man_outer.compute_bounds(&drawer_box).unwrap();
+            let left_margin = man_outer_b.x() - scroll_b.x();
+            let right_margin =
+                (scroll_b.x() + scroll_b.width()) - (man_outer_b.x() + man_outer_b.width());
             assert!(
-                man_actions
-                    .first_child()
-                    .and_downcast::<gtk::Image>()
-                    .is_some_and(|img| img.has_css_class("hesper-queue-drag-handle")),
-                "reorderable row should show drag grip icon in trailing hover actions"
+                (left_margin - 12.0).abs() <= 0.5 && (right_margin - 12.0).abs() <= 0.5,
+                "expected symmetric 12px drawer list margins inside full-width ScrolledWindow (left={left_margin}, right={right_margin})"
             );
 
             // Divider includes localized label and trailing hairline separator
@@ -15937,6 +16482,145 @@ mod tests {
                     "new top albums rail ({top_albums_metrics:?}) must match library albums ({albums_metrics:?}) at {content_w}px"
                 );
             }
+
+            win.close();
+        });
+    }
+
+    #[test]
+    fn search_page_aligns_bar_below_close_row_and_uses_cover_grid_cards() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperSearchParityTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            let drain = || {
+                while glib::MainContext::default().pending() {
+                    glib::MainContext::default().iteration(false);
+                }
+            };
+
+            assert!(!imp.search_submit_button.get_visible());
+            assert_eq!(imp.search_entry.search_delay(), 320);
+
+            win.navigate_to(SidebarPage::Search);
+            win.set_search_landing(&SearchLandingViewModel {
+                categories: vec![BrowseCategoryViewModel {
+                    id: "cat1".into(),
+                    name: "Pop".into(),
+                    artwork_url: None,
+                    bg_color: Some("e46689".into()),
+                    target: BrowseCategoryTargetUi::Grouping("100".into()),
+                }],
+                status_message: String::new(),
+            });
+            imp.content_stack.allocate(1120, 760, -1, None);
+            drain();
+
+            let entry_b = imp
+                .search_entry
+                .compute_bounds(&*imp.content_stack)
+                .unwrap();
+            let heading_b = imp
+                .search_categories_heading
+                .compute_bounds(&*imp.content_stack)
+                .unwrap();
+            assert!(
+                (entry_b.x() - heading_b.x()).abs() <= 0.5,
+                "search entry x ({}) must align strictly with Browse Categories heading x ({})",
+                entry_b.x(),
+                heading_b.x()
+            );
+            assert!(
+                entry_b.y() >= 48.0,
+                "search bar y ({}) must sit cleanly below top window close button row",
+                entry_b.y()
+            );
+
+            // Search results split Albums/Playlists/Artists into CoverGrid matching Library Albums card size.
+            win.set_search_results(&[
+                SearchResultItem {
+                    id: "101".into(),
+                    kind: SearchResultKind::Song,
+                    title: "Result Song".into(),
+                    subtitle: "Artist".into(),
+                    artwork_url: None,
+                    audio_traits: vec![],
+                    duration_ms: Some(180_000),
+                    preview_only: false,
+                    track_row: None,
+                },
+                SearchResultItem {
+                    id: "201".into(),
+                    kind: SearchResultKind::Album,
+                    title: "Result Album".into(),
+                    subtitle: "Artist".into(),
+                    artwork_url: None,
+                    audio_traits: vec![],
+                    duration_ms: None,
+                    preview_only: false,
+                    track_row: None,
+                },
+            ]);
+            imp.content_stack.allocate(1120, 760, -1, None);
+            drain();
+
+            let cards_section = imp
+                .search_results_cards_box
+                .first_child()
+                .and_downcast::<gtk::Box>()
+                .expect("Albums section in search_results_cards_box");
+            let search_grid = cards_section
+                .last_child()
+                .and_downcast::<CoverGrid>()
+                .expect("Search results CoverGrid");
+            let search_card = search_grid
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .expect("Search result album card");
+            let search_card_b = search_card.compute_bounds(&*imp.content_stack).unwrap();
+
+            // Compare against Library Albums CoverGrid at the exact same 1120px content width.
+            win.set_signed_in(true);
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::Albums,
+                signed_in: true,
+                items: vec![SearchResultItem {
+                    id: "l.alb1".into(),
+                    kind: SearchResultKind::Album,
+                    title: "Lib Album".into(),
+                    subtitle: "Artist".into(),
+                    artwork_url: None,
+                    audio_traits: vec![],
+                    duration_ms: None,
+                    preview_only: false,
+                    track_row: None,
+                }],
+                total: Some(1),
+                has_more: false,
+                page_failed: false,
+                status_message: String::new(),
+            });
+            win.navigate_to(SidebarPage::LibraryAlbums);
+            imp.content_stack.allocate(1120, 760, -1, None);
+            drain();
+
+            let lib_card = imp
+                .library_albums_grid
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .expect("Library album card");
+            let lib_card_b = lib_card.compute_bounds(&*imp.content_stack).unwrap();
+            assert!(
+                (search_card_b.width() - lib_card_b.width()).abs() <= 1.0,
+                "Search result card width ({}) must match Library Albums card width ({})",
+                search_card_b.width(),
+                lib_card_b.width()
+            );
 
             win.close();
         });

@@ -138,11 +138,10 @@ template $HesperLyricsPage: Gtk.Widget {
                   }
                 }
 
-                Gtk.Separator {}
-
                 Gtk.Box {
                   orientation: horizontal;
                   spacing: 12;
+                  margin-top: 6;
                   valign: center;
 
                   Gtk.Box {
@@ -302,13 +301,13 @@ template $HesperLyricsPage: Gtk.Widget {
                     spacing: 10;
 
                     Gtk.Image {
-                      icon-name: "dialog-information-symbolic";
+                      icon-name: "hesper-credits-symbolic";
                       pixel-size: 15;
                       styles ["hesper-context-menu-icon"]
                     }
 
                     Gtk.Label {
-                      label: "Track Info";
+                      label: "View Credits";
                       hexpand: true;
                       xalign: 0.0;
                     }

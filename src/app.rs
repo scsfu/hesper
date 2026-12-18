@@ -468,6 +468,7 @@ enum BackendAction {
     MoveQueueIndex {
         from: usize,
         to: usize,
+        promote_to_manual: bool,
         expected: Vec<(usize, String)>,
     },
     ReplayHistoryTrack {
@@ -1918,9 +1919,18 @@ fn wire_glib_event_loops(
                 UiAction::RemoveQueueIndex(idx) => {
                     let _ = backend_act.try_send(BackendAction::RemoveQueueIndex(idx));
                 }
-                UiAction::MoveQueueIndex { from, to, expected } => {
-                    let _ =
-                        backend_act.try_send(BackendAction::MoveQueueIndex { from, to, expected });
+                UiAction::MoveQueueIndex {
+                    from,
+                    to,
+                    promote_to_manual,
+                    expected,
+                } => {
+                    let _ = backend_act.try_send(BackendAction::MoveQueueIndex {
+                        from,
+                        to,
+                        promote_to_manual,
+                        expected,
+                    });
                 }
                 UiAction::ReplayHistoryTrack { track_id } => {
                     let _ = backend_act.try_send(BackendAction::ReplayHistoryTrack { track_id });
@@ -7808,17 +7818,30 @@ async fn run_backend_coordinator(
                             RemoveQueueOutcome::OutOfBounds => {}
                         }
                     }
-                    BackendAction::MoveQueueIndex { from, to, expected } => {
+                    BackendAction::MoveQueueIndex {
+                        from,
+                        to,
+                        promote_to_manual,
+                        expected,
+                    } => {
                         let matches_snapshot = queue_reorder_snapshot_matches(
                             &expected,
                             queue_engine
                                 .ordered_display_indices()
                                 .into_iter()
                                 .filter_map(|index| {
-                                    queue_engine.queue().get(index).map(|track| (index, track.id.as_str()))
+                                    queue_engine
+                                        .queue()
+                                        .get(index)
+                                        .map(|track| (index, track.id.as_str()))
                                 }),
                         );
-                        if matches_snapshot && queue_engine.move_at(from, to) {
+                        let moved = if promote_to_manual {
+                            queue_engine.promote_autoplay_at(from, to)
+                        } else {
+                            queue_engine.move_at(from, to)
+                        };
+                        if matches_snapshot && moved {
                             push_queue(
                                 &ui_tx,
                                 &mpris_upd_tx,
@@ -9410,15 +9433,8 @@ async fn run_backend_coordinator(
                         #[cfg(not(feature = "online"))]
                         let _ = track_id;
                     }
-                    BackendAction::ViewTrackCredits { track_id } => {
-                        let _ = track_id;
-                        let _ = ui_tx
-                            .send(UiUpdate::Toast(
-                                am_core::tr("Track credits are not available").to_string(),
-                            ))
-                            .await;
-                    }
-                    BackendAction::RequestTrackInfo { track_id } => {
+                    BackendAction::ViewTrackCredits { track_id }
+                    | BackendAction::RequestTrackInfo { track_id } => {
                         let snap = engine.controller().snapshot();
                         let track_opt = queue_engine
                             .current_track()
@@ -12619,10 +12635,13 @@ async fn push_queue(
             can_seek: !queue_engine.is_empty(),
         })
         .await;
+    let has_manual = queue_items.iter().any(|item| !item.is_autoplay);
     let _ = ui_tx
         .send(UiUpdate::QueueUpdated {
             tracks: queue_items,
-            source_header: queue_engine.source().display_header(),
+            source_header: has_manual
+                .then(|| queue_engine.source().display_header())
+                .flatten(),
         })
         .await;
 }
