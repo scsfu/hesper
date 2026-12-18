@@ -139,8 +139,7 @@ mod track_trigger_layout_imp {
             let Some(child) = widget.first_child().filter(WidgetExt::should_layout) else {
                 return (0, 0, -1, -1);
             };
-            let (minimum, natural, min_baseline, nat_baseline) =
-                child.measure(orientation, for_size);
+            let (minimum, natural, _, _) = child.measure(orientation, for_size);
             // Keep the start slot's natural width at the ellipsized minimum
             // so long track names cannot displace the center. The slot expands
             // up to the transport controls and its button takes the width it needs.
@@ -149,15 +148,21 @@ mod track_trigger_layout_imp {
             } else {
                 natural
             };
-            (minimum, natural, min_baseline, nat_baseline)
+            (minimum, natural, -1, -1)
         }
 
-        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, baseline: i32) {
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
             if width > 0
                 && height > 0
                 && let Some(child) = widget.first_child().filter(WidgetExt::should_layout)
             {
-                child.allocate(width, height, baseline, None);
+                let (_, child_nat_h, _, _) = child.measure(gtk::Orientation::Vertical, width);
+                let child_h = child_nat_h.clamp(1, height);
+                let y_offset = ((height - child_h) as f32 * 0.5).round();
+                let transform = (y_offset.abs() > 0.0).then(|| {
+                    gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(0.0, y_offset))
+                });
+                child.allocate(width, child_h, -1, transform);
             }
         }
     }
@@ -1292,7 +1297,7 @@ mod tests {
 
             let prev_lang = am_core::active_language();
             let btn = bar.quality_menu_button();
-            assert_eq!(bar.track_meta_box().margin_top(), 1);
+            assert_eq!(bar.track_meta_box().margin_top(), 0);
             let dot = &*bar.imp().quality_dot;
             let label = &*bar.imp().badge_label;
             let slot = &*bar.imp().badge_label_slot;
@@ -1301,7 +1306,7 @@ mod tests {
                 drain();
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, 960);
-                bar.allocate(960, 84, -1, None);
+                bar.allocate(960, 85, -1, None);
             };
 
             let assert_centered = |case: &str| {

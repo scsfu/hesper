@@ -38,25 +38,6 @@ template $HesperLyricsPage: Gtk.Widget {
           styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn", "hesper-lyrics-corner-btn"]
         }
 
-        [center]
-        Gtk.Button top_collapse_handle_btn {
-          tooltip-text: "Close Fullscreen Lyrics";
-          focus-on-click: false;
-          width-request: 72;
-          height-request: 36;
-          halign: center;
-          valign: center;
-          styles ["flat", "hesper-lyrics-collapse-handle"]
-
-          child: Gtk.Box {
-            halign: center;
-            valign: center;
-            width-request: 48;
-            height-request: 4;
-            styles ["hesper-lyrics-collapse-pill"]
-          };
-        }
-
         [end]
         Gtk.Box top_right_controls {
           orientation: horizontal;

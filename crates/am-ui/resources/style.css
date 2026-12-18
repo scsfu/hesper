@@ -721,49 +721,72 @@ flowbox.hesper-album-artist-links > flowboxchild {
 }
 
 button.hesper-collection-circle,
-button.hesper-collection-play,
-button.hesper-collection-shuffle {
-  min-height: 36px;
+button.hesper-collection-play {
+  min-height: 40px;
   border: none;
+  box-shadow: none;
+  transition: background-color 140ms ease, transform 100ms ease, opacity 140ms ease;
 }
 
 button.hesper-collection-circle {
-  min-width: 36px;
-  padding: 0;
+  min-width: 40px;
+  padding: 0px;
+  border-radius: 9999px;
   color: var(--window-fg-color);
-  background-color: alpha(currentColor, 0.08);
-  transition: background-color 140ms ease;
+  background-color: var(--hesper-surface-container-high);
 }
 
 button.hesper-collection-circle:hover {
-  background-color: alpha(currentColor, 0.14);
+  background-color: mix(var(--hesper-surface-container-high), var(--window-fg-color), 0.08);
+}
+
+button.hesper-collection-circle:active,
+button.hesper-collection-play:active {
+  transform: scale(0.96);
 }
 
 button.hesper-collection-play {
   min-width: 0px;
-  padding: 0px 12px;
+  padding: 0px 18px 0px 16px;
   border-radius: 9999px;
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+  font-size: 14px;
   font-weight: 600;
 }
 
-button.hesper-collection-shuffle {
-  min-width: 0px;
-  padding: 0px 12px;
-  border-radius: 9999px;
-  font-weight: 600;
-  color: var(--window-fg-color);
-  background-color: alpha(currentColor, 0.08);
-  transition: background-color 140ms ease;
+button.hesper-collection-play:hover {
+  background-color: mix(var(--accent-bg-color), white, 0.08);
 }
 
-button.hesper-collection-shuffle:hover {
-  background-color: alpha(currentColor, 0.14);
+.hesper-light button.hesper-collection-play:hover {
+  background-color: mix(var(--accent-bg-color), black, 0.08);
 }
 
 .hesper-collection-metadata {
   font-size: 13px;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";
+}
+
+flowbox.hesper-collection-audio-badges {
+  margin-top: 2px;
+}
+
+flowbox.hesper-collection-audio-badges > flowboxchild {
+  padding: 0px;
+  margin: 0px;
+}
+
+.hesper-collection-audio-badge {
+  color: var(--window-fg-color);
+  opacity: 0.72;
+}
+
+.hesper-collection-audio-badge label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
 }
 
 .hesper-collection-description {
@@ -953,8 +976,10 @@ button.hesper-search-btn {
 }
 
 .hesper-player-bar-row {
-  /* The overlaid seek line is centered 6px below the bar's top edge. */
-  padding-top: 15px;
+  /* Visible bar below the 1px border / 2px seek trough (y=5..7) spans y=7..85 (78px).
+   * padding-top = 7 + 9 = 16px, padding-bottom = 9px -> identical 9px top/bottom margins
+   * and exact 46px vertical center for Left, Center, and Right zones. */
+  padding-top: 16px;
   padding-bottom: 9px;
 }
 
@@ -968,7 +993,7 @@ button.hesper-search-btn {
 }
 
 .hesper-time-display {
-  padding: 2px 6px;
+  padding: 0px 6px;
   border-radius: 6px;
 }
 
@@ -1527,52 +1552,6 @@ menubutton.hesper-lyrics-top-btn > button:hover {
   background-color: alpha(currentColor, 0.12);
 }
 
-button.hesper-lyrics-collapse-handle {
-  min-width: 72px;
-  min-height: 36px;
-  margin: 0;
-  padding: 0 12px;
-  border: none;
-  border-radius: 9999px;
-  background-color: transparent;
-  box-shadow: none;
-}
-
-button.hesper-lyrics-collapse-handle:hover,
-button.hesper-lyrics-collapse-handle:active {
-  background-color: transparent;
-  box-shadow: none;
-}
-
-.hesper-lyrics-collapse-pill {
-  background-color: rgba(255, 255, 255, 0.34);
-  border-radius: 9999px;
-  margin: 0;
-  transition: background-color 180ms ease, transform 180ms ease;
-}
-
-button.hesper-lyrics-collapse-handle:hover .hesper-lyrics-collapse-pill {
-  background-color: rgba(255, 255, 255, 0.68);
-  transform: scaleX(1.12);
-}
-
-button.hesper-lyrics-collapse-handle:active .hesper-lyrics-collapse-pill {
-  background-color: rgba(255, 255, 255, 0.85);
-  transform: scaleX(1.04);
-}
-
-.hesper-light .hesper-lyrics-collapse-pill {
-  background-color: rgba(20, 24, 34, 0.28);
-}
-
-.hesper-light button.hesper-lyrics-collapse-handle:hover .hesper-lyrics-collapse-pill {
-  background-color: rgba(20, 24, 34, 0.56);
-}
-
-.hesper-light button.hesper-lyrics-collapse-handle:active .hesper-lyrics-collapse-pill {
-  background-color: rgba(20, 24, 34, 0.72);
-}
-
 button.hesper-play-button.hesper-lyrics-play-button {
   min-width: 44px;
   min-height: 44px;
@@ -2058,6 +2037,14 @@ label.hesper-drawer-count {
   opacity: 0.60;
 }
 
+button.hesper-drawer-action-btn {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0px;
+  margin: 0px;
+  border: none;
+}
+
 .hesper-window .hesper-drawer-list > row:hover > .hesper-drawer-row-content,
 .hesper-window .hesper-drawer-list > row.is-hovered > .hesper-drawer-row-content,
 .hesper-window .hesper-drawer-list > row.is-menu-open > .hesper-drawer-row-content {
@@ -2106,7 +2093,7 @@ label.hesper-drawer-count {
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider {
-  padding: 14px 0px 6px 0px;
+  padding: 10px 0px 6px 0px;
   margin: 0px;
   border-radius: 0px;
   border: none;

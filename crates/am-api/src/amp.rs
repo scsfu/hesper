@@ -164,6 +164,7 @@ pub struct AlbumDetail {
     pub track_count: Option<u32>,
     pub catalog_track_count: Option<u32>,
     pub copyright: Option<String>,
+    pub audio_traits: Vec<String>,
 }
 
 /// 专辑或歌单完整详情（含曲目列表）。
@@ -1556,6 +1557,9 @@ impl<S: SecretStorage> AmpClient<S> {
                 album.year = catalog.year.or_else(|| album.year.take());
                 album.genre = catalog.genre.or_else(|| album.genre.take());
                 album.artwork_color = catalog.artwork_color.or_else(|| album.artwork_color.take());
+                if !catalog.audio_traits.is_empty() {
+                    album.audio_traits = catalog.audio_traits;
+                }
             }
         }
         Ok(col)
@@ -3793,6 +3797,15 @@ fn parse_album_detail(root: &Value, item: &Value, in_library: bool) -> AlbumDeta
             catalog.and_then(|node| node.pointer("/attributes/trackCount")),
         ),
         copyright: non_empty_str(attribute("/copyright")).map(ToOwned::to_owned),
+        audio_traits: attribute("/audioTraits")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 

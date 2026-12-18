@@ -1675,7 +1675,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                       Gtk.Box collection_artwork_row {
                                         orientation: horizontal;
-                                        spacing: 20;
+                                        spacing: 16;
 
                                         $HesperArtworkFrame collection_artwork {
                                           valign: start;
@@ -1721,6 +1721,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             styles ["dim-label", "hesper-collection-metadata"]
                                           }
 
+                                          Gtk.FlowBox collection_audio_badges_box {
+                                            visible: false;
+                                            selection-mode: none;
+                                            homogeneous: false;
+                                            column-spacing: 12;
+                                            row-spacing: 4;
+                                            min-children-per-line: 1;
+                                            max-children-per-line: 4;
+                                            halign: start;
+                                            styles ["hesper-collection-audio-badges"]
+                                          }
+
                                           Gtk.Label collection_description_label {
                                             visible: false;
                                             xalign: 0.0;
@@ -1735,11 +1747,17 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                           Gtk.Box collection_actions_box {
                                             orientation: horizontal;
-                                            spacing: 8;
-                                            halign: fill;
-                                            hexpand: true;
+                                            spacing: 10;
+                                            halign: start;
                                             valign: end;
                                             vexpand: true;
+
+                                            Gtk.Button collection_shuffle_btn {
+                                              icon-name: "media-playlist-shuffle-symbolic";
+                                              tooltip-text: "Shuffle";
+                                              focus-on-click: false;
+                                              styles ["circular", "hesper-collection-circle"]
+                                            }
 
                                             Gtk.Button collection_play_all_btn {
                                               focus-on-click: false;
@@ -1747,6 +1765,8 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                               child: Gtk.Box {
                                                 spacing: 6;
+                                                halign: center;
+                                                valign: center;
 
                                                 Gtk.Image {
                                                   icon-name: "media-playback-start-symbolic";
@@ -1755,25 +1775,6 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                                 Gtk.Label {
                                                   label: "Play";
-                                                }
-                                              };
-                                            }
-
-                                            Gtk.Button collection_shuffle_btn {
-                                              tooltip-text: "Shuffle";
-                                              focus-on-click: false;
-                                              styles ["hesper-collection-shuffle"]
-
-                                              child: Gtk.Box {
-                                                spacing: 6;
-
-                                                Gtk.Image {
-                                                  icon-name: "media-playlist-shuffle-symbolic";
-                                                  pixel-size: 14;
-                                                }
-
-                                                Gtk.Label {
-                                                  label: "Shuffle";
                                                 }
                                               };
                                             }
@@ -2342,7 +2343,7 @@ template $HesperWindow: Adw.ApplicationWindow {
             [bottom]
             Adw.BreakpointBin player_bar_bin {
               width-request: 320;
-              height-request: 84;
+              height-request: 85;
 
               Adw.Breakpoint hide_time_player_bar_breakpoint {
                 condition ("max-width: 899px")
@@ -2549,7 +2550,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
               Gtk.StackPage {
                 name: "list";
-                child: Gtk.ScrolledWindow {
+                child: Gtk.ScrolledWindow drawer_up_next_scroll {
                   vexpand: true;
                   hexpand: true;
                   hscrollbar-policy: never;

@@ -20,6 +20,8 @@
     <file>icons/scalable/actions/hesper-play-last-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-suggest-less-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-credits-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-dolby-atmos-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-lossless-symbolic.svg</file>
     <file>style.css</file>
   </gresource>
 </gresources>

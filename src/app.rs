@@ -13845,6 +13845,7 @@ fn catalog_track_row_metadata(song: &CatalogSong) -> TrackRowMetadata {
         explicit: song.is_explicit,
         release_year: song.release_year.clone(),
         track_number: song.track_number,
+        audio_traits: song.audio_traits.clone(),
     }
 }
 
@@ -13913,6 +13914,7 @@ fn collection_to_ui(
             release_date: album.release_date.clone(),
             track_count: album.track_count,
             copyright: album.copyright.clone(),
+            audio_traits: album.audio_traits.clone(),
         }),
         tracks: col
             .tracks

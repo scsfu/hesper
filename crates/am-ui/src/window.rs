@@ -152,136 +152,6 @@ impl OpticalTopAlignLayout {
     }
 }
 
-mod wrap_row_layout_imp {
-    use gtk4 as gtk;
-    use gtk4::glib;
-    use gtk4::prelude::*;
-    use gtk4::subclass::prelude::*;
-
-    const H_GAP: i32 = 6;
-    const V_GAP: i32 = 8;
-
-    #[derive(Default)]
-    pub struct WrapRowLayout;
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for WrapRowLayout {
-        const NAME: &'static str = "HesperWrapRowLayout";
-        type Type = super::WrapRowLayout;
-        type ParentType = gtk::LayoutManager;
-    }
-
-    impl ObjectImpl for WrapRowLayout {}
-
-    impl LayoutManagerImpl for WrapRowLayout {
-        fn request_mode(&self, _widget: &gtk::Widget) -> gtk::SizeRequestMode {
-            gtk::SizeRequestMode::HeightForWidth
-        }
-
-        fn measure(
-            &self,
-            widget: &gtk::Widget,
-            orientation: gtk::Orientation,
-            for_size: i32,
-        ) -> (i32, i32, i32, i32) {
-            let mut children = Vec::new();
-            let mut cur = widget.first_child();
-            while let Some(child) = cur {
-                cur = child.next_sibling();
-                if child.should_layout() {
-                    children.push(child);
-                }
-            }
-            if children.is_empty() {
-                return (0, 0, -1, -1);
-            }
-            if orientation == gtk::Orientation::Horizontal {
-                let mut min_w = 0;
-                let mut nat_w = 0;
-                for (idx, child) in children.iter().enumerate() {
-                    let (c_min, c_nat, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
-                    min_w = min_w.max(c_min);
-                    if idx > 0 {
-                        nat_w += H_GAP;
-                    }
-                    nat_w += c_nat;
-                }
-                // Ensure the wrapped action bar requests at least ~176px (capped by natural width)
-                // so it never collapses to a 3-row stack taller than the 224px cover at 500px tiles,
-                // while keeping total page min-width well under the 500px Hyprland narrow budget.
-                let bounded_min = min_w.max(176).min(nat_w.max(min_w));
-                return (bounded_min, nat_w.max(bounded_min), -1, -1);
-            }
-            let max_width = if for_size > 0 { for_size } else { i32::MAX };
-            let mut x = 0;
-            let mut total_h = 0;
-            let mut line_h = 0;
-            for child in &children {
-                let (c_min_w, c_nat_w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
-                let cw = c_nat_w.max(c_min_w).min(max_width);
-                let (c_min_h, c_nat_h, _, _) = child.measure(gtk::Orientation::Vertical, cw);
-                let ch = c_nat_h.max(c_min_h);
-                if x > 0 && x + H_GAP + cw > max_width {
-                    total_h += line_h + V_GAP;
-                    x = cw;
-                    line_h = ch;
-                } else {
-                    if x > 0 {
-                        x += H_GAP;
-                    }
-                    x += cw;
-                    line_h = line_h.max(ch);
-                }
-            }
-            total_h += line_h;
-            (total_h, total_h, -1, -1)
-        }
-
-        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
-            if width <= 0 || height <= 0 {
-                return;
-            }
-            let mut cur = widget.first_child();
-            let mut x = 0;
-            let mut y = 0;
-            let mut line_h = 0;
-            while let Some(child) = cur {
-                cur = child.next_sibling();
-                if !child.should_layout() {
-                    continue;
-                }
-                let (c_min_w, c_nat_w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
-                let cw = c_nat_w.max(c_min_w).min(width);
-                let (c_min_h, c_nat_h, _, _) = child.measure(gtk::Orientation::Vertical, cw);
-                let ch = c_nat_h.max(c_min_h);
-                if x > 0 && x + H_GAP + cw > width {
-                    y += line_h + V_GAP;
-                    x = 0;
-                    line_h = 0;
-                }
-                let transform = gtk::gsk::Transform::new()
-                    .translate(&gtk::graphene::Point::new(x as f32, y as f32));
-                child.allocate(cw, ch, -1, Some(transform));
-                x += cw + H_GAP;
-                line_h = line_h.max(ch);
-            }
-        }
-    }
-}
-
-glib::wrapper! {
-    /// Non-uniform horizontal wrap layout that keeps action pills and circular icons
-    /// on one row whenever width permits, while keeping minimum width bounded to a single button.
-    pub struct WrapRowLayout(ObjectSubclass<wrap_row_layout_imp::WrapRowLayout>)
-        @extends gtk::LayoutManager;
-}
-
-impl WrapRowLayout {
-    fn new() -> Self {
-        glib::Object::new()
-    }
-}
-
 struct CollectionPendingRows {
     collection_id: String,
     album_number_width: Option<i32>,
@@ -568,6 +438,7 @@ pub struct TrackRowMetadata {
     pub explicit: bool,
     pub release_year: Option<String>,
     pub track_number: Option<u32>,
+    pub audio_traits: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -631,6 +502,7 @@ pub struct AlbumDetailViewModel {
     pub release_date: Option<String>,
     pub track_count: Option<u32>,
     pub copyright: Option<String>,
+    pub audio_traits: Vec<String>,
 }
 
 /// 专辑/歌单详情视图模型。
@@ -1928,6 +1800,8 @@ mod imp {
         #[template_child]
         pub collection_subtitle_label: TemplateChild<gtk::Label>,
         #[template_child]
+        pub collection_audio_badges_box: TemplateChild<gtk::FlowBox>,
+        #[template_child]
         pub collection_description_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub collection_actions_box: TemplateChild<gtk::Box>,
@@ -2068,11 +1942,15 @@ mod imp {
         #[template_child]
         pub drawer_up_next_stack: TemplateChild<gtk::Stack>,
         #[template_child]
+        pub drawer_up_next_scroll: TemplateChild<gtk::ScrolledWindow>,
+        #[template_child]
         pub drawer_up_next_list: TemplateChild<gtk::ListBox>,
         #[template_child]
         pub drawer_history_stack: TemplateChild<gtk::Stack>,
         #[template_child]
         pub drawer_history_list: TemplateChild<gtk::ListBox>,
+
+        pub(super) queue_drag_scroller: OnceCell<Rc<QueueDragAutoScroller>>,
 
         pub lyrics_view: OnceCell<LyricsView>,
         pub lyrics_requested_fullscreen: Cell<bool>,
@@ -2113,6 +1991,7 @@ mod imp {
         pub current_artist_latest_album: RefCell<Option<SearchResultItem>>,
         pub collection_complete_album: RefCell<Option<String>>,
         pub collection_artwork_color: Cell<Option<(f64, f64, f64)>>,
+        pub current_collection_audio_traits: RefCell<Vec<String>>,
         pub last_submitted_search_query: RefCell<String>,
         pub active_library_tab: Cell<LibraryTab>,
         pub signed_in: Cell<bool>,
@@ -2343,6 +2222,7 @@ mod imp {
                 collection_title_slot: Default::default(),
                 collection_title_label: Default::default(),
                 collection_subtitle_label: Default::default(),
+                collection_audio_badges_box: Default::default(),
                 collection_description_label: Default::default(),
                 collection_actions_box: Default::default(),
                 collection_play_all_btn: Default::default(),
@@ -2413,9 +2293,11 @@ mod imp {
                 drawer_subtitle_label: Default::default(),
                 drawer_stack: Default::default(),
                 drawer_up_next_stack: Default::default(),
+                drawer_up_next_scroll: Default::default(),
                 drawer_up_next_list: Default::default(),
                 drawer_history_stack: Default::default(),
                 drawer_history_list: Default::default(),
+                queue_drag_scroller: OnceCell::new(),
                 lyrics_view: OnceCell::new(),
                 lyrics_requested_fullscreen: Cell::new(false),
                 css_manager: OnceCell::new(),
@@ -2455,6 +2337,7 @@ mod imp {
                 current_artist_latest_album: RefCell::new(None),
                 collection_complete_album: RefCell::new(None),
                 collection_artwork_color: Cell::new(None),
+                current_collection_audio_traits: RefCell::new(Vec::new()),
                 last_submitted_search_query: RefCell::new(String::new()),
                 active_library_tab: Cell::new(LibraryTab::Songs),
                 signed_in: Cell::new(false),
@@ -3252,6 +3135,9 @@ impl HesperWindow {
                 win.set_queue_drawer_open(false);
             }
         });
+
+        let scroller = QueueDragAutoScroller::attach(&imp.drawer_up_next_scroll);
+        let _ = imp.queue_drag_scroller.set(scroller);
 
         let win_weak = self.downgrade();
         imp.drawer_tab_up_next.connect_toggled(move |btn| {
@@ -4312,43 +4198,12 @@ impl HesperWindow {
                     return;
                 }
                 let Some(window) = weak.upgrade() else { return };
-                let imp = window.imp();
-                let palette = imp.global_palette.borrow();
-                let is_dark = palette
-                    .as_ref()
-                    .map_or_else(|| adw::StyleManager::default().is_dark(), |p| p.is_dark);
-                let base = palette
-                    .as_ref()
-                    .map(page_background)
-                    .unwrap_or_else(|| page_background(&default_palette_for_scheme(is_dark)));
-                let tint = imp.collection_artwork_color.get().or_else(|| {
-                    palette.as_ref().map(|p| {
-                        let c = p.accent;
-                        (f64::from(c.r), f64::from(c.g), f64::from(c.b))
-                    })
-                });
-                let Some((tr, tg, tb)) = tint else {
+                let Some((r, g, b)) = window.imp().collection_artwork_color.get() else {
                     return;
                 };
-                let (top_mix, mid_mix) = if is_dark { (0.24, 0.09) } else { (0.16, 0.06) };
-                let blend = |mix: f64| -> (f64, f64, f64) {
-                    (
-                        f64::from(base.r) + (tr - f64::from(base.r)) * mix,
-                        f64::from(base.g) + (tg - f64::from(base.g)) * mix,
-                        f64::from(base.b) + (tb - f64::from(base.b)) * mix,
-                    )
-                };
-                let (r0, g0, b0) = blend(top_mix);
-                let (r1, g1, b1) = blend(mid_mix);
                 let gradient = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, f64::from(height));
-                gradient.add_color_stop_rgb(0.0, r0, g0, b0);
-                gradient.add_color_stop_rgb(0.55, r1, g1, b1);
-                gradient.add_color_stop_rgb(
-                    1.0,
-                    f64::from(base.r),
-                    f64::from(base.g),
-                    f64::from(base.b),
-                );
+                gradient.add_color_stop_rgba(0.0, r, g, b, 0.16);
+                gradient.add_color_stop_rgba(1.0, r, g, b, 0.0);
                 if context.set_source(&gradient).is_ok() {
                     let _ = context.paint();
                 }
@@ -4390,8 +4245,6 @@ impl HesperWindow {
                 window.emit_album_library_action(&imp.collection_library_btn, collection_id);
             }
         });
-        imp.collection_actions_box
-            .set_layout_manager(Some(WrapRowLayout::new()));
         let weak = self.downgrade();
         imp.collection_more_btn.connect_clicked(move |btn| {
             if let Some(window) = weak.upgrade()
@@ -4569,9 +4422,6 @@ impl HesperWindow {
             {
                 metadata.push(year.trim().to_owned());
             }
-            if let Some(quality) = collection_audio_quality_label(&col.tracks) {
-                metadata.push(quality.to_owned());
-            }
         }
         let track_count = col
             .album
@@ -4593,6 +4443,10 @@ impl HesperWindow {
             .set_label(&metadata.join(" · "));
         imp.collection_subtitle_label
             .set_visible(!metadata.is_empty());
+
+        let traits = collect_collection_audio_traits(col);
+        *imp.current_collection_audio_traits.borrow_mut() = traits.clone();
+        self.render_collection_audio_badges(&traits);
 
         let description = col
             .description
@@ -4632,6 +4486,36 @@ impl HesperWindow {
                 ))
             }));
         imp.collection_tint.queue_draw();
+    }
+
+    fn render_collection_audio_badges(&self, traits: &[String]) {
+        let badges_box = &self.imp().collection_audio_badges_box;
+        clear_flow_box(badges_box);
+        let lang = am_core::active_language();
+        let badges = resolve_collection_audio_badges(traits);
+        for kind in &badges {
+            let item = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            item.set_valign(gtk::Align::Center);
+            item.add_css_class("hesper-collection-audio-badge");
+
+            let icon = gtk::Image::from_icon_name(kind.icon_name());
+            icon.set_pixel_size(16);
+            icon.set_valign(gtk::Align::Center);
+            item.append(&icon);
+
+            let label = gtk::Label::builder()
+                .label(kind.label_for(lang))
+                .single_line_mode(true)
+                .valign(gtk::Align::Center)
+                .build();
+            item.append(&label);
+
+            badges_box.insert(&item, -1);
+            if let Some(child) = item.parent().and_downcast::<gtk::FlowBoxChild>() {
+                child.set_focusable(false);
+            }
+        }
+        badges_box.set_visible(!badges.is_empty());
     }
 
     fn set_collection_artist_links(&self, col: &CollectionViewModel) -> bool {
@@ -5341,6 +5225,9 @@ impl HesperWindow {
             imp.collection_library_btn.set_visible(false);
             imp.collection_more_btn.set_visible(false);
             imp.collection_description_label.set_visible(false);
+            imp.current_collection_audio_traits.borrow_mut().clear();
+            clear_flow_box(&imp.collection_audio_badges_box);
+            imp.collection_audio_badges_box.set_visible(false);
             self.bind_static_artwork_url(&imp.collection_artwork, None);
             imp.collection_play_all_btn.set_sensitive(false);
             imp.collection_shuffle_btn.set_sensitive(false);
@@ -5396,7 +5283,7 @@ impl HesperWindow {
             );
         imp.current_collection_is_favorite_songs
             .set(is_fav_playlist);
-        imp.collection_more_btn.set_visible(true);
+        imp.collection_more_btn.set_visible(false);
         self.bind_static_artwork_url(&imp.collection_artwork, col.artwork_url.as_deref());
         let display_title = if is_fav_playlist {
             am_core::tr("Favorite Songs")
@@ -5900,18 +5787,26 @@ impl HesperWindow {
         } else {
             None
         };
+        if let Some(scroller) = imp.queue_drag_scroller.get() {
+            scroller.stop();
+        }
         clear_list_box(&imp.drawer_up_next_list);
         self.prune_dead_thumb_slots();
 
         if tracks.is_empty() {
             imp.drawer_up_next_stack.set_visible_child_name("empty");
         } else {
-            let drag_group = Rc::new(QueueDragGroup {
-                snapshot: tracks
+            let scroll_stop: Option<Rc<dyn Fn()>> = imp.queue_drag_scroller.get().map(|scroller| {
+                let scroller = Rc::clone(scroller);
+                Rc::new(move || scroller.stop()) as Rc<dyn Fn()>
+            });
+            let drag_group = Rc::new(QueueDragGroup::new(
+                tracks
                     .iter()
                     .map(|track| (track.queue_index, track.track_id.clone()))
                     .collect(),
-            });
+                scroll_stop,
+            ));
             let first_autoplay_index = tracks
                 .iter()
                 .find(|track| track.is_autoplay && !track.is_current)
@@ -7055,6 +6950,8 @@ impl HesperWindow {
             self.sync_settings_account_summary();
             self.sync_drawer_subtitle();
             self.sync_content_header();
+            let traits = imp.current_collection_audio_traits.borrow().clone();
+            self.render_collection_audio_badges(&traits);
         });
         imp.applying_language.set(false);
     }
@@ -8900,18 +8797,80 @@ fn build_track_list_row(
     row
 }
 
-fn collection_audio_quality_label(tracks: &[TrackListItem]) -> Option<&'static str> {
-    let mut has_lossless = false;
-    for track in tracks {
-        let codec_upper = track.codec.to_ascii_uppercase();
-        if track.sample_rate_hz > 48_000 || codec_upper.contains("HI-RES") {
-            return Some(am_core::tr("Hi-Res Lossless"));
-        }
-        if codec_upper.contains("ALAC") || codec_upper.contains("LOSSLESS") {
-            has_lossless = true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectionAudioBadgeKind {
+    DolbyAtmos,
+    HiResLossless,
+    Lossless,
+}
+
+impl CollectionAudioBadgeKind {
+    fn icon_name(self) -> &'static str {
+        match self {
+            Self::DolbyAtmos => "hesper-dolby-atmos-symbolic",
+            Self::HiResLossless | Self::Lossless => "hesper-lossless-symbolic",
         }
     }
-    has_lossless.then(|| am_core::tr("Lossless"))
+
+    fn label_for(self, lang: am_core::ResolvedLanguage) -> &'static str {
+        match self {
+            Self::DolbyAtmos => "Dolby Atmos",
+            Self::HiResLossless => match lang {
+                am_core::ResolvedLanguage::ZhCn => "高解析度无损",
+                am_core::ResolvedLanguage::En => "Hi-Res Lossless",
+            },
+            Self::Lossless => match lang {
+                am_core::ResolvedLanguage::ZhCn => "无损",
+                am_core::ResolvedLanguage::En => "Lossless",
+            },
+        }
+    }
+}
+
+fn collect_collection_audio_traits(col: &CollectionViewModel) -> Vec<String> {
+    let Some(album) = col.album.as_ref() else {
+        return Vec::new();
+    };
+    let mut traits = Vec::new();
+    let mut push_unique = |trait_name: &str| {
+        let trimmed = trait_name.trim();
+        if !trimmed.is_empty() && !traits.iter().any(|existing: &String| existing == trimmed) {
+            traits.push(trimmed.to_owned());
+        }
+    };
+    for trait_name in &album.audio_traits {
+        push_unique(trait_name);
+    }
+    for track in &col.tracks {
+        for trait_name in &track.row_metadata.audio_traits {
+            push_unique(trait_name);
+        }
+    }
+    traits
+}
+
+fn resolve_collection_audio_badges(traits: &[String]) -> Vec<CollectionAudioBadgeKind> {
+    let mut has_atmos = false;
+    let mut has_hi_res = false;
+    let mut has_lossless = false;
+    for trait_name in traits {
+        match trait_name.as_str() {
+            "atmos" => has_atmos = true,
+            "hi-res-lossless" => has_hi_res = true,
+            "lossless" => has_lossless = true,
+            _ => {}
+        }
+    }
+    let mut badges = Vec::new();
+    if has_atmos {
+        badges.push(CollectionAudioBadgeKind::DolbyAtmos);
+    }
+    if has_hi_res {
+        badges.push(CollectionAudioBadgeKind::HiResLossless);
+    } else if has_lossless {
+        badges.push(CollectionAudioBadgeKind::Lossless);
+    }
+    badges
 }
 
 fn format_collection_duration_ms(ms: u64) -> String {
@@ -9047,14 +9006,18 @@ fn build_drawer_track_row(
     let motion = gtk::EventControllerMotion::new();
     let menu_open = Rc::new(Cell::new(false));
     let pointer_inside = Rc::new(Cell::new(false));
+    let drag_group_hover = drag_group.cloned();
     let sync_hover: Rc<dyn Fn()> = Rc::new({
         let row_weak = row.downgrade();
         let stack_weak = trail_stack.downgrade();
         let menu_open = Rc::clone(&menu_open);
         let pointer_inside = Rc::clone(&pointer_inside);
         move || {
-            let held = menu_open.get();
-            let hovered = pointer_inside.get();
+            let dragging = drag_group_hover
+                .as_ref()
+                .is_some_and(|g| g.is_dragging.get());
+            let held = menu_open.get() && !dragging;
+            let hovered = pointer_inside.get() && !dragging;
             let active = held || hovered;
             if let Some(row) = row_weak.upgrade() {
                 if hovered {
@@ -9154,6 +9117,7 @@ fn build_drawer_queue_row(
         .build();
     remove_btn.add_css_class("flat");
     remove_btn.add_css_class("circular");
+    remove_btn.add_css_class("hesper-drawer-action-btn");
     remove_btn.set_cursor_from_name(Some("default"));
     let queue_index = track.queue_index;
     let tx_rm = win.imp().action_tx.clone();
@@ -9194,6 +9158,7 @@ fn build_drawer_history_row(
         .build();
     enqueue_btn.add_css_class("flat");
     enqueue_btn.add_css_class("circular");
+    enqueue_btn.add_css_class("hesper-drawer-action-btn");
     let tx_enq = tx.clone();
     let tid_enq = track.track_id.clone();
     enqueue_btn.connect_clicked(move |_| {
@@ -9213,6 +9178,7 @@ fn build_drawer_history_row(
         .build();
     remove_btn.add_css_class("flat");
     remove_btn.add_css_class("circular");
+    remove_btn.add_css_class("hesper-drawer-action-btn");
     remove_btn.set_cursor_from_name(Some("default"));
     let tx_rm = tx.clone();
     remove_btn.connect_clicked(move |_| {
@@ -9239,9 +9205,202 @@ fn queue_drop_destination(from: usize, target: usize, drop_below: bool) -> Optio
     (destination != from).then_some(destination)
 }
 
+const QUEUE_DRAG_SCROLL_EDGE_PX: f64 = 52.0;
+const QUEUE_DRAG_SCROLL_MIN_STEP_PX: f64 = 2.5;
+const QUEUE_DRAG_SCROLL_MAX_STEP_PX: f64 = 14.0;
+
+fn queue_drag_scroll_velocity(y: f64, viewport_height: f64) -> f64 {
+    if viewport_height <= 1.0 {
+        return 0.0;
+    }
+    let edge = QUEUE_DRAG_SCROLL_EDGE_PX.min(viewport_height * 0.35);
+    if edge <= 0.0 {
+        return 0.0;
+    }
+    if y < edge {
+        let ratio = ((edge - y) / edge).clamp(0.0, 1.0);
+        let mag = QUEUE_DRAG_SCROLL_MIN_STEP_PX
+            + (QUEUE_DRAG_SCROLL_MAX_STEP_PX - QUEUE_DRAG_SCROLL_MIN_STEP_PX) * ratio * ratio;
+        -mag
+    } else if y > viewport_height - edge {
+        let ratio = ((y - (viewport_height - edge)) / edge).clamp(0.0, 1.0);
+        QUEUE_DRAG_SCROLL_MIN_STEP_PX
+            + (QUEUE_DRAG_SCROLL_MAX_STEP_PX - QUEUE_DRAG_SCROLL_MIN_STEP_PX) * ratio * ratio
+    } else {
+        0.0
+    }
+}
+
+struct QueueDragAutoScroller {
+    scroll: glib::WeakRef<gtk::ScrolledWindow>,
+    velocity: Cell<f64>,
+    timer_id: RefCell<Option<glib::SourceId>>,
+}
+
+impl QueueDragAutoScroller {
+    fn attach(scroll: &gtk::ScrolledWindow) -> Rc<Self> {
+        let scroller = Rc::new(Self {
+            scroll: scroll.downgrade(),
+            velocity: Cell::new(0.0),
+            timer_id: RefCell::new(None),
+        });
+        let motion = gtk::DropControllerMotion::new();
+        let scroller_enter = Rc::clone(&scroller);
+        motion.connect_enter(move |_, _, y| {
+            scroller_enter.update_pointer_y(y);
+        });
+        let scroller_motion = Rc::clone(&scroller);
+        motion.connect_motion(move |_, _, y| {
+            scroller_motion.update_pointer_y(y);
+        });
+        let scroller_leave = Rc::clone(&scroller);
+        motion.connect_leave(move |_| {
+            scroller_leave.stop();
+        });
+        scroll.add_controller(motion);
+        scroller
+    }
+
+    fn update_pointer_y(self: &Rc<Self>, y: f64) {
+        let Some(scroll) = self.scroll.upgrade() else {
+            self.stop();
+            return;
+        };
+        let vel = queue_drag_scroll_velocity(y, f64::from(scroll.height()));
+        self.velocity.set(vel);
+        if vel.abs() < f64::EPSILON {
+            self.stop();
+            return;
+        }
+        if self.timer_id.borrow().is_some() {
+            return;
+        }
+        let scroller_weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            let Some(scroller) = scroller_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let vel = scroller.velocity.get();
+            if vel.abs() < f64::EPSILON {
+                *scroller.timer_id.borrow_mut() = None;
+                return glib::ControlFlow::Break;
+            }
+            let Some(scroll) = scroller.scroll.upgrade() else {
+                *scroller.timer_id.borrow_mut() = None;
+                return glib::ControlFlow::Break;
+            };
+            if !scroll.is_mapped() {
+                scroller.velocity.set(0.0);
+                *scroller.timer_id.borrow_mut() = None;
+                return glib::ControlFlow::Break;
+            }
+            let adj = scroll.vadjustment();
+            let lower = adj.lower();
+            let max_val = (adj.upper() - adj.page_size()).max(lower);
+            let next = (adj.value() + vel).clamp(lower, max_val);
+            if (next - adj.value()).abs() > 0.01 {
+                adj.set_value(next);
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.timer_id.borrow_mut() = Some(id);
+    }
+
+    fn stop(&self) {
+        self.velocity.set(0.0);
+        if let Some(id) = self.timer_id.borrow_mut().take() {
+            id.remove();
+        }
+    }
+}
+
 #[derive(Default)]
 struct QueueDragGroup {
     snapshot: Vec<(usize, String)>,
+    active_drop_row: RefCell<Option<glib::WeakRef<gtk::ListBoxRow>>>,
+    active_drag_row: RefCell<Option<glib::WeakRef<gtk::ListBoxRow>>>,
+    is_dragging: Cell<bool>,
+    scroll_stop: RefCell<Option<Rc<dyn Fn()>>>,
+}
+
+impl QueueDragGroup {
+    fn new(snapshot: Vec<(usize, String)>, scroll_stop: Option<Rc<dyn Fn()>>) -> Self {
+        Self {
+            snapshot,
+            active_drop_row: RefCell::new(None),
+            active_drag_row: RefCell::new(None),
+            is_dragging: Cell::new(false),
+            scroll_stop: RefCell::new(scroll_stop),
+        }
+    }
+
+    fn begin_drag(&self, row: &gtk::ListBoxRow) {
+        self.is_dragging.set(true);
+        self.clear_drop_target(None);
+        *self.active_drag_row.borrow_mut() = Some(row.downgrade());
+        row.add_css_class("is-dragging");
+    }
+
+    fn set_drop_target(&self, row: &gtk::ListBoxRow, below: bool) {
+        if self
+            .active_drag_row
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
+            .is_some_and(|drag_row| drag_row == *row)
+        {
+            self.clear_drop_target(None);
+            return;
+        }
+        let mut active = self.active_drop_row.borrow_mut();
+        if let Some(prev) = active.as_ref().and_then(glib::WeakRef::upgrade)
+            && prev != *row
+        {
+            prev.remove_css_class("hesper-drawer-row-drop-target");
+            prev.remove_css_class("hesper-drawer-row-drop-below");
+        }
+        row.add_css_class("hesper-drawer-row-drop-target");
+        if below {
+            row.add_css_class("hesper-drawer-row-drop-below");
+        } else {
+            row.remove_css_class("hesper-drawer-row-drop-below");
+        }
+        *active = Some(row.downgrade());
+    }
+
+    fn clear_drop_target(&self, expected: Option<&gtk::ListBoxRow>) {
+        let mut active = self.active_drop_row.borrow_mut();
+        if let Some(prev) = active.as_ref().and_then(glib::WeakRef::upgrade) {
+            if expected.is_none_or(|target| prev == *target) {
+                prev.remove_css_class("hesper-drawer-row-drop-target");
+                prev.remove_css_class("hesper-drawer-row-drop-below");
+                *active = None;
+            }
+        } else {
+            *active = None;
+        }
+        if let Some(target) = expected {
+            target.remove_css_class("hesper-drawer-row-drop-target");
+            target.remove_css_class("hesper-drawer-row-drop-below");
+        }
+    }
+
+    fn finish_drag(&self) {
+        self.is_dragging.set(false);
+        self.clear_drop_target(None);
+        if let Some(drag_row) = self
+            .active_drag_row
+            .borrow_mut()
+            .take()
+            .and_then(|w| w.upgrade())
+        {
+            drag_row.remove_css_class("is-dragging");
+            drag_row.remove_css_class("is-hovered");
+        }
+        if let Some(stop) = self.scroll_stop.borrow().as_ref() {
+            stop();
+        }
+    }
 }
 
 struct QueueDragPayload {
@@ -9282,21 +9441,12 @@ fn build_queue_drag_preview(surface: &gtk::Widget) -> Option<gdk::Paintable> {
     let snapshot = gtk::Snapshot::new();
     let bounds = gtk::graphene::Rect::new(0.0, 0.0, w, h);
     let rounded = gtk::gsk::RoundedRect::from_rect(bounds, 12.0);
-    snapshot.push_opacity(0.84);
+    snapshot.push_opacity(0.86);
     snapshot.push_rounded_clip(&rounded);
     widget_paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
     snapshot.pop();
     snapshot.pop();
     snapshot.to_paintable(Some(&gtk::graphene::Size::new(w, h)))
-}
-
-fn set_queue_drop_indicator(row: &gtk::ListBoxRow, y: f64) {
-    row.add_css_class("hesper-drawer-row-drop-target");
-    if y >= f64::from(row.height()) / 2.0 {
-        row.add_css_class("hesper-drawer-row-drop-below");
-    } else {
-        row.remove_css_class("hesper-drawer-row-drop-below");
-    }
 }
 
 #[cfg(test)]
@@ -9338,6 +9488,50 @@ mod queue_drag_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn queue_drag_scroll_velocity_and_badge_resolution_rules() {
+        // Edge auto-scroll velocity: upward near top, stationary in middle, downward near bottom
+        assert!(queue_drag_scroll_velocity(4.0, 400.0) < -10.0);
+        assert!(queue_drag_scroll_velocity(40.0, 400.0) < 0.0);
+        assert_eq!(queue_drag_scroll_velocity(200.0, 400.0), 0.0);
+        assert!(queue_drag_scroll_velocity(360.0, 400.0) > 0.0);
+        assert!(queue_drag_scroll_velocity(396.0, 400.0) > 10.0);
+
+        // Dynamic audioTraits badge resolution rules
+        assert_eq!(resolve_collection_audio_badges(&[]), Vec::new());
+        assert_eq!(
+            resolve_collection_audio_badges(&["lossless".into()]),
+            vec![CollectionAudioBadgeKind::Lossless]
+        );
+        assert_eq!(
+            resolve_collection_audio_badges(&["lossless".into(), "hi-res-lossless".into()]),
+            vec![CollectionAudioBadgeKind::HiResLossless]
+        );
+        assert_eq!(
+            resolve_collection_audio_badges(&[
+                "atmos".into(),
+                "lossless".into(),
+                "hi-res-lossless".into()
+            ]),
+            vec![
+                CollectionAudioBadgeKind::DolbyAtmos,
+                CollectionAudioBadgeKind::HiResLossless,
+            ]
+        );
+        assert_eq!(
+            CollectionAudioBadgeKind::DolbyAtmos.label_for(am_core::ResolvedLanguage::ZhCn),
+            "Dolby Atmos"
+        );
+        assert_eq!(
+            CollectionAudioBadgeKind::HiResLossless.label_for(am_core::ResolvedLanguage::ZhCn),
+            "高解析度无损"
+        );
+        assert_eq!(
+            CollectionAudioBadgeKind::Lossless.label_for(am_core::ResolvedLanguage::ZhCn),
+            "无损"
+        );
     }
 
     #[test]
@@ -9463,88 +9657,108 @@ fn attach_queue_reorder_drag(
 ) {
     let drag_source = gtk::DragSource::new();
     drag_source.set_actions(gdk::DragAction::MOVE);
-    let payload = glib::BoxedAnyObject::new(QueueDragPayload {
-        group: Rc::clone(group),
-        index: target_index,
-        is_autoplay: target_is_autoplay,
+    let grab_offset = Rc::new(Cell::new((48.0_f64, 24.0_f64)));
+    let payload_group = Rc::clone(group);
+    let grab_prepare = Rc::clone(&grab_offset);
+    drag_source.connect_prepare(move |_, x, y| {
+        grab_prepare.set((x, y));
+        let payload = glib::BoxedAnyObject::new(QueueDragPayload {
+            group: Rc::clone(&payload_group),
+            index: target_index,
+            is_autoplay: target_is_autoplay,
+        });
+        let value = payload.to_value();
+        Some(gdk::ContentProvider::for_value(&value))
     });
-    let value = payload.to_value();
-    let provider = gdk::ContentProvider::for_value(&value);
-    drag_source.set_content(Some(&provider));
     let row_begin = row.downgrade();
     let surface_begin = drag_surface.as_ref().downgrade();
+    let group_begin = Rc::clone(group);
+    let grab_begin = Rc::clone(&grab_offset);
     drag_source.connect_drag_begin(move |source, _| {
-        if let Some(surface) = surface_begin.upgrade() {
-            surface.set_cursor_from_name(Some("grabbing"));
-            if let Some(preview) = build_queue_drag_preview(&surface) {
-                let hot_x = (surface.width() / 5).max(16);
-                let hot_y = (surface.height() / 2).max(16);
-                source.set_icon(Some(&preview), hot_x, hot_y);
-            }
-        }
         if let Some(row) = row_begin.upgrade() {
-            row.add_css_class("is-dragging");
+            row.remove_css_class("is-hovered");
+            if let Some(surface) = surface_begin.upgrade() {
+                surface.set_cursor_from_name(Some("grabbing"));
+                if let Some(preview) = build_queue_drag_preview(&surface) {
+                    let (gx, gy) = grab_begin.get();
+                    let max_x = (surface.width() - 8).max(8);
+                    let max_y = (surface.height() - 8).max(8);
+                    let hot_x = (gx.round() as i32).clamp(8, max_x);
+                    let hot_y = (gy.round() as i32).clamp(8, max_y);
+                    source.set_icon(Some(&preview), hot_x, hot_y);
+                }
+            }
+            group_begin.begin_drag(&row);
         }
     });
-    let row_end = row.downgrade();
+    let surface_cancel = drag_surface.as_ref().downgrade();
+    let group_cancel = Rc::clone(group);
+    drag_source.connect_drag_cancel(move |_, _, _| {
+        if let Some(surface) = surface_cancel.upgrade() {
+            surface.set_cursor_from_name(Some("grab"));
+        }
+        group_cancel.finish_drag();
+        // Suppress GTK4's lingering fly-back drag surface overlay on cancel.
+        true
+    });
     let surface_end = drag_surface.as_ref().downgrade();
+    let group_end = Rc::clone(group);
     drag_source.connect_drag_end(move |_, _, _| {
         if let Some(surface) = surface_end.upgrade() {
             surface.set_cursor_from_name(Some("grab"));
         }
-        if let Some(row) = row_end.upgrade() {
-            row.remove_css_class("is-dragging");
-        }
+        group_end.finish_drag();
     });
     drag_surface.as_ref().add_controller(drag_source);
 
     let drop_target =
         gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
     let row_weak = row.downgrade();
+    let group_enter = Rc::clone(group);
     drop_target.connect_enter(move |_, _, y| {
         if let Some(row) = row_weak.upgrade() {
-            set_queue_drop_indicator(&row, y);
+            group_enter.set_drop_target(&row, y >= f64::from(row.height()) / 2.0);
         }
         gdk::DragAction::MOVE
     });
     let row_weak = row.downgrade();
+    let group_motion = Rc::clone(group);
     drop_target.connect_motion(move |_, _, y| {
         if let Some(row) = row_weak.upgrade() {
-            set_queue_drop_indicator(&row, y);
+            group_motion.set_drop_target(&row, y >= f64::from(row.height()) / 2.0);
         }
         gdk::DragAction::MOVE
     });
     let row_weak = row.downgrade();
+    let group_leave = Rc::clone(group);
     drop_target.connect_leave(move |_| {
-        if let Some(row) = row_weak.upgrade() {
-            row.remove_css_class("hesper-drawer-row-drop-target");
-            row.remove_css_class("hesper-drawer-row-drop-below");
-        }
+        let target = row_weak.upgrade();
+        group_leave.clear_drop_target(target.as_ref());
     });
     let tx = action_tx.clone();
     let row_weak = row.downgrade();
-    let group = Rc::clone(group);
+    let group_drop = Rc::clone(group);
     drop_target.connect_drop(move |_, value, _, y| {
         let Ok(payload) = value.get::<glib::BoxedAnyObject>() else {
+            group_drop.finish_drag();
             return false;
         };
         let Ok(payload) = payload.try_borrow::<QueueDragPayload>() else {
+            group_drop.finish_drag();
             return false;
         };
         let Some(row) = row_weak.upgrade() else {
+            group_drop.finish_drag();
             return false;
         };
-        row.remove_css_class("hesper-drawer-row-drop-target");
-        row.remove_css_class("hesper-drawer-row-drop-below");
+        let drop_below = y >= f64::from(row.height()) / 2.0;
         let promote_to_manual = payload.is_autoplay && !target_is_autoplay;
-        let destination = payload.destination(
-            &group,
-            target_index,
-            y >= f64::from(row.height()) / 2.0,
-            promote_to_manual,
-        );
+        let destination =
+            payload.destination(&group_drop, target_index, drop_below, promote_to_manual);
+        group_drop.finish_drag();
         let Some(to) = destination else {
-            return false;
+            // Consume no-op drops inside the queue so GTK does not animate a floating ghost back.
+            return Rc::ptr_eq(&payload.group, &group_drop);
         };
         tx.try_send(UiAction::MoveQueueIndex {
             from: payload.index,
@@ -9566,37 +9780,35 @@ fn attach_current_row_drop(
     let drop_target =
         gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
     let row_weak = row.downgrade();
+    let group_enter = Rc::clone(group);
     drop_target.connect_enter(move |_, _, _| {
         if let Some(row) = row_weak.upgrade() {
-            row.add_css_class("hesper-drawer-row-drop-target");
-            row.add_css_class("hesper-drawer-row-drop-below");
+            group_enter.set_drop_target(&row, true);
         }
         gdk::DragAction::MOVE
     });
     let row_weak = row.downgrade();
+    let group_leave = Rc::clone(group);
     drop_target.connect_leave(move |_| {
-        if let Some(row) = row_weak.upgrade() {
-            row.remove_css_class("hesper-drawer-row-drop-target");
-            row.remove_css_class("hesper-drawer-row-drop-below");
-        }
+        let target = row_weak.upgrade();
+        group_leave.clear_drop_target(target.as_ref());
     });
     let tx = action_tx.clone();
-    let row_weak = row.downgrade();
-    let group = Rc::clone(group);
+    let group_drop = Rc::clone(group);
     drop_target.connect_drop(move |_, value, _, _| {
         let Ok(payload) = value.get::<glib::BoxedAnyObject>() else {
+            group_drop.finish_drag();
             return false;
         };
         let Ok(payload) = payload.try_borrow::<QueueDragPayload>() else {
+            group_drop.finish_drag();
             return false;
         };
-        if let Some(row) = row_weak.upgrade() {
-            row.remove_css_class("hesper-drawer-row-drop-target");
-            row.remove_css_class("hesper-drawer-row-drop-below");
-        }
         let promote_to_manual = payload.is_autoplay;
-        let Some(to) = payload.destination(&group, current_index, true, promote_to_manual) else {
-            return false;
+        let destination = payload.destination(&group_drop, current_index, true, promote_to_manual);
+        group_drop.finish_drag();
+        let Some(to) = destination else {
+            return Rc::ptr_eq(&payload.group, &group_drop);
         };
         tx.try_send(UiAction::MoveQueueIndex {
             from: payload.index,
@@ -9618,33 +9830,36 @@ fn attach_autoplay_divider_drop(
     let drop_target =
         gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
     let row_weak = divider_row.downgrade();
+    let group_enter = Rc::clone(group);
     drop_target.connect_enter(move |_, _, _| {
         if let Some(row) = row_weak.upgrade() {
-            row.add_css_class("hesper-drawer-row-drop-target");
+            group_enter.set_drop_target(&row, false);
         }
         gdk::DragAction::MOVE
     });
     let row_weak = divider_row.downgrade();
+    let group_leave = Rc::clone(group);
     drop_target.connect_leave(move |_| {
-        if let Some(row) = row_weak.upgrade() {
-            row.remove_css_class("hesper-drawer-row-drop-target");
-        }
+        let target = row_weak.upgrade();
+        group_leave.clear_drop_target(target.as_ref());
     });
     let tx = action_tx.clone();
-    let row_weak = divider_row.downgrade();
-    let group = Rc::clone(group);
+    let group_drop = Rc::clone(group);
     drop_target.connect_drop(move |_, value, _, _| {
         let Ok(payload) = value.get::<glib::BoxedAnyObject>() else {
+            group_drop.finish_drag();
             return false;
         };
         let Ok(payload) = payload.try_borrow::<QueueDragPayload>() else {
+            group_drop.finish_drag();
             return false;
         };
-        if let Some(row) = row_weak.upgrade() {
-            row.remove_css_class("hesper-drawer-row-drop-target");
-        }
-        if !Rc::ptr_eq(&payload.group, &group) || !payload.is_autoplay {
+        group_drop.finish_drag();
+        if !Rc::ptr_eq(&payload.group, &group_drop) {
             return false;
+        }
+        if !payload.is_autoplay {
+            return true;
         }
         tx.try_send(UiAction::MoveQueueIndex {
             from: payload.index,
@@ -10393,33 +10608,31 @@ mod tests {
                     .compute_bounds(&*imp.collection_scroll)
                     .unwrap();
                 assert!(!imp.collection_queue_all_btn.get_visible());
-                assert!(imp.collection_more_btn.get_visible());
-                assert_eq!(play.height(), shuffle.height());
-                assert!(shuffle.width() > shuffle.height());
+                assert!(!imp.collection_more_btn.get_visible());
+                assert!(!imp.collection_library_btn.get_visible());
+                assert_eq!(shuffle.height(), 40.0);
+                assert_eq!(shuffle.width(), 40.0);
+                assert_eq!(play.height(), 40.0);
+                assert_eq!(shuffle.y(), play.y());
+                assert!(play.x() > shuffle.x() + shuffle.width());
+                let gap_left = play.x() - (shuffle.x() + shuffle.width());
+                assert!((gap_left - 10.0).abs() <= 0.5, "left action gap={gap_left}");
                 let title_b = imp
                     .collection_title_label
                     .compute_bounds(&*imp.collection_scroll)
                     .unwrap();
                 assert!(
-                    (play.x() - title_b.x()).abs() <= 0.5,
-                    "Play button x ({}) must left-align strictly with title x ({})",
-                    play.x(),
+                    (shuffle.x() - title_b.x()).abs() <= 0.5,
+                    "Action bar left edge ({}) must align with title x ({})",
+                    shuffle.x(),
                     title_b.x()
                 );
-                let actions_b = imp
-                    .collection_actions_box
-                    .compute_bounds(&*imp.collection_scroll)
-                    .unwrap();
-                assert_eq!(
-                    actions_b.y() + actions_b.height(),
-                    cover.y() + cover.height(),
-                    "at {width}px: actions={actions_b:?} play={play:?} shuffle={shuffle:?} cover={cover:?}"
+                assert_eq!(play.y() + play.height(), cover.y() + cover.height());
+                assert!(
+                    play.x() + play.width()
+                        <= width as f32 - TRACK_TABLE_CONTENT_MARGIN as f32 + 0.5,
+                    "play button must not clip at {width}px: play={play:?}"
                 );
-                if width >= 650 {
-                    assert_eq!(play.y(), shuffle.y());
-                    assert!(shuffle.x() > play.x() + play.width());
-                    assert_eq!(play.y() + play.height(), cover.y() + cover.height());
-                }
                 let song_heading = header.child_at(2, 0).unwrap().first_child().unwrap();
                 let row_cover = row.child_at(1, 0).unwrap();
                 let row_title = row
@@ -10512,6 +10725,34 @@ mod tests {
                 album_title_bounds.y(),
                 cover.y()
             );
+            // Album action bar: symmetric [Shuffle 40×40] — [Play 40px pill] — [Library 40×40], zero clipping at 500px
+            let alb_shuffle = imp
+                .collection_shuffle_btn
+                .compute_bounds(&*imp.collection_scroll)
+                .unwrap();
+            let alb_play = imp
+                .collection_play_all_btn
+                .compute_bounds(&*imp.collection_scroll)
+                .unwrap();
+            let alb_lib = imp
+                .collection_library_btn
+                .compute_bounds(&*imp.collection_scroll)
+                .unwrap();
+            assert!(!imp.collection_more_btn.get_visible());
+            assert_eq!((alb_shuffle.width(), alb_shuffle.height()), (40.0, 40.0));
+            assert_eq!(alb_play.height(), 40.0);
+            assert_eq!((alb_lib.width(), alb_lib.height()), (40.0, 40.0));
+            assert_eq!(alb_shuffle.y(), alb_play.y());
+            assert_eq!(alb_play.y(), alb_lib.y());
+            assert!(
+                ((alb_play.x() - (alb_shuffle.x() + alb_shuffle.width())) - 10.0).abs() <= 0.5
+                    && ((alb_lib.x() - (alb_play.x() + alb_play.width())) - 10.0).abs() <= 0.5,
+                "album action bar must keep symmetric 10px spacing: shuffle={alb_shuffle:?} play={alb_play:?} lib={alb_lib:?}"
+            );
+            assert!(
+                alb_lib.x() + alb_lib.width() <= 500.0 - TRACK_TABLE_CONTENT_MARGIN as f32 + 0.5,
+                "album library button clipped at 500px: {alb_lib:?}"
+            );
             for metadata in [
                 imp.collection_release_date.upcast_ref::<gtk::Widget>(),
                 imp.collection_track_summary.upcast_ref(),
@@ -10600,9 +10841,9 @@ mod tests {
                 let track_button = player_bar.open_lyrics_button();
                 player_bar.track_title_label().set_label("Short Track");
                 player_bar.track_subtitle_label().set_label("Artist");
-                win.imp().player_bar_bin.allocate(width, 84, -1, None);
+                win.imp().player_bar_bin.allocate(width, 85, -1, None);
                 // The breakpoint bin defers allocating its updated child until the next frame.
-                player_bar.allocate(width, 84, -1, None);
+                player_bar.allocate(width, 85, -1, None);
 
                 let short_width = track_button.width();
                 let short_bounds = track_button.compute_bounds(player_bar).unwrap();
@@ -10615,7 +10856,7 @@ mod tests {
                     .track_title_label()
                     .set_label(&"Long Track Name ".repeat(12));
 
-                player_bar.allocate(width, 84, -1, None);
+                player_bar.allocate(width, 85, -1, None);
 
                 let (_, long_natural, _, _) =
                     track_button.measure(gtk::Orientation::Horizontal, -1);
@@ -10637,14 +10878,34 @@ mod tests {
                     (center - width as f32 / 2.0).abs() <= 0.5,
                     "play button is centered at {center}px on a {width}px bar"
                 );
+                let artwork_bounds = player_bar
+                    .artwork_frame()
+                    .compute_bounds(player_bar)
+                    .unwrap();
+                let meta_bounds = player_bar
+                    .track_meta_box()
+                    .compute_bounds(player_bar)
+                    .unwrap();
                 let card_center_y = short_bounds.y() + short_bounds.height() / 2.0;
+                let artwork_center_y = artwork_bounds.y() + artwork_bounds.height() / 2.0;
+                let meta_center_y = meta_bounds.y() + meta_bounds.height() / 2.0;
                 let play_center_y = bounds.y() + bounds.height() / 2.0;
-                let seek_bounds = player_bar.seek_scale().compute_bounds(player_bar).unwrap();
-                let seek_center_y = seek_bounds.y() + seek_bounds.height() / 2.0;
-                let controls_center_y = (seek_center_y + player_bar.height() as f32) / 2.0;
+                // Visible opaque player bar begins at y = 7px (below the 1px border / 2px seek trough)
+                // and ends at y = height (85px), so its true center is (7 + 85) / 2 = 46px.
+                let bar_visible_top_y = 7.0_f32;
+                let controls_center_y = (bar_visible_top_y + player_bar.height() as f32) / 2.0;
+                let top_margin = short_bounds.y() - bar_visible_top_y;
+                let bottom_margin =
+                    player_bar.height() as f32 - (short_bounds.y() + short_bounds.height());
                 assert!(
-                    (card_center_y - controls_center_y).abs() <= 0.5,
-                    "now playing card vertical center {card_center_y}px deviates from {controls_center_y}px at {width}px"
+                    (top_margin - bottom_margin).abs() <= 0.5,
+                    "player bar top margin ({top_margin}px) != bottom margin ({bottom_margin}px) at {width}px"
+                );
+                assert!(
+                    (card_center_y - controls_center_y).abs() <= 0.5
+                        && (artwork_center_y - controls_center_y).abs() <= 0.5
+                        && (meta_center_y - controls_center_y).abs() <= 0.5,
+                    "left section vertical centers (card={card_center_y}, art={artwork_center_y}, meta={meta_center_y}) deviate from {controls_center_y}px at {width}px"
                 );
                 assert!(
                     (card_center_y - play_center_y).abs() <= 0.5,
@@ -10659,6 +10920,25 @@ mod tests {
                     (right_center_y - controls_center_y).abs() <= 0.5,
                     "right control group vertical center {right_center_y}px deviates from {controls_center_y}px at {width}px"
                 );
+                if width >= 900 {
+                    let time_bounds = player_bar
+                        .position_label()
+                        .parent()
+                        .unwrap()
+                        .compute_bounds(player_bar)
+                        .unwrap();
+                    let quality_bounds = player_bar
+                        .quality_menu_button()
+                        .compute_bounds(player_bar)
+                        .unwrap();
+                    assert!(
+                        (time_bounds.center().y() - controls_center_y).abs() <= 0.5
+                            && (quality_bounds.center().y() - controls_center_y).abs() <= 0.5,
+                        "right time ({}) / quality ({}) centers deviate from {controls_center_y}px",
+                        time_bounds.center().y(),
+                        quality_bounds.center().y()
+                    );
+                }
                 let left_margin = short_bounds.x();
                 let right_margin = width as f32 - (queue_bounds.x() + queue_bounds.width());
                 assert!(
@@ -11472,21 +11752,15 @@ mod tests {
             win.set_lyrics_show_translations(true);
             assert!(lv.show_translations());
 
-            // 验证全屏歌词页 4 项 SPlayer-Next 体验打磨：SlideUpDown 转场、顶栏居中收起胶囊、歌词显隐开关/纯音乐居中海报、暂停缩放与静止隐藏光标
+            // 验证全屏歌词页体验：SlideUpDown 转场、顶栏无冗余中央小横条、歌词显隐开关/纯音乐居中海报、暂停缩放与静止隐藏光标
             assert_eq!(
                 win.imp().root_view_stack.transition_type(),
                 gtk::StackTransitionType::SlideUpDown
             );
             assert_eq!(win.imp().root_view_stack.transition_duration(), 360);
-            assert_eq!(
-                win.lyrics_page().top_collapse_handle_btn().parent().as_ref(),
-                Some(win.lyrics_page().top_bar().upcast_ref::<gtk::Widget>())
-            );
-            while win.action_receiver().try_recv().is_ok() {}
-            win.lyrics_page().top_collapse_handle_btn().emit_clicked();
-            assert_eq!(
-                win.action_receiver().try_recv().ok(),
-                Some(UiAction::SetLyricsOpen(false))
+            assert!(
+                win.lyrics_page().top_bar().center_widget().is_none(),
+                "fullscreen top bar must not contain a center collapse pill"
             );
 
             // 歌词显隐开关已移至顶栏左上角，右下角改为 Popover 音量按钮；窄屏与海报模式下均保持绝对居中且 <= 500px
@@ -12421,6 +12695,11 @@ mod tests {
                         release_date: Some("2024-05-31".into()),
                         track_count: Some(9),
                         copyright: Some("℗ 2024 Example Records".into()),
+                        audio_traits: vec![
+                            "atmos".into(),
+                            "lossless".into(),
+                            "hi-res-lossless".into(),
+                        ],
                     }),
                     tracks: vec![top_song.clone()],
                 },
@@ -12437,8 +12716,34 @@ mod tests {
             );
             assert_eq!(
                 win.imp().collection_subtitle_label.label(),
-                "Electronic · 2024 · Hi-Res Lossless · 9 songs"
+                "Electronic · 2024 · 9 songs"
             );
+            assert!(win.imp().collection_audio_badges_box.get_visible());
+            let mut rendered_badges = Vec::new();
+            let mut badge_child = win.imp().collection_audio_badges_box.first_child();
+            while let Some(child) = badge_child {
+                badge_child = child.next_sibling();
+                if let Some(fb_child) = child.downcast_ref::<gtk::FlowBoxChild>()
+                    && let Some(row) = fb_child.child().and_downcast::<gtk::Box>()
+                    && let Some(img) = row.first_child().and_downcast::<gtk::Image>()
+                    && let Some(lbl) = img.next_sibling().and_downcast::<gtk::Label>()
+                {
+                    rendered_badges.push((
+                        img.icon_name().map(|s| s.to_string()).unwrap_or_default(),
+                        lbl.label().to_string(),
+                    ));
+                }
+            }
+            assert_eq!(
+                rendered_badges,
+                vec![
+                    ("hesper-dolby-atmos-symbolic".to_string(), "Dolby Atmos".to_string()),
+                    ("hesper-lossless-symbolic".to_string(), "Hi-Res Lossless".to_string()),
+                ],
+                "Hi-Res Lossless must suppress plain Lossless and keep Atmos + Hi-Res"
+            );
+            assert!(!win.imp().collection_more_btn.get_visible());
+            assert!(win.imp().artist_more_btn.get_visible());
             assert!(win.imp().collection_complete_btn.get_visible());
             assert!(win.imp().collection_library_btn.get_sensitive());
             assert_eq!(
@@ -14164,7 +14469,7 @@ mod tests {
 
             // Collapse split view as in 750-789px Hyprland narrow tile and measure every page.
             imp.split_view.set_collapsed(true);
-            imp.player_bar_bin.allocate(780, 84, -1, None);
+            imp.player_bar_bin.allocate(780, 85, -1, None);
             let mut max_toast_min = 0;
             for (name, page) in [
                 ("Search", SidebarPage::Search),
@@ -14217,8 +14522,8 @@ mod tests {
             assert!(art_uncol_min <= 750);
 
             // Check narrow player_bar (< 800px) hides quality badge & time, keeps volume + queue visible.
-            imp.player_bar_bin.allocate(780, 84, -1, None);
-            imp.player_bar.allocate(780, 84, -1, None);
+            imp.player_bar_bin.allocate(780, 85, -1, None);
+            imp.player_bar.allocate(780, 85, -1, None);
             assert!(!imp.player_bar.quality_menu_button().get_visible());
             assert!(imp.player_bar.queue_drawer_button().get_visible());
             assert!(imp.player_bar.imp().volume_menu_button.get_visible());
@@ -15952,8 +16257,8 @@ mod tests {
             );
             let gap_after_manual = div_child_b.y() - (q_outer_b.y() + q_outer_b.height());
             assert!(
-                (gap_after_manual - 16.0).abs() <= 0.5,
-                "expected 16px spacing above divider after manual row, got {gap_after_manual}px"
+                (gap_after_manual - 12.0).abs() <= 0.5,
+                "expected unified 12px spacing above divider after manual row, got {gap_after_manual}px"
             );
             let gap_div_to_autoplay = q_outer2_b.y() - (div_child_b.y() + div_child_b.height());
             assert!(
@@ -16273,6 +16578,10 @@ mod tests {
             assert_eq!(man_outer.observe_controllers().n_items(), 1);
             assert_eq!(ap_outer.observe_controllers().n_items(), 1);
             let man_stack = man_outer.last_child().and_downcast::<gtk::Stack>().unwrap();
+            let man_dur = man_stack
+                .child_by_name("duration")
+                .and_downcast::<gtk::Label>()
+                .unwrap();
             let man_remove = man_stack
                 .child_by_name("actions")
                 .and_downcast::<gtk::Button>()
@@ -16281,6 +16590,25 @@ mod tests {
                 man_remove.icon_name().as_deref(),
                 Some("list-remove-symbolic")
             );
+            let dur_b = man_dur.compute_bounds(&drawer_box).unwrap();
+            man_stack.set_visible_child_name("actions");
+            layout_drawer();
+            let remove_b = man_remove.compute_bounds(&drawer_box).unwrap();
+            assert_eq!((remove_b.width(), remove_b.height()), (26.0, 26.0));
+            assert!(
+                ((remove_b.x() + remove_b.width()) - (dur_b.x() + dur_b.width())).abs() <= 0.5,
+                "remove button right edge ({}) must align with duration right edge ({})",
+                remove_b.x() + remove_b.width(),
+                dur_b.x() + dur_b.width()
+            );
+            assert!(
+                (remove_b.center().y() - dur_b.center().y()).abs() <= 0.5,
+                "remove button vertical center ({}) must align with duration vertical center ({})",
+                remove_b.center().y(),
+                dur_b.center().y()
+            );
+            man_stack.set_visible_child_name("duration");
+            layout_drawer();
 
             // ScrolledWindow spans full drawer width while list rows keep symmetric 12px left/right margins
             let scroll_parent = imp.drawer_up_next_list.parent().unwrap().parent().unwrap();

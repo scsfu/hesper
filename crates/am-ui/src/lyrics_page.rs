@@ -759,8 +759,6 @@ mod imp {
         #[template_child]
         pub top_bar: TemplateChild<gtk::CenterBox>,
         #[template_child]
-        pub top_collapse_handle_btn: TemplateChild<gtk::Button>,
-        #[template_child]
         pub collapse_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub fullscreen_button: TemplateChild<gtk::Button>,
@@ -944,7 +942,6 @@ mod imp {
                 root_overlay: Default::default(),
                 foreground_box: Default::default(),
                 top_bar: Default::default(),
-                top_collapse_handle_btn: Default::default(),
                 collapse_button: Default::default(),
                 fullscreen_button: Default::default(),
                 lyrics_settings_button: Default::default(),
@@ -1320,13 +1317,6 @@ impl HesperLyricsPage {
 
         let page_weak = self.downgrade();
         imp.collapse_button.connect_clicked(move |_| {
-            if let Some(page) = page_weak.upgrade() {
-                page.emit_action(UiAction::SetLyricsOpen(false));
-            }
-        });
-
-        let page_weak = self.downgrade();
-        imp.top_collapse_handle_btn.connect_clicked(move |_| {
             if let Some(page) = page_weak.upgrade() {
                 page.emit_action(UiAction::SetLyricsOpen(false));
             }
@@ -2645,10 +2635,6 @@ impl HesperLyricsPage {
         &self.imp().top_bar
     }
 
-    pub fn top_collapse_handle_btn(&self) -> &gtk::Button {
-        &self.imp().top_collapse_handle_btn
-    }
-
     pub(crate) fn fullscreen_button(&self) -> &gtk::Button {
         &self.imp().fullscreen_button
     }
@@ -3025,7 +3011,10 @@ mod tests {
             let imp = page.imp();
             let settings = imp.lyrics_settings_button.first_child().unwrap();
             let volume = imp.volume_menu_button.first_child().unwrap();
-            let pill = imp.top_collapse_handle_btn.child().unwrap();
+            assert!(
+                imp.top_bar.center_widget().is_none(),
+                "fullscreen top bar must not render a center horizontal collapse pill"
+            );
             page.set_position_ms(3_723_000, 7_200_000);
             let controls = [
                 ("lyrics", imp.lyrics_visibility_toggle.upcast_ref()),
@@ -3074,14 +3063,6 @@ mod tests {
                     center_controls.center().y(),
                 );
 
-                let pill = pill.compute_bounds(&page).unwrap();
-                assert_eq!(pill.center().y(), 42.0);
-                assert!(
-                    (pill.center().x() - width as f32 / 2.0).abs() <= 0.5,
-                    "top collapse pill horizontal center {}px != {}px at {width}px",
-                    pill.center().x(),
-                    width as f32 / 2.0
-                );
                 let play = imp.play_pause_button.compute_bounds(&page).unwrap();
                 assert!(
                     (play.center().x() - width as f32 / 2.0).abs() <= 0.5,
