@@ -783,6 +783,8 @@ mod imp {
         #[template_child]
         pub translations_switch: TemplateChild<gtk::Switch>,
         #[template_child]
+        pub translations_toggle: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
         pub lyrics_visibility_toggle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
         pub drawer_toggle_button: TemplateChild<gtk::ToggleButton>,
@@ -958,6 +960,7 @@ mod imp {
                 offset_plus_btn: Default::default(),
                 blend_mode_switch: Default::default(),
                 translations_switch: Default::default(),
+                translations_toggle: Default::default(),
                 lyrics_visibility_toggle: Default::default(),
                 drawer_toggle_button: Default::default(),
                 body_box: Default::default(),
@@ -1378,6 +1381,12 @@ impl HesperLyricsPage {
         });
 
         let page_weak = self.downgrade();
+        // Both controls share one preference and emit exactly one persistence action.
+        imp.translations_switch
+            .bind_property("active", &*imp.translations_toggle, "active")
+            .bidirectional()
+            .sync_create()
+            .build();
         imp.translations_switch.connect_active_notify(move |sw| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
@@ -2220,10 +2229,23 @@ impl HesperLyricsPage {
         self.sync_lyrics_visibility(prev_effective);
     }
 
+    fn sync_translation_availability(&self) {
+        let imp = self.imp();
+        let enabled = self.effective_lyrics_visible()
+            && imp
+                .lyrics_slot
+                .first_child()
+                .and_downcast::<LyricsView>()
+                .is_some_and(|view| view.has_translations());
+        imp.translations_toggle.set_sensitive(enabled);
+        imp.translations_switch.set_sensitive(enabled);
+    }
+
     fn sync_lyrics_visibility_toggle(&self) {
         let imp = self.imp();
         let available = self.lyrics_available();
         let visible = self.effective_lyrics_visible();
+        self.sync_translation_availability();
         imp.lyrics_visibility_toggle.set_sensitive(available);
         if imp.lyrics_visibility_toggle.is_active() != visible {
             let prev = imp.suppress_signals.replace(true);
@@ -2255,6 +2277,8 @@ impl HesperLyricsPage {
     pub fn set_lyrics_track_id(&self, track_id: Option<String>) {
         let imp = self.imp();
         if *imp.lyrics_track_id.borrow() == track_id {
+            // A localized document can replace the original for the same track.
+            self.sync_translation_availability();
             return;
         }
         let was_visible = self.effective_lyrics_visible();
@@ -2940,6 +2964,54 @@ mod tests {
             assert!(!page.effective_lyrics_visible());
             page.bind_snapshot(&playing_snapshot("i.next"));
             assert!(page.effective_lyrics_visible());
+        });
+    }
+
+    #[test]
+    fn translation_shortcut_tracks_available_lines_without_resetting_the_preference() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let page = HesperLyricsPage::new();
+            let lyrics = LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
+            page.mount_lyrics_view(&lyrics);
+            let (tx, rx) = async_channel::unbounded();
+            page.set_action_sender(tx);
+            let toggle = &page.imp().translations_toggle;
+            let setting = page.translations_switch();
+            let load = |id: &str, extra: &str| {
+                let xml = format!("<tt><body><div><p>Song{extra}</p></div></body></tt>");
+                lyrics.set_lyrics(Some(Arc::new(am_lyrics::parse_ttml(&xml).unwrap())));
+                page.set_lyrics_track_id(Some(id.to_owned()));
+            };
+            page.set_show_translations(false);
+            page.bind_snapshot(&playing_snapshot("first"));
+            load("first", "");
+            assert!(!toggle.is_sensitive() && !toggle.is_active());
+            load("first", r#"<span role="x-translation">译文</span>"#);
+            assert!(toggle.is_sensitive());
+            toggle.emit_clicked();
+            assert!(setting.is_active());
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::SetLyricsShowTranslations(true))
+            ));
+            page.set_user_lyrics_visible(false);
+            assert!(!toggle.is_sensitive() && toggle.is_active());
+            page.set_user_lyrics_visible(true);
+            load("next", r#"<span role="x-roman">romanization</span>"#);
+            assert!(!toggle.is_sensitive());
+            page.bind_snapshot(&playing_snapshot("next"));
+            assert!(toggle.is_sensitive() && toggle.is_active());
+            setting.set_active(false);
+            assert!(!toggle.is_active());
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::SetLyricsShowTranslations(false))
+            ));
+            page.set_show_translations(true);
+            page.set_has_lyrics(false);
+            assert!(!toggle.is_sensitive() && toggle.is_active());
+            assert!(rx.is_empty());
         });
     }
 

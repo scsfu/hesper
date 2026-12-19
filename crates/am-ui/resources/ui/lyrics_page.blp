@@ -705,6 +705,20 @@ template $HesperLyricsPage: Gtk.Widget {
           valign: center;
           styles ["hesper-lyrics-bottom-side", "hesper-lyrics-tools"]
 
+          Gtk.ToggleButton translations_toggle {
+            sensitive: false;
+            tooltip-text: "Show Translations";
+            focus-on-click: false;
+            width-request: 36;
+            height-request: 36;
+            valign: center;
+            styles ["flat", "hesper-lyrics-corner-btn"]
+            child: Gtk.Image {
+              icon-name: "hesper-translate-symbolic";
+              pixel-size: 16;
+            };
+          }
+
           Gtk.ToggleButton lyrics_visibility_toggle {
             icon-name: "media-view-subtitles-symbolic";
             sensitive: false;

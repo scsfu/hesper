@@ -960,6 +960,21 @@ impl LyricsView {
     }
 
     #[must_use]
+    pub fn has_translations(&self) -> bool {
+        self.imp().lyrics.borrow().as_ref().is_some_and(|lyrics| {
+            lyrics.lines.iter().any(|line| {
+                [&line.translations, &line.transliterations]
+                    .iter()
+                    .any(|variants| {
+                        variants
+                            .first()
+                            .is_some_and(|(_, text)| !text.trim().is_empty())
+                    })
+            })
+        })
+    }
+
+    #[must_use]
     pub fn has_clock_reader(&self) -> bool {
         self.imp().clock_reader.borrow().is_some()
     }
