@@ -5,18 +5,13 @@ use std::net::IpAddr;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use am_core::{
-    BitPerfectBadge, LyricsOffsetStore, NonBitPerfectReason, OutputRouteMode, PlaybackError,
-};
+use am_core::{LyricsOffsetStore, NonBitPerfectReason, OutputRouteMode};
 use gtk4 as gtk;
 use gtk4::{CompositeTemplate, gdk, gio, glib};
 use libadwaita as adw;
 use url::{Host, Url};
 
-use crate::badges::{
-    BadgeDetails, describe_badge, describe_clock_mismatch, describe_playback_error,
-    format_hires_pipewire_guide,
-};
+use crate::badges::{BadgeDetails, describe_clock_mismatch, format_hires_pipewire_guide};
 use crate::window::UiAction;
 
 pub const OFFSET_MIN_MS: i32 = -2_000;
@@ -1624,20 +1619,6 @@ pub fn present_clock_mismatch_dialog(
     action_tx: Option<async_channel::Sender<UiAction>>,
 ) {
     let details = describe_clock_mismatch(requested_hz, actual_hz, reason);
-    present_badge_details_alert(parent, &details, action_tx);
-}
-
-/// 点击音质徽章时弹出完整状态说明与 `99-hesper-hires.conf` 指引。
-pub fn present_badge_details_dialog(
-    parent: &impl IsA<gtk::Widget>,
-    badge: &BitPerfectBadge,
-    playback_error: Option<&PlaybackError>,
-    action_tx: Option<async_channel::Sender<UiAction>>,
-) {
-    let details = match playback_error {
-        Some(err) => describe_playback_error(err),
-        None => describe_badge(badge),
-    };
     present_badge_details_alert(parent, &details, action_tx);
 }
 

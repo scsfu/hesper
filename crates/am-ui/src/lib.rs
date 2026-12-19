@@ -26,8 +26,8 @@ pub use dialogs::{
     ALL_OUTPUT_ROUTE_MODES, AuthStatus, AuthTokenState, DialogKind, HesperAccountPage,
     HesperSettingsPage, OFFSET_MAX_MS, OFFSET_MIN_MS, OFFSET_STEP_MS, OffsetState, WrapperHealth,
     WrapperHealthState, WrapperUrlError, clamp_offset_ms, format_offset_sink_subtitle,
-    present_badge_details_dialog, present_clock_mismatch_dialog, present_hires_guide_dialog,
-    route_mode_display_label, validate_wrapper_loopback_url,
+    present_clock_mismatch_dialog, present_hires_guide_dialog, route_mode_display_label,
+    validate_wrapper_loopback_url,
 };
 pub use eq_indicator::{HesperEqIndicator, TRACK_PLAYING_EQ_ICON};
 pub use i18n_ui::apply_widget_tree_translations;
@@ -222,7 +222,7 @@ mod tests {
         assert!(css.contains(".hesper-drawer-list"));
         assert!(css.contains(".hesper-drawer-mode-pill"));
         assert!(css.contains(".hesper-lyrics-page-fg"));
-        assert!(css.contains("button.hesper-lyrics-quality-badge"));
+        assert!(css.contains("menubutton.hesper-lyrics-quality-badge > button"));
         assert!(css.contains(":focus:not(:focus-visible)"));
         assert!(css.contains("button.favorite-btn"));
         assert!(css.contains("min-width: 32px;"));

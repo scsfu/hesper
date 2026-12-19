@@ -30,6 +30,10 @@ pub const CONTROLS_IDLE_HIDE_DELAY_MS: u64 = 2_500;
 
 const NARROW_LYRICS_WIDTH: i32 = 880;
 const COMPACT_COVER_SIDE: i32 = 92;
+// Both right-hand toolbars have a 24px inset and three 36px buttons.
+const RIGHT_TOOLS_EXTENT: i32 = 24 + 3 * 36 + 2 * 8;
+const TRANSPORT_BUTTONS_WIDTH: i32 = 32 + 36 + 44 + 36 + 32;
+
 // GTK blur radius (about twice the CSS sigma).
 const MAX_LYRICS_DEFOCUS_RADIUS: f64 = 12.0;
 
@@ -795,6 +799,8 @@ mod imp {
         #[template_child]
         pub meta_header_box: TemplateChild<gtk::Box>,
         #[template_child]
+        pub transport_row: TemplateChild<gtk::Box>,
+        #[template_child]
         pub controls_reveal_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub cover_frame: TemplateChild<HesperArtworkFrame>,
@@ -807,7 +813,7 @@ mod imp {
         #[template_child]
         pub secondary_meta_box: TemplateChild<gtk::Box>,
         #[template_child]
-        pub quality_badge_button: TemplateChild<gtk::Button>,
+        pub quality_badge_button: TemplateChild<gtk::MenuButton>,
         #[template_child]
         pub quality_dot: TemplateChild<gtk::Box>,
         #[template_child]
@@ -960,6 +966,7 @@ mod imp {
                 left_clamp: Default::default(),
                 left_inner_box: Default::default(),
                 meta_header_box: Default::default(),
+                transport_row: Default::default(),
                 controls_reveal_box: Default::default(),
                 cover_frame: Default::default(),
                 meta_text_box: Default::default(),
@@ -1154,6 +1161,20 @@ mod imp {
                 return;
             }
             self.root_overlay.allocate(width, height, baseline, None);
+            // Keep the reading inset inside the scroll range. Measure after allocation
+            // so the cover size, metadata height and paused scale are all accounted for.
+            if self.lyrics_slot.is_visible()
+                && let Some(lyrics) = self.lyrics_slot.first_child().and_downcast::<LyricsView>()
+            {
+                let top = if self.narrow.get() {
+                    0.0
+                } else {
+                    self.cover_frame
+                        .compute_bounds(&lyrics)
+                        .map_or(0.0, |rect| f64::from(rect.y().max(0.0)))
+                };
+                lyrics.set_unsynced_top_padding(top);
+            }
             if self.last_alloc_size.get() != (width, height)
                 || self.known_size.get() != (width, height)
             {
@@ -1238,7 +1259,7 @@ impl HesperLyricsPage {
                 self.apply_lyrics_layout_mode();
             }
         } else {
-            self.apply_narrow_seek_width(width);
+            self.apply_narrow_controls_layout(width);
             if self.is_poster_mode()
                 && compute_poster_cover_side(width, height) != imp.last_cover_side.get()
             {
@@ -1247,10 +1268,12 @@ impl HesperLyricsPage {
         }
     }
 
-    fn apply_narrow_seek_width(&self, viewport_width: i32) {
+    fn apply_narrow_controls_layout(&self, viewport_width: i32) {
         let imp = self.imp();
-        // Leave room for both timestamps and the larger right corner group
-        // without letting the seek row shift away from the window center.
+        // The seek row sits below the corner buttons. Only the five transport
+        // controls need to fit between their mirrored inner edges (148px per side).
+        let available = viewport_width - 2 * RIGHT_TOOLS_EXTENT - TRANSPORT_BUTTONS_WIDTH;
+        imp.transport_row.set_spacing((available / 4).clamp(2, 14));
         let width = (viewport_width / 4 * 2 - 80).clamp(170, 360);
         if imp.last_seek_bar_w.replace(width) != width {
             imp.seek_scale.set_width_request(width);
@@ -1275,6 +1298,7 @@ impl HesperLyricsPage {
         imp.left_clamp.set_maximum_size(cover_side);
         imp.cover_frame.set_responsive_size(120, cover_side);
         imp.left_inner_box.set_size_request(cover_side, -1);
+        imp.transport_row.set_spacing(14);
         imp.seek_scale.set_width_request(metrics.seek_bar_width);
     }
 
@@ -1606,6 +1630,13 @@ impl HesperLyricsPage {
                 }
             });
 
+        let page_weak_quality = self.downgrade();
+        imp.quality_badge_button.connect_active_notify(move |_| {
+            if let Some(page) = page_weak_quality.upgrade() {
+                page.sync_any_popover_open();
+            }
+        });
+
         let page_weak_vol_pop = self.downgrade();
         imp.volume_popover.connect_visible_notify(move |_| {
             if let Some(page) = page_weak_vol_pop.upgrade() {
@@ -1689,7 +1720,8 @@ impl HesperLyricsPage {
         let imp = self.imp();
         let open = imp.track_more_popover.is_visible()
             || imp.lyrics_settings_popover.is_visible()
-            || imp.volume_popover.is_visible();
+            || imp.volume_popover.is_visible()
+            || imp.quality_badge_button.is_active();
         let action = imp.reveal_state.borrow_mut().set_popover_open(open);
         self.apply_reveal_timer_action(action);
     }
@@ -2349,11 +2381,17 @@ impl HesperLyricsPage {
             &*imp.quality_badge_button,
             compact_header.then_some(&*imp.artist_row),
         );
+        imp.cover_frame.set_valign(if compact_header {
+            gtk::Align::Start
+        } else {
+            gtk::Align::Center
+        });
         if compact_header {
             imp.meta_header_box
                 .set_margin_start(NARROW_FULLSCREEN_LYRICS_INSET_PX);
-            imp.meta_header_box
-                .set_margin_end(NARROW_FULLSCREEN_LYRICS_INSET_PX);
+            // Keep a 12px gap before the three top-right controls, even while
+            // the track menu is loading or the toolbar is fading.
+            imp.meta_header_box.set_margin_end(RIGHT_TOOLS_EXTENT + 12);
             imp.left_clamp.set_tightening_threshold(NARROW_LYRICS_WIDTH);
             imp.meta_header_box
                 .add_css_class("hesper-lyrics-compact-header");
@@ -2403,9 +2441,12 @@ impl HesperLyricsPage {
             imp.last_col_gap.set(0);
             imp.left_width_guide.set_content_width(0);
             imp.left_inner_box.set_size_request(-1, -1);
-            self.apply_narrow_seek_width(vw);
-            imp.foreground_box
-                .set_margin_top(if compact_header { 60 } else { 0 });
+            self.apply_narrow_controls_layout(vw);
+            imp.foreground_box.set_margin_top(if compact_header {
+                NARROW_FULLSCREEN_LYRICS_INSET_PX
+            } else {
+                0
+            });
             imp.foreground_box
                 .set_margin_bottom(if compact_header { 12 } else { 0 });
             imp.foreground_box.set_spacing(0);
@@ -2722,7 +2763,7 @@ impl HesperLyricsPage {
         self.imp().cursor_hidden.get()
     }
 
-    pub fn quality_badge_button(&self) -> &gtk::Button {
+    pub fn quality_badge_button(&self) -> &gtk::MenuButton {
         &self.imp().quality_badge_button
     }
 
@@ -2992,16 +3033,31 @@ mod tests {
                     .unwrap()
                     .x();
                 assert_eq!(cover_page_x, cover_x);
-                let header_right = graphene::Point::new(imp.meta_header_box.width() as f32, 0.0);
-                let right_x = imp
-                    .meta_header_box
-                    .compute_point(&lyrics, &header_right)
+                let cover = page.cover_frame().compute_bounds(&page).unwrap();
+                let collapse = imp
+                    .collapse_button
+                    .first_child()
                     .unwrap()
-                    .x();
-                assert_eq!(
-                    width as f32 - right_x,
-                    NARROW_FULLSCREEN_LYRICS_INSET_PX as f32
+                    .compute_bounds(&page)
+                    .unwrap();
+                let fullscreen = imp
+                    .fullscreen_button
+                    .first_child()
+                    .unwrap()
+                    .compute_bounds(&page)
+                    .unwrap();
+                // GtkImage centers the 16px artwork. Adwaita's chevron uses
+                // the inner 14px, whereas the fullscreen corners fill all 16px.
+                assert_eq!(cover.x(), collapse.center().x() - 7.0);
+                assert_eq!(cover.y(), fullscreen.center().y() - 8.0);
+                assert_eq!(cover.y(), cover.x());
+                let title = imp.title_label.compute_bounds(&page).unwrap();
+                assert!(
+                    title.x() + title.width() + 12.0
+                        <= imp.fullscreen_button.compute_bounds(&page).unwrap().x()
                 );
+                let column = lyrics.compute_bounds(&page).unwrap();
+                assert!((column.y() - cover.y() - cover.height() - 12.0).abs() <= 1.0);
             };
 
             allocate(500);
@@ -3036,21 +3092,6 @@ mod tests {
                 (COMPACT_COVER_SIDE, COMPACT_COVER_SIDE)
             );
             assert_narrow_insets(879);
-            let cover_below_top_bar = page
-                .cover_frame()
-                .compute_point(&*imp.top_bar, &graphene::Point::zero())
-                .unwrap()
-                .y()
-                - imp.top_bar.height() as f32;
-            assert!(
-                cover_below_top_bar >= 23.5,
-                "cover_below_top_bar={cover_below_top_bar} top_bar_h={} fg_mt={} cover_b={:?} top_bar_b={:?}",
-                imp.top_bar.height(),
-                imp.foreground_box.margin_top(),
-                page.cover_frame().compute_bounds(&page),
-                imp.top_bar.compute_bounds(&page),
-            );
-
             page.set_has_lyrics(false);
             allocate(879);
             assert!(page.is_poster_mode());
@@ -3110,7 +3151,7 @@ mod tests {
                 let right_x = width as f32 - 24.0 - 36.0;
                 let bottom_y = height as f32 - 24.0 - 36.0;
                 let positions = [
-                    (24.0, 24.0),
+                    (right_x - 2.0 * (36.0 + 8.0), bottom_y),
                     (right_x - 36.0 - 8.0, 24.0),
                     (right_x, 24.0),
                     (24.0, bottom_y),
@@ -3127,6 +3168,12 @@ mod tests {
                     );
                 }
 
+                let transport = imp.transport_row.compute_bounds(&page).unwrap();
+                let tools = imp.lyrics_visibility_toggle.compute_bounds(&page).unwrap();
+                assert!(
+                    transport.x() + transport.width() <= tools.x(),
+                    "{width}: {transport:?} overlaps {tools:?}"
+                );
                 let center_controls = imp
                     .play_pause_button
                     .parent()
@@ -3184,7 +3231,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_artwork_and_lyrics_ink_start_at_the_same_x() {
+    fn unsynced_lyrics_ink_aligns_with_the_artwork_across_breakpoints() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let page = HesperLyricsPage::new();
@@ -3210,16 +3257,14 @@ mod tests {
             let window = gtk::Window::builder().child(&page).build();
             window.present();
 
-            for width in [500, 800, 879] {
+            for width in [500, 800, 879, 880, 1280, 500] {
                 page.prepare_for_window_size(width, 800);
                 page.allocate(width, 800, -1, None);
                 let picture = page.cover_frame().picture().unwrap();
                 assert!(picture.is_mapped());
-                let picture_x = picture
+                let picture_origin = picture
                     .compute_point(&lyrics, &graphene::Point::zero())
-                    .unwrap()
-                    .x();
-                assert_eq!(picture_x, NARROW_FULLSCREEN_LYRICS_INSET_PX as f32);
+                    .unwrap();
 
                 let snapshot = gtk::Snapshot::new();
                 lyrics.parent().unwrap().snapshot_child(&lyrics, &snapshot);
@@ -3244,7 +3289,26 @@ mod tests {
                     })
                     .min()
                     .unwrap();
-                assert_eq!(text_x as f32, picture_x, "{width}px window");
+                let text_y = pixels
+                    .chunks_exact(stride)
+                    .position(|row| {
+                        row.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|pixel| u32::from_ne_bytes(*pixel) >> 24 > 32)
+                    })
+                    .unwrap() as f32;
+                if width < NARROW_LYRICS_WIDTH {
+                    assert_eq!(picture_origin.x(), NARROW_FULLSCREEN_LYRICS_INSET_PX as f32);
+                    assert_eq!(text_x as f32, picture_origin.x(), "{width}px window");
+                    assert!(text_y <= 1.0, "narrow text_y={text_y}");
+                } else {
+                    assert!(
+                        (text_y - picture_origin.y()).abs() <= 1.0,
+                        "{width}px window: text_y={text_y} image_y={}",
+                        picture_origin.y()
+                    );
+                }
             }
             window.close();
         });

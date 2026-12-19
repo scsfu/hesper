@@ -1433,7 +1433,7 @@ button.hesper-track-trigger-btn:focus:not(:focus-visible),
 .hesper-lyrics-page button:focus:not(:focus-visible),
 .hesper-lyrics-page togglebutton:focus:not(:focus-visible),
 .hesper-lyrics-page menubutton > button:focus:not(:focus-visible),
-button.hesper-lyrics-quality-badge:focus:not(:focus-visible),
+menubutton.hesper-lyrics-quality-badge > button:focus:not(:focus-visible),
 button.favorite-btn:focus:not(:focus-visible) {
   outline-width: 0px;
   outline-color: transparent;
@@ -1530,6 +1530,7 @@ togglebutton.hesper-drawer-toggle:checked {
 
 .hesper-lyrics-top-bar {
   padding-top: 24px;
+  padding-left: 0;
 }
 
 .hesper-lyrics-floating-bar {
@@ -1538,6 +1539,24 @@ togglebutton.hesper-drawer-toggle:checked {
 
 .hesper-lyrics-floating-bar .hesper-lyrics-bottom-side {
   margin-top: 0px;
+}
+
+/* Adwaita's go-down glyph has a 1px inset inside its 16px viewBox. */
+button.hesper-lyrics-bottom-side > image {
+  transform: translateX(-1px);
+}
+
+.hesper-lyrics-tools > button.hesper-lyrics-corner-btn,
+.hesper-lyrics-tools > menubutton.hesper-lyrics-corner-btn > button {
+  background: transparent;
+  box-shadow: none;
+}
+
+.hesper-lyrics-tools > button:checked,
+.hesper-lyrics-tools > button:hover,
+.hesper-lyrics-tools > menubutton > button:hover,
+.hesper-lyrics-tools > menubutton > button:checked {
+  color: var(--accent-bg-color);
 }
 
 .hesper-floating-time-label {
@@ -1570,10 +1589,6 @@ togglebutton.hesper-drawer-toggle:checked {
   border-radius: 10px;
   background-color: alpha(currentColor, 0.08);
   box-shadow: 0px 0px 0px 1px rgba(255, 255, 255, 0.08), 0px 5px 16px rgba(0, 0, 0, 0.22), 0px 2px 5px rgba(0, 0, 0, 0.14);
-}
-
-.hesper-lyrics-compact-header {
-  padding-top: 24px;
 }
 
 .hesper-lyrics-compact-header .hesper-lyrics-track-title {
@@ -1666,7 +1681,7 @@ button.hesper-play-button.hesper-lyrics-play-button:hover {
   background-color: alpha(#141822, 0.18);
 }
 
-button.hesper-lyrics-quality-badge {
+menubutton.hesper-lyrics-quality-badge > button {
   border-radius: 5px;
   padding: 2px 7px;
   min-height: 20px;
@@ -1679,65 +1694,65 @@ button.hesper-lyrics-quality-badge {
   transition: background-color 220ms ease, color 220ms ease, opacity 220ms ease;
 }
 
-.hesper-lyrics-compact-header button.hesper-lyrics-quality-badge {
+.hesper-lyrics-compact-header menubutton.hesper-lyrics-quality-badge > button {
   border-radius: 9999px;
 }
 
-.hesper-light button.hesper-lyrics-quality-badge {
+.hesper-light menubutton.hesper-lyrics-quality-badge > button {
   border: none;
   background-color: alpha(#141822, 0.07);
   color: alpha(#141822, 0.74);
 }
 
-button.hesper-lyrics-quality-badge:hover {
+menubutton.hesper-lyrics-quality-badge > button:hover {
   background-color: alpha(white, 0.14);
 }
 
-.hesper-light button.hesper-lyrics-quality-badge:hover {
+.hesper-light menubutton.hesper-lyrics-quality-badge > button:hover {
   background-color: alpha(#141822, 0.12);
 }
 
-button.hesper-lyrics-quality-badge.hesper-quality-neutral {
+menubutton.hesper-lyrics-quality-badge.hesper-quality-neutral > button {
   color: alpha(white, 0.72);
   opacity: 0.90;
 }
 
-.hesper-light button.hesper-lyrics-quality-badge.hesper-quality-neutral {
+.hesper-light menubutton.hesper-lyrics-quality-badge.hesper-quality-neutral > button {
   color: alpha(#141822, 0.70);
   opacity: 0.90;
 }
 
-.hesper-dark button.hesper-lyrics-quality-badge.hesper-quality-green {
+.hesper-dark menubutton.hesper-lyrics-quality-badge.hesper-quality-green > button {
   border: none;
   background-color: alpha(white, 0.08);
   color: alpha(white, 0.76);
 }
 
-.hesper-light button.hesper-lyrics-quality-badge.hesper-quality-green {
+.hesper-light menubutton.hesper-lyrics-quality-badge.hesper-quality-green > button {
   border: none;
   background-color: alpha(#141822, 0.07);
   color: alpha(#141822, 0.76);
 }
 
-.hesper-dark button.hesper-lyrics-quality-badge.hesper-quality-yellow {
+.hesper-dark menubutton.hesper-lyrics-quality-badge.hesper-quality-yellow > button {
   border: none;
   background-color: rgba(246, 200, 92, 0.12);
   color: rgba(252, 224, 156, 0.88);
 }
 
-.hesper-light button.hesper-lyrics-quality-badge.hesper-quality-yellow {
+.hesper-light menubutton.hesper-lyrics-quality-badge.hesper-quality-yellow > button {
   border: none;
   background-color: rgba(180, 125, 0, 0.10);
   color: rgba(128, 82, 0, 0.88);
 }
 
-.hesper-dark button.hesper-lyrics-quality-badge.hesper-quality-error {
+.hesper-dark menubutton.hesper-lyrics-quality-badge.hesper-quality-error > button {
   border: none;
   background-color: rgba(248, 81, 73, 0.14);
   color: rgba(255, 184, 178, 0.90);
 }
 
-.hesper-light button.hesper-lyrics-quality-badge.hesper-quality-error {
+.hesper-light menubutton.hesper-lyrics-quality-badge.hesper-quality-error > button {
   border: none;
   background-color: rgba(207, 34, 46, 0.10);
   color: rgba(164, 14, 38, 0.88);

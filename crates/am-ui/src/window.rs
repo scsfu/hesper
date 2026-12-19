@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::artwork::HesperArtworkFrame;
 use crate::dialogs::{
     AuthStatus, HesperSettingsPage, OFFSET_STEP_MS, OffsetState, WrapperHealth,
-    present_badge_details_dialog, present_clock_mismatch_dialog,
+    present_clock_mismatch_dialog,
 };
 use crate::lyrics_page::{HesperLyricsPage, TrackMenuCapabilities};
 use crate::palette::{
@@ -2161,8 +2161,6 @@ mod imp {
         pub css_manager: OnceCell<DynamicCssManager>,
         pub action_tx: async_channel::Sender<UiAction>,
         pub action_rx: async_channel::Receiver<UiAction>,
-        pub active_badge: RefCell<BitPerfectBadge>,
-        pub active_error: RefCell<Option<PlaybackError>>,
         pub auth_status: RefCell<AuthStatus>,
         pub wrapper_health: RefCell<WrapperHealth>,
         pub offset_state: RefCell<OffsetState>,
@@ -2514,8 +2512,6 @@ mod imp {
                 css_manager: OnceCell::new(),
                 action_tx,
                 action_rx,
-                active_badge: RefCell::new(BitPerfectBadge::Inactive),
-                active_error: RefCell::new(None),
                 auth_status: RefCell::new(AuthStatus::default()),
                 wrapper_health: RefCell::new(WrapperHealth::default()),
                 offset_state: RefCell::new(OffsetState::default()),
@@ -3329,23 +3325,6 @@ impl HesperWindow {
                 }
             });
 
-        // 全屏沉浸歌词页交互式音质徽章按钮
-        let win_weak = self.downgrade();
-        imp.lyrics_page
-            .quality_badge_button()
-            .connect_clicked(move |_| {
-                if let Some(win) = win_weak.upgrade() {
-                    let badge = win.imp().active_badge.borrow().clone();
-                    let err = win.imp().active_error.borrow().clone();
-                    present_badge_details_dialog(
-                        &win,
-                        &badge,
-                        err.as_ref(),
-                        Some(win.imp().action_tx.clone()),
-                    );
-                }
-            });
-
         // 右侧轻量播放列表抽屉状态同步
         let win_weak = self.downgrade();
         imp.queue_drawer_split
@@ -3519,21 +3498,12 @@ impl HesperWindow {
 
     /// 更新底部音质/直通徽章展示。
     pub fn set_badge(&self, badge: &BitPerfectBadge) {
-        *self.imp().active_badge.borrow_mut() = badge.clone();
-        *self.imp().active_error.borrow_mut() = None;
         self.imp().player_bar.set_badge(badge);
     }
 
-    /// 将完整 [`PlaybackSnapshot`] 绑定到播放栏、全屏歌词页与活跃徽章/错误态。
+    /// 将完整 [`PlaybackSnapshot`] 绑定到播放栏与全屏歌词页。
     pub fn bind_playback_snapshot(&self, snapshot: &PlaybackSnapshot) {
         let imp = self.imp();
-        *imp.active_badge.borrow_mut() = snapshot.badge.clone();
-        if let PlaybackState::Error(err) = &snapshot.state {
-            *imp.active_error.borrow_mut() = Some(err.clone());
-        } else {
-            *imp.active_error.borrow_mut() = None;
-        }
-
         imp.player_bar.bind_snapshot(snapshot);
         imp.lyrics_page.bind_snapshot(snapshot);
 
@@ -7470,6 +7440,15 @@ impl HesperWindow {
     /// 切换主窗口顶层 `GtkStack` 的全屏沉浸歌词页（彻底避免弹窗遮罩掉帧与高度塌陷）。
     pub fn set_lyrics_open(&self, open: bool) {
         let imp = self.imp();
+        // 两页共用同一个弹窗及其音质选项、设备信息和严格模式信号。
+        let bar = imp.player_bar.quality_menu_button();
+        let page = imp.lyrics_page.quality_badge_button();
+        let (from, to) = if open { (bar, page) } else { (page, bar) };
+        if let Some(popover) = from.popover() {
+            from.popdown();
+            from.set_popover(None::<&gtk::Popover>);
+            to.set_popover(Some(&popover));
+        }
         if open {
             imp.lyrics_page
                 .prepare_for_window_size(self.width(), self.height());
@@ -8014,7 +7993,6 @@ impl HesperWindow {
             ?reason,
             "Strict Bit-Perfect ClockMismatch surfaced in UI"
         );
-        *self.imp().active_error.borrow_mut() = Some(err.clone());
         self.imp().player_bar.set_playback_error_badge(&err);
         present_clock_mismatch_dialog(
             self,
@@ -12542,8 +12520,13 @@ mod tests {
             );
 
             // 3. 顶层栈全屏歌词页 + 窄屏自适应 + 右侧抽屉
+            let bar_badge = win.player_bar().quality_menu_button();
+            let page_badge = win.lyrics_page().quality_badge_button();
+            let quality = bar_badge.popover().unwrap();
             win.set_lyrics_open(true);
             assert!(win.is_lyrics_open());
+            assert_eq!(page_badge.popover().as_ref(), Some(&quality));
+            assert!(bar_badge.popover().is_none());
             // 映射前 GTK 直接反映初始全屏请求，测试不依赖窗口管理器的异步响应。
             let fullscreen = win.lyrics_page().fullscreen_button();
             assert_eq!(
@@ -12591,6 +12574,8 @@ mod tests {
             fullscreen.emit_clicked();
             win.set_lyrics_open(false);
             assert!(!win.is_lyrics_open());
+            assert_eq!(bar_badge.popover().as_ref(), Some(&quality));
+            assert!(page_badge.popover().is_none());
             assert!(!win.is_fullscreen());
             win.fullscreen();
             win.set_lyrics_open(true);
@@ -12750,10 +12735,10 @@ mod tests {
                 "fullscreen top bar must not contain a center collapse pill"
             );
 
-            // 歌词显隐开关已移至顶栏左上角，右下角改为 Popover 音量按钮；窄屏与海报模式下均保持绝对居中且 <= 500px
+            // 右下角依次为歌词、音量、待播清单。
             assert_eq!(
-                win.lyrics_page().lyrics_visibility_toggle().parent().as_ref(),
-                Some(win.lyrics_page().top_bar().upcast_ref::<gtk::Widget>())
+                win.lyrics_page().lyrics_visibility_toggle().next_sibling().as_ref(),
+                Some(win.lyrics_page().volume_menu_button().upcast_ref::<gtk::Widget>())
             );
             assert!(
                 win.lyrics_page()
