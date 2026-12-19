@@ -3355,7 +3355,7 @@ impl HesperWindow {
             }
         });
 
-        let scroller = QueueDragAutoScroller::attach(&imp.drawer_up_next_scroll);
+        let scroller = QueueDragAutoScroller::attach(self);
         let _ = imp.queue_drag_scroller.set(scroller);
         self.setup_queue_list_drop_target();
 
@@ -9737,7 +9737,6 @@ fn queue_drop_destination(from: usize, target: usize, drop_below: bool) -> Optio
 }
 
 const QUEUE_DRAG_SCROLL_EDGE_PX: f64 = 52.0;
-const QUEUE_DRAG_SCROLL_MIN_PX_S: f64 = 150.0;
 const QUEUE_DRAG_SCROLL_MAX_PX_S: f64 = 840.0;
 
 fn queue_drag_scroll_velocity(y: f64, viewport_height: f64) -> f64 {
@@ -9745,21 +9744,10 @@ fn queue_drag_scroll_velocity(y: f64, viewport_height: f64) -> f64 {
         return 0.0;
     }
     let edge = QUEUE_DRAG_SCROLL_EDGE_PX.min(viewport_height * 0.35);
-    if edge <= 0.0 {
-        return 0.0;
-    }
-    if y < edge {
-        let ratio = ((edge - y) / edge).clamp(0.0, 1.0);
-        let mag = QUEUE_DRAG_SCROLL_MIN_PX_S
-            + (QUEUE_DRAG_SCROLL_MAX_PX_S - QUEUE_DRAG_SCROLL_MIN_PX_S) * ratio * ratio;
-        -mag
-    } else if y > viewport_height - edge {
-        let ratio = ((y - (viewport_height - edge)) / edge).clamp(0.0, 1.0);
-        QUEUE_DRAG_SCROLL_MIN_PX_S
-            + (QUEUE_DRAG_SCROLL_MAX_PX_S - QUEUE_DRAG_SCROLL_MIN_PX_S) * ratio * ratio
-    } else {
-        0.0
-    }
+    let distance = y.min(viewport_height - y);
+    let depth = (1.0 - distance / edge).clamp(0.0, 1.0);
+    let direction = if y < viewport_height * 0.5 { -1.0 } else { 1.0 };
+    direction * QUEUE_DRAG_SCROLL_MAX_PX_S * depth * depth
 }
 
 struct QueueDragAutoScroller {
@@ -9770,79 +9758,113 @@ struct QueueDragAutoScroller {
 }
 
 impl QueueDragAutoScroller {
-    fn attach(scroll: &gtk::ScrolledWindow) -> Rc<Self> {
+    fn attach(win: &HesperWindow) -> Rc<Self> {
         let scroller = Rc::new(Self {
-            scroll: scroll.downgrade(),
+            scroll: win.imp().drawer_up_next_scroll.downgrade(),
             velocity: Cell::new(0.0),
             tick: RefCell::new(None),
             pointer_y: Cell::default(),
         });
+        // Capture over the whole window, including the drawer header and the
+        // player bar. On leaving the surface keep the last edge velocity until
+        // re-entry, cancellation or drag-end. Wayland supplies no global pointer.
         let motion = gtk::DropControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
         let scroller_enter = Rc::clone(&scroller);
-        motion.connect_enter(move |_, _, y| {
-            scroller_enter.update_pointer_y(y);
-        });
+        motion.connect_enter(move |_, x, y| scroller_enter.update_pointer(x, y));
         let scroller_motion = Rc::clone(&scroller);
-        motion.connect_motion(move |_, _, y| {
-            scroller_motion.update_pointer_y(y);
-        });
-        let scroller_leave = Rc::clone(&scroller);
-        motion.connect_leave(move |_| {
-            scroller_leave.stop();
-        });
-        scroll.add_controller(motion);
+        motion.connect_motion(move |_, x, y| scroller_motion.update_pointer(x, y));
+        win.add_controller(motion);
         scroller
     }
 
-    fn update_pointer_y(self: &Rc<Self>, y: f64) {
+    fn update_pointer(self: &Rc<Self>, x: f64, y: f64) {
         let Some(scroll) = self.scroll.upgrade() else {
             self.stop();
             return;
         };
-        self.pointer_y.set(y);
-        let vel = queue_drag_scroll_velocity(y, f64::from(scroll.height()));
-        self.velocity.set(vel);
-        if vel.abs() < f64::EPSILON {
+        let Some(win) = scroll.root().and_downcast::<HesperWindow>() else {
+            return;
+        };
+        let Some(group) = win
+            .imp()
+            .active_queue_drag_group
+            .borrow()
+            .as_ref()
+            .cloned()
+            .filter(|group| group.is_dragging.get())
+        else {
+            return;
+        };
+        let Some(point) =
+            win.compute_point(&scroll, &gtk::graphene::Point::new(x as f32, y as f32))
+        else {
+            return;
+        };
+        if point.x() < 0.0 || point.x() > scroll.width() as f32 {
+            // Leaving sideways holds the existing preview in place.
             self.stop();
             return;
         }
+        let height = f64::from(scroll.height());
+        let y = f64::from(point.y()).clamp(0.0, height);
+        self.pointer_y.set(y);
+        self.update_slot(&scroll, &group);
+        let vel = queue_drag_scroll_velocity(y, height);
+        if vel == 0.0 {
+            self.stop();
+            return;
+        }
+        self.velocity.set(vel);
         if self.tick.borrow().is_some() {
             return;
         }
         let scroller_weak = Rc::downgrade(self);
+        let group_weak = Rc::downgrade(&group);
         let last_frame = Cell::new(glib::monotonic_time());
         let id = scroll.add_tick_callback(move |scroll, clock| {
             let Some(scroller) = scroller_weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if !scroll.is_mapped() {
-                scroller.tick.take();
-                return glib::ControlFlow::Break;
-            }
             let now = clock.frame_time();
             let dt = (now - last_frame.replace(now)).clamp(0, 50_000) as f64 / 1_000_000.0;
-            let vel = scroller.velocity.get() * dt;
-            let adj = scroll.vadjustment();
-            let lower = adj.lower();
-            let max_val = (adj.upper() - adj.page_size()).max(lower);
-            let next = (adj.value() + vel).clamp(lower, max_val);
-            if (next - adj.value()).abs() > 0.01 {
-                adj.set_value(next);
-                // A stationary pointer does not necessarily emit drag-motion while
-                // the content scrolls underneath it.
-                if let Some(win) = scroll.root().and_downcast::<HesperWindow>()
-                    && let Some(group) = win.imp().active_queue_drag_group.borrow().as_ref()
-                    && let Some(point) = scroll.compute_point(
-                        &*win.imp().drawer_up_next_list,
-                        &gtk::graphene::Point::new(0.0, scroller.pointer_y.get() as f32),
-                    )
-                {
-                    group.update_drop_from_y(f64::from(point.y()));
-                }
+            if scroll.is_mapped()
+                && let Some(group) = group_weak.upgrade()
+                && group.is_dragging.get()
+                && scroller.advance(scroll, &group, dt)
+            {
+                glib::ControlFlow::Continue
+            } else {
+                scroller.tick.take();
+                glib::ControlFlow::Break
             }
-            glib::ControlFlow::Continue
         });
         *self.tick.borrow_mut() = Some(id);
+    }
+
+    fn update_slot(&self, scroll: &gtk::ScrolledWindow, group: &QueueDragGroup) {
+        // The viewport's transform can still describe the previous frame after
+        // set_value(). Add the live adjustment to the fixed content coordinates.
+        if let Some(list) = group.list_weak.upgrade()
+            && let Some(content) = list.parent()
+            && let Some(origin) = list.compute_point(&content, &gtk::graphene::Point::zero())
+        {
+            let y = self.pointer_y.get() + scroll.vadjustment().value() - f64::from(origin.y());
+            group.update_drop_from_y(y);
+        }
+    }
+
+    fn advance(&self, scroll: &gtk::ScrolledWindow, group: &QueueDragGroup, dt: f64) -> bool {
+        let adj = scroll.vadjustment();
+        let lower = adj.lower();
+        let upper = (adj.upper() - adj.page_size()).max(lower);
+        let delta = self.velocity.get() * dt;
+        let next = (adj.value() + delta).clamp(lower, upper);
+        if next != adj.value() {
+            adj.set_value(next);
+            self.update_slot(scroll, group);
+        }
+        (self.velocity.get() < 0.0 && next > lower) || (self.velocity.get() > 0.0 && next < upper)
     }
 
     fn stop(&self) {
@@ -10097,7 +10119,7 @@ impl QueueDragGroup {
         if self.active_drop_choice.replace(Some(choice)) != Some(choice)
             && let Some(row) = self.rows.borrow()[source].row.upgrade()
         {
-            row.preview_slot(choice.insert_index);
+            row.preview_slot(source, choice.insert_index);
         }
         Some(choice)
     }
@@ -10173,9 +10195,10 @@ impl QueueDragGroup {
                 }
             });
         }
-        drop(tracks);
-        drop(rows);
-        self.finish_drag();
+        // The source still owns the ghost until drag-end. Discard the old
+        // insertion map so a late motion cannot move the committed rows.
+        self.active_drop_choice.set(None);
+        self.rest_bounds.borrow_mut().clear();
     }
 
     fn finish_drag(&self) {
@@ -10779,33 +10802,19 @@ impl HesperWindow {
             .set_sort_func(QueueRow::compare);
         let drop_target =
             gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
-        let win_enter = self.downgrade();
-        drop_target.connect_enter(move |_, _, y| {
-            if let Some(win) = win_enter.upgrade()
-                && let Some(group) = win.imp().active_queue_drag_group.borrow().as_ref().cloned()
-            {
-                group.update_drop_from_y(y);
-                return gdk::DragAction::MOVE;
-            }
-            gdk::DragAction::empty()
-        });
-        let win_motion = self.downgrade();
-        drop_target.connect_motion(move |_, _, y| {
-            if let Some(win) = win_motion.upgrade()
-                && let Some(group) = win.imp().active_queue_drag_group.borrow().as_ref().cloned()
-            {
-                group.update_drop_from_y(y);
-                return gdk::DragAction::MOVE;
-            }
-            gdk::DragAction::empty()
-        });
-        let win_leave = self.downgrade();
-        drop_target.connect_leave(move |_| {
-            if let Some(win) = win_leave.upgrade()
-                && let Some(group) = win.imp().active_queue_drag_group.borrow().as_ref().cloned()
-            {
-                group.clear_drop_target();
-            }
+        // Window capture tracks motion in and beyond the list. Leave can
+        // precede a drop, so only drag-end / drag-cancel clear the ghost.
+        let win_accept = self.downgrade();
+        drop_target.connect_accept(move |_, drop| {
+            drop.formats()
+                .contains_type(glib::BoxedAnyObject::static_type())
+                && win_accept.upgrade().is_some_and(|win| {
+                    win.imp()
+                        .active_queue_drag_group
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|group| group.is_dragging.get())
+                })
         });
         let win_drop = self.downgrade();
         drop_target.connect_drop(move |_, value, _, y| {
@@ -10816,11 +10825,9 @@ impl HesperWindow {
                 return false;
             };
             let Ok(mut payload) = value.get::<glib::BoxedAnyObject>() else {
-                group.finish_drag();
                 return false;
             };
             let Ok(mut payload) = payload.try_borrow_mut::<QueueDragPayload>() else {
-                group.finish_drag();
                 return false;
             };
             win.drop_queue_row(&group, &mut payload, y)
@@ -10837,8 +10844,13 @@ impl HesperWindow {
         if !Rc::ptr_eq(&payload.group, group) {
             return false;
         }
-        let Some(choice) = group.update_drop_from_y(y) else {
-            group.finish_drag();
+        // A drop received before the next viewport allocation may still
+        // report the pre-scroll list coordinate. Commit the displayed slot.
+        let Some(choice) = group
+            .active_drop_choice
+            .get()
+            .or_else(|| group.update_drop_from_y(y))
+        else {
             return false;
         };
         let target = group.rows.borrow()[choice.target_slot].kind.get();
@@ -10854,7 +10866,6 @@ impl HesperWindow {
         let Some(to) = payload.destination(group, target.queue_index(), below, promote_to_manual)
         else {
             // Consume no-op drops to avoid GTK's fly-back animation.
-            group.finish_drag();
             return true;
         };
         let from = payload.index;
@@ -10865,7 +10876,6 @@ impl HesperWindow {
             expected: std::mem::take(&mut payload.expected),
         };
         if self.imp().action_tx.try_send(action).is_err() {
-            group.finish_drag();
             return false;
         }
         group.commit_drop(from, to, promote_to_manual);
@@ -17901,6 +17911,9 @@ mod tests {
             );
             assert!(imp.drawer_clear_btn.is_sensitive());
 
+            // Keep the drawer mapped between snapshots even when other GTK tests
+            // share a tiling compositor and would collapse the window mid-drag.
+            win.set_resizable(false);
             win.present();
             let drawer_box = imp.queue_drawer_split.sidebar().expect("drawer sidebar");
             let layout_drawer = || {
@@ -18056,9 +18069,16 @@ mod tests {
             group.update_drop_from_y(f64::from(original)).unwrap();
             assert_eq!(r_ap.index(), 3);
             group.update_drop_from_y(0.0).unwrap();
-            group.clear_drop_target();
-            assert_eq!(r_ap.index(), 3);
+            let controllers = imp.drawer_up_next_list.observe_controllers();
+            let target = (0..controllers.n_items())
+                .filter_map(|i| controllers.item(i).and_downcast::<gtk::DropTarget>())
+                .next()
+                .unwrap();
+            target.emit_by_name::<()>("leave", &[]);
+            assert_eq!(r_ap.index(), 1);
+            assert!(r_ap.has_css_class("is-dragging"));
             group.finish_drag();
+            assert_eq!(r_ap.index(), 3);
             assert!(!r_ap.has_css_class("is-dragging"));
             assert!(group.update_drop_from_y(0.0).is_none());
 
@@ -18090,6 +18110,8 @@ mod tests {
                 layout_drawer();
                 let before = row.compute_bounds(list).unwrap();
                 assert!(win.drop_queue_row(&group, &mut payload, y));
+                assert!(row.has_css_class("is-dragging"));
+                group.finish_drag();
                 assert!(!row.has_css_class("is-dragging"));
                 layout_drawer();
                 assert_eq!(row.compute_bounds(list).unwrap(), before);
@@ -18164,12 +18186,66 @@ mod tests {
                 let changes = Rc::clone(&changes);
                 row.connect_parent_notify(move |_| changes.set(changes.get() + 1));
             }
+            let scroll = &imp.drawer_up_next_scroll;
+            let adj = scroll.vadjustment();
+            let scroller = imp.queue_drag_scroller.get().unwrap();
+            let controllers = win.observe_controllers();
+            let motion = (0..controllers.n_items())
+                .filter_map(|i| {
+                    controllers
+                        .item(i)
+                        .and_downcast::<gtk::DropControllerMotion>()
+                })
+                .find(|m| m.propagation_phase() == gtk::PropagationPhase::Capture)
+                .unwrap();
+            let point_at = |y: f32| {
+                let point = scroll
+                    .compute_point(&win, &gtk::graphene::Point::new(120.0, y))
+                    .unwrap();
+                motion
+                    .emit_by_name::<()>("motion", &[&f64::from(point.x()), &f64::from(point.y())]);
+            };
+            let bottom = scroll.height() as f32;
+            point_at(bottom - 3.0);
+            assert!(scroller.tick.borrow().is_none(), "ignore unrelated drags");
+            group.begin_drag(&rows[1]);
+            point_at(bottom - 3.0);
+            let start = rows[1].index();
+            assert!(start > 1 && scroller.tick.borrow().is_some());
+            target.emit_by_name::<()>("leave", &[]);
+            point_at(bottom + 24.0);
+            motion.emit_by_name::<()>("leave", &[]);
+            assert!(rows[1].has_css_class("is-dragging"));
+            assert!(scroller.tick.borrow().is_some());
+            for _ in 0..10 {
+                assert!(scroller.advance(scroll, &group, 0.03));
+            }
+            let moved = rows[1].index();
+            assert!(moved > start && adj.value() > 200.0);
+            point_at(bottom / 2.0);
+            assert!(scroller.tick.borrow().is_none());
+            point_at(-12.0);
+            assert!(scroller.tick.borrow().is_some());
+            let returning = rows[1].index();
+            assert!(returning < moved);
+            for _ in 0..12 {
+                scroller.advance(scroll, &group, 0.03);
+            }
+            assert_eq!(adj.value(), adj.lower());
+            assert_eq!(rows[1].index(), 1);
+            group.finish_drag();
+            assert!(scroller.tick.borrow().is_none());
+            assert!(!rows[1].has_css_class("is-dragging"));
+            layout_drawer();
             let kind = group.rows.borrow()[199].kind.get();
             let mut payload = QueueDragPayload::new(&group, kind).unwrap();
             group.begin_drag(&rows[199]);
             group.update_drop_from_y(0.0).unwrap();
             assert_eq!(rows[199].index(), 1);
-            assert!(win.drop_queue_row(&group, &mut payload, 0.0));
+            // The final drop event can carry a stale coordinate from before
+            // the scroller's last frame. Commit the visible preview instead.
+            assert!(win.drop_queue_row(&group, &mut payload, 200.0));
+            group.finish_drag();
             assert!(matches!(
                 rx.try_recv(),
                 Ok(UiAction::MoveQueueIndex {
