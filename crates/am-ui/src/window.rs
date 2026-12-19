@@ -39,7 +39,7 @@ use crate::player_bar::{
 mod context_menu;
 mod cover_grid;
 mod credits;
-pub use credits::{TrackCreditGroup, TrackCredits};
+pub use credits::{TrackCreditGroup, TrackCredits, TrackCreditsUpdate};
 mod library_artists;
 mod library_pagination;
 mod track_table;

@@ -42,6 +42,7 @@ use am_core::{
     RemoveQueueOutcome, RepeatMode, SessionTrack, TrackMetadata, XdgCacheStore, format_human_size,
 };
 use am_lyrics::ParsedLyrics;
+use am_ui::window::TrackCreditsUpdate;
 #[cfg(feature = "online")]
 use am_ui::{
     AlbumDetailViewModel, ArtistLatestReleaseViewModel, ArtistLink, AuthTokenState,
@@ -882,7 +883,7 @@ enum UiUpdate {
     },
     ShowTrackCredits {
         basic: TrackCredits,
-        pending: Option<async_channel::Receiver<TrackCredits>>,
+        pending: Option<async_channel::Receiver<TrackCreditsUpdate>>,
     },
     ShowPlaylistPicker {
         track_id: String,
@@ -9447,20 +9448,17 @@ async fn run_backend_coordinator(
                                 let amp = Arc::clone(amp);
                                 let sf = storefront.clone();
                                 let ui = ui_tx.clone();
-                                let mut credits = basic.clone();
-                                // Each dialog owns its reply. A late response can't reopen a closed
-                                // dialog or replace the credits of another song.
-                                let (tx, rx) = async_channel::bounded(1);
+                                let credits = basic.clone();
+                                let store = cache_store.clone();
+                                let (tx, rx) = async_channel::bounded(2);
                                 tokio::spawn(async move {
-                                    match amp.fetch_song_credits(&sf, &track_id).await {
-                                        Ok(result) => {
-                                            apply_song_credits(&mut credits, result);
-                                            let _ = tx.send(credits).await;
+                                    tokio::select! {
+                                        _ = tx.closed() => {}
+                                        result = load_credits(&amp, &sf, &track_id, credits, store.as_ref(), &tx) => {
+                                            if let Err(e) = result && e.is_auth_expired() {
+                                                let _ = ui.send(UiUpdate::Toast(e.user_toast_message())).await;
+                                            }
                                         }
-                                        Err(error) if error.is_auth_expired() => {
-                                            let _ = ui.send(UiUpdate::Toast(error.user_toast_message())).await;
-                                        }
-                                        Err(_) => {} // Keep the cached metadata visible.
                                     }
                                 });
                                 rx
@@ -12717,6 +12715,40 @@ fn basic_track_credits(
         album: current.map(|t| t.album.clone()).unwrap_or_default(),
         ..Default::default()
     }
+}
+
+/// Each dialog owns its two replies. Either section may arrive first or fail independently.
+#[cfg(feature = "online")]
+async fn load_credits(
+    amp: &AmpClient<KeyringStore>,
+    sf: &str,
+    track_id: &str,
+    mut credits: TrackCredits,
+    store: Option<&Arc<XdgCacheStore>>,
+    tx: &async_channel::Sender<TrackCreditsUpdate>,
+) -> Result<(), AmpError> {
+    let id = amp.resolve_catalog_song_id(track_id).await?;
+    let metadata = async {
+        let result = amp.fetch_song_credits(sf, &id).await?;
+        apply_song_credits(&mut credits, result);
+        let _ = tx.send(TrackCreditsUpdate::Metadata(credits)).await;
+        Ok::<_, AmpError>(())
+    };
+    let lyrics = async {
+        if let (Some(lyrics), _) = load_track_lyrics(amp, sf, &id, store).await? {
+            let _ = tx.send(TrackCreditsUpdate::Lyrics(lyrics)).await;
+        }
+        Ok::<_, AmpError>(())
+    };
+    let (metadata, lyrics) = tokio::join!(metadata, lyrics);
+    for result in [metadata, lyrics] {
+        if let Err(error) = result
+            && error.is_auth_expired()
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "online")]
