@@ -2220,7 +2220,7 @@ label.hesper-drawer-count {
   border-radius: 12px;
   padding: 6px 8px 6px 6px;
   margin: 2px 0px;
-  transition: background-color 140ms ease, box-shadow 140ms ease, transform 120ms ease, opacity 140ms ease;
+  transition: background-color 140ms ease, box-shadow 140ms ease, transform 120ms ease;
 }
 
 .hesper-window .hesper-drawer-meta label.heading {
@@ -2246,25 +2246,19 @@ label.hesper-drawer-count {
   opacity: 0.60;
 }
 
-.hesper-window .hesper-drawer-list:not(.is-reordering) > row:hover > .hesper-drawer-row-content,
-.hesper-window .hesper-drawer-list:not(.is-reordering) > row.is-hovered > .hesper-drawer-row-content,
-.hesper-window .hesper-drawer-list:not(.is-reordering) > row.is-menu-open > .hesper-drawer-row-content {
+.hesper-window .hesper-drawer-list > row:not(.is-dragging):hover > .hesper-drawer-row-content,
+.hesper-window .hesper-drawer-list > row:not(.is-dragging).is-hovered > .hesper-drawer-row-content,
+.hesper-window .hesper-drawer-list > row:not(.is-dragging).is-menu-open > .hesper-drawer-row-content {
   background-color: var(--hesper-surface-container-high);
   border-radius: 12px;
 }
 
-.hesper-window .hesper-drawer-list:not(.is-reordering) > row:active > .hesper-drawer-row-content {
+.hesper-window .hesper-drawer-list > row:not(.is-dragging):active > .hesper-drawer-row-content {
   transform: scale(0.992);
 }
 
 .hesper-window .hesper-drawer-list > row.is-dragging > .hesper-drawer-row-content {
   opacity: 0.2;
-}
-
-/* Once a neighbouring row occupies the old slot, leave no ghost beneath it. */
-.hesper-window .hesper-drawer-list > row.is-dragging.has-drag-gap > .hesper-drawer-row-content {
-  opacity: 0;
-  transition: opacity 80ms ease-out;
 }
 
 .hesper-window .hesper-drawer-row-current > .hesper-drawer-row-content {
@@ -2273,9 +2267,9 @@ label.hesper-drawer-count {
   border-radius: 12px;
 }
 
-.hesper-window .hesper-drawer-list:not(.is-reordering) > .hesper-drawer-row-current:hover > .hesper-drawer-row-content,
-.hesper-window .hesper-drawer-list:not(.is-reordering) > .hesper-drawer-row-current.is-hovered > .hesper-drawer-row-content,
-.hesper-window .hesper-drawer-list:not(.is-reordering) > .hesper-drawer-row-current.is-menu-open > .hesper-drawer-row-content {
+.hesper-window .hesper-drawer-list > .hesper-drawer-row-current:hover > .hesper-drawer-row-content,
+.hesper-window .hesper-drawer-list > .hesper-drawer-row-current.is-hovered > .hesper-drawer-row-content,
+.hesper-window .hesper-drawer-list > .hesper-drawer-row-current.is-menu-open > .hesper-drawer-row-content {
   background-color: var(--hesper-secondary-container);
   box-shadow: inset 0px 0px 0px 1px alpha(var(--accent-bg-color), 0.38);
 }
@@ -2293,11 +2287,6 @@ label.hesper-drawer-count {
   outline: none;
   box-shadow: none;
   background: transparent;
-}
-
-.hesper-drawer-insertion-line {
-  background-color: var(--accent-bg-color);
-  border-radius: 1px;
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider {

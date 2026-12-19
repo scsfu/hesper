@@ -1,15 +1,14 @@
-//! Move the painted row only. GtkListBox keeps the original hit targets, scroll
-//! extent and native drag source throughout a reorder, including over the divider.
+//! A stable list row. Odd ranks are committed positions, even ranks are
+//! insertion points. Only the dragged row needs a GTK sort notification.
 use gtk4::{self as gtk, glib, prelude::*, subclass::prelude::*};
-use libadwaita::{self as adw, prelude::*};
-use std::cell::OnceCell;
+use std::cell::Cell;
 
 mod imp {
     use super::*;
 
     #[derive(Default)]
     pub struct QueueRow {
-        pub motion: OnceCell<adw::TimedAnimation>,
+        pub rank: Cell<usize>,
     }
 
     #[glib::object_subclass]
@@ -21,15 +20,7 @@ mod imp {
 
     impl ObjectImpl for QueueRow {}
     impl ListBoxRowImpl for QueueRow {}
-    impl WidgetImpl for QueueRow {
-        fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            let offset = self.motion.get().map_or(0.0, |animation| animation.value());
-            snapshot.save();
-            snapshot.translate(&gtk::graphene::Point::new(0.0, offset as f32));
-            self.parent_snapshot(snapshot);
-            snapshot.restore();
-        }
-    }
+    impl WidgetImpl for QueueRow {}
 }
 
 glib::wrapper! {
@@ -40,34 +31,22 @@ glib::wrapper! {
 
 impl QueueRow {
     pub(super) fn create() -> gtk::ListBoxRow {
-        let row: Self = glib::Object::new();
-        row.set_overflow(gtk::Overflow::Visible);
-        row.upcast()
+        glib::Object::new::<Self>().upcast()
     }
 
-    pub(super) fn slide_to(&self, offset: f64) {
-        if offset == 0.0 && self.imp().motion.get().is_none() {
-            return;
-        }
-        let motion = self.imp().motion.get_or_init(|| {
-            let weak = self.downgrade();
-            let target = adw::CallbackAnimationTarget::new(move |_| {
-                if let Some(row) = weak.upgrade() {
-                    row.queue_draw();
-                }
-            });
-            adw::TimedAnimation::new(
-                self,
-                0.0,
-                0.0,
-                super::QueueDropIndicator::TRANSITION_MS,
-                target,
-            )
-        });
-        if motion.value_to() != offset {
-            motion.set_value_from(motion.value());
-            motion.set_value_to(offset);
-            motion.play();
+    pub(super) fn compare(a: &gtk::ListBoxRow, b: &gtk::ListBoxRow) -> gtk::Ordering {
+        let rank = |row: &gtk::ListBoxRow| row.downcast_ref::<Self>().unwrap().imp().rank.get();
+        rank(a).cmp(&rank(b)).into()
+    }
+
+    pub(super) fn commit_slot(&self, slot: usize) {
+        self.imp().rank.set(slot * 2 + 1);
+    }
+
+    pub(super) fn preview_slot(&self, insertion: usize) {
+        let rank = insertion * 2;
+        if self.imp().rank.replace(rank) != rank {
+            self.changed();
         }
     }
 }

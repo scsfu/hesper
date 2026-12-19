@@ -6270,6 +6270,19 @@ impl HesperWindow {
         } else {
             None
         };
+        // A successful reorder is already visible. Acknowledge it without
+        // unparenting rows, rebinding thumbnails or resetting the scroll position.
+        let can_drag = !imp.playback_controls.get().shuffle;
+        if can_drag
+            && imp
+                .active_queue_drag_group
+                .borrow()
+                .as_ref()
+                .is_some_and(|group| group.matches_tracks(tracks))
+        {
+            self.sync_drawer_subtitle();
+            return;
+        }
         if let Some(scroller) = imp.queue_drag_scroller.get() {
             scroller.stop();
         }
@@ -6287,31 +6300,26 @@ impl HesperWindow {
                 Rc::new(move || scroller.stop()) as Rc<dyn Fn()>
             });
             let drag_group = Rc::new(QueueDragGroup::new(
-                tracks
-                    .iter()
-                    .map(|track| (track.queue_index, track.track_id.clone()))
-                    .collect(),
+                tracks.to_vec(),
                 scroll_stop,
                 &imp.drawer_up_next_list,
             ));
-            let first_autoplay_index = tracks
-                .iter()
-                .find(|track| track.is_autoplay && !track.is_current)
-                .map(|track| track.queue_index);
-            let can_drag = !imp.playback_controls.get().shuffle;
             let mut autoplay_divider_inserted = false;
             for track in tracks {
-                if track.is_autoplay && !autoplay_divider_inserted {
+                // A manual “Play Next” can follow an autoplay current track.
+                // In that case the divider belongs to the upcoming recommendations.
+                if track.is_autoplay
+                    && !(track.is_current && has_manual)
+                    && !autoplay_divider_inserted
+                {
                     autoplay_divider_inserted = true;
                     let divider = build_drawer_autoplay_divider_row();
-                    if can_drag && let Some(boundary_idx) = first_autoplay_index {
-                        drag_group.register_row(
-                            &divider,
-                            QueueDropRowKind::AutoplayDivider {
-                                first_autoplay_index: boundary_idx,
-                            },
-                        );
-                    }
+                    drag_group.register(
+                        &divider,
+                        Rc::new(Cell::new(QueueDropRowKind::AutoplayDivider {
+                            first_autoplay_index: track.queue_index,
+                        })),
+                    );
                     imp.drawer_up_next_list.append(&divider);
                 }
                 let thumb = self.create_bound_thumb(
@@ -6319,20 +6327,18 @@ impl HesperWindow {
                     40,
                     "hesper-drawer-thumb",
                 );
-                let drawer_row = build_drawer_queue_row(track, self, thumb, &drag_group);
-                if can_drag {
-                    let kind = if track.is_current {
-                        QueueDropRowKind::Current {
-                            queue_index: track.queue_index,
-                        }
-                    } else {
-                        QueueDropRowKind::Track {
-                            queue_index: track.queue_index,
-                            is_autoplay: track.is_autoplay,
-                        }
-                    };
-                    drag_group.register_row(&drawer_row, kind);
-                }
+                let kind = Rc::new(Cell::new(if track.is_current {
+                    QueueDropRowKind::Current {
+                        queue_index: track.queue_index,
+                    }
+                } else {
+                    QueueDropRowKind::Track {
+                        queue_index: track.queue_index,
+                        is_autoplay: track.is_autoplay,
+                    }
+                }));
+                let drawer_row = build_drawer_queue_row(track, self, thumb, &drag_group, &kind);
+                drag_group.register(&drawer_row, kind);
                 imp.drawer_up_next_list.append(&drawer_row);
             }
             if can_drag {
@@ -9522,20 +9528,6 @@ fn build_drawer_track_row(
     trail_stack.set_visible_child_name("duration");
     outer.append(&trail_stack);
 
-    if let Some(drag_group) = drag_group
-        && !win.imp().playback_controls.get().shuffle
-        && !track.is_current
-    {
-        outer.set_cursor_from_name(Some("grab"));
-        attach_queue_drag_source(
-            &row,
-            &outer,
-            track.queue_index,
-            track.is_autoplay,
-            drag_group,
-        );
-    }
-
     let motion = gtk::EventControllerMotion::new();
     let menu_open = Rc::new(Cell::new(false));
     let pointer_inside = Rc::new(Cell::new(false));
@@ -9638,6 +9630,7 @@ fn build_drawer_queue_row(
     win: &HesperWindow,
     thumb: HesperArtworkFrame,
     drag_group: &Rc<QueueDragGroup>,
+    kind: &Rc<Cell<QueueDropRowKind>>,
 ) -> gtk::ListBoxRow {
     let remove_btn = gtk::Button::builder()
         .icon_name("list-remove-symbolic")
@@ -9652,24 +9645,29 @@ fn build_drawer_queue_row(
     remove_btn.add_css_class("circular");
     remove_btn.add_css_class("hesper-drawer-action-btn");
     remove_btn.set_cursor_from_name(Some("default"));
-    let queue_index = track.queue_index;
+    let remove = Rc::clone(kind);
     let tx_rm = win.imp().action_tx.clone();
     remove_btn.connect_clicked(move |_| {
-        let _ = tx_rm.try_send(UiAction::RemoveQueueIndex(queue_index));
+        let _ = tx_rm.try_send(UiAction::RemoveQueueIndex(remove.get().queue_index()));
     });
-
     let activate_tx = win.imp().action_tx.clone();
-    let activate_idx = track.queue_index;
-    build_drawer_track_row(
+    let activate = Rc::clone(kind);
+    let row = build_drawer_track_row(
         track,
         win,
         thumb,
         Some(drag_group),
         &remove_btn,
         move || {
-            let _ = activate_tx.try_send(UiAction::PlayQueueIndex(activate_idx));
+            let _ = activate_tx.try_send(UiAction::PlayQueueIndex(activate.get().queue_index()));
         },
-    )
+    );
+    if !win.imp().playback_controls.get().shuffle && !track.is_current {
+        let surface = row.child().unwrap();
+        surface.set_cursor_from_name(Some("grab"));
+        attach_queue_drag_source(&row, &surface, kind, drag_group);
+    }
+    row
 }
 
 fn build_drawer_history_row(
@@ -9871,17 +9869,27 @@ pub(super) enum QueueDropRowKind {
     },
 }
 
-#[derive(Clone)]
-pub(super) struct QueueDropRowEntry {
-    row: glib::WeakRef<gtk::ListBoxRow>,
-    kind: QueueDropRowKind,
+impl QueueDropRowKind {
+    fn queue_index(self) -> usize {
+        match self {
+            Self::Current { queue_index } | Self::Track { queue_index, .. } => queue_index,
+            Self::AutoplayDivider {
+                first_autoplay_index,
+            } => first_autoplay_index,
+        }
+    }
+}
+
+struct QueueDropRowEntry {
+    row: glib::WeakRef<QueueRow>,
+    kind: Rc<Cell<QueueDropRowKind>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct QueueDropChoice {
     /// 规范插入位（`min_insert..=slots.len()`）：「上一行下半区 / 间隙 / 下一行上半区」统一映射到同一个 `insert_index`。
     insert_index: usize,
-    /// 用于解析队列操作的目标行。指示线位置仅由插入位决定。
+    /// 用于解析队列操作的目标行。
     target_slot: usize,
     below: bool,
 }
@@ -9961,124 +9969,18 @@ fn resolve_queue_drop_slot(
     }
 
     let min_insert = usize::from(matches!(slots[0].kind, QueueDropRowKind::Current { .. }));
-    for k in min_insert..slots.len() {
-        let mid_y = slots[k].top_y + slots[k].height * 0.5;
-        if pointer_y < mid_y {
-            return canonical_drop_choice(slots, k);
-        }
-    }
-    canonical_drop_choice(slots, slots.len())
-}
-
-/// The line is a sibling of the list in scrollable content coordinates. Moving it
-/// never changes row allocation, hit testing, or the list's measured size.
-struct QueueDropIndicator {
-    layer: gtk::Fixed,
-    line: gtk::Box,
-    animation: adw::TimedAnimation,
-    fade: adw::TimedAnimation,
-}
-
-impl QueueDropIndicator {
-    const TRANSITION_MS: u32 = 110;
-
-    fn new(overlay: &gtk::Overlay, x: f32, y: f64) -> Self {
-        let layer = gtk::Fixed::new();
-        layer.set_can_target(false);
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        line.add_css_class("hesper-drawer-insertion-line");
-        line.set_can_target(false);
-        line.set_height_request(2);
-        line.set_opacity(0.0);
-        layer.put(&line, f64::from(x), y);
-        overlay.add_overlay(&layer);
-        let fade_target = adw::CallbackAnimationTarget::new({
-            let line = line.clone();
-            move |opacity| line.set_opacity(opacity)
-        });
-        let fade = adw::TimedAnimation::new(overlay, 0.0, 0.78, Self::TRANSITION_MS, fade_target);
-        let layer_weak = layer.downgrade();
-        fade.connect_done(move |animation| {
-            if animation.value_to() == 0.0
-                && let Some(layer) = layer_weak.upgrade()
-                && let Some(overlay) = layer.parent().and_downcast::<gtk::Overlay>()
-            {
-                overlay.remove_overlay(&layer);
-            }
-        });
-        fade.play();
-        let target = adw::CallbackAnimationTarget::new({
-            let layer = layer.clone();
-            let line = line.clone();
-            move |y| {
-                let translate =
-                    gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(x, y as f32));
-                layer.set_child_transform(&line, Some(&translate));
-            }
-        });
-        let animation = adw::TimedAnimation::new(&layer, y, y, Self::TRANSITION_MS, target);
-        Self {
-            layer,
-            line,
-            animation,
-            fade,
-        }
-    }
-
-    fn fade_to(&self, opacity: f64) {
-        if self.fade.value_to() != opacity {
-            self.fade.set_value_from(self.fade.value());
-            self.fade.set_value_to(opacity);
-            self.fade.play();
-        }
-    }
-
-    fn move_to(&self, overlay: &gtk::Overlay, width: i32, y: f64) {
-        if self.layer.parent().is_none() {
-            overlay.add_overlay(&self.layer);
-            self.animation.set_value_from(y);
-            self.animation.set_value_to(y);
-            self.animation.reset();
-        }
-        self.fade_to(0.78);
-        self.line.set_width_request(width);
-        if (self.animation.value_to() - y).abs() > f64::EPSILON {
-            self.animation.set_value_from(self.animation.value());
-            self.animation.set_value_to(y);
-            self.animation.play();
-        }
-    }
-}
-
-impl Drop for QueueDropIndicator {
-    fn drop(&mut self) {
-        self.animation.pause();
-        self.fade.pause();
-        if let Some(overlay) = self.layer.parent().and_downcast::<gtk::Overlay>() {
-            overlay.remove_overlay(&self.layer);
-        }
-    }
-}
-
-fn queue_insertion_y(slots: &[QueueSlotBounds], index: usize) -> f64 {
-    // Center the 2px line over the gap, keeping the very first pixel inside the list.
-    let (before, after) = slots.split_at(index);
-    match (before.last(), after.first()) {
-        (Some(prev), Some(next)) => (prev.top_y + prev.height + next.top_y) * 0.5 - 1.0,
-        (Some(prev), None) => prev.top_y + prev.height - 1.0,
-        _ => 0.0,
-    }
+    let index = slots.partition_point(|row| row.top_y + row.height * 0.5 <= pointer_y);
+    canonical_drop_choice(slots, index.max(min_insert))
 }
 
 #[derive(Default)]
 pub(super) struct QueueDragGroup {
-    snapshot: Vec<(usize, String)>,
+    tracks: RefCell<Vec<TrackListItem>>,
     rows: RefCell<Vec<QueueDropRowEntry>>,
     rest_bounds: RefCell<Vec<QueueSlotBounds>>,
     list_weak: glib::WeakRef<gtk::ListBox>,
-    indicator: RefCell<Option<QueueDropIndicator>>,
+    divider: Cell<Option<usize>>,
     active_drop_choice: Cell<Option<QueueDropChoice>>,
-    gap_slot: Cell<Option<usize>>,
     source_slot: Cell<Option<usize>>,
     is_dragging: Cell<bool>,
     scroll_stop: RefCell<Option<Rc<dyn Fn()>>>,
@@ -10086,26 +9988,44 @@ pub(super) struct QueueDragGroup {
 
 impl QueueDragGroup {
     fn new(
-        snapshot: Vec<(usize, String)>,
+        tracks: Vec<TrackListItem>,
         scroll_stop: Option<Rc<dyn Fn()>>,
         list: &gtk::ListBox,
     ) -> Self {
         Self {
-            snapshot,
+            tracks: RefCell::new(tracks),
             rows: RefCell::new(Vec::new()),
             rest_bounds: RefCell::new(Vec::new()),
             list_weak: list.downgrade(),
-            indicator: RefCell::new(None),
+            divider: Cell::new(None),
             active_drop_choice: Cell::new(None),
-            gap_slot: Cell::new(None),
             source_slot: Cell::new(None),
             is_dragging: Cell::new(false),
             scroll_stop: RefCell::new(scroll_stop),
         }
     }
 
-    fn register_row(&self, row: &gtk::ListBoxRow, kind: QueueDropRowKind) {
-        self.rows.borrow_mut().push(QueueDropRowEntry {
+    fn matches_tracks(&self, incoming: &[TrackListItem]) -> bool {
+        let mut tracks = self.tracks.borrow_mut();
+        // Only the current row carries playback state. Its queue presentation
+        // does not change when playback pauses or resumes during a drag.
+        if let (Some(current), Some(next)) = (tracks.first_mut(), incoming.first())
+            && current.is_current
+            && next.is_current
+        {
+            current.is_playing = next.is_playing;
+        }
+        tracks.as_slice() == incoming
+    }
+
+    fn register(&self, row: &gtk::ListBoxRow, kind: Rc<Cell<QueueDropRowKind>>) {
+        let row = row.downcast_ref::<QueueRow>().unwrap();
+        let mut rows = self.rows.borrow_mut();
+        if matches!(kind.get(), QueueDropRowKind::AutoplayDivider { .. }) {
+            self.divider.set(Some(rows.len()));
+        }
+        row.commit_slot(rows.len());
+        rows.push(QueueDropRowEntry {
             row: row.downgrade(),
             kind,
         });
@@ -10124,7 +10044,7 @@ impl QueueDragGroup {
                 bounds.push(QueueSlotBounds {
                     top_y: f64::from(rect.y()),
                     height: f64::from(rect.height()),
-                    kind: entry.kind,
+                    kind: entry.kind.get(),
                 });
             }
         }
@@ -10134,19 +10054,12 @@ impl QueueDragGroup {
     }
 
     fn begin_drag(&self, row: &gtk::ListBoxRow) {
-        let Some(source) = self
-            .rows
-            .borrow()
-            .iter()
-            .position(|entry| entry.row.upgrade().as_ref() == Some(row))
-        else {
+        let Ok(source) = usize::try_from(row.index()) else {
             return;
         };
         self.source_slot.set(Some(source));
         self.is_dragging.set(true);
-        if let Some(list) = self.list_weak.upgrade() {
-            list.add_css_class("is-reordering");
-        }
+
         self.active_drop_choice.set(None);
         self.snapshot_rest_bounds();
         row.add_css_class("is-dragging");
@@ -10157,104 +10070,125 @@ impl QueueDragGroup {
             return None;
         }
         let slots = self.rest_bounds.borrow();
-        let choice = resolve_queue_drop_slot(
+        let source = self.source_slot.get()?;
+        let mut choice = resolve_queue_drop_slot(
             &slots,
             pointer_y,
             self.active_drop_choice.get(),
             QUEUE_DROP_HYSTERESIS_PX,
         )?;
-        let source = self.source_slot.get()?;
-        if self.active_drop_choice.replace(Some(choice)) == Some(choice) {
-            return Some(choice);
-        }
-        let index = choice.insert_index;
-        if index == source || index == source + 1 {
-            self.hide_gap();
-            return Some(choice);
-        }
-
-        // Slide the intervening rows into the source slot. The divider travels
-        // the same distance as a track even though its own height is smaller.
-        let shift = if index < source {
-            slots[source].height
-        } else {
-            -slots[source].height
-        };
-        self.slide_rows(source, index, shift);
-        if let Some(list) = self.list_weak.upgrade()
-            && let Some(overlay) = list.parent().and_downcast::<gtk::Overlay>()
-            && let Some(origin) = list.compute_point(&overlay, &gtk::graphene::Point::zero())
+        // A manual entry cannot become a recommendation. If the current
+        // track itself is autoplay, keep both it and its leading divider fixed.
+        let first = if matches!(slots[0].kind, QueueDropRowKind::AutoplayDivider { .. })
+            && slots
+                .get(1)
+                .is_some_and(|s| matches!(s.kind, QueueDropRowKind::Current { .. }))
         {
-            let y = f64::from(origin.y()) + queue_insertion_y(&slots, index) + shift * 0.5;
-            self.indicator
-                .borrow_mut()
-                .get_or_insert_with(|| QueueDropIndicator::new(&overlay, origin.x(), y))
-                .move_to(&overlay, list.width(), y);
+            2
+        } else {
+            0
+        };
+        let last = self
+            .divider
+            .get()
+            .filter(|&divider| source < divider)
+            .unwrap_or(slots.len());
+        choice = canonical_drop_choice(&slots, choice.insert_index.clamp(first, last))?;
+        if self.active_drop_choice.replace(Some(choice)) != Some(choice)
+            && let Some(row) = self.rows.borrow()[source].row.upgrade()
+        {
+            row.preview_slot(choice.insert_index);
         }
         Some(choice)
     }
 
-    fn slide_rows(&self, source: usize, insert: usize, shift: f64) {
-        let gap = (shift != 0.0).then_some(insert);
-        let previous = self.gap_slot.replace(gap);
-        if previous == gap {
-            return;
-        }
-        let rows = self.rows.borrow();
-        if let Some(row) = rows[source].row.upgrade() {
-            if gap.is_some() {
-                row.add_css_class("has-drag-gap");
-            } else {
-                row.remove_css_class("has-drag-gap");
-            }
-        }
-        // Only rows crossed since the last motion need a new animation.
-        let start = previous.unwrap_or(source);
-        let first = start.min(insert);
-        for (i, entry) in rows[first..start.max(insert)].iter().enumerate() {
-            let slot = first + i;
-            if slot != source
-                && let Some(row) = entry.row.upgrade().and_downcast::<QueueRow>()
-            {
-                let displaced =
-                    (insert..source).contains(&slot) || (source + 1..insert).contains(&slot);
-                row.slide_to(if displaced { shift } else { 0.0 });
-            }
-        }
-    }
-
-    fn hide_gap(&self) {
-        if let Some(source) = self.source_slot.get() {
-            self.slide_rows(source, source, 0.0);
-        }
-        if let Some(indicator) = self.indicator.borrow().as_ref() {
-            indicator.fade_to(0.0);
-        }
-    }
-
     fn clear_drop_target(&self) {
         self.active_drop_choice.set(None);
-        self.hide_gap();
+        if let Some(source) = self.source_slot.get()
+            && let Some(row) = self.rows.borrow()[source].row.upgrade()
+        {
+            row.commit_slot(source);
+            if row.index() != source as i32 {
+                row.changed();
+            }
+        }
+    }
+
+    fn commit_drop(&self, from: usize, to: usize, promote: bool) {
+        let Some(source) = self.source_slot.get() else {
+            return;
+        };
+        let mut rows = self.rows.borrow_mut();
+        let Some(row) = rows[source].row.upgrade() else {
+            return;
+        };
+        let target = row.index() as usize;
+        let mut tracks = self.tracks.borrow_mut();
+        let base = tracks[0].queue_index;
+        // Rotate only the crossed range. Removing and inserting at the head
+        // would copy the entire tail twice even for a one-row movement.
+        if source < target {
+            rows[source..=target].rotate_left(1);
+            tracks[from - base..=to - base].rotate_left(1);
+        } else {
+            rows[target..=source].rotate_right(1);
+            tracks[to - base..=from - base].rotate_right(1);
+        }
+        self.source_slot.set(Some(target));
+        if promote {
+            tracks[to - base].is_autoplay = false;
+        }
+        for i in from.min(to)..=from.max(to) {
+            tracks[i - base].queue_index = i;
+        }
+        if promote && let Some(divider) = self.divider.get() {
+            let new_divider = divider + 1;
+            if new_divider == tracks.len() {
+                let old = rows.remove(new_divider);
+                if let (Some(list), Some(divider)) = (self.list_weak.upgrade(), old.row.upgrade()) {
+                    list.remove(&divider);
+                }
+                self.divider.set(None);
+            } else {
+                self.divider.set(Some(new_divider));
+            }
+        }
+        // GTK already has the final order. Normalize ranks without asking it
+        // to sort or lay out a second time. All row callbacks share these cells.
+        for slot in source.min(target)..=source.max(target).min(rows.len() - 1) {
+            let entry = &rows[slot];
+            if let Some(row) = entry.row.upgrade() {
+                row.commit_slot(slot);
+            }
+            let divider = self.divider.get();
+            entry.kind.set(if divider == Some(slot) {
+                QueueDropRowKind::AutoplayDivider {
+                    first_autoplay_index: base + slot,
+                }
+            } else {
+                let track = &tracks[slot - usize::from(divider.is_some_and(|d| d < slot))];
+                QueueDropRowKind::Track {
+                    queue_index: track.queue_index,
+                    is_autoplay: track.is_autoplay,
+                }
+            });
+        }
+        drop(tracks);
+        drop(rows);
+        self.finish_drag();
     }
 
     fn finish_drag(&self) {
         if !self.is_dragging.replace(false) {
             return;
         }
-        if let Some(list) = self.list_weak.upgrade() {
-            list.remove_css_class("is-reordering");
-        }
         self.clear_drop_target();
         self.rest_bounds.borrow_mut().clear();
         if let Some(source) = self.source_slot.take()
-            && let Some(drag_row) = self
-                .rows
-                .borrow()
-                .get(source)
-                .and_then(|entry| entry.row.upgrade())
+            && let Some(row) = self.rows.borrow()[source].row.upgrade()
         {
-            drag_row.remove_css_class("is-dragging");
-            drag_row.remove_css_class("is-hovered");
+            row.remove_css_class("is-dragging");
+            row.remove_css_class("is-hovered");
         }
         if let Some(stop) = self.scroll_stop.borrow().as_ref() {
             stop();
@@ -10266,9 +10200,42 @@ struct QueueDragPayload {
     group: Rc<QueueDragGroup>,
     index: usize,
     is_autoplay: bool,
+    expected: Vec<(usize, String)>,
 }
 
 impl QueueDragPayload {
+    fn new(group: &Rc<QueueDragGroup>, kind: QueueDropRowKind) -> Option<Self> {
+        let QueueDropRowKind::Track {
+            queue_index,
+            is_autoplay,
+        } = kind
+        else {
+            return None;
+        };
+        // Dragging is only valid for the contiguous, unshuffled queue. Controls
+        // and queue snapshots can arrive in separate messages during a shuffle.
+        let tracks = group.tracks.borrow();
+        let base = tracks.first()?.queue_index;
+        if !tracks
+            .iter()
+            .enumerate()
+            .all(|(i, t)| base.checked_add(i) == Some(t.queue_index))
+        {
+            return None;
+        }
+        // Build the stale-queue guard at drag preparation, never on release.
+        let expected = tracks
+            .iter()
+            .map(|track| (track.queue_index, track.track_id.clone()))
+            .collect();
+        Some(Self {
+            group: Rc::clone(group),
+            index: queue_index,
+            is_autoplay,
+            expected,
+        })
+    }
+
     fn destination(
         &self,
         group: &Rc<QueueDragGroup>,
@@ -10474,10 +10441,6 @@ mod queue_drag_tests {
             },
         ];
 
-        assert_eq!(queue_insertion_y(&slots, 0), 0.0);
-        assert_eq!(queue_insertion_y(&slots, 2), 109.0);
-        assert_eq!(queue_insertion_y(&slots, 4), 199.0);
-
         // Current row (slot 0) and top half of slot 1 all map to canonical insert_index=1 (target_slot=1, below=false)
         let after_current = Some(QueueDropChoice {
             insert_index: 1,
@@ -10644,6 +10607,7 @@ mod queue_drag_tests {
             group: Rc::clone(&group),
             index: 4,
             is_autoplay: false,
+            expected: Vec::new(),
         };
         assert_eq!(payload.destination(&group, 1, false, false), Some(1));
         assert_eq!(
@@ -10751,8 +10715,7 @@ mod queue_drag_tests {
 fn attach_queue_drag_source(
     row: &gtk::ListBoxRow,
     drag_surface: &impl IsA<gtk::Widget>,
-    target_index: usize,
-    target_is_autoplay: bool,
+    kind: &Rc<Cell<QueueDropRowKind>>,
     group: &Rc<QueueDragGroup>,
 ) {
     let drag_source = gtk::DragSource::new();
@@ -10760,13 +10723,10 @@ fn attach_queue_drag_source(
     let grab_offset = Rc::new(Cell::new((48.0_f64, 24.0_f64)));
     let payload_group = Rc::clone(group);
     let grab_prepare = Rc::clone(&grab_offset);
+    let kind = Rc::clone(kind);
     drag_source.connect_prepare(move |_, x, y| {
         grab_prepare.set((x, y));
-        let payload = glib::BoxedAnyObject::new(QueueDragPayload {
-            group: Rc::clone(&payload_group),
-            index: target_index,
-            is_autoplay: target_is_autoplay,
-        });
+        let payload = glib::BoxedAnyObject::new(QueueDragPayload::new(&payload_group, kind.get())?);
         let value = payload.to_value();
         Some(gdk::ContentProvider::for_value(&value))
     });
@@ -10814,6 +10774,9 @@ fn attach_queue_drag_source(
 
 impl HesperWindow {
     fn setup_queue_list_drop_target(&self) {
+        self.imp()
+            .drawer_up_next_list
+            .set_sort_func(QueueRow::compare);
         let drop_target =
             gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
         let win_enter = self.downgrade();
@@ -10852,94 +10815,61 @@ impl HesperWindow {
             let Some(group) = win.imp().active_queue_drag_group.borrow().as_ref().cloned() else {
                 return false;
             };
-            let Ok(payload) = value.get::<glib::BoxedAnyObject>() else {
+            let Ok(mut payload) = value.get::<glib::BoxedAnyObject>() else {
                 group.finish_drag();
                 return false;
             };
-            let Ok(payload) = payload.try_borrow::<QueueDragPayload>() else {
+            let Ok(mut payload) = payload.try_borrow_mut::<QueueDragPayload>() else {
                 group.finish_drag();
                 return false;
             };
-            if !Rc::ptr_eq(&payload.group, &group) {
-                group.finish_drag();
-                return false;
-            }
-            let choice = group
-                .update_drop_from_y(y)
-                .or_else(|| group.active_drop_choice.get());
-            let entry_kind = choice.and_then(|c| {
-                group
-                    .rows
-                    .borrow()
-                    .get(c.target_slot)
-                    .map(|e| (e.kind, c.below))
-            });
-            let snapshot = payload.group.snapshot.clone();
-            let from = payload.index;
-            let payload_is_autoplay = payload.is_autoplay;
-            let action = match entry_kind {
-                Some((QueueDropRowKind::Current { queue_index }, _)) => {
-                    let promote_to_manual = payload_is_autoplay;
-                    payload
-                        .destination(&group, queue_index, true, promote_to_manual)
-                        .map(|to| UiAction::MoveQueueIndex {
-                            from,
-                            to,
-                            promote_to_manual,
-                            expected: snapshot,
-                        })
-                }
-                Some((
-                    QueueDropRowKind::Track {
-                        queue_index,
-                        is_autoplay,
-                    },
-                    below,
-                )) => {
-                    let promote_to_manual = payload_is_autoplay && !is_autoplay;
-                    payload
-                        .destination(&group, queue_index, below, promote_to_manual)
-                        .map(|to| UiAction::MoveQueueIndex {
-                            from,
-                            to,
-                            promote_to_manual,
-                            expected: snapshot,
-                        })
-                }
-                Some((
-                    QueueDropRowKind::AutoplayDivider {
-                        first_autoplay_index,
-                    },
-                    _,
-                )) => {
-                    if payload_is_autoplay {
-                        Some(UiAction::MoveQueueIndex {
-                            from,
-                            to: first_autoplay_index,
-                            promote_to_manual: true,
-                            expected: snapshot,
-                        })
-                    } else {
-                        payload
-                            .destination(&group, first_autoplay_index, false, false)
-                            .map(|to| UiAction::MoveQueueIndex {
-                                from,
-                                to,
-                                promote_to_manual: false,
-                                expected: snapshot,
-                            })
-                    }
-                }
-                None => None,
-            };
-            group.finish_drag();
-            let Some(action) = action else {
-                // Consume no-op drops inside the queue so GTK does not animate a floating ghost back.
-                return true;
-            };
-            win.imp().action_tx.try_send(action).is_ok()
+            win.drop_queue_row(&group, &mut payload, y)
         });
         self.imp().drawer_up_next_list.add_controller(drop_target);
+    }
+
+    fn drop_queue_row(
+        &self,
+        group: &Rc<QueueDragGroup>,
+        payload: &mut QueueDragPayload,
+        y: f64,
+    ) -> bool {
+        if !Rc::ptr_eq(&payload.group, group) {
+            return false;
+        }
+        let Some(choice) = group.update_drop_from_y(y) else {
+            group.finish_drag();
+            return false;
+        };
+        let target = group.rows.borrow()[choice.target_slot].kind.get();
+        let promote_to_manual = payload.is_autoplay
+            && !matches!(
+                target,
+                QueueDropRowKind::Track {
+                    is_autoplay: true,
+                    ..
+                }
+            );
+        let below = choice.below || matches!(target, QueueDropRowKind::Current { .. });
+        let Some(to) = payload.destination(group, target.queue_index(), below, promote_to_manual)
+        else {
+            // Consume no-op drops to avoid GTK's fly-back animation.
+            group.finish_drag();
+            return true;
+        };
+        let from = payload.index;
+        let action = UiAction::MoveQueueIndex {
+            from,
+            to,
+            promote_to_manual,
+            expected: std::mem::take(&mut payload.expected),
+        };
+        if self.imp().action_tx.try_send(action).is_err() {
+            group.finish_drag();
+            return false;
+        }
+        group.commit_drop(from, to, promote_to_manual);
+        true
     }
 }
 
@@ -17963,7 +17893,7 @@ mod tests {
             win.set_queue(
                 &[
                     make_track("cur", 0, true, false),
-                    manual,
+                    manual.clone(),
                     make_track("auto", 2, false, true),
                 ],
                 Some("From Album"),
@@ -18100,83 +18030,40 @@ mod tests {
                 "expected symmetric 12px drawer list margins inside full-width ScrolledWindow (left={left_margin}, right={right_margin})"
             );
 
-            // The gap is painted without changing hit targets or list allocation.
             let group = imp.active_queue_drag_group.borrow().clone().unwrap();
-            group.begin_drag(&r_ap);
-            group.update_drop_from_y(0.0).unwrap();
-            layout_drawer();
-            let line = {
-                let indicator = group.indicator.borrow();
-                let indicator = indicator.as_ref().unwrap();
-                assert_eq!(indicator.fade.duration(), indicator.animation.duration());
-                assert_eq!(indicator.fade.value_from(), 0.0);
-                indicator.fade.skip();
-                assert!((indicator.line.opacity() - 0.78).abs() < 0.005);
-                indicator.line.clone()
-            };
-            let layer = line.parent().and_downcast::<gtk::Fixed>().unwrap();
-            assert_eq!(layer.parent(), imp.drawer_up_next_list.parent());
-            assert!(!layer.can_target() && !line.can_target());
-            let line_b = line.compute_bounds(&drawer_box).unwrap();
-            let current_b = r_cur.child().unwrap().compute_bounds(&drawer_box).unwrap();
-            let source_height = r_ap.compute_bounds(&drawer_box).unwrap().height();
-            let gap_mid =
-                (current_b.y() + current_b.height() + man_outer_b.y() + source_height) * 0.5;
-            let motion = |row: &gtk::ListBoxRow| {
-                row.downcast_ref::<QueueRow>()
-                    .unwrap()
-                    .imp()
-                    .motion
-                    .get()
-                    .unwrap()
-                    .clone()
-            };
-            for row in [&r_man, &r_div] {
-                let slide = motion(row);
-                slide.skip();
-                assert_eq!(slide.value(), f64::from(source_height));
-            }
-            assert!(r_ap.has_css_class("has-drag-gap"));
-            assert_eq!(line_b.height(), 2.0);
-            assert_eq!(line_b.x(), man_outer_b.x());
-            assert_eq!(line_b.width(), man_outer_b.width());
-            assert!((line_b.center().y() - gap_mid).abs() <= 0.5);
-            assert_eq!(
-                man_outer_b.y(),
-                man_outer.compute_bounds(&drawer_box).unwrap().y()
-            );
-            let divider = r_div.compute_bounds(&*imp.drawer_up_next_list).unwrap();
-            group.update_drop_from_y(f64::from(divider.y())).unwrap();
-            assert_eq!(group.indicator.borrow().as_ref().unwrap().line, line);
-            assert_eq!(motion(&r_man).value_to(), 0.0);
-            assert_eq!(motion(&r_div).value_to(), f64::from(source_height));
             let original = r_ap
                 .compute_bounds(&*imp.drawer_up_next_list)
                 .unwrap()
                 .center()
                 .y();
-            group.update_drop_from_y(f64::from(original)).unwrap();
-            assert_eq!(motion(&r_div).value_to(), 0.0);
-            assert!(!r_ap.has_css_class("has-drag-gap"));
-            let fade = group.indicator.borrow().as_ref().unwrap().fade.clone();
-            assert_eq!(fade.value_to(), 0.0);
-            fade.skip();
-            assert!(layer.parent().is_none());
+            group.begin_drag(&r_ap);
             group.update_drop_from_y(0.0).unwrap();
-            assert!(layer.parent().is_some());
-            assert_eq!(fade.value_to(), 0.78);
-            fade.skip();
+            layout_drawer();
+            assert_eq!(
+                (r_cur.index(), r_ap.index(), r_man.index(), r_div.index()),
+                (0, 1, 2, 3)
+            );
+            assert!(r_ap.has_css_class("is-dragging"));
+            assert_eq!(
+                r_ap.child()
+                    .unwrap()
+                    .compute_bounds(&drawer_box)
+                    .unwrap()
+                    .y(),
+                man_outer_b.y()
+            );
+            group.update_drop_from_y(f64::from(original)).unwrap();
+            assert_eq!(r_ap.index(), 3);
+            group.update_drop_from_y(0.0).unwrap();
+            group.clear_drop_target();
+            assert_eq!(r_ap.index(), 3);
             group.finish_drag();
-            fade.skip();
-            assert!(layer.parent().is_none());
+            assert!(!r_ap.has_css_class("is-dragging"));
             assert!(group.update_drop_from_y(0.0).is_none());
 
             group.begin_drag(&r_man);
             group.update_drop_from_y(1000.0).unwrap();
-            assert_eq!(motion(&r_ap).value_to(), -f64::from(source_height));
-            group.clear_drop_target();
-            assert_eq!(motion(&r_ap).value_to(), 0.0);
-            assert!(group.active_drop_choice.get().is_none());
+            assert_eq!(r_man.index(), 1, "manual songs cannot cross the divider");
             group.finish_drag();
 
             // Divider includes localized label and trailing hairline separator
@@ -18189,6 +18076,116 @@ mod tests {
                 .unwrap();
             assert_eq!(div_lbl.label().as_str(), "Continue Playing Similar Music");
             assert!(div_box.last_child().unwrap().is::<gtk::Separator>());
+
+            let rx = win.action_receiver();
+            while rx.try_recv().is_ok() {}
+            let list = &*imp.drawer_up_next_list;
+            let drop_row = |row: &gtk::ListBoxRow, y| {
+                layout_drawer();
+                let kind = group.rows.borrow()[row.index() as usize].kind.get();
+                let mut payload = QueueDragPayload::new(&group, kind).unwrap();
+                group.begin_drag(row);
+                group.update_drop_from_y(y).unwrap();
+                layout_drawer();
+                let before = row.compute_bounds(list).unwrap();
+                assert!(win.drop_queue_row(&group, &mut payload, y));
+                assert!(!row.has_css_class("is-dragging"));
+                layout_drawer();
+                assert_eq!(row.compute_bounds(list).unwrap(), before);
+                rx.try_recv().unwrap()
+            };
+            // Promoting the sole recommendation removes just its divider.
+            assert_eq!(
+                drop_row(&r_ap, 0.0),
+                UiAction::MoveQueueIndex {
+                    from: 2,
+                    to: 1,
+                    promote_to_manual: true,
+                    expected: vec![(0, "cur".into()), (1, "manual".into()), (2, "auto".into())],
+                }
+            );
+            assert!(r_div.parent().is_none());
+            manual.queue_index = 2;
+            win.set_queue(
+                &[
+                    make_track("cur", 0, true, false),
+                    make_track("auto", 1, false, false),
+                    manual.clone(),
+                ],
+                Some("From Album"),
+            );
+            assert_eq!(list.row_at_index(0).as_ref(), Some(&r_cur));
+            assert_eq!(list.row_at_index(1).as_ref(), Some(&r_ap));
+            assert_eq!(list.row_at_index(2).as_ref(), Some(&r_man));
+            r_man.activate();
+            man_remove.emit_clicked();
+            assert_eq!(rx.try_recv(), Ok(UiAction::PlayQueueIndex(2)));
+            assert_eq!(rx.try_recv(), Ok(UiAction::RemoveQueueIndex(2)));
+            // Reuse the same native source and texture on a second drag.
+            assert_eq!(
+                drop_row(&r_ap, 1000.0),
+                UiAction::MoveQueueIndex {
+                    from: 1,
+                    to: 2,
+                    promote_to_manual: false,
+                    expected: vec![(0, "cur".into()), (1, "auto".into()), (2, "manual".into())],
+                }
+            );
+            manual.queue_index = 1;
+            win.set_queue(
+                &[
+                    make_track("cur", 0, true, false),
+                    manual,
+                    make_track("auto", 2, false, false),
+                ],
+                Some("From Album"),
+            );
+            assert_eq!(list.row_at_index(1).as_ref(), Some(&r_man));
+            assert_eq!(list.row_at_index(2).as_ref(), Some(&r_ap));
+            assert_eq!(
+                thumb.picture().unwrap().paintable().as_ref(),
+                Some(cached.upcast_ref())
+            );
+            man_remove.emit_clicked();
+            assert_eq!(rx.try_recv(), Ok(UiAction::RemoveQueueIndex(1)));
+
+            // A long queue starting mid-album must not unparent even one
+            // track on release or on the following backend acknowledgment.
+            let mut tracks: Vec<_> = (40..240)
+                .map(|i| make_track(&i.to_string(), i, i == 40, false))
+                .collect();
+            win.set_queue(&tracks, None);
+            layout_drawer();
+            let group = imp.active_queue_drag_group.borrow().clone().unwrap();
+            let rows: Vec<_> = (0..200).map(|i| list.row_at_index(i).unwrap()).collect();
+            let changes = Rc::new(Cell::new(0));
+            for row in &rows {
+                let changes = Rc::clone(&changes);
+                row.connect_parent_notify(move |_| changes.set(changes.get() + 1));
+            }
+            let kind = group.rows.borrow()[199].kind.get();
+            let mut payload = QueueDragPayload::new(&group, kind).unwrap();
+            group.begin_drag(&rows[199]);
+            group.update_drop_from_y(0.0).unwrap();
+            assert_eq!(rows[199].index(), 1);
+            assert!(win.drop_queue_row(&group, &mut payload, 0.0));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::MoveQueueIndex {
+                    from: 239,
+                    to: 41,
+                    ..
+                })
+            ));
+            tracks[1..].rotate_right(1);
+            for (i, track) in tracks.iter_mut().enumerate() {
+                track.queue_index = 40 + i;
+            }
+            tracks[0].is_playing = false;
+            win.set_queue(&tracks, None);
+            assert_eq!(changes.get(), 0);
+            assert_eq!(list.row_at_index(1).as_ref(), Some(&rows[199]));
+            assert_eq!(list.row_at_index(199).as_ref(), Some(&rows[198]));
 
             win.close();
         });
