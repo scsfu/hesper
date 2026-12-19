@@ -5,7 +5,7 @@
 //! - 顶底 5 采样点 smoothstep 羽化渐隐遮罩（Unsynced 按 `scroll_y` 动态引入，纯音乐占位跳过）；
 //! - 逐词/逐字素簇独立单元亚像素平移（`f32` `snapshot.translate`）、连续扫光波前（`push_mask(Alpha)`）、
 //!   `gsk::Shadow` 柔和辉光、以及确定性双层亮度交叉淡出；
-//! - 严密内扩裁剪景深 `push_blur` 与悬停平滑去模糊。
+//! - 严密内扩裁剪景深 `push_blur`，独立于悬停时的文字提亮。
 
 use std::time::Instant;
 
@@ -24,6 +24,7 @@ use crate::word_anim::{DEFAULT_WORD_FADE_WIDTH, WordCharTransform, compute_line_
 /// GTK4 `GskBlurNode` 半径约等价于 `2σ`（是 CSS `filter: blur(σ)` 强度的 1/2），因此需乘以 2.0 还原。
 const GTK_BLUR_RADIUS_SCALE: f32 = 2.0;
 const MAX_GTK_BLUR_RADIUS_PX: f32 = 12.0;
+const REDUCED_GTK_BLUR_RADIUS_PX: f32 = 3.0;
 const MAX_BLUR_HALO_PX: f32 = 24.0;
 /// GTK4 `gsk::Shadow` 同样采用 `2σ` 半径定义，对标 CSS `text-shadow` 需乘以 2.0。
 const GTK_SHADOW_RADIUS_SCALE: f32 = 2.0;
@@ -185,9 +186,9 @@ fn is_line_blur_cache_eligible(
     anim: &LineAnimEntry,
     _is_playing: bool,
     gtk_blur_radius: f32,
-    hover_unblur: f32,
+    hover_intensity: f32,
 ) -> bool {
-    if gtk_blur_radius <= 0.35 || hover_unblur > 0.001 {
+    if gtk_blur_radius <= 0.35 || anim.hover_alpha * hover_intensity > 0.001 {
         return false;
     }
     let slide_y = anim.bg_slide_y.position() as f32;
@@ -200,7 +201,6 @@ fn is_line_blur_cache_eligible(
         && !anim.main_scale.is_moving()
         && !anim.bg_slide_y.is_moving()
         && !anim.bg_scale.is_moving()
-        && anim.hover_alpha <= 0.004
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -209,14 +209,14 @@ pub fn prepare_blurred_line_caches(
     engine: &mut LyricsLayoutEngine,
     visible_indices: &[usize],
     colors: &LyricsColorSet,
-    hover_unblur: f32,
+    hover_intensity: f32,
     blur_allowed: bool,
     is_playing: bool,
     is_unsynced: bool,
     show_translations: bool,
     frame_start: Instant,
 ) {
-    if !blur_allowed || is_unsynced || hover_unblur > 0.001 || bake_budget_exhausted(frame_start) {
+    if !blur_allowed || is_unsynced || bake_budget_exhausted(frame_start) {
         return;
     }
     let Some(ref proc_lyrics) = engine.processed else {
@@ -246,8 +246,13 @@ pub fn prepare_blurred_line_caches(
 
             let gtk_blur_radius =
                 (anim.blur_px * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
-            if !is_line_blur_cache_eligible(cached, anim, is_playing, gtk_blur_radius, hover_unblur)
-            {
+            if !is_line_blur_cache_eligible(
+                cached,
+                anim,
+                is_playing,
+                gtk_blur_radius,
+                hover_intensity,
+            ) {
                 continue;
             }
 
@@ -614,7 +619,7 @@ pub fn render_lyrics_foreground(
     colors: &LyricsColorSet,
     visible_indices: &[usize],
     interlude_draw: Option<(&InterludeDotsSnapshot, f32, f32)>,
-    hover_unblur: f32,
+    hover_intensity: f32,
     depth_blur_enabled: bool,
     blur_allowed: bool,
     is_playing: bool,
@@ -630,7 +635,7 @@ pub fn render_lyrics_foreground(
         colors,
         visible_indices,
         interlude_draw,
-        hover_unblur,
+        hover_intensity,
         depth_blur_enabled,
         blur_allowed,
         is_playing,
@@ -652,7 +657,7 @@ pub(crate) fn capture_lyrics_foreground(
     colors: &LyricsColorSet,
     visible_indices: &[usize],
     interlude_draw: Option<(&InterludeDotsSnapshot, f32, f32)>,
-    hover_unblur: f32,
+    hover_intensity: f32,
     depth_blur_enabled: bool,
     blur_allowed: bool,
     is_playing: bool,
@@ -754,7 +759,7 @@ pub(crate) fn capture_lyrics_foreground(
                 content_w,
                 engine.main_font_px,
                 has_duet,
-                hover_unblur,
+                hover_intensity,
                 depth_blur_enabled,
                 blur_allowed,
                 is_playing,
@@ -871,7 +876,7 @@ fn capture_single_line_group(
     content_w: f32,
     main_font_px: f32,
     has_duet: bool,
-    hover_unblur: f32,
+    hover_intensity: f32,
     depth_blur_enabled: bool,
     blur_allowed: bool,
     is_playing: bool,
@@ -892,7 +897,7 @@ fn capture_single_line_group(
     snapshot.translate(&origin);
 
     let desired_css_blur = if depth_blur_enabled && !is_unsynced {
-        anim.blur_px * (1.0 - hover_unblur).clamp(0.0, 1.0)
+        anim.blur_px
     } else {
         0.0
     };
@@ -902,7 +907,7 @@ fn capture_single_line_group(
     let mut cached_depth = None;
     if depth_blur_enabled
         && !is_unsynced
-        && is_line_blur_cache_eligible(cached, anim, is_playing, desired_gtk_blur, hover_unblur)
+        && is_line_blur_cache_eligible(cached, anim, is_playing, desired_gtk_blur, hover_intensity)
     {
         let key = compute_blur_cache_key(desired_gtk_blur, main_scale, show_translations, colors);
         if let Some((cached_key, ref tex, ref render_rect)) = cached.blurred_cache
@@ -937,7 +942,12 @@ fn capture_single_line_group(
         snapshot.translate(&graphene::Point::new(-anchor_x, -anchor_y));
     }
 
-    let hover_boost = if is_unsynced { 0.0 } else { hover_unblur };
+    // Pointer feedback changes this row's ink and pill, never its focal depth.
+    let hover_boost = if is_unsynced {
+        0.0
+    } else {
+        anim.hover_alpha * hover_intensity
+    };
 
     let mut cur_y = line_spacing_pad;
     if bg_visible && line.is_bg_first {
@@ -1070,7 +1080,13 @@ fn capture_single_line_group(
     Some(ForegroundGroup {
         sharp,
         ink_bounds,
-        depth_radius: if blur_allowed { desired_gtk_blur } else { 0.0 },
+        // A warm texture costs no live filter pass. On a miss retain a
+        // smaller, clipped depth gradient even while over the frame budget.
+        depth_radius: if blur_allowed || cached_depth.is_some() {
+            desired_gtk_blur
+        } else {
+            (desired_gtk_blur * 0.5).min(REDUCED_GTK_BLUR_RADIUS_PX)
+        },
         cached_depth,
         hover_pill,
         feather: None,
@@ -1902,6 +1918,17 @@ mod tests {
                 "paused inactive line must remain eligible for pre-baked depth blur cache"
             );
             assert!(
+                is_line_blur_cache_eligible(
+                    &engine.cached_lines[1],
+                    &engine.anims[1],
+                    false,
+                    gtk_blur,
+                    1.0
+                ),
+                "moving over a different row must not invalidate the cache"
+            );
+            engine.anims[1].hover_alpha = 1.0;
+            assert!(
                 !is_line_blur_cache_eligible(
                     &engine.cached_lines[1],
                     &engine.anims[1],
@@ -1909,7 +1936,7 @@ mod tests {
                     gtk_blur,
                     1.0
                 ),
-                "hovering lyrics must temporarily unblur"
+                "only the hovered row needs a live blur to reflect brighter ink"
             );
         });
     }

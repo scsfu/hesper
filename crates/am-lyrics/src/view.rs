@@ -170,7 +170,7 @@ mod imp {
         pub(super) scroll_end_us: Cell<Option<i64>>,
 
         pub(super) pointer_hovering: Cell<bool>,
-        pub(super) hover_unblur: Cell<f32>,
+        pub(super) hover_intensity: Cell<f32>,
         pub(super) hovered_line: Cell<Option<usize>>,
         pub(super) transition_until_us: Cell<i64>,
         pub(super) visibility_transition: Cell<bool>,
@@ -217,7 +217,7 @@ mod imp {
                 scroll_end_us: Cell::new(None),
 
                 pointer_hovering: Cell::new(false),
-                hover_unblur: Cell::new(0.0),
+                hover_intensity: Cell::new(0.0),
                 hovered_line: Cell::new(None),
                 transition_until_us: Cell::new(0),
                 visibility_transition: Cell::new(false),
@@ -326,9 +326,9 @@ mod imp {
                 id.remove();
             }
             // Hiding the slot can remove it from hit testing without a leave
-            // event. Do not carry an unblurred hover state into the next map.
+            // event. Clear pointer feedback before the next map.
             self.pointer_hovering.set(false);
-            self.hover_unblur.set(0.0);
+            self.hover_intensity.set(0.0);
             self.hovered_line.set(None);
             self.needs_resume_snap.set(true);
             self.last_tick_mono_us.set(None);
@@ -454,7 +454,6 @@ mod imp {
                 self.needs_resume_snap.set(false);
             }
 
-            let user_scroll_active = self.auto_align_suspended.get();
             let is_unsynced = {
                 let engine = self.engine.borrow();
                 engine.processed.as_ref().is_some_and(|p| p.is_unsynced)
@@ -463,9 +462,9 @@ mod imp {
                 let engine = self.engine.borrow();
                 engine.processed.as_ref().is_some_and(|p| p.is_non_dynamic)
             };
-            // The page transition can keep requesting frames, but it does not
-            // change the focus of a synced line.
-            let depth_blur_enabled = !user_scroll_active && !is_unsynced;
+            // Manual scrolling only suspends auto-alignment. A synced line
+            // keeps its own focal depth while moving through the viewport.
+            let depth_blur_enabled = !is_unsynced;
             let blur_allowed = !self.latency_tracker.borrow().is_blur_downgraded();
 
             // 预筛选视口可见行并按亮度窗口懒构建 L2 逐词缓存
@@ -523,17 +522,13 @@ mod imp {
                         is_non_dynamic,
                         frame_start,
                     );
-                    if word_bakes == 0
-                        && depth_blur_enabled
-                        && blur_allowed
-                        && self.hover_unblur.get() <= 0.001
-                    {
+                    if word_bakes == 0 && depth_blur_enabled && blur_allowed {
                         prepare_blurred_line_caches(
                             &renderer,
                             &mut engine,
                             &visible_buf,
                             &colors,
-                            self.hover_unblur.get(),
+                            self.hover_intensity.get(),
                             blur_allowed,
                             self.is_playing.get(),
                             is_unsynced,
@@ -602,7 +597,7 @@ mod imp {
                     &colors,
                     &visible_buf,
                     interlude_draw,
-                    self.hover_unblur.get(),
+                    self.hover_intensity.get(),
                     depth_blur_enabled,
                     blur_allowed,
                     self.is_playing.get(),
@@ -862,7 +857,7 @@ impl LyricsView {
         let imp = self.imp();
         let was_hovering = imp.pointer_hovering.replace(false);
         let had_line = imp.hovered_line.replace(None).is_some();
-        if was_hovering || had_line || imp.hover_unblur.get() > 0.002 {
+        if was_hovering || had_line || imp.hover_intensity.get() > 0.002 {
             self.sync_tick_state();
             self.queue_draw();
         }
@@ -1036,7 +1031,7 @@ impl LyricsView {
         if imp.hovered_line.replace(hit) != hit || viewport_y.is_none() {
             self.sync_tick_state();
             self.queue_draw();
-        } else if imp.pointer_hovering.get() && imp.hover_unblur.get() < 0.999 {
+        } else if imp.pointer_hovering.get() && imp.hover_intensity.get() < 0.999 {
             self.sync_tick_state();
         }
     }
@@ -1091,21 +1086,26 @@ impl LyricsView {
             .borrow()
             .as_deref()
             .is_some_and(|l| !l.lines.is_empty());
-        let anims_moving = imp.engine.borrow().anims.iter().any(|a| {
+        let hovered = imp.hovered_line.get();
+        let anims_moving = imp.engine.borrow().anims.iter().enumerate().any(|(i, a)| {
             a.pos_y.is_moving()
                 || a.bg_slide_y.is_moving()
                 || a.main_scale.is_moving()
                 || a.bg_scale.is_moving()
                 || a.main_anim.is_animating()
                 || a.bg_anim.is_animating()
-                || (a.hover_alpha > 0.002 && a.hover_alpha < 0.998)
+                || if hovered == Some(i) {
+                    a.hover_alpha < 0.998
+                } else {
+                    a.hover_alpha > 0.002
+                }
         });
         let hover_target = if imp.pointer_hovering.get() {
             1.0f32
         } else {
             0.0f32
         };
-        let hover_moving = (imp.hover_unblur.get() - hover_target).abs() > 0.002;
+        let hover_moving = (imp.hover_intensity.get() - hover_target).abs() > 0.002;
         let interlude_moving = imp.interlude_dots.borrow().is_animating();
         let bg_animating =
             if let Some(bg) = imp.shared_bg.borrow().as_ref().and_then(|w| w.upgrade()) {
@@ -1260,10 +1260,10 @@ impl LyricsView {
             0.0f32
         };
         let hover_rate = (1.0 - (-16.0 * dt_secs).exp()) as f32;
-        let prev_hover = imp.hover_unblur.get();
+        let prev_hover = imp.hover_intensity.get();
         let next_hover = prev_hover + (hover_target - prev_hover) * hover_rate;
         let hover_moved = (next_hover - prev_hover).abs() > 1e-4;
-        imp.hover_unblur
+        imp.hover_intensity
             .set(if (hover_target - next_hover).abs() < 0.002 {
                 hover_target
             } else {
@@ -1349,7 +1349,7 @@ impl LyricsView {
             || (imp.render_background.get()
                 && (active_playing || !imp.fluid_bg.borrow().is_palette_settled()));
 
-        let hover_pending = (imp.hover_unblur.get() - hover_target).abs() > 0.002;
+        let hover_pending = (imp.hover_intensity.get() - hover_target).abs() > 0.002;
         if active_playing
             || any_anim_moving
             || interlude_moving
@@ -1455,9 +1455,9 @@ impl LyricsView {
         {
             let mut engine = imp.engine.borrow_mut();
             for i in 0..line_count {
-                let is_active = !is_unsynced
-                    && (snap.highlighted_groups.contains(&i)
-                        || (i >= snap.scroll_to_index && i < latest_idx));
+                // Simultaneous vocals can straddle an already finished line.
+                let is_active = !is_unsynced && snap.highlighted_groups.contains(&i);
+                engine.anims[i].is_active = is_active;
                 let bg_expanded = engine.cached_lines[i].bg_layout.is_some() && is_active;
                 let h = engine.cached_lines[i].base_height
                     + if bg_expanded {
@@ -1553,9 +1553,7 @@ impl LyricsView {
         };
 
         for (i, inst) in inst_copy.iter().enumerate() {
-            let is_active = !is_unsynced
-                && (snap.highlighted_groups.contains(&i)
-                    || (i >= snap.scroll_to_index && i < latest_idx));
+            let is_active = engine.anims[i].is_active;
             let is_bg_first = engine
                 .processed
                 .as_ref()
@@ -1579,7 +1577,6 @@ impl LyricsView {
             let target_bg_slide = if is_active { 0.0 } else { hidden_slide };
 
             let anim = &mut engine.anims[i];
-            anim.is_active = is_active;
             sync_line_scale(anim, !is_unsynced && imp.is_playing.get(), immediate);
             anim.blur_px = blur_px;
             anim.in_brightness_window = in_bw;
@@ -1608,30 +1605,209 @@ impl LyricsView {
 mod tests {
     use super::*;
 
+    const TIMED: &str = "<tt><body><div>\
+        <p begin='0s' end='4s'>Active</p>\
+        <p begin='4s' end='8s'>Next</p>\
+        <p begin='8s' end='12s'>Later</p>\
+        </div></body></tt>";
+
+    fn test_lyrics_view(ttml: &str, ms: u64) -> LyricsView {
+        let clock = Arc::new(am_core::AtomicClockStore::new());
+        clock.publish(am_core::AudioClockSnapshot {
+            generation: 1,
+            logical_base_pts_ns: ms * 1_000_000,
+            pw_rate_num: 1,
+            pw_rate_denom: 48_000,
+            sample_rate_hz: 48_000,
+            ..Default::default()
+        });
+        let view = LyricsView::new(clock);
+        view.set_render_background(false);
+        view.allocate(560, 800, -1, None);
+        view.set_lyrics(Some(Arc::new(crate::parse_ttml(ttml).unwrap())));
+        view
+    }
+
+    // No backdrop or native renderer, so these are exactly the per-line
+    // filters and cached textures emitted by the widget.
+    #[derive(Default, Debug, PartialEq)]
+    struct Depth {
+        radii: Vec<f32>,
+        textures: usize,
+    }
+
+    impl Depth {
+        fn collect(&mut self, node: gsk::RenderNode) {
+            if let Some(blur) = node.downcast_ref::<gsk::BlurNode>() {
+                self.radii.push(blur.radius());
+            } else if node.is::<gsk::TextureNode>() {
+                self.textures += 1;
+            } else if let Some(container) = node.downcast_ref::<gsk::ContainerNode>() {
+                for idx in 0..container.n_children() {
+                    self.collect(container.child(idx));
+                }
+            } else if let Some(mask) = node.downcast_ref::<gsk::MaskNode>() {
+                self.collect(mask.source());
+            } else if let Some(clip) = node.downcast_ref::<gsk::ClipNode>() {
+                self.collect(clip.child());
+            } else if let Some(transform) = node.downcast_ref::<gsk::TransformNode>() {
+                self.collect(transform.child());
+            }
+        }
+    }
+
+    fn depth(view: &LyricsView) -> Depth {
+        let snapshot = gtk::Snapshot::new();
+        view.imp().snapshot(&snapshot);
+        let mut result = Depth::default();
+        result.collect(snapshot.to_node().unwrap());
+        result
+    }
+
+    #[test]
+    fn inactive_depth_survives_hover_on_another_line() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 2000);
+            let before = depth(&view);
+            assert_eq!(before.radii.len(), 2);
+            let imp = view.imp();
+            let y = imp.engine.borrow().anims[1].pos_y.position() + 20.0;
+            imp.pointer_hovering.set(true);
+            view.handle_pointer_motion(Some(y));
+            assert_eq!(imp.hovered_line.get(), Some(1));
+            for progress in [0.25, 0.5, 1.0, 0.75, 0.0] {
+                imp.hover_intensity.set(progress);
+                imp.engine.borrow_mut().anims[1].hover_alpha = progress;
+                assert_eq!(depth(&view), before, "hover changed depth");
+            }
+        });
+    }
+
+    #[test]
+    fn inactive_depth_survives_manual_scroll() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 2000);
+            let before = depth(&view);
+            assert_eq!(before.radii.len(), 2);
+            view.handle_scroll_delta(1.0);
+            assert!(view.imp().scroll_offset.get() > 0.0);
+            assert_eq!(depth(&view), before, "scroll changed depth");
+        });
+    }
+
+    #[test]
+    fn inactive_depth_survives_overlapping_vocals() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(
+                "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
+                 <p begin='0s' end='10s'>Lead</p>\
+                 <p begin='1s' end='2s'>Expired<span ttm:role='x-bg'>(echo)</span></p>\
+                 <p begin='4s' end='7s'>Harmony</p>\
+                 </div></body></tt>",
+                5000,
+            );
+            let imp = view.imp();
+            assert_eq!(
+                imp.timeline.borrow().snapshot().highlighted_groups,
+                [0, 2].into()
+            );
+            assert_eq!(
+                depth(&view).radii.len(),
+                1,
+                "expired line between vocals lost blur"
+            );
+            let engine = imp.engine.borrow();
+            let inactive = &engine.anims[1];
+            assert!(!inactive.is_active && inactive.blur_px > 0.0);
+            assert!(engine.cached_lines[1].bg_extra_height > 0.0);
+            assert_eq!(inactive.current_height, engine.cached_lines[1].base_height);
+            assert!(engine.anims[0].is_active && engine.anims[2].is_active);
+        });
+    }
+
+    #[test]
+    fn inactive_depth_survives_frame_overrun() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 2000);
+            let before = depth(&view);
+            assert_eq!(before.radii.len(), 2);
+            for _ in 0..6 {
+                view.imp().latency_tracker.borrow_mut().record(5.0);
+            }
+            assert!(view.frame_latency_stats().blur_downgraded);
+            let reduced = depth(&view);
+            assert_eq!(reduced.radii.len(), 2);
+            assert!(reduced.radii[0] < reduced.radii[1]);
+            for (&radius, &full) in reduced.radii.iter().zip(&before.radii) {
+                assert!(radius > 0.0 && radius < full && radius <= 3.0);
+            }
+            for _ in 0..60 {
+                view.imp().latency_tracker.borrow_mut().record(1.0);
+            }
+            assert!(!view.frame_latency_stats().blur_downgraded);
+            assert_eq!(depth(&view), before);
+        });
+    }
+
+    #[test]
+    fn inactive_depth_reuses_one_cached_row_during_combined_hover_scroll_and_overrun() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 2000);
+            let imp = view.imp();
+            let before = depth(&view);
+            let renderer = gsk::CairoRenderer::new();
+            renderer.realize_for_display(&view.display()).unwrap();
+            prepare_blurred_line_caches(
+                renderer.upcast_ref(),
+                &mut imp.engine.borrow_mut(),
+                &[2, 1],
+                &build_lyrics_color_set(&view.palette(), false),
+                0.0,
+                true,
+                false,
+                false,
+                true,
+                Instant::now(),
+            );
+            renderer.unrealize();
+            let warm = depth(&view);
+            assert_eq!(warm.textures, 1, "one texture bake per frame");
+            assert_eq!(warm.radii, &before.radii[..1]);
+            imp.hover_intensity.set(1.0);
+            imp.engine.borrow_mut().anims[1].hover_alpha = 1.0;
+            view.handle_scroll_delta(1.0);
+            for _ in 0..6 {
+                imp.latency_tracker.borrow_mut().record(5.0);
+            }
+            let mixed = depth(&view);
+            assert_eq!(mixed.textures, 1);
+            assert_eq!(mixed.radii.len(), 1);
+            assert!(mixed.radii[0] > 0.0 && mixed.radii[0] < warm.radii[0]);
+        });
+    }
+
+    #[test]
+    fn static_lyrics_remain_unblurred_during_pointer_and_scroll_interaction() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view("<tt><body><div><p>One</p><p>Two</p></div></body></tt>", 0);
+            assert_eq!(depth(&view), Depth::default());
+            view.handle_pointer_motion(Some(48.0));
+            view.handle_scroll_delta(1.0);
+            assert_eq!(depth(&view), Depth::default());
+        });
+    }
+
     #[test]
     fn pause_and_resume_animate_only_the_inactive_line_scales_on_frame_ticks() {
         crate::run_gtk_test(|| {
-            let clock = Arc::new(am_core::AtomicClockStore::new());
-            clock.publish(am_core::AudioClockSnapshot {
-                generation: 1,
-                logical_base_pts_ns: 2_000_000_000,
-                pw_rate_num: 1,
-                pw_rate_denom: 48_000,
-                sample_rate_hz: 48_000,
-                ..Default::default()
-            });
-            let view = LyricsView::new(clock);
-            view.set_render_background(false);
+            let view = test_lyrics_view(
+                "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
+                 <p begin='0s' end='4s'>Active</p>\
+                 <p begin='4s' end='8s'>Next <span ttm:role='x-bg'>(echo)</span></p>\
+                 </div></body></tt>",
+                2000,
+            );
             view.set_playing(true);
-            view.set_lyrics(Some(Arc::new(
-                crate::parse_ttml(
-                    "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
-                     <p begin='0s' end='4s'>Active</p>\
-                     <p begin='4s' end='8s'>Next <span ttm:role='x-bg'>(echo)</span></p>\
-                     </div></body></tt>",
-                )
-                .unwrap(),
-            )));
             let window = gtk::Window::builder()
                 .default_width(500)
                 .default_height(400)
