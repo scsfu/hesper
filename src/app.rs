@@ -7825,33 +7825,23 @@ async fn run_backend_coordinator(
                         promote_to_manual,
                         expected,
                     } => {
-                        let matches_snapshot = queue_reorder_snapshot_matches(
+                        if apply_queue_move(
+                            &mut queue_engine,
                             &expected,
-                            queue_engine
-                                .ordered_display_indices()
-                                .into_iter()
-                                .filter_map(|index| {
-                                    queue_engine
-                                        .queue()
-                                        .get(index)
-                                        .map(|track| (index, track.id.as_str()))
-                                }),
-                        );
-                        let moved = if promote_to_manual {
-                            queue_engine.promote_autoplay_at(from, to)
-                        } else {
-                            queue_engine.move_at(from, to)
-                        };
-                        if matches_snapshot && moved {
-                            push_queue(
-                                &ui_tx,
-                                &mpris_upd_tx,
-                                &queue_engine,
-                                active_ctrl.is_some(),
-                            )
-                            .await;
+                            from,
+                            to,
+                            promote_to_manual,
+                        ) {
                             save_session_now = true;
                         }
+                        // Reconcile the optimistic drop even if the queue changed during the drag.
+                        push_queue(
+                            &ui_tx,
+                            &mpris_upd_tx,
+                            &queue_engine,
+                            active_ctrl.is_some(),
+                        )
+                        .await;
                     }
                     BackendAction::ReplayHistoryTrack { track_id } => {
                         let track_opt = queue_engine
@@ -12621,6 +12611,32 @@ fn queue_reorder_snapshot_matches<'a>(
     }) && actual.next().is_none()
 }
 
+fn apply_queue_move(
+    queue: &mut PlaybackQueueEngine<QueueTrack>,
+    expected: &[(usize, String)],
+    from: usize,
+    to: usize,
+    promote_to_manual: bool,
+) -> bool {
+    let displayed = queue
+        .ordered_display_indices()
+        .into_iter()
+        .filter_map(|index| {
+            queue
+                .queue()
+                .get(index)
+                .map(|track| (index, track.id.as_str()))
+        });
+    if !queue_reorder_snapshot_matches(expected, displayed) {
+        return false;
+    }
+    if promote_to_manual {
+        queue.promote_autoplay_at(from, to)
+    } else {
+        queue.move_at(from, to)
+    }
+}
+
 async fn push_queue(
     ui_tx: &async_channel::Sender<UiUpdate>,
     mpris_upd_tx: &async_channel::Sender<MprisUpdate>,
@@ -15078,7 +15094,52 @@ mod track_credit_tests {
 
 #[cfg(test)]
 mod queue_reorder_snapshot_tests {
-    use super::queue_reorder_snapshot_matches;
+    use super::{
+        PlaybackQueueEngine, QueueEntryOrigin, QueueTrack, SessionTrack, apply_queue_move,
+        queue_reorder_snapshot_matches,
+    };
+
+    fn track(id: &str) -> QueueTrack {
+        QueueTrack::from_session(SessionTrack {
+            id: id.into(),
+            title: id.into(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            artwork_url: None,
+            audio_traits: vec![],
+            origin: QueueEntryOrigin::Manual,
+        })
+    }
+
+    #[test]
+    fn stale_drop_cannot_reorder_or_promote_an_autoplay_entry() {
+        let mut queue = PlaybackQueueEngine::default();
+        queue.replace_queue(vec![track("playing"), track("one"), track("two")], Some(0));
+        queue.extend_autoplay([track("auto")]);
+        let mut expected = vec![
+            (0, "playing".into()),
+            (1, "one".into()),
+            (2, "two".into()),
+            (3, "auto".into()),
+        ];
+        // Autoplay can append a recommendation while all drag indices remain valid.
+        queue.extend_autoplay([track("new")]);
+
+        assert!(!apply_queue_move(&mut queue, &expected, 2, 1, false));
+        assert_eq!(queue.queue()[1].id, "one");
+        assert_eq!(queue.queue()[2].id, "two");
+        assert!(!apply_queue_move(&mut queue, &expected, 3, 3, true));
+        assert_eq!(queue.origin_at(3), QueueEntryOrigin::Autoplay);
+
+        expected.push((4, "new".into()));
+        assert!(!apply_queue_move(&mut queue, &expected, 0, 1, false));
+        assert!(apply_queue_move(&mut queue, &expected, 3, 3, true));
+        assert_eq!(queue.origin_at(3), QueueEntryOrigin::Manual);
+        assert!(apply_queue_move(&mut queue, &expected, 2, 1, false));
+        assert_eq!(queue.queue()[1].id, "two");
+        assert_eq!(queue.queue()[2].id, "one");
+    }
 
     #[test]
     fn accepts_the_unchanged_queue_including_duplicate_tracks() {
