@@ -85,7 +85,7 @@
 .hesper-sidebar-surface {
   background-color: var(--hesper-sidebar-bg);
   border-right: none;
-  transition: background-color 380ms ease-in-out, border-color 380ms ease-in-out;
+  transition: background-color 380ms ease-in-out, box-shadow 380ms ease-in-out;
 }
 
 overlay-split-view.hesper-queue-split,
@@ -134,7 +134,8 @@ overlay-split-view.hesper-navigation-split > .overlay-pane {
 .hesper-navigation-split.hesper-sidebar-collapsed .hesper-sidebar-surface,
 .hesper-navigation-split.hesper-sidebar-collapsed .hesper-sidebar-surface:backdrop {
   background-color: var(--hesper-drawer-bg);
-  border-right: 1px solid rgba(255, 255, 255, 0.12);
+  /* Paint the divider inside the drawer without consuming a pixel of navigation width. */
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.12);
 }
 
 .hesper-light .hesper-navigation-split.collapsed .hesper-sidebar-surface,
@@ -142,7 +143,7 @@ overlay-split-view.hesper-navigation-split > .overlay-pane {
 .hesper-light .hesper-navigation-split.hesper-sidebar-collapsed .hesper-sidebar-surface,
 .hesper-light .hesper-navigation-split.hesper-sidebar-collapsed .hesper-sidebar-surface:backdrop {
   background-color: var(--hesper-drawer-bg);
-  border-right: 1px solid rgba(0, 0, 0, 0.10);
+  box-shadow: inset -1px 0 0 rgba(0, 0, 0, 0.10);
 }
 
 .hesper-content-header-wrap,
@@ -448,9 +449,9 @@ scrolledwindow.hesper-library-artists-detail > viewport {
   box-shadow: none;
 }
 
-/* Reserve the outer gutter inside the scrolling column, including full grid rows. */
+/* Match the visible avatar edge (18px row margin + 12px padding). */
 .hesper-library-artists-content {
-  padding-right: 24px;
+  padding-right: 30px;
 }
 
 scrolledwindow.hesper-library-artists-master > undershoot {
@@ -467,7 +468,7 @@ separator.hesper-library-artists-divider {
 
 row.hesper-library-artist-row {
   min-height: 40px;
-  padding: 3px 12px;
+  padding: 3px 10px 3px 12px;
   margin: 2px 0px;
   border-radius: 8px;
   font-weight: 500;
@@ -2281,7 +2282,7 @@ button.hesper-drawer-action-btn {
 }
 
 .hesper-window .hesper-drawer-list > row.is-dragging > .hesper-drawer-row-content {
-  opacity: 0.34;
+  opacity: 0.2;
 }
 
 .hesper-window .hesper-drawer-row-current > .hesper-drawer-row-content {
@@ -2314,7 +2315,7 @@ button.hesper-drawer-action-btn {
 
 .hesper-drawer-insertion-line {
   background-color: var(--accent-bg-color);
-  border-radius: 0;
+  border-radius: 1px;
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider {

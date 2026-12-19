@@ -1859,6 +1859,8 @@ mod imp {
         #[template_child]
         pub radio_shelves_box: TemplateChild<gtk::Box>,
         #[template_child]
+        pub library_header_box: TemplateChild<gtk::Box>,
+        #[template_child]
         pub library_heading_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub library_summary_label: TemplateChild<gtk::Label>,
@@ -2355,6 +2357,7 @@ mod imp {
                 radio_guest_banner: Default::default(),
                 radio_sign_in_btn: Default::default(),
                 radio_shelves_box: Default::default(),
+                library_header_box: Default::default(),
                 library_heading_label: Default::default(),
                 library_summary_label: Default::default(),
                 library_refresh_btn: Default::default(),
@@ -3918,6 +3921,12 @@ impl HesperWindow {
         let imp = self.imp();
         imp.active_library_tab.set(tab);
         let (stack_name, _, _) = self.library_tab_widgets(tab);
+        imp.library_header_box
+            .set_margin_start(if tab == LibraryTab::Artists {
+                30
+            } else {
+                TRACK_TABLE_CONTENT_MARGIN
+            });
         imp.library_heading_label
             .set_label(am_core::tr(tab.title()));
         imp.library_tabs_stack.set_visible_child_name(stack_name);
@@ -9934,9 +9943,12 @@ struct QueueDropIndicator {
     layer: gtk::Fixed,
     line: gtk::Box,
     animation: adw::TimedAnimation,
+    fade: adw::TimedAnimation,
 }
 
 impl QueueDropIndicator {
+    const TRANSITION_MS: u32 = 110;
+
     fn new(overlay: &gtk::Overlay, x: f32, y: f64) -> Self {
         let layer = gtk::Fixed::new();
         layer.set_can_target(false);
@@ -9944,8 +9956,15 @@ impl QueueDropIndicator {
         line.add_css_class("hesper-drawer-insertion-line");
         line.set_can_target(false);
         line.set_height_request(2);
+        line.set_opacity(0.0);
         layer.put(&line, f64::from(x), y);
         overlay.add_overlay(&layer);
+        let fade_target = adw::CallbackAnimationTarget::new({
+            let line = line.clone();
+            move |opacity| line.set_opacity(opacity)
+        });
+        let fade = adw::TimedAnimation::new(overlay, 0.0, 0.78, Self::TRANSITION_MS, fade_target);
+        fade.play();
         let target = adw::CallbackAnimationTarget::new({
             let layer = layer.clone();
             let line = line.clone();
@@ -9955,11 +9974,12 @@ impl QueueDropIndicator {
                 layer.set_child_transform(&line, Some(&translate));
             }
         });
-        let animation = adw::TimedAnimation::new(&layer, y, y, 100, target);
+        let animation = adw::TimedAnimation::new(&layer, y, y, Self::TRANSITION_MS, target);
         Self {
             layer,
             line,
             animation,
+            fade,
         }
     }
 
@@ -9976,6 +9996,7 @@ impl QueueDropIndicator {
 impl Drop for QueueDropIndicator {
     fn drop(&mut self) {
         self.animation.pause();
+        self.fade.pause();
         if let Some(overlay) = self.layer.parent().and_downcast::<gtk::Overlay>() {
             overlay.remove_overlay(&self.layer);
         }
@@ -10179,19 +10200,41 @@ impl QueueDragPayload {
     }
 }
 
-fn build_queue_drag_preview(surface: &gtk::Widget) -> Option<gdk::Paintable> {
-    let w = surface.width().max(1) as f32;
-    let h = surface.height().max(1) as f32;
-    let widget_paintable = gtk::WidgetPaintable::new(Some(surface));
+fn build_queue_drag_preview(
+    surface: &gtk::Widget,
+) -> Option<(gdk::Paintable, gtk::graphene::Point)> {
+    let win = surface.root().and_downcast::<HesperWindow>()?;
+    let color = win
+        .imp()
+        .global_palette
+        .borrow()
+        .as_ref()?
+        .surface_container;
+    // Leave the trailing hover stack out even mid-crossfade, without changing the live row.
+    let artwork = surface.first_child()?;
+    let metadata = artwork.next_sibling()?;
+    // Keep the original card padding and reserve room for the shadow on the drag surface.
+    let bounds = surface.compute_bounds(surface)?;
+    let pad = 12.0;
+    let offset = gtk::graphene::Point::new(pad - bounds.x(), pad - bounds.y());
+    let size = gtk::graphene::Size::new(bounds.width() + pad * 2.0, bounds.height() + pad * 2.0);
     let snapshot = gtk::Snapshot::new();
-    let bounds = gtk::graphene::Rect::new(0.0, 0.0, w, h);
+    snapshot.translate(&offset);
     let rounded = gtk::gsk::RoundedRect::from_rect(bounds, 12.0);
-    snapshot.push_opacity(0.86);
+    snapshot.append_outset_shadow(
+        &rounded,
+        &gdk::RGBA::new(0.0, 0.0, 0.0, 0.22),
+        0.0,
+        3.0,
+        0.0,
+        10.0,
+    );
     snapshot.push_rounded_clip(&rounded);
-    widget_paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+    snapshot.append_color(&gdk::RGBA::new(color.r, color.g, color.b, 0.96), &bounds);
+    surface.snapshot_child(&artwork, &snapshot);
+    surface.snapshot_child(&metadata, &snapshot);
     snapshot.pop();
-    snapshot.pop();
-    snapshot.to_paintable(Some(&gtk::graphene::Size::new(w, h)))
+    Some((snapshot.to_paintable(Some(&size))?, offset))
 }
 
 #[cfg(test)]
@@ -10563,8 +10606,8 @@ mod queue_drag_tests {
             let imp = win.imp();
             for collapsed in [false, true] {
                 imp.split_view.set_collapsed(collapsed);
-                assert_eq!(imp.split_view.min_sidebar_width(), 220.0);
-                assert_eq!(imp.split_view.max_sidebar_width(), 240.0);
+                assert_eq!(imp.split_view.min_sidebar_width(), 232.0);
+                assert_eq!(imp.split_view.max_sidebar_width(), 232.0);
                 assert_eq!(imp.queue_drawer_split.min_sidebar_width(), 300.0);
                 assert_eq!(imp.queue_drawer_split.max_sidebar_width(), 360.0);
             }
@@ -10617,12 +10660,12 @@ fn attach_queue_drag_source(
             row.remove_css_class("is-hovered");
             if let Some(surface) = surface_begin.upgrade() {
                 surface.set_cursor_from_name(Some("grabbing"));
-                if let Some(preview) = build_queue_drag_preview(&surface) {
+                if let Some((preview, offset)) = build_queue_drag_preview(&surface) {
                     let (gx, gy) = grab_begin.get();
                     let max_x = (surface.width() - 8).max(8);
                     let max_y = (surface.height() - 8).max(8);
-                    let hot_x = (gx.round() as i32).clamp(8, max_x);
-                    let hot_y = (gy.round() as i32).clamp(8, max_y);
+                    let hot_x = (gx.round() as i32).clamp(8, max_x) + offset.x().round() as i32;
+                    let hot_y = (gy.round() as i32).clamp(8, max_y) + offset.y().round() as i32;
                     source.set_icon(Some(&preview), hot_x, hot_y);
                 }
             }
@@ -11075,7 +11118,8 @@ mod tests {
             win.allocate(500, 740, -1, None);
             assert!(imp.split_view.shows_sidebar());
             let drawer_width = imp.split_view.sidebar().unwrap().width();
-            assert!((220..=240).contains(&drawer_width));
+            assert_eq!(drawer_width, 232);
+            let drawer_row_width = imp.nav_search_row.width();
             assert_eq!(imp.content_nav_page.width(), imp.split_view.width());
             assert_eq!(
                 imp.library_tabs_stack.visible_child_name().as_deref(),
@@ -11128,6 +11172,8 @@ mod tests {
             assert!(!imp.split_view.is_collapsed());
             assert!(imp.split_view.shows_sidebar());
             assert!(!imp.content_menu_button.get_visible());
+            assert_eq!(imp.split_view.sidebar().unwrap().width(), drawer_width);
+            assert_eq!(imp.nav_search_row.width(), drawer_row_width);
             win.close();
         });
     }
@@ -15725,10 +15771,7 @@ mod tests {
                 .compute_bounds(&*imp.split_view)
                 .unwrap()
                 .width();
-            assert!(
-                (220.0..=240.0).contains(&sidebar_w),
-                "sidebar is {sidebar_w}px"
-            );
+            assert!((sidebar_w - 232.0).abs() <= 0.5, "sidebar is {sidebar_w}px");
             assert!(
                 (brand_logo_bounds.center().x() - icon_bounds.center().x()).abs() <= 0.5,
                 "sidebar brand icon center x ({}) must match nav icon center x ({})",
@@ -15896,8 +15939,8 @@ mod tests {
                 .unwrap()
                 .x();
             assert!(
-                (artist_row_x - 24.0).abs() <= 0.5,
-                "artist row left outer margin should be 24px, got {artist_row_x}"
+                (artist_row_x - 18.0).abs() <= 0.5,
+                "artist row left outer margin should be 18px, got {artist_row_x}"
             );
             assert!(
                 (avatar_x - heading_x).abs() <= 0.5,
@@ -16282,13 +16325,10 @@ mod tests {
                         && (pad_left - 6.0).abs() <= 0.5,
                     "track row padding must be 6px on top/bottom/left, got top={pad_top} bottom={pad_bottom} left={pad_left}"
                 );
-                let paintable = gtk::WidgetPaintable::new(Some(&song_row));
+                // Snapshot the current allocation directly. WidgetPaintable can still
+                // hold an empty frame immediately after a tab switch.
                 let snap = gtk::Snapshot::new();
-                paintable.snapshot(
-                    &snap,
-                    f64::from(song_row.width().max(1)),
-                    f64::from(song_row.height().max(1)),
-                );
+                imp.library_songs_list.snapshot_child(&song_row, &snap);
                 let mut clip_radii: Vec<(f32, f32, f32)> = Vec::new();
                 fn collect_rounded_clips(
                     node: &gtk::gsk::RenderNode,
@@ -17628,8 +17668,27 @@ mod tests {
                 remove_b.center().y(),
                 dur_b.center().y()
             );
+            let render_preview = || {
+                let (preview, offset) = build_queue_drag_preview(man_outer.upcast_ref()).unwrap();
+                assert!(offset.x() > 0.0 && offset.y() > 0.0);
+                assert!(preview.intrinsic_width() > man_outer.width());
+                let snapshot = gtk::Snapshot::new();
+                preview.snapshot(
+                    &snapshot,
+                    preview.intrinsic_width().into(),
+                    preview.intrinsic_height().into(),
+                );
+                snapshot.to_node().unwrap().serialize()
+            };
+            let hover_preview = render_preview();
+            assert_eq!(man_stack.visible_child_name().as_deref(), Some("actions"));
             man_stack.set_visible_child_name("duration");
             layout_drawer();
+            assert_eq!(
+                hover_preview,
+                render_preview(),
+                "hover controls leaked into drag preview"
+            );
 
             // ScrolledWindow spans full drawer width while list rows keep symmetric 12px left/right margins
             let scroll_parent = imp
@@ -17651,7 +17710,15 @@ mod tests {
             group.begin_drag(&r_ap);
             group.update_drop_from_y(0.0).unwrap();
             layout_drawer();
-            let line = group.indicator.borrow().as_ref().unwrap().line.clone();
+            let line = {
+                let indicator = group.indicator.borrow();
+                let indicator = indicator.as_ref().unwrap();
+                assert_eq!(indicator.fade.duration(), indicator.animation.duration());
+                assert_eq!(indicator.fade.value_from(), 0.0);
+                indicator.fade.skip();
+                assert!((indicator.line.opacity() - 0.78).abs() < 0.005);
+                indicator.line.clone()
+            };
             let layer = line.parent().and_downcast::<gtk::Fixed>().unwrap();
             assert_eq!(layer.parent(), imp.drawer_up_next_list.parent());
             assert!(!layer.can_target() && !line.can_target());

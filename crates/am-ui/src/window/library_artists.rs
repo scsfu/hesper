@@ -62,8 +62,7 @@ impl HesperWindow {
                             (overlay.height() - 12).max(1),
                         )
                     });
-                let gutter = imp.library_artists_list.margin_end();
-                let x = divider_left_x.round() as i32 - (gutter + sb_w) / 2;
+                let x = divider_left_x.round() as i32 - 2 - sb_w;
                 Some(gdk::Rectangle::new(x, y, sb_w, height))
             });
 
@@ -388,12 +387,7 @@ mod tests {
             overlay.allocate(500, 640, -1, None);
             assert_ne!(master.vadjustment(), detail.vadjustment());
             overlay.allocate(760, 640, -1, None);
-            assert!(
-                (250..=270).contains(&master.width()),
-                "master allocated {}px, detail allocated {}px",
-                master.width(),
-                detail.width()
-            );
+            assert_eq!(master.width(), 236);
             assert!(master.width() < detail.width());
 
             // Check both sides of the thin scrollbar against actual allocated bounds.
@@ -409,25 +403,19 @@ mod tests {
                 .unwrap();
             let sb_right_to_divider = div_bounds.x() - (sb_bounds.x() + sb_bounds.width());
             assert!((3.0..=4.0).contains(&sb_bounds.width()));
-            let artist_row_bounds = imp
-                .library_artists_list
-                .row_at_index(0)
+            let artist_row = imp.library_artists_list.row_at_index(0).unwrap();
+            let artist_row_bounds = artist_row.compute_bounds(overlay).unwrap();
+            let avatar = artist_row.child().unwrap().first_child().unwrap();
+            let name = avatar
+                .next_sibling()
                 .unwrap()
                 .compute_bounds(overlay)
                 .unwrap();
-            assert!(
-                (artist_row_bounds.x() - 24.0).abs() <= 0.5,
-                "artist list left outer margin should be 24px, got {}",
-                artist_row_bounds.x()
-            );
-            let row_to_divider =
-                div_bounds.x() - (artist_row_bounds.x() + artist_row_bounds.width());
-            assert!(
-                (row_to_divider - 16.0).abs() <= 0.5,
-                "artist list right gap to 1px divider should be 16px, got {row_to_divider}"
-            );
+            let avatar_x = avatar.compute_bounds(overlay).unwrap().x();
+            assert_eq!(avatar_x, 30.0);
             let row_to_sb = sb_bounds.x() - artist_row_bounds.x() - artist_row_bounds.width();
-            assert!((row_to_sb - sb_right_to_divider).abs() <= 1.0);
+            assert_eq!(sb_right_to_divider, 2.0);
+            assert!(row_to_sb >= 8.0, "capsule to scrollbar gap {row_to_sb}");
 
             imp.library_artist_open.emit_clicked();
             let mut catalog_artist = beta.clone();
@@ -446,7 +434,8 @@ mod tests {
             let artwork_bounds = artwork.compute_bounds(detail).unwrap();
             let artwork_x = artwork_bounds.x();
             let actions = imp.library_artist_more.compute_bounds(detail).unwrap();
-            assert_eq!(title_x, 16.0);
+            assert_eq!(title_x, 24.0);
+            assert_eq!(div_bounds.x() - name.x() - name.width(), artwork_x);
             assert_eq!(
                 artwork_x, title_x,
                 "the first artist album cover should align with the artist heading"
@@ -471,13 +460,9 @@ mod tests {
                 actions.width(),
                 actions.height()
             );
-            // The rightmost `⋮` circular button's right edge aligns strictly at 24px from detail right,
-            // symmetric with the 24px outer left margin of the artist column.
+            // Match the visible avatar edge, independent of the selection capsule's padding.
             let more_right_margin = detail.width() as f32 - (actions.x() + actions.width());
-            assert!(
-                (more_right_margin - 24.0).abs() <= 0.5,
-                "right edge of ⋮ circle should sit 24px from detail right (symmetric outer margin), got {more_right_margin}"
-            );
+            assert_eq!(more_right_margin, avatar_x);
 
             // Artist name link must be a pure flat text link (zero horizontal padding box),
             // align its header row flush with the left scroll area top, and keep a 16px gap below.
@@ -557,14 +542,21 @@ mod tests {
 
             // Include a complete row and enough overflow to exercise the right scrollbar.
             win.set_library_artist(beta_request, None, Some(Ok(vec![album.clone(); 12])));
-            for width in [500, 760, 1024] {
+            for width in [500, 760, 1024, 1243] {
                 overlay.allocate(width, 440, -1, None);
                 let grid = &*imp.library_artist_albums;
                 let covers = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
                     .map(|card| card.first_child().unwrap().first_child().unwrap())
                     .map(|cover| cover.compute_bounds(overlay).unwrap());
-                let right = covers.map(|b| b.x() + b.width()).fold(0.0, f32::max);
-                assert_eq!(width as f32 - right, 24.0, "album gutter at {width}px");
+                let covers = covers.collect::<Vec<_>>();
+                let right = covers.iter().map(|b| b.x() + b.width()).fold(0.0, f32::max);
+                assert_eq!(width as f32 - right, avatar_x, "album gutter at {width}px");
+                if width == 1243 {
+                    // Original five-column threshold, with full-size covers.
+                    assert_eq!(covers[4].y(), covers[0].y());
+                    assert!(covers[5].y() > covers[0].y());
+                    assert_eq!(covers[0].width(), COVER_CARD_PX as f32);
+                }
             }
             library.items.swap(0, 1);
             win.set_library(&library);

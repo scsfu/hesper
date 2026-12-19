@@ -49,8 +49,8 @@ template $HesperWindow: Adw.ApplicationWindow {
             bottom-bar-style: flat;
 
             content: Adw.OverlaySplitView split_view {
-              min-sidebar-width: 220;
-              max-sidebar-width: 240;
+              min-sidebar-width: 232;
+              max-sidebar-width: 232;
               sidebar-width-unit: px;
               styles ["hesper-navigation-split"]
 
@@ -1265,18 +1265,18 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             vexpand: true;
                                             hscrollbar-policy: never;
                                             vscrollbar-policy: external;
-                                            width-request: 250;
+                                            width-request: 236;
                                             styles ["hesper-library-artists-master"]
                                             Gtk.Box {
                                               orientation: vertical;
                                               spacing: 8;
                                               margin-top: 0;
                                               margin-bottom: 12;
-                                              margin-start: 24;
+                                              margin-start: 18;
                                               margin-end: 0;
                                               Gtk.ListBox library_artists_list {
                                                 selection-mode: single;
-                                                margin-end: 16;
+                                                margin-end: 14;
                                               }
                                             }
                                           }
@@ -1297,7 +1297,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               spacing: 16;
                                               margin-top: 0;
                                               margin-bottom: 24;
-                                              margin-start: 16;
+                                              margin-start: 24;
                                               styles ["hesper-library-artists-content"]
                                               Gtk.Box {
                                                 valign: start;
