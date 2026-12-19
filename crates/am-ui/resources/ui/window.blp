@@ -1109,7 +1109,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                             styles ["hesper-library-header-spacer"]
                           }
 
-                          Gtk.Box library_header_box {
+                          Gtk.Box {
                             orientation: horizontal;
                             spacing: 12;
                             margin-start: 36;
@@ -1265,14 +1265,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             vexpand: true;
                                             hscrollbar-policy: never;
                                             vscrollbar-policy: external;
-                                            width-request: 236;
+                                            // Keep the album grid width when reserving the full 36px right gutter.
+                                            width-request: 230;
                                             styles ["hesper-library-artists-master"]
                                             Gtk.Box {
                                               orientation: vertical;
                                               spacing: 8;
                                               margin-top: 0;
                                               margin-bottom: 12;
-                                              margin-start: 24;
+                                              // The avatar sits 6px inside its selection capsule.
+                                              margin-start: 30;
                                               margin-end: 0;
                                               Gtk.ListBox library_artists_list {
                                                 selection-mode: single;
@@ -1298,7 +1300,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               margin-top: 0;
                                               margin-bottom: 24;
                                               margin-start: 24;
-                                              styles ["hesper-library-artists-content"]
+                                              margin-end: 36;
                                               Gtk.Box {
                                                 valign: start;
                                                 spacing: 2;

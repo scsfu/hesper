@@ -387,7 +387,7 @@ mod tests {
             overlay.allocate(500, 640, -1, None);
             assert_ne!(master.vadjustment(), detail.vadjustment());
             overlay.allocate(760, 640, -1, None);
-            assert_eq!(master.width(), 236);
+            assert_eq!(master.width(), 230);
             assert!(master.width() < detail.width());
 
             // Check both sides of the thin scrollbar against actual allocated bounds.
@@ -417,7 +417,7 @@ mod tests {
                 .compute_bounds(overlay)
                 .unwrap();
             let avatar_x = frame.x();
-            assert_eq!(avatar_x, 30.0);
+            assert_eq!(avatar_x, TRACK_TABLE_CONTENT_MARGIN as f32);
             assert_eq!(avatar_x - artist_row_bounds.x(), 6.0);
             assert_eq!(frame.y() - artist_row_bounds.y(), 6.0);
             assert_eq!(artist_row_bounds.height() - frame.height(), 12.0);
@@ -553,16 +553,41 @@ mod tests {
             );
 
             // Include a complete row and enough overflow to exercise the right scrollbar.
-            win.set_library_artist(beta_request, None, Some(Ok(vec![album.clone(); 12])));
-            for width in [500, 760, 1024, 1242, 1243] {
-                overlay.allocate(width, 440, -1, None);
-                let grid = &*imp.library_artist_albums;
-                let covers = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
+            let albums = vec![album.clone(); 12];
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::Albums,
+                signed_in: true,
+                items: albums.clone(),
+                ..Default::default()
+            });
+            win.set_library_artist(beta_request, None, Some(Ok(albums)));
+            let content = &*imp.content_stack;
+            let covers_in = |grid: &CoverGrid| {
+                std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
                     .map(|card| card.first_child().unwrap().first_child().unwrap())
-                    .map(|cover| cover.compute_bounds(overlay).unwrap());
-                let covers = covers.collect::<Vec<_>>();
-                let right = covers.iter().map(|b| b.x() + b.width()).fold(0.0, f32::max);
-                assert_eq!(width as f32 - right, avatar_x, "album gutter at {width}px");
+                    .map(|cover| cover.compute_bounds(content).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            for width in [500, 760, 1024, 1242, 1243] {
+                let right_margin = |covers: &[gtk::graphene::Rect]| {
+                    width as f32 - covers.iter().map(|b| b.x() + b.width()).fold(0.0, f32::max)
+                };
+                win.switch_library_tab_immediate(LibraryTab::Albums);
+                content.allocate(width, 540, -1, None);
+                let reference = covers_in(&imp.library_albums_grid);
+                win.switch_library_tab_immediate(LibraryTab::Artists);
+                content.allocate(width, 540, -1, None);
+                let covers = covers_in(&imp.library_artist_albums);
+                let heading = imp.library_heading_label.compute_bounds(content).unwrap();
+                let avatar = avatar.compute_bounds(content).unwrap();
+                assert_eq!(heading.x(), reference[0].x(), "heading at {width}px");
+                assert_eq!(avatar.x(), reference[0].x(), "avatar at {width}px");
+                assert_eq!(right_margin(&covers), avatar.x(), "symmetry at {width}px");
+                assert_eq!(
+                    right_margin(&covers),
+                    right_margin(&reference),
+                    "album gutter at {width}px"
+                );
                 if width == 1242 {
                     assert!(covers[4].y() > covers[0].y());
                 } else if width == 1243 {

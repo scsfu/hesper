@@ -1863,8 +1863,6 @@ mod imp {
         #[template_child]
         pub radio_shelves_box: TemplateChild<gtk::Box>,
         #[template_child]
-        pub library_header_box: TemplateChild<gtk::Box>,
-        #[template_child]
         pub library_heading_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub library_summary_label: TemplateChild<gtk::Label>,
@@ -2361,7 +2359,6 @@ mod imp {
                 radio_guest_banner: Default::default(),
                 radio_sign_in_btn: Default::default(),
                 radio_shelves_box: Default::default(),
-                library_header_box: Default::default(),
                 library_heading_label: Default::default(),
                 library_summary_label: Default::default(),
                 library_refresh_btn: Default::default(),
@@ -3898,12 +3895,6 @@ impl HesperWindow {
         let imp = self.imp();
         imp.active_library_tab.set(tab);
         let (stack_name, _, _) = self.library_tab_widgets(tab);
-        imp.library_header_box
-            .set_margin_start(if tab == LibraryTab::Artists {
-                30
-            } else {
-                TRACK_TABLE_CONTENT_MARGIN
-            });
         imp.library_heading_label
             .set_label(am_core::tr(tab.title()));
         imp.library_tabs_stack.set_visible_child_name(stack_name);
@@ -16188,10 +16179,7 @@ mod tests {
                 .compute_bounds(&*imp.content_stack)
                 .unwrap()
                 .x();
-            assert!(
-                (artist_row_x - 24.0).abs() <= 0.5,
-                "artist row left outer margin should be 24px, got {artist_row_x}"
-            );
+            assert_eq!(heading_x, TRACK_TABLE_CONTENT_MARGIN as f32);
             assert!(
                 (avatar_x - heading_x).abs() <= 0.5,
                 "artist avatar x ({avatar_x}) must align with heading x ({heading_x})"

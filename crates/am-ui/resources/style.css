@@ -448,11 +448,6 @@ scrolledwindow.hesper-library-artists-detail > viewport {
   box-shadow: none;
 }
 
-/* Match the visible avatar edge (24px row margin + 6px padding). */
-.hesper-library-artists-content {
-  padding-right: 30px;
-}
-
 scrolledwindow.hesper-library-artists-master > undershoot {
   background: none;
   box-shadow: none;
