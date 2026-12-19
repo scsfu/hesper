@@ -323,8 +323,6 @@ mod imp {
         #[template_child]
         pub quality_route_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub quality_switcher_sep: TemplateChild<gtk::Separator>,
-        #[template_child]
         pub quality_switcher_section: TemplateChild<gtk::Box>,
         #[template_child]
         pub quality_switcher_heading: TemplateChild<gtk::Label>,
@@ -397,7 +395,6 @@ mod imp {
                 quality_headline_label: Default::default(),
                 quality_explanation_label: Default::default(),
                 quality_route_label: Default::default(),
-                quality_switcher_sep: Default::default(),
                 quality_switcher_section: Default::default(),
                 quality_switcher_heading: Default::default(),
                 quality_options_box: Default::default(),
@@ -853,14 +850,12 @@ impl HesperPlayerBar {
         }
         let state = imp.track_quality_state.borrow().clone();
         let Some(state) = state.filter(|s| !s.options.is_empty()) else {
-            imp.quality_switcher_sep.set_visible(false);
             imp.quality_switcher_section.set_visible(false);
             return;
         };
 
         imp.quality_switcher_heading
             .set_label(am_core::tr("Current Track Quality"));
-        imp.quality_switcher_sep.set_visible(false);
         imp.quality_switcher_section.set_visible(true);
 
         for opt in &state.options {
@@ -1387,6 +1382,39 @@ mod tests {
             assert!(detail.is_single_line_mode());
             assert_eq!(title.xalign(), 0.0);
             assert_eq!(detail.label(), "24-bit / 192 kHz");
+
+            let route = &*imp.quality_route_label;
+            for class in ["caption", "dim-label"] {
+                assert!(route.has_css_class(class));
+                assert!(imp.quality_explanation_label.has_css_class(class));
+            }
+            let content = imp.quality_popover.child().unwrap();
+            let summary = imp.quality_headline_label.parent().unwrap();
+            let strict = imp.strict_switch.parent().unwrap();
+            let assert_spacing = |with_options: bool| {
+                let height = content.measure(gtk::Orientation::Vertical, 300).1;
+                content.allocate(300, height, -1, None);
+                let summary = summary.compute_bounds(&content).unwrap();
+                let route = route.compute_bounds(&content).unwrap();
+                let strict = strict.compute_bounds(&content).unwrap();
+                assert_eq!(summary.x(), route.x());
+                assert_eq!(route.y() - summary.y() - summary.height(), 10.0);
+                assert_eq!(imp.quality_switcher_section.get_visible(), with_options);
+                let last = if with_options {
+                    let quality = imp
+                        .quality_switcher_section
+                        .compute_bounds(&content)
+                        .unwrap();
+                    assert_eq!(quality.y() - route.y() - route.height(), 10.0);
+                    quality
+                } else {
+                    route
+                };
+                assert_eq!(strict.y() - last.y() - last.height(), 10.0);
+            };
+            assert_spacing(true);
+            bar.set_track_quality_state(None);
+            assert_spacing(false);
         });
     }
 
