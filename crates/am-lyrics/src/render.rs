@@ -83,6 +83,13 @@ fn with_alpha(c: gdk::RGBA, alpha: f32) -> gdk::RGBA {
     gdk::RGBA::new(c.red(), c.green(), c.blue(), alpha.clamp(0.0, 1.0))
 }
 
+#[inline]
+fn glow_shadow(color: gdk::RGBA, radius: f32) -> gsk::Shadow {
+    // Guard the GSK boundary as well as each effect's own visual range.
+    // f32::clamp alone would pass a NaN from an animation through.
+    gsk::Shadow::new(color, 0.0, 0.0, radius.max(0.0))
+}
+
 #[must_use]
 pub fn build_lyrics_color_set(palette: &DynamicPalette, use_blend: bool) -> LyricsColorSet {
     if use_blend {
@@ -1368,10 +1375,8 @@ fn draw_word_units(
     };
 
     if full_ambient_alpha > 0.015 && words.iter().any(is_fully_sung_normal) {
-        snapshot.push_shadow(&[gsk::Shadow::new(
+        snapshot.push_shadow(&[glow_shadow(
             with_alpha(glow_base, full_ambient_alpha),
-            0.0,
-            0.0,
             ambient_radius,
         )]);
         let has_tex = words
@@ -1459,7 +1464,7 @@ fn draw_word_units(
         let use_ambient = ambient_alpha > 0.015;
         if use_ambient {
             let shadow_color = with_alpha(glow_base, ambient_alpha);
-            snapshot.push_shadow(&[gsk::Shadow::new(shadow_color, 0.0, 0.0, ambient_radius)]);
+            snapshot.push_shadow(&[glow_shadow(shadow_color, ambient_radius)]);
         }
         draw_swept_layout(
             snapshot,
@@ -1521,19 +1526,14 @@ fn draw_char_unit(
         let outer_r = (css_r * 1.15 * GTK_SHADOW_RADIUS_SCALE).clamp(7.0, 36.0);
         let outer_a = (emp_alpha * 0.44 + ambient_alpha * 0.25).clamp(0.0, 0.50);
         snapshot.push_shadow(&[
-            gsk::Shadow::new(with_alpha(glow_base, inner_a), 0.0, 0.0, inner_r),
-            gsk::Shadow::new(with_alpha(glow_base, outer_a), 0.0, 0.0, outer_r),
+            glow_shadow(with_alpha(glow_base, inner_a), inner_r),
+            glow_shadow(with_alpha(glow_base, outer_a), outer_r),
         ]);
         true
     } else if ambient_alpha > 0.015 {
         let ambient_r =
             (AMBIENT_GLOW_RADIUS_EM * font_px * GTK_SHADOW_RADIUS_SCALE).clamp(4.0, 26.0);
-        snapshot.push_shadow(&[gsk::Shadow::new(
-            with_alpha(glow_base, ambient_alpha),
-            0.0,
-            0.0,
-            ambient_r,
-        )]);
+        snapshot.push_shadow(&[glow_shadow(with_alpha(glow_base, ambient_alpha), ambient_r)]);
         true
     } else {
         false
@@ -1693,6 +1693,16 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn glow_radius_cannot_undershoot_zero() {
+        crate::run_gtk_test(|| {
+            for radius in [f32::NEG_INFINITY, -0.01, 0.0, f32::NAN] {
+                assert_eq!(glow_shadow(gdk::RGBA::WHITE, radius).radius(), 0.0);
+            }
+            assert_eq!(glow_shadow(gdk::RGBA::WHITE, 8.5).radius(), 8.5);
+        });
+    }
 
     #[test]
     fn secondary_line_alpha_is_softened_at_rest_active_and_hover() {
