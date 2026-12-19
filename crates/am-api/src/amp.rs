@@ -1532,7 +1532,8 @@ impl<S: SecretStorage> AmpClient<S> {
         if let Some(album) = col.album.as_mut()
             && (album.catalog_track_count.is_none()
                 || album.artists.is_empty()
-                || col.artwork_url.is_none())
+                || col.artwork_url.is_none()
+                || col.description.is_none())
             && let Some(catalog_id) = album.catalog_id.as_deref()
         {
             let url = format!(
@@ -1546,6 +1547,11 @@ impl<S: SecretStorage> AmpClient<S> {
                 let resolved_item = resolve_map_node(&catalog, item);
                 if col.artwork_url.is_none() {
                     col.artwork_url = extract_item_artwork_url(&catalog, resolved_item, 600);
+                }
+                if col.description.is_none() {
+                    col.description = resolved_item
+                        .get("attributes")
+                        .and_then(extract_collection_description);
                 }
                 let catalog = parse_album_detail(&catalog, resolved_item, false);
                 album.catalog_track_count = catalog.track_count.or(album.catalog_track_count);
@@ -3578,6 +3584,88 @@ fn collection_public_catalog_id(item: &Value, attrs: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn clean_editorial_text(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    break;
+                }
+                tag.push(tc);
+            }
+            let norm = tag.trim().to_ascii_lowercase();
+            let name = norm
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            if norm.starts_with("br") {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else if name == "p" && norm.starts_with('/') {
+                if !out.ends_with("\n\n") && !out.is_empty() {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push('\n');
+                }
+            } else if name == "p" && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut cleaned = String::with_capacity(decoded.len());
+    let mut blank_run = 0usize;
+    for line in decoded.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if !cleaned.is_empty() && blank_run == 1 {
+                cleaned.push('\n');
+            }
+            continue;
+        }
+        blank_run = 0;
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(trimmed);
+    }
+    let final_text = cleaned.trim();
+    (!final_text.is_empty()).then(|| final_text.to_owned())
+}
+
+fn extract_collection_description(attrs: &Value) -> Option<String> {
+    [
+        "/description/standard",
+        "/editorialNotes/standard",
+        "/editorialNotes/short",
+        "/description/short",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        attrs
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .and_then(clean_editorial_text)
+    })
+}
+
 pub fn parse_catalog_collection_json(
     v: &Value,
     kind: CatalogCollectionKind,
@@ -3612,11 +3700,7 @@ pub fn parse_catalog_collection_json(
             .unwrap_or("Apple Music Playlist")
             .to_string(),
     };
-    let description = attrs
-        .pointer("/description/standard")
-        .or_else(|| attrs.pointer("/editorialNotes/short"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let description = extract_collection_description(attrs);
     let artwork_url = attrs
         .get("artwork")
         .and_then(|_| {
@@ -5536,10 +5620,12 @@ pub fn parse_library_collection_json(
             .unwrap_or("Library Playlist")
             .to_string(),
     };
-    let description = attrs
-        .pointer("/description/standard")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let description = extract_collection_description(attrs).or_else(|| {
+        item.pointer("/relationships/catalog/data/0")
+            .map(|node| resolve_map_node(v, node))
+            .and_then(|node| node.get("attributes"))
+            .and_then(extract_collection_description)
+    });
     let tracks: Vec<CatalogSong> = item
         .pointer("/relationships/tracks/data")
         .and_then(Value::as_array)
@@ -6654,6 +6740,42 @@ track_gr128.m3u8
         assert_eq!(track.album_id.as_deref(), Some("202"));
         assert!(track.is_explicit);
         assert_eq!(track.track_number, Some(8));
+    }
+
+    #[test]
+    fn library_album_extracts_catalog_editorial_notes_and_cleans_html() {
+        let payload = serde_json::json!({
+            "data": [{
+                "id": "l.notes",
+                "type": "library-albums",
+                "attributes": {
+                    "name": "Notes Album",
+                    "artistName": "Artist"
+                },
+                "relationships": {
+                    "catalog": {
+                        "data": [{
+                            "id": "999",
+                            "type": "albums",
+                            "attributes": {
+                                "name": "Notes Album",
+                                "artistName": "Artist",
+                                "editorialNotes": {
+                                    "standard": "<p>First paragraph with <i>italic</i> &amp; nuance.</p><p>Second paragraph.<br/>Line two.</p>",
+                                    "short": "Short note."
+                                }
+                            }
+                        }]
+                    }
+                }
+            }]
+        });
+        let col = parse_library_collection_json(&payload, CatalogCollectionKind::Album, "l.notes")
+            .unwrap();
+        assert_eq!(
+            col.description.as_deref(),
+            Some("First paragraph with italic & nuance.\n\nSecond paragraph.\nLine two.")
+        );
     }
 
     #[test]

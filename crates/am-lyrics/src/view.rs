@@ -431,11 +431,12 @@ mod imp {
             } else if self.needs_resume_snap.get()
                 && (!self.is_playing.get() || self.last_tick_mono_us.get().is_none())
             {
-                widget.sync_timeline_and_layout(
-                    LayoutReason::PlaybackTick,
-                    true,
-                    self.last_effective_ms.get(),
-                );
+                let now_ms = widget.sample_clock_now_ms();
+                self.timeline
+                    .borrow_mut()
+                    .sync(now_ms.max(0.0) as u64, true);
+                widget.sync_timeline_and_layout(LayoutReason::PlaybackTick, true, now_ms);
+                self.needs_resume_snap.set(false);
             }
 
             let user_scroll_active = self.auto_align_suspended.get();
@@ -758,6 +759,26 @@ impl LyricsView {
         }
     }
 
+    fn sample_clock_now_ms(&self) -> f64 {
+        let imp = self.imp();
+        let reader_ref = imp.clock_reader.borrow();
+        if let Some(reader) = reader_ref.as_deref() {
+            let now_us = glib::monotonic_time().max(0) as u64;
+            let wall_ms = (now_us as f64) / 1_000.0;
+            let sample = imp.clock_tracker.borrow_mut().sample(
+                reader,
+                now_us.saturating_mul(1_000),
+                imp.offset_ms.get(),
+                wall_ms,
+                imp.is_playing.get(),
+            );
+            imp.last_effective_ms.set(sample.effective_ms_f64);
+            sample.effective_ms_f64
+        } else {
+            imp.last_effective_ms.get()
+        }
+    }
+
     fn sync_remeasured_layout(&self) {
         let imp = self.imp();
         let bounds = imp
@@ -767,7 +788,7 @@ impl LyricsView {
             .as_ref()
             .map(|lyrics| lyrics.time_bounds())
             .unwrap_or_default();
-        let now_ms = imp.last_effective_ms.get();
+        let now_ms = self.sample_clock_now_ms();
         {
             let mut timeline = imp.timeline.borrow_mut();
             timeline.set_time_bounds(bounds);
@@ -803,21 +824,24 @@ impl LyricsView {
 
     pub fn set_playing(&self, playing: bool) {
         let imp = self.imp();
-        let prev = imp.is_playing.replace(playing);
+        imp.is_playing.set(playing);
         if playing {
             imp.interlude_dots.borrow_mut().resume();
         } else {
             imp.interlude_dots.borrow_mut().pause();
         }
-        if prev != playing && imp.engine.borrow().processed.is_some() {
-            self.sync_timeline_and_layout(
-                LayoutReason::ConfigChange,
-                false,
-                imp.last_effective_ms.get(),
-            );
-        }
         self.sync_tick_state();
         self.queue_draw();
+    }
+
+    pub fn clear_pointer_hover(&self) {
+        let imp = self.imp();
+        let was_hovering = imp.pointer_hovering.replace(false);
+        let had_line = imp.hovered_line.replace(None).is_some();
+        if was_hovering || had_line || imp.hover_unblur.get() > 0.002 {
+            self.sync_tick_state();
+            self.queue_draw();
+        }
     }
 
     pub fn set_render_background(&self, enabled: bool) {
@@ -1274,10 +1298,12 @@ impl LyricsView {
             || (imp.render_background.get()
                 && (active_playing || !imp.fluid_bg.borrow().is_palette_settled()));
 
+        let hover_pending = (imp.hover_unblur.get() - hover_target).abs() > 0.002;
         if active_playing
             || any_anim_moving
             || interlude_moving
             || hover_moved
+            || hover_pending
             || bg_still_animating
             || imp.auto_align_suspended.get()
             || glib::monotonic_time() < imp.transition_until_us.get()
@@ -1331,7 +1357,6 @@ impl LyricsView {
         let container_h = f64::from(self.height().max(1));
         let strategy = reason.strategy();
         let immediate = snap_immediately || strategy.snap_pos_y;
-        let is_playing = imp.is_playing.get();
 
         let tl = imp.timeline.borrow();
         let snap = tl.snapshot().clone();
@@ -1382,8 +1407,7 @@ impl LyricsView {
                 let is_active = !is_unsynced
                     && (snap.highlighted_groups.contains(&i)
                         || (i >= snap.scroll_to_index && i < latest_idx));
-                let bg_expanded =
-                    engine.cached_lines[i].bg_layout.is_some() && (is_active || !is_playing);
+                let bg_expanded = engine.cached_lines[i].bg_layout.is_some() && is_active;
                 let h = engine.cached_lines[i].base_height
                     + if bg_expanded {
                         engine.cached_lines[i].bg_extra_height
@@ -1500,22 +1524,18 @@ impl LyricsView {
                 level.min(5.5)
             };
 
-            let main_scale_target = if is_unsynced || is_active || !is_playing {
+            let main_scale_target = if is_unsynced || is_active {
                 100.0
             } else {
                 97.0
             };
-            let bg_scale_target = if is_unsynced || is_active || !is_playing {
+            let bg_scale_target = if is_unsynced || is_active {
                 100.0
             } else {
                 75.0
             };
             let hidden_slide = if is_bg_first { 80.0 } else { -80.0 };
-            let target_bg_slide = if is_active || !is_playing {
-                0.0
-            } else {
-                hidden_slide
-            };
+            let target_bg_slide = if is_active { 0.0 } else { hidden_slide };
 
             let anim = &mut engine.anims[i];
             anim.is_active = is_active;

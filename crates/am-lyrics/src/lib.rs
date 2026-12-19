@@ -30,3 +30,29 @@ pub use ttml::{
     clean_lyrics_timeline, parse_ttml, parse_ttml_timestamp,
 };
 pub use view::LyricsView;
+
+#[cfg(test)]
+pub(crate) fn run_gtk_test(test: impl FnOnce() + Send + 'static) {
+    let has_display = ["WAYLAND_DISPLAY", "DISPLAY", "GDK_BACKEND"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    if !has_display {
+        return;
+    }
+    static GTK_TEST_THREAD: std::sync::OnceLock<gtk4::glib::ThreadPool> =
+        std::sync::OnceLock::new();
+    static GTK_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let thread = GTK_TEST_THREAD.get_or_init(|| gtk4::glib::ThreadPool::exclusive(1).unwrap());
+    let result = thread
+        .push(move || {
+            if *GTK_AVAILABLE.get_or_init(|| gtk4::init().is_ok()) {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(test))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+    if let Err(payload) = result.join().unwrap() {
+        std::panic::resume_unwind(payload);
+    }
+}

@@ -597,9 +597,11 @@ pub fn generate_palette_css(palette: &DynamicPalette) -> String {
         1.0,
     );
     format!(
-        ".hesper-window {{\n  --accent-bg-color: {};\n  --accent-fg-color: {};\n  --hesper-surface-tint: {};\n  --hesper-surface-container: {};\n  --hesper-surface-container-high: {};\n  --hesper-secondary-container: {};\n  --hesper-on-secondary-container: {};\n  --hesper-on-surface: {};\n  --hesper-on-surface-muted: {};\n  --hesper-page-bg: {};\n  --hesper-page-glow: {};\n  --hesper-sidebar-bg: {};\n  --hesper-sidebar-border: {};\n  --hesper-drawer-bg: {};\n  --hesper-playerbar-bg: {};\n  --hesper-playerbar-border: {};\n  --hesper-chrome-bg: {};\n  --hesper-menu-bg: {};\n}}\n",
+        ".hesper-window {{\n  --accent-bg-color: {};\n  --accent-fg-color: {};\n  --dialog-bg-color: {};\n  --dialog-fg-color: {};\n  --hesper-surface-tint: {};\n  --hesper-surface-container: {};\n  --hesper-surface-container-high: {};\n  --hesper-secondary-container: {};\n  --hesper-on-secondary-container: {};\n  --hesper-on-surface: {};\n  --hesper-on-surface-muted: {};\n  --hesper-page-bg: {};\n  --hesper-page-glow: {};\n  --hesper-sidebar-bg: {};\n  --hesper-sidebar-border: {};\n  --hesper-drawer-bg: {};\n  --hesper-playerbar-bg: {};\n  --hesper-playerbar-border: {};\n  --hesper-chrome-bg: {};\n  --hesper-menu-bg: {};\n}}\n",
         format_css_rgba(palette.accent),
         format_css_rgba(palette.on_accent),
+        format_css_rgba(container_high),
+        format_css_rgba(palette.lyric_active),
         format_css_rgba(palette.surface_tint),
         format_css_rgba(playerbar_surface),
         format_css_rgba(container_high),

@@ -176,7 +176,7 @@ pub fn compute_blur_cache_key(
 fn is_line_blur_cache_eligible(
     cached: &CachedLineVisuals,
     anim: &LineAnimEntry,
-    is_playing: bool,
+    _is_playing: bool,
     gtk_blur_radius: f32,
     hover_unblur: f32,
 ) -> bool {
@@ -185,8 +185,7 @@ fn is_line_blur_cache_eligible(
     }
     let slide_y = anim.bg_slide_y.position() as f32;
     let bg_active_prog = (1.0 - slide_y.abs() / 80.0).clamp(0.0, 1.0);
-    let bg_visible =
-        cached.bg_layout.is_some() && (!is_playing || anim.is_active || bg_active_prog > 0.01);
+    let bg_visible = cached.bg_layout.is_some() && (anim.is_active || bg_active_prog > 0.01);
     !bg_visible
         && !anim.is_active
         && anim.main_anim.bright_mix <= 0.002
@@ -660,10 +659,9 @@ pub(crate) fn capture_lyrics_foreground(
         Vec::with_capacity(visible_indices.len() + usize::from(interlude_draw.is_some()));
     let vp_h = viewport_bounds.height();
     let vp_y = viewport_bounds.y();
-    let top_px = (vp_h * 0.12).clamp(32.0, 96.0);
-    let bot_px = (vp_h * 0.14).clamp(40.0, 112.0);
-    let fade_top_limit = vp_y + top_px;
-    let fade_bot_limit = vp_y + vp_h - bot_px;
+    let fade = compute_vertical_fade_metrics(vp_h);
+    let fade_top_limit = vp_y + fade.top_clear_px + fade.top_fade_px;
+    let fade_bot_limit = vp_y + vp_h - (fade.bot_clear_px + fade.bot_fade_px);
 
     let band_clip_for = |y0: f32, y1: f32| -> Option<graphene::Rect> {
         let hits_top = top_fade_strength > 0.01 && y0 < fade_top_limit;
@@ -769,6 +767,41 @@ pub(crate) fn capture_lyrics_foreground(
     })
 }
 
+/// AMLL 风格顶底渐隐遮罩几何比例（含防贴边与避让悬浮顶/底控制栏的透明安全区）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct VerticalFadeMetrics {
+    pub top_clear_px: f32,
+    pub top_fade_px: f32,
+    pub bot_clear_px: f32,
+    pub bot_fade_px: f32,
+}
+
+pub(crate) fn compute_vertical_fade_metrics(viewport_h: f32) -> VerticalFadeMetrics {
+    let h = viewport_h.max(1.0);
+    let mut top_clear_px = (h * 0.072).clamp(48.0, 66.0);
+    let mut top_fade_px = (h * 0.115).clamp(44.0, 108.0);
+    let mut bot_clear_px = (h * 0.115).clamp(80.0, 100.0);
+    let mut bot_fade_px = (h * 0.125).clamp(48.0, 120.0);
+
+    // 极矮视口下等比例收缩，确保中部清晰可视带始终 >= 22%
+    let max_edge_sum = h * 0.78;
+    let edge_sum = top_clear_px + top_fade_px + bot_clear_px + bot_fade_px;
+    if edge_sum > max_edge_sum && edge_sum > 1e-3 {
+        let scale = max_edge_sum / edge_sum;
+        top_clear_px *= scale;
+        top_fade_px *= scale;
+        bot_clear_px *= scale;
+        bot_fade_px *= scale;
+    }
+
+    VerticalFadeMetrics {
+        top_clear_px,
+        top_fade_px,
+        bot_clear_px,
+        bot_fade_px,
+    }
+}
+
 fn append_top_bottom_feather_mask(
     snapshot: &gtk::Snapshot,
     viewport_bounds: &graphene::Rect,
@@ -781,12 +814,13 @@ fn append_top_bottom_feather_mask(
         return;
     }
 
-    let top_px = (h * 0.12).clamp(32.0, 96.0);
-    let bot_px = (h * 0.14).clamp(40.0, 112.0);
-    let t_top = (top_px / h).clamp(0.01, 0.35);
-    let t_bot = (bot_px / h).clamp(0.01, 0.35);
+    let fade = compute_vertical_fade_metrics(h);
+    let t_top_clear = (fade.top_clear_px / h).clamp(0.0, 0.25);
+    let t_top_fade = (fade.top_fade_px / h).clamp(0.01, 0.35);
+    let t_bot_clear = (fade.bot_clear_px / h).clamp(0.0, 0.25);
+    let t_bot_fade = (fade.bot_fade_px / h).clamp(0.01, 0.35);
 
-    // 5 点 smoothstep 曲线（3u^2 - 2u^3）消除马赫带
+    // 5 点 smoothstep 曲线（3u^2 - 2u^3）消除马赫带，首尾衔接透明安全区
     const U_SAMPLES: [(f32, f32); 5] = [
         (0.00, 0.000),
         (0.25, 0.15625),
@@ -795,17 +829,23 @@ fn append_top_bottom_feather_mask(
         (1.00, 1.000),
     ];
 
-    let mut stops = [gsk::ColorStop::new(0.0, gdk::RGBA::WHITE); 10];
+    let top_zero_a = lerp_f32(1.0, 0.0, top_strength);
+    let bot_zero_a = lerp_f32(1.0, 0.0, bottom_strength);
+    let mut stops = [gsk::ColorStop::new(0.0, gdk::RGBA::WHITE); 12];
+    stops[0] = gsk::ColorStop::new(0.0, gdk::RGBA::new(1.0, 1.0, 1.0, top_zero_a));
     for (i, &(u, s)) in U_SAMPLES.iter().enumerate() {
         let a = lerp_f32(1.0, s, top_strength);
-        stops[i] = gsk::ColorStop::new(u * t_top, gdk::RGBA::new(1.0, 1.0, 1.0, a));
+        let offset = (t_top_clear + u * t_top_fade).clamp(0.0, 0.49);
+        stops[1 + i] = gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, a));
     }
+    let bot_fade_start = (1.0 - t_bot_clear - t_bot_fade).clamp(0.51, 0.99);
     for (i, &(u, s)) in U_SAMPLES.iter().enumerate() {
         let rev_s = 1.0 - s;
         let a = lerp_f32(1.0, rev_s, bottom_strength);
-        let offset = (1.0 - t_bot) + u * t_bot;
-        stops[5 + i] = gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, a));
+        let offset = (bot_fade_start + u * t_bot_fade).clamp(0.51, 1.0);
+        stops[6 + i] = gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, a));
     }
+    stops[11] = gsk::ColorStop::new(1.0, gdk::RGBA::new(1.0, 1.0, 1.0, bot_zero_a));
 
     snapshot.append_linear_gradient(
         mask_clip_bounds,
@@ -880,8 +920,7 @@ fn capture_single_line_group(
     // 背景人声几何计算（bgSlideY + bgScale）
     let slide_y = anim.bg_slide_y.position() as f32;
     let bg_active_prog = (1.0 - slide_y.abs() / 80.0).clamp(0.0, 1.0);
-    let bg_visible =
-        cached.bg_layout.is_some() && (!is_playing || anim.is_active || bg_active_prog > 0.01);
+    let bg_visible = cached.bg_layout.is_some() && (anim.is_active || bg_active_prog > 0.01);
     let bg_spring_scale = ((anim.bg_scale.position() as f32) / 100.0).clamp(0.5, 1.2);
     let bg_scale = bg_spring_scale * (0.8 + 0.2 * bg_active_prog);
 
@@ -1765,57 +1804,118 @@ mod tests {
 
     #[test]
     fn hover_pill_centers_real_pango_cjk_and_latin_lines() {
-        let has_display = ["WAYLAND_DISPLAY", "DISPLAY", "GDK_BACKEND"]
-            .into_iter()
-            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
-        if !has_display || gtk::init().is_err() {
-            return;
-        }
-        let mut engine = LyricsLayoutEngine::default();
-        let context = gtk::Label::new(None).pango_context();
-        let lyrics = Arc::new(
-            crate::parse_ttml(
-                "<tt><body><div>\
-                 <p begin='1s' end='4s'>中文歌词居中测试</p>\
-                 <p begin='4s' end='8s'>English Lyric Line</p>\
-                 <p begin='8s' end='12s'>中英 Mixed 歌词</p>\
-                 </div></body></tt>",
-            )
-            .unwrap(),
-        );
-        assert!(engine.ensure_measured(&context, 900, 700, Some(&lyrics), true, true));
-        for (cached, anim) in engine.cached_lines.iter().zip(engine.anims.iter()) {
-            let draw_y = 120.0;
-            let (ink_top, ink_bot) = compute_line_ink_y_span(LineInkSpanParams {
-                draw_y,
-                current_height: anim.current_height,
-                main_font_px: engine.main_font_px,
-                main_scale: 0.97,
-                main_height: cached.main_height,
-                main_ink_y: cached.main_ink_y,
-                bg_ink: None,
-                is_bg_first: false,
-                slide_y: 0.0,
-                bg_active_prog: 0.0,
-                bg_scale: 1.0,
-                trans_ink: None,
-                roman_ink: None,
-            });
-            let rect = compute_hover_pill_rect(
-                engine.horizontal_padding,
-                engine.content_width,
-                draw_y,
-                anim.current_height,
-                engine.main_font_px,
-                ink_top,
-                ink_bot,
+        crate::run_gtk_test(|| {
+            let mut engine = LyricsLayoutEngine::default();
+            let context = gtk::Label::new(None).pango_context();
+            let lyrics = Arc::new(
+                crate::parse_ttml(
+                    "<tt><body><div>\
+                     <p begin='1s' end='4s'>中文歌词居中测试</p>\
+                     <p begin='4s' end='8s'>English Lyric Line</p>\
+                     <p begin='8s' end='12s'>中英 Mixed 歌词</p>\
+                     </div></body></tt>",
+                )
+                .unwrap(),
             );
-            let top_pad = ink_top - rect.y();
-            let bot_pad = (rect.y() + rect.height()) - ink_bot;
+            assert!(engine.ensure_measured(&context, 900, 700, Some(&lyrics), true, true));
+            for (cached, anim) in engine.cached_lines.iter().zip(engine.anims.iter()) {
+                let draw_y = 120.0;
+                let (ink_top, ink_bot) = compute_line_ink_y_span(LineInkSpanParams {
+                    draw_y,
+                    current_height: anim.current_height,
+                    main_font_px: engine.main_font_px,
+                    main_scale: 0.97,
+                    main_height: cached.main_height,
+                    main_ink_y: cached.main_ink_y,
+                    bg_ink: None,
+                    is_bg_first: false,
+                    slide_y: 0.0,
+                    bg_active_prog: 0.0,
+                    bg_scale: 1.0,
+                    trans_ink: None,
+                    roman_ink: None,
+                });
+                let rect = compute_hover_pill_rect(
+                    engine.horizontal_padding,
+                    engine.content_width,
+                    draw_y,
+                    anim.current_height,
+                    engine.main_font_px,
+                    ink_top,
+                    ink_bot,
+                );
+                let top_pad = ink_top - rect.y();
+                let bot_pad = (rect.y() + rect.height()) - ink_bot;
+                assert!(
+                    (top_pad - bot_pad).abs() <= 0.5,
+                    "expected symmetric pill padding, got top={top_pad}, bot={bot_pad}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn vertical_fade_metrics_protect_overlay_safe_zones_and_clamp() {
+        let desktop = compute_vertical_fade_metrics(720.0);
+        assert!(desktop.top_clear_px >= 48.0 && desktop.top_clear_px <= 66.0);
+        assert!(desktop.bot_clear_px >= 80.0 && desktop.bot_clear_px <= 100.0);
+        assert!(desktop.top_fade_px >= 44.0 && desktop.bot_fade_px >= 48.0);
+
+        let fullscreen = compute_vertical_fade_metrics(1080.0);
+        assert_eq!(fullscreen.top_clear_px, 66.0);
+        assert_eq!(fullscreen.bot_clear_px, 100.0);
+
+        let compact = compute_vertical_fade_metrics(200.0);
+        let total =
+            compact.top_clear_px + compact.top_fade_px + compact.bot_clear_px + compact.bot_fade_px;
+        assert!(total <= 200.0 * 0.78 + 0.01);
+    }
+
+    #[test]
+    fn paused_lyrics_keep_depth_blur_and_cache_eligibility() {
+        crate::run_gtk_test(|| {
+            let mut engine = LyricsLayoutEngine::default();
+            let context = gtk::Label::new(None).pango_context();
+            let lyrics = Arc::new(
+                crate::parse_ttml(
+                    "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
+                     <p begin='0s' end='4s'>Active line</p>\
+                     <p begin='4s' end='8s'>Next line with bg <span ttm:role='x-bg'>(echo)</span></p>\
+                     </div></body></tt>",
+                )
+                .unwrap(),
+            );
+            assert!(engine.ensure_measured(&context, 900, 720, Some(&lyrics), true, true));
+            engine.anims[0].is_active = true;
+            engine.anims[0].blur_px = 0.0;
+            engine.anims[1].is_active = false;
+            engine.anims[1].blur_px = 3.0;
+            engine.anims[1].main_scale.set_position(97.0);
+            engine.anims[1].bg_slide_y.set_position(-80.0);
+            engine.anims[1].bg_scale.set_position(75.0);
+
+            let gtk_blur =
+                (engine.anims[1].blur_px * GTK_BLUR_RADIUS_SCALE).min(MAX_GTK_BLUR_RADIUS_PX);
             assert!(
-                (top_pad - bot_pad).abs() <= 0.5,
-                "expected symmetric pill padding, got top={top_pad}, bot={bot_pad}"
+                is_line_blur_cache_eligible(
+                    &engine.cached_lines[1],
+                    &engine.anims[1],
+                    false,
+                    gtk_blur,
+                    0.0
+                ),
+                "paused inactive line must remain eligible for pre-baked depth blur cache"
             );
-        }
+            assert!(
+                !is_line_blur_cache_eligible(
+                    &engine.cached_lines[1],
+                    &engine.anims[1],
+                    false,
+                    gtk_blur,
+                    1.0
+                ),
+                "hovering lyrics must temporarily unblur"
+            );
+        });
     }
 }

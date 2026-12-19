@@ -1200,28 +1200,23 @@ mod tests {
 
     #[test]
     fn narrow_layout_change_keeps_previous_line_measurements_until_allocation() {
-        use gtk4::prelude::WidgetExt;
+        crate::run_gtk_test(|| {
+            use gtk4::prelude::WidgetExt;
 
-        let has_display = ["WAYLAND_DISPLAY", "DISPLAY", "GDK_BACKEND"]
-            .into_iter()
-            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
-        if !has_display || gtk4::init().is_err() {
-            eprintln!("Skipping layout test: no graphical display available");
-            return;
-        }
-        let mut engine = LyricsLayoutEngine::default();
-        let context = gtk4::Label::new(None).pango_context();
-        let lyrics = Arc::new(
-            crate::parse_ttml(
-                "<tt><body><div><p begin='8s' end='12s'>First line</p></div></body></tt>",
-            )
-            .unwrap(),
-        );
-        assert!(engine.ensure_measured(&context, 600, 600, Some(&lyrics), true, true));
-        assert_eq!(engine.anims.len(), 1);
-        engine.set_narrow_fullscreen_layout(true);
-        assert_eq!(engine.cached_lines.len(), engine.anims.len());
-        assert!(engine.ensure_measured(&context, 800, 600, Some(&lyrics), true, true));
-        assert_eq!(engine.cached_lines.len(), engine.anims.len());
+            let mut engine = LyricsLayoutEngine::default();
+            let context = gtk4::Label::new(None).pango_context();
+            let lyrics = Arc::new(
+                crate::parse_ttml(
+                    "<tt><body><div><p begin='8s' end='12s'>First line</p></div></body></tt>",
+                )
+                .unwrap(),
+            );
+            assert!(engine.ensure_measured(&context, 600, 600, Some(&lyrics), true, true));
+            assert_eq!(engine.anims.len(), 1);
+            engine.set_narrow_fullscreen_layout(true);
+            assert_eq!(engine.cached_lines.len(), engine.anims.len());
+            assert!(engine.ensure_measured(&context, 800, 600, Some(&lyrics), true, true));
+            assert_eq!(engine.cached_lines.len(), engine.anims.len());
+        });
     }
 }

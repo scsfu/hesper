@@ -648,6 +648,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Playlist deleted", "播放列表已删除"),
     ("Name", "名称"),
     ("Description", "描述"),
+    ("More", "更多"),
     ("New Playlist", "新歌单"),
     ("Playlist Name", "歌单名称"),
     ("Create", "创建"),

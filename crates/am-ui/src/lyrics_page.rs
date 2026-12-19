@@ -1620,6 +1620,15 @@ impl HesperLyricsPage {
             if let Some(page) = page_weak_enter.upgrade() {
                 page.imp().last_pointer_xy.set(Some((x, y)));
                 let in_controls = page.point_in_controls_box(x, y);
+                if in_controls
+                    && let Some(lv) = page
+                        .imp()
+                        .lyrics_slot
+                        .first_child()
+                        .and_downcast::<LyricsView>()
+                {
+                    lv.clear_pointer_hover();
+                }
                 let action = page
                     .imp()
                     .reveal_state
@@ -1639,6 +1648,15 @@ impl HesperLyricsPage {
                 if moved {
                     page.imp().last_pointer_xy.set(Some((x, y)));
                     let in_controls = page.point_in_controls_box(x, y);
+                    if in_controls
+                        && let Some(lv) = page
+                            .imp()
+                            .lyrics_slot
+                            .first_child()
+                            .and_downcast::<LyricsView>()
+                    {
+                        lv.clear_pointer_hover();
+                    }
                     let action = page
                         .imp()
                         .reveal_state
@@ -1652,6 +1670,14 @@ impl HesperLyricsPage {
         motion_ctrl.connect_leave(move |_| {
             if let Some(page) = page_weak_leave.upgrade() {
                 page.imp().last_pointer_xy.set(None);
+                if let Some(lv) = page
+                    .imp()
+                    .lyrics_slot
+                    .first_child()
+                    .and_downcast::<LyricsView>()
+                {
+                    lv.clear_pointer_hover();
+                }
                 let action = page.imp().reveal_state.borrow_mut().on_pointer_leave();
                 page.apply_reveal_timer_action(action);
             }
@@ -3417,9 +3443,10 @@ mod tests {
             let assert_depth_blur = |frame: &LyricsBodyFrame, width| {
                 let node = &frame.lyrics.as_ref().unwrap().node;
                 let serialized = node.serialize();
+                let tree = String::from_utf8_lossy(serialized.as_ref());
                 assert!(
-                    String::from_utf8_lossy(serialized.as_ref()).contains("blur {"),
-                    "live depth blur missing at {width}px"
+                    tree.contains("blur {") || tree.contains("texture {"),
+                    "depth blur (live or cached texture) missing at {width}px"
                 );
                 assert!(!lyrics.frame_latency_stats().blur_downgraded);
             };
@@ -3453,7 +3480,11 @@ mod tests {
             layer.snapshot(&snapshot, wide_mid.lyrics_opacity, LyricsFade::Foreground);
             let fade_node = snapshot.to_node().unwrap();
             let normal_blurs = assert_line_blurs(layer.node.clone(), 0);
-            assert!(normal_blurs > 0);
+            let layer_tree = String::from_utf8_lossy(layer.node.serialize().as_ref()).into_owned();
+            assert!(
+                normal_blurs > 0 || layer_tree.contains("texture {"),
+                "expected live or pre-baked depth blur during wide foreground fade"
+            );
             assert_eq!(assert_line_blurs(fade_node.clone(), 0), normal_blurs);
             let serialized = fade_node.serialize();
             assert!(!String::from_utf8_lossy(serialized.as_ref()).contains("blend {"));

@@ -755,38 +755,26 @@ impl EntityContextMenu {
             let Some(win) = win_weak.upgrade() else {
                 return;
             };
-            let (fields, name_entry, description_buffer) =
-                build_playlist_form_fields(Some(&title), &description);
-
-            let dialog = adw::AlertDialog::builder()
-                .heading(am_core::tr("Edit Playlist"))
-                .default_response("save")
-                .close_response("cancel")
-                .prefer_wide_layout(true)
-                .build();
-            dialog.add_css_class("hesper-playlist-dialog");
-            dialog.set_extra_child(Some(&fields));
-            dialog.add_response("cancel", am_core::tr("Cancel"));
-            dialog.add_response("save", am_core::tr("Save"));
-            dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
-            let playlist_id = playlist_id.clone();
-            let win_weak = win.downgrade();
-            dialog.connect_response(None, move |_, response| {
-                if response == "save"
-                    && let Some(win) = win_weak.upgrade()
+            let dialog = build_playlist_form_dialog(
+                am_core::tr("Edit Playlist"),
+                am_core::tr("Save"),
+                "save",
+                Some(&title),
+                &description,
                 {
-                    let name = name_entry.text().trim().to_owned();
-                    let (start, end) = description_buffer.bounds();
-                    let description = description_buffer.text(&start, &end, true).to_string();
-                    if !name.is_empty() {
-                        win.emit_action(UiAction::SavePlaylistEdits {
-                            playlist_id: playlist_id.clone(),
-                            name,
-                            description,
-                        });
+                    let playlist_id = playlist_id.clone();
+                    let win_weak = win.downgrade();
+                    move |name, description| {
+                        if let Some(win) = win_weak.upgrade() {
+                            win.emit_action(UiAction::SavePlaylistEdits {
+                                playlist_id,
+                                name,
+                                description,
+                            });
+                        }
                     }
-                }
-            });
+                },
+            );
             dialog.present(Some(&win));
         });
         self.actions.append(&button);
@@ -1152,10 +1140,10 @@ fn build_playlist_form_fields(
 
     let fields = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .width_request(340)
-        .margin_top(6)
-        .margin_bottom(4)
+        .spacing(14)
+        .width_request(368)
+        .margin_top(8)
+        .margin_bottom(6)
         .margin_start(2)
         .margin_end(2)
         .build();
@@ -1166,26 +1154,52 @@ fn build_playlist_form_fields(
     (fields, name_entry, buffer)
 }
 
-pub(super) fn present_new_playlist_dialog<F>(win: &HesperWindow, make_action: F)
+pub(crate) fn build_playlist_form_dialog<F>(
+    heading: &str,
+    submit_label: &str,
+    submit_id: &'static str,
+    initial_name: Option<&str>,
+    initial_description: &str,
+    on_submit: F,
+) -> adw::AlertDialog
 where
-    F: FnOnce(String, String) -> UiAction + 'static,
+    F: FnOnce(String, String) + 'static,
 {
-    let (fields, name_entry, description_buffer) = build_playlist_form_fields(None, "");
+    let (fields, name_entry, description_buffer) =
+        build_playlist_form_fields(initial_name, initial_description);
     let dialog = adw::AlertDialog::builder()
-        .heading(am_core::tr("New Playlist"))
-        .default_response("create")
+        .heading(heading)
+        .default_response(submit_id)
         .close_response("cancel")
         .prefer_wide_layout(true)
         .build();
     dialog.add_css_class("hesper-playlist-dialog");
+    dialog.add_css_class("hesper-m3-dialog");
     dialog.set_extra_child(Some(&fields));
     dialog.add_response("cancel", am_core::tr("Cancel"));
-    dialog.add_response("create", am_core::tr("Create"));
-    dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
-    let action = RefCell::new(Some(make_action));
-    let win_weak = win.downgrade();
+    dialog.add_response(submit_id, submit_label);
+    dialog.set_response_appearance(submit_id, adw::ResponseAppearance::Suggested);
+    dialog.set_response_enabled(submit_id, !name_entry.text().trim().is_empty());
+
+    let dialog_changed = dialog.downgrade();
+    name_entry.connect_changed(move |entry| {
+        if let Some(d) = dialog_changed.upgrade() {
+            d.set_response_enabled(submit_id, !entry.text().trim().is_empty());
+        }
+    });
+    let dialog_activate = dialog.downgrade();
+    name_entry.connect_activate(move |entry| {
+        if !entry.text().trim().is_empty()
+            && let Some(d) = dialog_activate.upgrade()
+        {
+            d.emit_by_name::<()>("response", &[&submit_id]);
+            d.force_close();
+        }
+    });
+
+    let submit_cb = RefCell::new(Some(on_submit));
     dialog.connect_response(None, move |_, response| {
-        if response != "create" {
+        if response != submit_id {
             return;
         }
         let name = name_entry.text().trim().to_owned();
@@ -1194,12 +1208,30 @@ where
         }
         let (start, end) = description_buffer.bounds();
         let description = description_buffer.text(&start, &end, true).to_string();
-        if let Some(make_action) = action.borrow_mut().take()
-            && let Some(win) = win_weak.upgrade()
-        {
-            win.emit_action(make_action(name, description));
+        if let Some(cb) = submit_cb.borrow_mut().take() {
+            cb(name, description);
         }
     });
+    dialog
+}
+
+pub(super) fn present_new_playlist_dialog<F>(win: &HesperWindow, make_action: F)
+where
+    F: FnOnce(String, String) -> UiAction + 'static,
+{
+    let win_weak = win.downgrade();
+    let dialog = build_playlist_form_dialog(
+        am_core::tr("New Playlist"),
+        am_core::tr("Create"),
+        "create",
+        None,
+        "",
+        move |name, description| {
+            if let Some(win) = win_weak.upgrade() {
+                win.emit_action(make_action(name, description));
+            }
+        },
+    );
     dialog.present(Some(win));
 }
 
