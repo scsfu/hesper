@@ -693,6 +693,7 @@ enum UiUpdate {
         duration_ms: u64,
         seek_ms: u64,
         is_same_track_seek: bool,
+        resume_restored_track: bool,
     },
     SearchResults {
         request_id: [u8; 16],
@@ -909,6 +910,7 @@ enum PlaybackWorkerOutcome {
 #[derive(Default)]
 struct UiBridgeState {
     active_session_id: u64,
+    lyrics_session_id: u64,
     active_track_id: Option<String>,
     active_duration_ms: u64,
     active_track_favorite: bool,
@@ -928,6 +930,19 @@ struct UiBridgeState {
 }
 
 impl UiBridgeState {
+    fn select_track(&mut self, session_id: u64, track_id: &str, same_track_seek: bool) {
+        // Seeking and quality switches replace the decoder without issuing a new lyrics request.
+        if !same_track_seek || self.active_track_id.as_deref() != Some(track_id) {
+            self.lyrics_session_id = session_id;
+        }
+        self.active_session_id = session_id;
+        self.active_track_id = Some(track_id.to_owned());
+    }
+
+    fn accepts_lyrics(&self, session_id: u64, track_id: &str) -> bool {
+        self.lyrics_session_id == session_id && self.active_track_id.as_deref() == Some(track_id)
+    }
+
     fn next_row_revision(&mut self) -> u64 {
         self.row_revision = self.row_revision.wrapping_add(1);
         self.row_revision
@@ -2166,12 +2181,12 @@ fn wire_glib_event_loops(
                     duration_ms,
                     seek_ms,
                     is_same_track_seek,
+                    resume_restored_track,
                 } => {
                     let mut st = state_upd.borrow_mut();
-                    st.active_session_id = session_id;
-                    st.active_track_id = Some(track_id.clone());
+                    st.select_track(session_id, &track_id, is_same_track_seek);
                     st.active_duration_ms = duration_ms;
-                    if !is_same_track_seek {
+                    if !is_same_track_seek && !resume_restored_track {
                         st.active_track_favorite = false;
                         st.active_track_disliked = false;
                         st.rating_op_seq = 0;
@@ -2369,14 +2384,12 @@ fn wire_glib_event_loops(
                     lyrics,
                 } => {
                     let st = state_upd.borrow();
-                    if st.active_session_id == session_id
-                        && st.active_track_id.as_deref() == Some(&track_id)
-                    {
-                        let has_lyrics = lyrics.as_ref().is_some_and(|p| !p.lines.is_empty());
+                    if st.accepts_lyrics(session_id, &track_id) {
+                        let has_lyrics = lyrics.as_ref().is_some_and(|p| !p.is_empty());
                         if let Some(lv) = win.lyrics_view() {
                             lv.set_lyrics(lyrics);
                         }
-                        win.set_has_lyrics(has_lyrics);
+                        win.lyrics_page().set_lyrics_track_id(has_lyrics.then_some(track_id));
                     }
                 }
                 UiUpdate::ArtworkLoaded {
@@ -3092,6 +3105,7 @@ async fn run_backend_coordinator(
                 duration_ms: track.duration_ms,
                 seek_ms: saved_session.position_ms,
                 is_same_track_seek: false,
+                resume_restored_track: false,
             })
             .await;
         engine.snapshot_sender().send_modify(|snapshot| {
@@ -3848,6 +3862,7 @@ async fn run_backend_coordinator(
                                 duration_ms: track.duration_ms,
                                 seek_ms,
                                 is_same_track_seek: true,
+                                resume_restored_track: false,
                             }).await;
                             let _ = engine.event_sender().send(PlaybackEvent::Seeked {
                                 position_ms: seek_ms,
@@ -12982,7 +12997,8 @@ async fn start_track_session_with_quality(
             track_id: track.id.clone(),
             duration_ms: track.duration_ms,
             seek_ms,
-            is_same_track_seek: is_same_track_seek || resume_restored_track,
+            is_same_track_seek,
+            resume_restored_track,
         })
         .await;
 
@@ -13395,23 +13411,7 @@ async fn warm_next_track_metadata_cache(
         return;
     };
     // 1. 预热歌词 TTML 到磁盘缓存
-    let has_lyrics = {
-        let st = Arc::clone(&store);
-        let sf_c = storefront.clone();
-        let id_c = next_adam_id.clone();
-        tokio::task::spawn_blocking(move || st.read_lyrics_ttml(&sf_c, &id_c).is_some())
-            .await
-            .unwrap_or(false)
-    };
-    if !has_lyrics
-        && let Ok(Some(ttml)) = amp.fetch_song_lyrics_ttml(&storefront, &next_adam_id).await
-    {
-        let st = Arc::clone(&store);
-        let sf_w = storefront.clone();
-        let id_w = next_adam_id.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || st.write_lyrics_ttml(&sf_w, &id_w, &ttml)).await;
-    }
+    let _ = load_track_lyrics(&amp, &storefront, &next_adam_id, Some(&store)).await;
 
     // 2. 预热封面字节到磁盘缓存
     let art_url = match next_track.artwork_url {
@@ -13438,6 +13438,75 @@ async fn warm_next_track_metadata_cache(
 }
 
 #[cfg(feature = "online")]
+fn playable_lyrics(xml: &str) -> Option<ParsedLyrics> {
+    am_lyrics::parse_ttml(xml)
+        .ok()
+        .filter(|lyrics| !lyrics.is_empty())
+}
+
+/// Playback, prefetch and credits must agree on which TTML is usable. Keep legacy
+/// unlocalized cache entries available offline, but never cache an empty document.
+#[cfg(feature = "online")]
+async fn load_track_lyrics(
+    amp: &AmpClient<KeyringStore>,
+    storefront: &str,
+    track_id: &str,
+    cache: Option<&Arc<XdgCacheStore>>,
+) -> Result<(Option<Arc<ParsedLyrics>>, bool), AmpError> {
+    let id = amp.resolve_catalog_song_id(track_id).await?;
+    let language = am_core::active_language();
+    let locale = match language {
+        am_core::ResolvedLanguage::ZhCn => "zh-Hans-CN",
+        am_core::ResolvedLanguage::En => "en-US",
+    };
+    let cache_key = format!("{storefront}-{locale}");
+    let mut offline = None;
+    if let Some(store) = cache {
+        let store = Arc::clone(store);
+        let (key, sf, id) = (cache_key.clone(), storefront.to_owned(), id.clone());
+        let cached = tokio::task::spawn_blocking(move || {
+            let read = |sf: &str| {
+                store
+                    .read_lyrics_ttml(sf, &id)
+                    .as_deref()
+                    .and_then(playable_lyrics)
+            };
+            read(&key)
+                .map(|lyrics| (lyrics, true))
+                .or_else(|| read(&sf).map(|lyrics| (lyrics, false)))
+        })
+        .await
+        .ok()
+        .flatten();
+        match cached {
+            Some((lyrics, true)) => return Ok((Some(Arc::new(lyrics)), false)),
+            Some((lyrics, false)) => offline = Some(Arc::new(lyrics)),
+            None => {}
+        }
+    }
+    let result = amp
+        .fetch_song_lyrics(storefront, &id, language, |xml| {
+            playable_lyrics(xml).map(|lyrics| (xml.to_owned(), lyrics))
+        })
+        .await;
+    let (xml, lyrics) = match result {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok((offline, false)),
+        Err(e) if offline.is_some() && !e.is_auth_expired() => return Ok((offline, false)),
+        Err(e) => return Err(e),
+    };
+    let updated = if let Some(store) = cache {
+        let store = Arc::clone(store);
+        tokio::task::spawn_blocking(move || store.write_lyrics_ttml(&cache_key, &id, &xml).is_ok())
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    Ok((Some(Arc::new(lyrics)), updated))
+}
+
+#[cfg(feature = "online")]
 fn spawn_lyrics_task(
     session_id: u64,
     amp_lyrics: Arc<AmpClient<KeyringStore>>,
@@ -13447,69 +13516,22 @@ fn spawn_lyrics_task(
     ui_lyrics: async_channel::Sender<UiUpdate>,
 ) {
     tokio::spawn(async move {
-        let effective_id = if !tid_lyrics.chars().all(|c| c.is_ascii_digit()) {
-            amp_lyrics
-                .resolve_catalog_song_id(&tid_lyrics)
-                .await
-                .unwrap_or_else(|_| tid_lyrics.clone())
-        } else {
-            tid_lyrics.clone()
-        };
-
-        let cached_ttml = if let Some(store) = cache_lyrics.as_ref() {
-            let st = Arc::clone(store);
-            let sf_c = sf_lyrics.clone();
-            let id_c = effective_id.clone();
-            tokio::task::spawn_blocking(move || st.read_lyrics_ttml(&sf_c, &id_c))
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-
-        let mut cache_updated = false;
-        let ttml_opt = if let Some(hit) = cached_ttml {
-            Some(hit)
-        } else {
-            match amp_lyrics
-                .fetch_song_lyrics_ttml(&sf_lyrics, &effective_id)
+        let (parsed, cache_updated) =
+            match load_track_lyrics(&amp_lyrics, &sf_lyrics, &tid_lyrics, cache_lyrics.as_ref())
                 .await
             {
-                Ok(Some(ttml)) => {
-                    if let Some(store) = cache_lyrics.as_ref() {
-                        let st = Arc::clone(store);
-                        let sf_w = sf_lyrics.clone();
-                        let id_w = effective_id.clone();
-                        let ttml_w = ttml.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            st.write_lyrics_ttml(&sf_w, &id_w, &ttml_w)
-                        })
-                        .await;
-                        cache_updated = true;
+                Ok(result) => result,
+                Err(error) => {
+                    if error.is_auth_expired() {
+                        let _ = ui_lyrics
+                            .send(UiUpdate::Toast(error.user_toast_message()))
+                            .await;
+                    } else if !matches!(error, AmpError::Auth(_) | AmpError::NotFound(_)) {
+                        warn!(error = %error.user_toast_message(), "获取在线歌词失败");
                     }
-                    Some(ttml)
+                    (None, false)
                 }
-                Ok(None) | Err(AmpError::Auth(_) | AmpError::NotFound(_)) => None,
-                Err(e) => {
-                    warn!(
-                        track_id = %tid_lyrics,
-                        catalog_id = %effective_id,
-                        error = %e,
-                        "获取在线歌词失败"
-                    );
-                    None
-                }
-            }
-        };
-
-        let parsed = ttml_opt.and_then(|ttml| match am_lyrics::parse_ttml(&ttml) {
-            Ok(p) => Some(Arc::new(p)),
-            Err(e) => {
-                warn!(track_id = %tid_lyrics, error = %e, "TTML 解析失败，回退纯音乐占位");
-                None
-            }
-        });
+            };
         let _ = ui_lyrics
             .send(UiUpdate::LyricsLoaded {
                 session_id,
@@ -14960,6 +14982,35 @@ mod live_tests {
             parsed.timing_mode,
             parsed.lines.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod lyric_loading_tests {
+    use super::*;
+
+    #[test]
+    fn pending_lyrics_survive_seek_but_not_reselection() {
+        let mut ui = UiBridgeState::default();
+        ui.select_track(1, "i.song", false);
+        ui.select_track(2, "i.song", true);
+        ui.select_track(3, "i.song", true);
+        assert!(ui.accepts_lyrics(1, "i.song"));
+        assert!(!ui.accepts_lyrics(1, "i.other"));
+        ui.select_track(4, "i.other", false);
+        assert!(!ui.accepts_lyrics(1, "i.song"));
+        ui.select_track(5, "i.song", false);
+        assert!(!ui.accepts_lyrics(1, "i.song"));
+        assert!(ui.accepts_lyrics(5, "i.song"));
+    }
+
+    #[cfg(feature = "online")]
+    #[test]
+    fn unusable_documents_cannot_mask_line_lyrics() {
+        for xml in ["<tt>", "<tt/>", "<tt><body><p> </p></body></tt>"] {
+            assert!(playable_lyrics(xml).is_none());
+        }
+        assert!(playable_lyrics("<tt><body><p>line</p></body></tt>").is_some());
     }
 }
 

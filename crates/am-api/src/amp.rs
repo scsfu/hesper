@@ -1866,10 +1866,14 @@ impl<S: SecretStorage> AmpClient<S> {
         }
 
         let catalog_rel_url = format!("{}/v1/me/library/songs/{trimmed}/catalog", self.base_url);
-        if let Ok(json) = self.get_json_with_auth(&catalog_rel_url, true).await
-            && let Some(cat_id) = parse_first_data_id(&json)
-        {
-            return Ok(cat_id);
+        match self.get_json_with_auth(&catalog_rel_url, true).await {
+            Ok(json) => {
+                if let Some(id) = catalog_song_number(json.pointer("/data/0/id")) {
+                    return Ok(id);
+                }
+            }
+            Err(error @ AmpError::Auth(_)) => return Err(error),
+            Err(_) => {}
         }
 
         let detail_url = format!(
@@ -1877,58 +1881,53 @@ impl<S: SecretStorage> AmpClient<S> {
             self.base_url
         );
         let json = self.get_json_with_auth(&detail_url, true).await?;
-        json.pointer("/data/0/attributes/playParams/catalogId")
-            .or_else(|| json.pointer("/data/0/relationships/catalog/data/0/id"))
-            .or_else(|| json.pointer("/data/0/attributes/playParams/reportingId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+        json.pointer("/data/0")
+            .and_then(|item| library_catalog_song_id(resolve_map_node(&json, item)))
             .ok_or_else(|| AmpError::NotFound(trimmed.to_string()))
     }
 
-    /// 拉取曲目 Apple Music TTML 歌词（自动归一化 `i.XXXX` 资料库 ID，优先逐字 `syllable-lyrics`，失败或无逐字时平滑回退逐行 `lyrics`）。
     pub async fn fetch_song_lyrics_ttml(
         &self,
         storefront: &str,
         song_id: &str,
     ) -> Result<Option<String>, AmpError> {
-        let sf = normalize_storefront(storefront);
-        let effective_id = match self.resolve_catalog_song_id(song_id).await {
-            Ok(resolved) => resolved,
-            Err(AmpError::Auth(e)) => return Err(AmpError::Auth(e)),
-            Err(_) => song_id.trim().to_string(),
-        };
-        let syllable_url = format!(
-            "{}/v1/catalog/{sf}/songs/{effective_id}/syllable-lyrics",
-            self.base_url
-        );
-        match self.get_json_with_auth(&syllable_url, true).await {
-            Ok(json) => {
-                if let Some(ttml) = parse_lyrics_ttml_json(&json) {
-                    return Ok(Some(ttml));
-                }
-            }
-            Err(AmpError::Auth(e)) => return Err(AmpError::Auth(e)),
-            Err(e) => {
-                tracing::debug!(
-                    song_id = %song_id,
-                    catalog_id = %effective_id,
-                    error = %e,
-                    "syllable-lyrics 不可用，回退尝试逐行 /lyrics"
-                );
-            }
-        }
+        self.fetch_song_lyrics(storefront, song_id, am_core::active_language(), |xml| {
+            Some(xml.to_owned())
+        })
+        .await
+    }
 
-        let line_url = format!(
-            "{}/v1/catalog/{sf}/songs/{effective_id}/lyrics",
-            self.base_url
-        );
-        match self.get_json_with_auth(&line_url, true).await {
-            Ok(json) => Ok(parse_lyrics_ttml_json(&json)),
-            Err(AmpError::NotFound(_)) | Err(AmpError::ApiStatus { status: 404, .. }) => Ok(None),
-            Err(e) => Err(e),
+    /// Let the consumer validate the document before choosing it over line lyrics.
+    /// AMP's hasLyrics hint may be absent or stale on library resources.
+    pub async fn fetch_song_lyrics<T>(
+        &self,
+        storefront: &str,
+        song_id: &str,
+        language: am_core::ResolvedLanguage,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Result<Option<T>, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let id = self.resolve_catalog_song_id(song_id).await?;
+        let locale = match language {
+            am_core::ResolvedLanguage::ZhCn => "l[lyrics]=zh-Hans-CN&l[script]=zh-Hans",
+            am_core::ResolvedLanguage::En => "l[lyrics]=en-US&l[script]=Latn",
+        };
+        let base = format!("{}/v1/catalog/{sf}/songs/{id}", self.base_url);
+        for resource in ["syllable-lyrics", "lyrics"] {
+            let url = format!("{base}/{resource}?{locale}&extend=ttmlLocalizations");
+            match self.get_json_with_auth(&url, true).await {
+                Ok(json) => {
+                    if let Some(result) = lyrics_documents(&json).find_map(&parse) {
+                        return Ok(Some(result));
+                    }
+                }
+                Err(err @ AmpError::Auth(_)) => return Err(err),
+                Err(AmpError::NotFound(_) | AmpError::ApiStatus { status: 404, .. }) => {}
+                Err(_) if resource == "syllable-lyrics" => {}
+                Err(err) => return Err(err),
+            }
         }
+        Ok(None)
     }
 
     /// 为 `∞` 自动播放拉取相关推荐/电台曲目（Station Next-Tracks -> Artist Top Songs + Similar Artists -> 搜索兜底）。
@@ -3414,12 +3413,20 @@ fn normalize_storefront(storefront: &str) -> &str {
 }
 
 pub fn parse_lyrics_ttml_json(v: &Value) -> Option<String> {
-    v.pointer("/data/0/attributes/ttml")
-        .or_else(|| v.pointer("/data/0/attributes/ttmlLocalizations"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    lyrics_documents(v).next().map(str::to_owned)
+}
+
+fn lyrics_documents(root: &Value) -> impl Iterator<Item = &str> {
+    root["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|item| {
+            let attrs = &resolve_map_node(root, item)["attributes"];
+            ["ttmlLocalizations", "ttml"]
+                .into_iter()
+                .filter_map(move |key| non_empty_str(attrs.get(key)))
+        })
 }
 
 pub fn parse_station_id_json(v: &Value) -> Option<String> {
@@ -4001,6 +4008,24 @@ fn parse_song_node(root: &Value, item: &Value) -> Result<CatalogSong, AmpError> 
     })
 }
 
+fn catalog_song_number(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    numeric_id(Some(value))
+        .map(str::to_owned)
+        .or_else(|| value.as_u64().map(|id| id.to_string()))
+        .filter(|id| id != "0")
+}
+
+fn library_catalog_song_id(item: &Value) -> Option<String> {
+    [
+        "/attributes/playParams/catalogId",
+        "/relationships/catalog/data/0/id",
+        "/attributes/playParams/reportingId",
+    ]
+    .into_iter()
+    .find_map(|path| catalog_song_number(item.pointer(path)))
+}
+
 /// 解析个人资料库单曲节点，优先将 `playParams.catalogId` / `relationships.catalog` 归一化为可播放 Catalog ID。
 fn parse_library_song_node(root: &Value, item: &Value) -> Result<CatalogSong, AmpError> {
     let attrs = item
@@ -4010,25 +4035,9 @@ fn parse_library_song_node(root: &Value, item: &Value) -> Result<CatalogSong, Am
         .pointer("/relationships/catalog/data/0")
         .map(|c| resolve_map_node(root, c));
 
-    let playable_id = attrs
-        .pointer("/playParams/catalogId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            catalog_node
-                .and_then(|c| c.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
-            attrs
-                .pointer("/playParams/reportingId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| item.get("id").and_then(Value::as_str))
-        .unwrap_or_default()
-        .to_string();
+    let playable_id = library_catalog_song_id(item)
+        .or_else(|| non_empty_str(item.get("id")).map(str::to_owned))
+        .unwrap_or_default();
 
     let catalog_attrs = catalog_node.and_then(|c| c.get("attributes"));
 
@@ -6686,6 +6695,33 @@ track_gr128.m3u8
         .unwrap();
         assert!(parse_lyrics_ttml_json(&ttml_json).is_some());
         assert_eq!(parse_lyrics_ttml_json(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn library_song_uses_valid_catalog_id_even_when_lyrics_flag_is_false() {
+        for invalid in [
+            serde_json::json!("i.invalid"),
+            serde_json::json!(""),
+            serde_json::json!(null),
+        ] {
+            let item = serde_json::json!({
+                "id":"i.song", "attributes":{"playParams":{"catalogId":invalid},"hasLyrics":false},
+                "relationships":{"catalog":{"data":[{"type":"songs","id":6827121761_u64}]}}
+            });
+            assert_eq!(
+                parse_library_song_node(&item, &item).unwrap().id,
+                "6827121761"
+            );
+        }
+    }
+
+    #[test]
+    fn lyrics_skip_empty_fields_and_resolve_map_references() {
+        let payload = serde_json::json!({
+            "data":[{"type":"lyrics","id":"1"}],
+            "resources":{"lyrics":{"1":{"attributes":{"ttml":" ", "ttmlLocalizations":"<tt/>"}}}}
+        });
+        assert_eq!(parse_lyrics_ttml_json(&payload).as_deref(), Some("<tt/>"));
     }
 
     #[test]

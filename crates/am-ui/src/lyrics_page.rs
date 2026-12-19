@@ -912,7 +912,7 @@ mod imp {
         pub last_nonzero_volume: Cell<f32>,
         pub narrow: Cell<bool>,
         pub user_wants_lyrics: Cell<bool>,
-        pub has_lyrics: Cell<bool>,
+        pub lyrics_track_id: RefCell<Option<String>>,
         pub track_inactive: Cell<bool>,
         pub hidden_cursor: OnceCell<Option<gdk::Cursor>>,
         pub cursor_hidden: Cell<bool>,
@@ -1026,7 +1026,7 @@ mod imp {
                 last_nonzero_volume: Cell::new(1.0),
                 narrow: Cell::new(false),
                 user_wants_lyrics: Cell::new(true),
-                has_lyrics: Cell::new(false),
+                lyrics_track_id: RefCell::default(),
                 track_inactive: Cell::new(true),
                 hidden_cursor: OnceCell::new(),
                 cursor_hidden: Cell::new(false),
@@ -2030,6 +2030,7 @@ impl HesperLyricsPage {
         if *imp.current_track_id.borrow() == track_id {
             return false;
         }
+        let was_visible = self.effective_lyrics_visible();
         let fallback_library_id = track_id
             .as_deref()
             .filter(|id| id.starts_with("i."))
@@ -2042,7 +2043,7 @@ impl HesperLyricsPage {
         imp.track_favorite.set(false);
         imp.track_disliked.set(false);
         self.sync_track_rating_visuals();
-        self.set_has_lyrics(false);
+        self.sync_lyrics_visibility(was_visible);
         true
     }
 
@@ -2168,7 +2169,12 @@ impl HesperLyricsPage {
 
     fn lyrics_available(&self) -> bool {
         let imp = self.imp();
-        imp.has_lyrics.get() && !imp.track_inactive.get()
+        !imp.track_inactive.get()
+            && imp
+                .lyrics_track_id
+                .borrow()
+                .as_ref()
+                .is_some_and(|id| imp.current_track_id.borrow().as_ref() == Some(id))
     }
 
     pub fn is_poster_mode(&self) -> bool {
@@ -2208,12 +2214,20 @@ impl HesperLyricsPage {
     }
 
     pub fn set_has_lyrics(&self, has_lyrics: bool) {
+        let track_id = self.current_track_id();
+        self.set_lyrics_track_id(if has_lyrics { track_id } else { None });
+    }
+
+    /// Cache hits may arrive before the audio worker publishes its first snapshot.
+    /// An older snapshot can hide these lyrics, but must not invalidate them.
+    pub fn set_lyrics_track_id(&self, track_id: Option<String>) {
         let imp = self.imp();
-        let prev_effective = self.effective_lyrics_visible();
-        if imp.has_lyrics.replace(has_lyrics) == has_lyrics {
+        if *imp.lyrics_track_id.borrow() == track_id {
             return;
         }
-        self.sync_lyrics_visibility(prev_effective);
+        let was_visible = self.effective_lyrics_visible();
+        imp.lyrics_track_id.replace(track_id);
+        self.sync_lyrics_visibility(was_visible);
     }
 
     fn transition_lyrics_visibility(&self) {
@@ -2859,6 +2873,33 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn late_previous_snapshot_cannot_erase_preloaded_library_lyrics() {
+        crate::run_gtk_test(|| {
+            let page = HesperLyricsPage::new();
+            let previous = playing_snapshot("previous");
+            page.bind_snapshot(&previous);
+            page.set_active_track_id(Some("i.next"));
+            page.set_has_lyrics(true);
+            page.bind_snapshot(&previous);
+            assert!(!page.effective_lyrics_visible());
+            page.bind_snapshot(&playing_snapshot("i.next"));
+            assert!(page.effective_lyrics_visible());
+        });
+    }
+
+    #[test]
+    fn lyrics_loaded_during_previous_snapshot_wait_for_their_track() {
+        crate::run_gtk_test(|| {
+            let page = HesperLyricsPage::new();
+            page.bind_snapshot(&playing_snapshot("previous"));
+            page.set_lyrics_track_id(Some("i.next".into()));
+            assert!(!page.effective_lyrics_visible());
+            page.bind_snapshot(&playing_snapshot("i.next"));
+            assert!(page.effective_lyrics_visible());
+        });
     }
 
     #[test]
