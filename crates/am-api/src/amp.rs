@@ -16,8 +16,10 @@ use crate::auth::{
     SecretStorage,
 };
 
+mod credits;
 #[path = "amp/performance.rs"]
 mod performance;
+pub use credits::{CreditArtist, CreditGroup, SongCredits};
 
 pub type HttpClient = Client;
 
