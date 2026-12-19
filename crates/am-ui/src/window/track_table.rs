@@ -234,6 +234,10 @@ struct TrackMenu {
     suggest_less_label: gtk::Label,
     library: gtk::Label,
     library_icon: gtk::Image,
+    artist_btn: gtk::Button,
+    artist_label: gtk::Label,
+    album_btn: gtk::Button,
+    album_label: gtk::Label,
     credits_label: gtk::Label,
     copy_btn: gtk::Button,
     copy_label: gtk::Label,
@@ -253,6 +257,8 @@ enum TrackMenuEntry {
     Favorite,
     SuggestLess,
     Library,
+    GoToArtist,
+    GoToAlbum,
     ViewCredits,
     Copy,
 }
@@ -1434,14 +1440,18 @@ impl TrackMenu {
         let suggest_less_label = context_menu::context_menu_label(am_core::tr("Suggest Less"));
         let library = context_menu::context_menu_label(am_core::tr("Add to Library"));
         let library_icon = context_menu::context_menu_icon("list-add-symbolic");
+        let artist_label = context_menu::context_menu_label(am_core::tr("Go to Artist"));
+        let album_label = context_menu::context_menu_label(am_core::tr("Go to Album"));
         let credits_label = context_menu::context_menu_label(am_core::tr("View Credits"));
         let copy_label = context_menu::context_menu_label(am_core::tr("Copy Link"));
         let mut station_btn = None;
         let mut suggest_less_btn = None;
         let mut add_playlist_btn = None;
+        let mut artist_btn = None;
+        let mut album_btn = None;
         let mut copy_btn = None;
         // 严格对齐 Apple Music 官网曲目菜单顺序（零分割线）：
-        // [从播放列表移除] → [置顶歌曲] → 添加到/从资料库删除 → 添加到歌单 → 插播 → 最后播放 → 创建电台 → 个人收藏/取消收藏 → [减少推荐] → 查看制作人员 → [拷贝链接]
+        // [从播放列表移除] → [置顶歌曲] → 添加到/从资料库删除 → 添加到歌单 → 插播 → 最后播放 → 创建电台 → 个人收藏/取消收藏 → [减少推荐] → [前往艺人] → [前往专辑] → 查看制作人员 → [拷贝链接]
         for (entry, label, icon) in [
             (
                 TrackMenuEntry::Library,
@@ -1477,6 +1487,16 @@ impl TrackMenu {
                 TrackMenuEntry::SuggestLess,
                 suggest_less_label.clone(),
                 context_menu::context_menu_icon("hesper-suggest-less-symbolic"),
+            ),
+            (
+                TrackMenuEntry::GoToArtist,
+                artist_label.clone(),
+                context_menu::context_menu_icon("audio-input-microphone-symbolic"),
+            ),
+            (
+                TrackMenuEntry::GoToAlbum,
+                album_label.clone(),
+                context_menu::context_menu_icon("media-optical-symbolic"),
             ),
             (
                 TrackMenuEntry::ViewCredits,
@@ -1522,6 +1542,12 @@ impl TrackMenu {
                     }
                 });
                 button.add_controller(motion);
+            } else if matches!(entry, TrackMenuEntry::GoToArtist) {
+                artist_btn = Some(button.clone());
+                dismiss_submenu_on_hover(&button);
+            } else if matches!(entry, TrackMenuEntry::GoToAlbum) {
+                album_btn = Some(button.clone());
+                dismiss_submenu_on_hover(&button);
             } else if matches!(entry, TrackMenuEntry::Copy) {
                 copy_btn = Some(button.clone());
                 dismiss_submenu_on_hover(&button);
@@ -1612,6 +1638,10 @@ impl TrackMenu {
             suggest_less_label,
             library,
             library_icon,
+            artist_btn: artist_btn.expect("go to artist button"),
+            artist_label,
+            album_btn: album_btn.expect("go to album button"),
+            album_label,
             credits_label,
             copy_btn: copy_btn.expect("copy button"),
             copy_label,
@@ -1671,6 +1701,8 @@ impl TrackMenu {
         let public_catalog_id = target.public_catalog_id(state);
         let is_library_only_without_catalog =
             target.id.starts_with("i.") && public_catalog_id.is_none();
+        let is_library_songs_page =
+            matches!(*win.imp().current_page.borrow(), SidebarPage::LibrarySongs);
         self.play_next_label.set_label(am_core::tr("Play Next"));
         self.play_last_label.set_label(am_core::tr("Play Last"));
         self.add_playlist_label
@@ -1690,9 +1722,11 @@ impl TrackMenu {
         }));
         self.suggest_less_label
             .set_label(am_core::tr("Suggest Less"));
-        // 资料库歌曲严格保留官网 8 项（置顶、删除、添加到歌单、插播、最后播放、创建电台、收藏/取消收藏、查看制作人员）；
-        // 目录歌曲在未收藏时显示「减少推荐」，有公开目录 ID 时显示「拷贝链接」。
-        self.suggest_less_btn.set_visible(!in_library && !favorite);
+        // 资料库-歌曲页（/library/songs）严格保留官网 8 项（置顶、删除、添加到歌单、插播、最后播放、创建电台、收藏/取消收藏、查看制作人员）；
+        // 目录歌曲/歌单/搜索/专辑等页面按官网补齐「前往艺人」「前往专辑」「减少推荐（未收藏时）」「拷贝链接（有公开目录 ID 时）」，
+        // 且已加入资料库的目录曲目同样保留上述常用项（始终不显示无意义的「拷贝嵌入代码」）。
+        self.suggest_less_btn
+            .set_visible(!favorite && (!in_library || !is_library_songs_page));
         self.library.set_label(if in_library {
             am_core::tr("Remove from Library")
         } else {
@@ -1703,10 +1737,16 @@ impl TrackMenu {
         } else {
             "list-add-symbolic"
         }));
+        self.artist_label.set_label(am_core::tr("Go to Artist"));
+        self.artist_btn
+            .set_visible(!is_library_songs_page && target.artist_action.is_some());
+        self.album_label.set_label(am_core::tr("Go to Album"));
+        self.album_btn
+            .set_visible(!is_library_songs_page && target.album_action.is_some());
         self.credits_label.set_label(am_core::tr("View Credits"));
         self.copy_label.set_label(am_core::tr("Copy Link"));
         self.copy_btn
-            .set_visible(!in_library && public_catalog_id.is_some());
+            .set_visible(public_catalog_id.is_some() && (!in_library || !is_library_songs_page));
         self.remove_from_playlist_label
             .set_label(am_core::tr("Remove from Playlist"));
         self.remove_from_playlist_btn
@@ -1921,6 +1961,20 @@ impl TrackMenu {
                 },
                 None => UiAction::AddTrackToLibrary { track_id },
             },
+            TrackMenuEntry::GoToArtist => {
+                let Some(action) = target.artist_action.clone() else {
+                    self.popover.popdown();
+                    return;
+                };
+                action
+            }
+            TrackMenuEntry::GoToAlbum => {
+                let Some(action) = target.album_action.clone() else {
+                    self.popover.popdown();
+                    return;
+                };
+                action
+            }
             TrackMenuEntry::ViewCredits => UiAction::OpenTrackInfo { track_id },
             TrackMenuEntry::Copy => {
                 let Some(track_id) = target.public_catalog_id(state) else {

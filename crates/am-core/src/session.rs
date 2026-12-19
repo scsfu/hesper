@@ -44,7 +44,8 @@ impl PlaybackSession {
             Err(err) => return Err(err.into()),
         };
         let mut session: Self = toml::from_str(&body)?;
-        session.history.dedup_by(|next, prev| next.id == prev.id);
+        let mut seen = std::collections::HashSet::new();
+        session.history.retain(|item| seen.insert(item.id.clone()));
         session.history.truncate(MAX_PLAYBACK_HISTORY);
         session.current_index = session
             .current_index

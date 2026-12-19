@@ -1272,11 +1272,11 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               spacing: 8;
                                               margin-top: 0;
                                               margin-bottom: 12;
-                                              margin-start: 28;
+                                              margin-start: 24;
                                               margin-end: 0;
                                               Gtk.ListBox library_artists_list {
                                                 selection-mode: single;
-                                                margin-end: 8;
+                                                margin-end: 16;
                                               }
                                             }
                                           }
@@ -1296,8 +1296,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               spacing: 16;
                                               margin-top: 0;
                                               margin-bottom: 24;
-                                              margin-start: 20;
-                                              margin-end: 36;
+                                              margin-start: 16;
+                                              margin-end: 24;
                                               Gtk.Box {
                                                 valign: start;
                                                 spacing: 2;
@@ -1865,7 +1865,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                       Gtk.Box collection_footer_meta {
                                         orientation: vertical;
-                                        spacing: 1;
+                                        spacing: 4;
 
                                         Gtk.Label collection_release_date {
                                           visible: false;
@@ -2539,38 +2539,6 @@ template $HesperWindow: Adw.ApplicationWindow {
           }
         }
 
-        Gtk.Box drawer_meta_box {
-          orientation: horizontal;
-          spacing: 0;
-          halign: fill;
-          hexpand: true;
-          margin-start: 12;
-          margin-end: 12;
-          margin-top: 0;
-          margin-bottom: 6;
-
-          Gtk.Label drawer_source_label {
-            label: "";
-            visible: false;
-            xalign: 0.0;
-            hexpand: false;
-            halign: start;
-            ellipsize: end;
-            single-line-mode: true;
-            styles ["caption", "dim-label", "hesper-drawer-source"]
-          }
-
-          Gtk.Label drawer_subtitle_label {
-            label: "0 tracks";
-            xalign: 0.0;
-            hexpand: false;
-            halign: start;
-            ellipsize: none;
-            single-line-mode: true;
-            styles ["caption", "dim-label", "hesper-drawer-count"]
-          }
-        }
-
         Gtk.Stack drawer_stack {
           vexpand: true;
           hhomogeneous: false;
@@ -2601,10 +2569,47 @@ template $HesperWindow: Adw.ApplicationWindow {
                   overlay-scrolling: true;
                   styles ["hesper-drawer-scroll"]
 
-                  Gtk.ListBox drawer_up_next_list {
-                    selection-mode: none;
-                    activate-on-single-click: false;
-                    styles ["hesper-drawer-list"]
+                  Gtk.Box {
+                    orientation: vertical;
+                    spacing: 0;
+
+                    Gtk.Box drawer_meta_box {
+                      orientation: horizontal;
+                      spacing: 0;
+                      halign: fill;
+                      hexpand: true;
+                      margin-start: 12;
+                      margin-end: 12;
+                      margin-top: 0;
+                      margin-bottom: 6;
+
+                      Gtk.Label drawer_source_label {
+                        label: "";
+                        visible: false;
+                        xalign: 0.0;
+                        hexpand: false;
+                        halign: start;
+                        ellipsize: end;
+                        single-line-mode: true;
+                        styles ["caption", "dim-label", "hesper-drawer-source"]
+                      }
+
+                      Gtk.Label drawer_subtitle_label {
+                        label: "0 tracks";
+                        xalign: 0.0;
+                        hexpand: false;
+                        halign: start;
+                        ellipsize: none;
+                        single-line-mode: true;
+                        styles ["caption", "dim-label", "hesper-drawer-count"]
+                      }
+                    }
+
+                    Gtk.ListBox drawer_up_next_list {
+                      selection-mode: none;
+                      activate-on-single-click: false;
+                      styles ["hesper-drawer-list"]
+                    }
                   }
                 };
               }
@@ -2629,17 +2634,43 @@ template $HesperWindow: Adw.ApplicationWindow {
 
               Gtk.StackPage {
                 name: "list";
-                child: Gtk.ScrolledWindow {
+                child: Gtk.ScrolledWindow drawer_history_scroll {
                   vexpand: true;
                   hexpand: true;
                   hscrollbar-policy: never;
                   overlay-scrolling: true;
                   styles ["hesper-drawer-scroll"]
 
-                  Gtk.ListBox drawer_history_list {
-                    selection-mode: none;
-                    activate-on-single-click: false;
-                    styles ["hesper-drawer-list"]
+                  Gtk.Box {
+                    orientation: vertical;
+                    spacing: 0;
+
+                    Gtk.Box drawer_history_meta_box {
+                      orientation: horizontal;
+                      spacing: 0;
+                      halign: fill;
+                      hexpand: true;
+                      margin-start: 12;
+                      margin-end: 12;
+                      margin-top: 0;
+                      margin-bottom: 6;
+
+                      Gtk.Label drawer_history_subtitle_label {
+                        label: "0 tracks in History";
+                        xalign: 0.0;
+                        hexpand: false;
+                        halign: start;
+                        ellipsize: none;
+                        single-line-mode: true;
+                        styles ["caption", "dim-label", "hesper-drawer-count"]
+                      }
+                    }
+
+                    Gtk.ListBox drawer_history_list {
+                      selection-mode: none;
+                      activate-on-single-click: false;
+                      styles ["hesper-drawer-list"]
+                    }
                   }
                 };
               }

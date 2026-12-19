@@ -462,7 +462,7 @@ separator.hesper-library-artists-divider {
 
 row.hesper-library-artist-row {
   min-height: 40px;
-  padding: 3px 8px;
+  padding: 3px 12px;
   margin: 2px 0px;
   border-radius: 8px;
   font-weight: 500;
@@ -871,8 +871,8 @@ label.hesper-collection-description-more {
 
 .hesper-collection-footer-line {
   font-size: 13px;
-  line-height: 1.38;
-  min-height: 18px;
+  line-height: 1.25;
+  min-height: 16px;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";
 }
@@ -1903,8 +1903,34 @@ button.hesper-track-menu-item:hover .hesper-context-menu-icon {
 }
 
 scrollbar.hesper-library-artists-scrollbar {
-  background: transparent;
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
   padding: 4px 0px;
+  margin: 0px;
+  min-width: 4px;
+  transition: opacity 220ms ease;
+}
+
+scrollbar.hesper-library-artists-scrollbar trough {
+  background-color: transparent;
+  border: none;
+  min-width: 4px;
+}
+
+scrollbar.hesper-library-artists-scrollbar slider {
+  min-width: 3px;
+  min-height: 28px;
+  border-radius: 9999px;
+  background-color: alpha(currentColor, 0.24);
+  transition: background-color 140ms ease, min-width 140ms ease;
+}
+
+scrollbar.hesper-library-artists-scrollbar:hover slider,
+scrollbar.hesper-library-artists-scrollbar.hovering slider,
+scrollbar.hesper-library-artists-scrollbar slider:active {
+  min-width: 4px;
+  background-color: alpha(currentColor, 0.44);
 }
 
 /* 待播清单与播放历史沿用主导航抽屉的全不透明 M3 表面。 */
@@ -1921,12 +1947,30 @@ scrollbar.hesper-library-artists-scrollbar {
   border-left-color: rgba(0, 0, 0, 0.10);
 }
 
-/* 编辑 / 新建播放列表与完整简介 M3 动态表面弹窗 */
+/* 全局模态弹窗：统一半透明暗色遮罩（禁止实色全屏覆盖）与 M3 动态表面卡片 */
+dialog-host > dimming,
+floating-sheet > dimming,
+bottom-sheet > dimming {
+  background-color: rgba(0, 0, 0, 0.48);
+}
+
 dialog.hesper-playlist-dialog,
 dialog.hesper-description-dialog,
+dialog.hesper-credits-dialog,
 dialog.hesper-m3-dialog {
   --dialog-bg-color: var(--hesper-surface-container-high);
   --dialog-fg-color: var(--hesper-on-surface);
+  --shade-color: rgba(0, 0, 0, 0.48);
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+}
+
+dialog.hesper-playlist-dialog sheet,
+dialog.hesper-description-dialog sheet,
+dialog.hesper-credits-dialog sheet,
+dialog.hesper-m3-dialog sheet {
   background-color: var(--hesper-surface-container-high);
   color: var(--hesper-on-surface);
   border-radius: 20px;
@@ -1934,9 +1978,10 @@ dialog.hesper-m3-dialog {
   box-shadow: 0px 18px 48px rgba(0, 0, 0, 0.46), 0px 4px 14px rgba(0, 0, 0, 0.24);
 }
 
-.hesper-light dialog.hesper-playlist-dialog,
-.hesper-light dialog.hesper-description-dialog,
-.hesper-light dialog.hesper-m3-dialog {
+.hesper-light dialog.hesper-playlist-dialog sheet,
+.hesper-light dialog.hesper-description-dialog sheet,
+.hesper-light dialog.hesper-credits-dialog sheet,
+.hesper-light dialog.hesper-m3-dialog sheet {
   border-color: rgba(20, 20, 28, 0.09);
   box-shadow: 0px 18px 44px rgba(0, 0, 0, 0.18), 0px 4px 12px rgba(0, 0, 0, 0.08);
 }
@@ -1982,9 +2027,9 @@ dialog.hesper-m3-dialog .response-area > button.suggested-action:hover {
 }
 
 .hesper-dialog-sheet-content {
-  background-color: var(--hesper-surface-container-high);
+  background-color: transparent;
   color: var(--hesper-on-surface);
-  padding: 22px 24px 20px 24px;
+  padding: 22px 24px 22px 24px;
 }
 
 label.hesper-dialog-title {
@@ -2001,8 +2046,29 @@ label.hesper-dialog-subtitle {
 
 label.hesper-dialog-body {
   font-size: 14px;
-  line-height: 1.58;
+  line-height: 1.6;
   opacity: 0.90;
+}
+
+.hesper-credits-grid-card {
+  background-color: var(--hesper-surface-container, alpha(currentColor, 0.05));
+  border: 1px solid alpha(currentColor, 0.08);
+  border-radius: 14px;
+  padding: 14px 16px;
+}
+
+label.hesper-credits-key {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  opacity: 0.62;
+}
+
+label.hesper-credits-value {
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  opacity: 0.94;
 }
 
 button.hesper-dialog-close-btn {
@@ -2015,19 +2081,6 @@ button.hesper-dialog-close-btn {
 
 button.hesper-dialog-close-btn:hover {
   background-color: alpha(currentColor, 0.15);
-}
-
-button.hesper-dialog-done-btn {
-  min-height: 36px;
-  padding: 0px 22px;
-  border-radius: 9999px;
-  font-size: 13.5px;
-  font-weight: 600;
-  background-color: alpha(currentColor, 0.11);
-}
-
-button.hesper-dialog-done-btn:hover {
-  background-color: alpha(currentColor, 0.18);
 }
 
 label.hesper-dialog-field-label {
@@ -2315,11 +2368,20 @@ button.hesper-drawer-action-btn {
 .hesper-drawer-autoplay-icon {
   color: var(--accent-bg-color);
   opacity: 0.88;
+  margin: 0px;
+  padding: 0px;
+}
+
+label.hesper-drawer-divider-label {
+  line-height: 1.0;
+  margin: 0px;
+  padding: 0px;
 }
 
 separator.hesper-drawer-divider-rule {
   min-height: 1px;
-  margin-left: 6px;
+  margin: 0px 0px 0px 6px;
+  padding: 0px;
   background-color: alpha(currentColor, 0.10);
 }
 

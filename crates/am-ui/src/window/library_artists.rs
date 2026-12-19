@@ -12,7 +12,8 @@ impl HesperWindow {
 
     pub(super) fn wire_library_artists(&self) {
         let imp = self.imp();
-        // Bind external overlay scrollbar to master pane vadjustment and center it over the 1px divider.
+        // Bind external overlay scrollbar to master pane vadjustment and place it 2px left of the 1px divider
+        // so it never overlaps the divider hairline or crowds the selected artist pill.
         let vadj = imp.library_artists_master_scroll.vadjustment();
         imp.library_artists_master_scrollbar
             .set_adjustment(Some(&vadj));
@@ -41,25 +42,29 @@ impl HesperWindow {
                 if child != &*imp.library_artists_master_scrollbar {
                     return None;
                 }
-                let sb_w = child.measure(gtk::Orientation::Horizontal, -1).1.max(5);
-                let (divider_center_x, y, height) = imp
+                let sb_w = child
+                    .measure(gtk::Orientation::Horizontal, -1)
+                    .1
+                    .clamp(4, 6);
+                let (divider_left_x, y, height) = imp
                     .library_artists_divider
                     .compute_bounds(overlay)
                     .map(|b| {
                         (
-                            b.x() + b.width() * 0.5,
+                            b.x(),
                             b.y().round() as i32,
                             b.height().round().max(1.0) as i32,
                         )
                     })
                     .unwrap_or_else(|| {
                         (
-                            imp.library_artists_master_scroll.width() as f32 + 0.5,
-                            12,
-                            (overlay.height() - 24).max(1),
+                            imp.library_artists_master_scroll.width() as f32,
+                            0,
+                            (overlay.height() - 12).max(1),
                         )
                     });
-                let x = (divider_center_x - sb_w as f32 * 0.5).round() as i32;
+                // 3–4px 细覆盖滚动条紧贴 1px 竖线左侧 2px（距蓝底选中胶囊右侧保留 10px 呼吸空间）
+                let x = (divider_left_x - 2.0 - sb_w as f32).round().max(0.0) as i32;
                 Some(gdk::Rectangle::new(x, y, sb_w, height))
             });
 
@@ -392,7 +397,7 @@ mod tests {
             );
             assert!(master.width() < detail.width());
 
-            // Verify divider-centered vertical scrollbar aligns its horizontal center directly over the 1px divider.
+            // Verify thin 3-4px vertical scrollbar sits 2px left of the 1px divider (no overlap, no pill collision).
             master
                 .vadjustment()
                 .configure(0.0, 0.0, 2000.0, 20.0, 200.0, 640.0);
@@ -403,11 +408,35 @@ mod tests {
                 .library_artists_master_scrollbar
                 .compute_bounds(overlay)
                 .unwrap();
-            let div_center = div_bounds.x() + div_bounds.width() * 0.5;
-            let sb_center = sb_bounds.x() + sb_bounds.width() * 0.5;
+            let sb_right_to_divider = div_bounds.x() - (sb_bounds.x() + sb_bounds.width());
             assert!(
-                (div_center - sb_center).abs() <= 0.5,
-                "scrollbar center ({sb_center}) should sit directly over divider center ({div_center})"
+                (sb_right_to_divider - 2.0).abs() <= 0.5,
+                "scrollbar right edge ({}) should sit 2px left of divider left edge ({}), got {sb_right_to_divider}",
+                sb_bounds.x() + sb_bounds.width(),
+                div_bounds.x()
+            );
+            let artist_row_bounds = imp
+                .library_artists_list
+                .row_at_index(0)
+                .unwrap()
+                .compute_bounds(overlay)
+                .unwrap();
+            assert!(
+                (artist_row_bounds.x() - 24.0).abs() <= 0.5,
+                "artist list left outer margin should be 24px, got {}",
+                artist_row_bounds.x()
+            );
+            let row_to_divider =
+                div_bounds.x() - (artist_row_bounds.x() + artist_row_bounds.width());
+            assert!(
+                (row_to_divider - 16.0).abs() <= 0.5,
+                "artist list right gap to 1px divider should be 16px, got {row_to_divider}"
+            );
+            assert!(
+                sb_bounds.x() >= artist_row_bounds.x() + artist_row_bounds.width() + 8.0,
+                "scrollbar left edge ({}) must not touch selected artist pill right edge ({})",
+                sb_bounds.x(),
+                artist_row_bounds.x() + artist_row_bounds.width()
             );
 
             imp.library_artist_open.emit_clicked();
@@ -427,7 +456,7 @@ mod tests {
             let artwork_bounds = artwork.compute_bounds(detail).unwrap();
             let artwork_x = artwork_bounds.x();
             let actions = imp.library_artist_more.compute_bounds(detail).unwrap();
-            assert_eq!(title_x, 20.0);
+            assert_eq!(title_x, 16.0);
             assert_eq!(
                 artwork_x, title_x,
                 "the first artist album cover should align with the artist heading"
@@ -452,12 +481,12 @@ mod tests {
                 actions.width(),
                 actions.height()
             );
-            // The rightmost `⋮` circular button's right edge aligns strictly at 36px from detail right,
-            // matching the visual right edge of the rightmost album cover below.
+            // The rightmost `⋮` circular button's right edge aligns strictly at 24px from detail right,
+            // symmetric with the 24px outer left margin of the artist column.
             let more_right_margin = detail.width() as f32 - (actions.x() + actions.width());
             assert!(
-                (more_right_margin - 36.0).abs() <= 0.5,
-                "right edge of ⋮ circle should sit 36px from detail right (matching rightmost album cover), got {more_right_margin}"
+                (more_right_margin - 24.0).abs() <= 0.5,
+                "right edge of ⋮ circle should sit 24px from detail right (symmetric outer margin), got {more_right_margin}"
             );
 
             // Artist name link must be a pure flat text link (zero horizontal padding box),

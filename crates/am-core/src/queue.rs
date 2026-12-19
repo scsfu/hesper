@@ -185,7 +185,7 @@ pub enum RemoveQueueOutcome {
     RemovedCurrentEmpty,
 }
 
-pub(crate) const MAX_PLAYBACK_HISTORY: usize = 100;
+pub(crate) const MAX_PLAYBACK_HISTORY: usize = 50;
 
 /// 维护待播队列、来源标记、三独立播控状态、Fisher-Yates 洗牌序与最近播放历史的通用队列引擎。
 #[derive(Debug, Clone)]
@@ -523,15 +523,10 @@ where
         inserted_idx
     }
 
-    /// 将曲目记录到历史列表头部（若队头已是同 `track_id` 则跳过连续重复，最多保留 100 条）。
+    /// 将曲目记录到历史列表头部（若历史中已存在同 `track_id` 则置顶去重，最多保留 50 条）。
     pub fn record_history(&mut self, track: T) {
-        if self
-            .history
-            .first()
-            .is_some_and(|head| head.track_id() == track.track_id())
-        {
-            return;
-        }
+        let id = track.track_id().to_owned();
+        self.history.retain(|existing| existing.track_id() != id);
         self.history.insert(0, track);
         self.history.truncate(MAX_PLAYBACK_HISTORY);
     }
@@ -1280,13 +1275,17 @@ mod tests {
         eng.clear_history();
         assert!(eng.history().is_empty());
 
-        for id in ["a", "b", "a"] {
+        for id in ["a", "b", "c", "a"] {
             eng.record_history(DummyTrack(id.into()));
         }
         assert_eq!(eng.history().len(), 3);
-        assert_eq!(eng.remove_history_at(1).unwrap().track_id(), "b");
-        assert_eq!(eng.history().len(), 1);
         assert_eq!(eng.history()[0].track_id(), "a");
+        assert_eq!(eng.history()[1].track_id(), "c");
+        assert_eq!(eng.history()[2].track_id(), "b");
+        assert_eq!(eng.remove_history_at(1).unwrap().track_id(), "c");
+        assert_eq!(eng.history().len(), 2);
+        assert_eq!(eng.history()[0].track_id(), "a");
+        assert_eq!(eng.history()[1].track_id(), "b");
     }
 
     #[test]

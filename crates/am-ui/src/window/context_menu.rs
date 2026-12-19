@@ -558,6 +558,7 @@ impl EntityContextMenu {
                 id,
                 catalog_id,
                 is_favorite,
+                show_suggest_less,
                 ..
             } => {
                 let public_catalog_id = catalog_id
@@ -586,7 +587,7 @@ impl EntityContextMenu {
                         },
                     );
                 }
-                // 电台与偏好：仅具备目录 ID 或收藏状态时展示对应操作。
+                // 电台与偏好：对齐官网 getArtistItemsConfig（创建电台 → 个人收藏/取消收藏 → 未收藏时显示减少推荐）。
                 if win.imp().signed_in.get() {
                     let show_station = public_catalog_id.is_some();
                     if show_station {
@@ -615,6 +616,20 @@ impl EntityContextMenu {
                             UiAction::ToggleArtistFavoriteContext {
                                 artist_id: canonical_artist_id.clone(),
                                 favorite: !favorited,
+                            },
+                        );
+                    }
+                    if *show_suggest_less
+                        && public_catalog_id.is_some()
+                        && resolved_favorite != Some(true)
+                    {
+                        self.append_action(
+                            win,
+                            am_core::tr("Suggest Less"),
+                            "hesper-suggest-less-symbolic",
+                            UiAction::SuggestLessEntity {
+                                kind: EntityRatingKind::Artist,
+                                id: canonical_artist_id.clone(),
                             },
                         );
                     }
@@ -1141,7 +1156,7 @@ fn build_playlist_form_fields(
     let fields = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(14)
-        .width_request(368)
+        .width_request(408)
         .margin_top(8)
         .margin_bottom(6)
         .margin_start(2)
@@ -1172,6 +1187,7 @@ where
         .default_response(submit_id)
         .close_response("cancel")
         .prefer_wide_layout(true)
+        .content_width(460)
         .build();
     dialog.add_css_class("hesper-playlist-dialog");
     dialog.add_css_class("hesper-m3-dialog");
@@ -1677,7 +1693,8 @@ mod tests {
             assert!(placeholder.has_css_class("hesper-context-menu-placeholder"));
             assert!(!placeholder.has_css_class("dim-label"));
 
-            // Library song mapped to public catalog ID strictly shows official 8 items (including Create Station & View Credits with info-circle icon).
+            // Library song on /library/songs mapped to public catalog ID strictly shows official 8 items (including Create Station & View Credits with info-circle icon).
+            win.navigate_to(SidebarPage::LibrarySongs);
             win.set_track_row_library_id("67890", Some("i.private"));
             win.open_track_menu_at(None, gdk::Rectangle::new(10, 10, 1, 1), &nonpublic_track);
             let track_actions = popover_stack(&track_pop)
@@ -1699,6 +1716,53 @@ mod tests {
                 ]
             );
             assert_zero_separators(&track_actions);
+            // Outside /library/songs (e.g., Catalog / Playlist / Search pages), tracks retain Go to Artist, Go to Album,
+            // Suggest Less (when unfavorited), and Copy Link (when public catalog ID exists), while still omitting Copy Embed Code.
+            win.navigate_to(SidebarPage::Search);
+            let catalog_song_with_nav = track_table::TrackMenuTarget {
+                id: "67890".into(),
+                fallback_library_id: Some("i.private".into()),
+                artist_action: Some(UiAction::OpenTrackRelated {
+                    track_id: "67890".into(),
+                    kind: SearchResultKind::Artist,
+                    title: "Artist".into(),
+                    artist: "Artist".into(),
+                }),
+                album_action: Some(UiAction::OpenTrackRelated {
+                    track_id: "67890".into(),
+                    kind: SearchResultKind::Album,
+                    title: "Album".into(),
+                    artist: "Artist".into(),
+                }),
+                playlist_remove: None,
+            };
+            win.open_track_menu_at(
+                None,
+                gdk::Rectangle::new(10, 10, 1, 1),
+                &catalog_song_with_nav,
+            );
+            let catalog_labels = collect_box_labels(&track_actions);
+            assert_eq!(
+                catalog_labels,
+                vec![
+                    "Pin Song",
+                    "Remove from Library",
+                    "Add to Playlist",
+                    "Play Next",
+                    "Play Last",
+                    "Create Station",
+                    "Favorite",
+                    "Suggest Less",
+                    "Go to Artist",
+                    "Go to Album",
+                    "View Credits",
+                    "Copy Link",
+                ]
+            );
+            assert!(!catalog_labels.contains(&"Copy Embed Code".to_string()));
+            assert_zero_separators(&track_actions);
+            win.navigate_to(SidebarPage::LibrarySongs);
+            win.open_track_menu_at(None, gdk::Rectangle::new(10, 10, 1, 1), &nonpublic_track);
             let credits_button = track_actions
                 .first_child()
                 .and_then(|mut child| {
@@ -1925,7 +1989,13 @@ mod tests {
                     .iter()
                     .map(|(l, _)| l.as_str())
                     .collect::<Vec<_>>(),
-                vec!["Pin Artist", "Create Station", "Favorite", "Copy Link"]
+                vec![
+                    "Pin Artist",
+                    "Create Station",
+                    "Favorite",
+                    "Suggest Less",
+                    "Copy Link"
+                ]
             );
             assert_eq!(
                 artist_entries[1].1.as_deref(),
@@ -1933,7 +2003,7 @@ mod tests {
             );
             pop.popdown();
 
-            // Artist detail shares the same reduced action set, omitting pin for catalog-only IDs.
+            // Artist detail shares the same action set, omitting pin for catalog-only IDs and exposing Suggest Less when unfavorited.
             win.open_entity_context_menu_at(
                 gdk::Rectangle::new(10, 10, 1, 1),
                 EntityContextTarget::Artist {
@@ -1948,7 +2018,7 @@ mod tests {
             );
             assert_eq!(
                 collect_menu_labels(&pop),
-                vec!["Create Station", "Favorite", "Copy Link"]
+                vec!["Create Station", "Favorite", "Suggest Less", "Copy Link"]
             );
             pop.popdown();
 

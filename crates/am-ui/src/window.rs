@@ -77,7 +77,10 @@ fn compute_pango_cap_top_inset(label: &gtk::Label) -> f32 {
     if ink.height() <= 0 || logical.height() <= 0 {
         return 0.0;
     }
-    ((ink.y() - logical.y()) as f32 / gtk::pango::SCALE as f32).clamp(0.0, 14.0)
+    let raw = (ink.y() - logical.y()) as f32 / gtk::pango::SCALE as f32;
+    // Back off 2px so CJK/Latin top ink sits optically flush with the rounded cover top edge
+    // instead of protruding ~2px above it.
+    (raw - 2.0).clamp(0.0, 12.0)
 }
 
 mod optical_top_align_layout_imp {
@@ -2142,6 +2145,12 @@ mod imp {
         #[template_child]
         pub drawer_history_stack: TemplateChild<gtk::Stack>,
         #[template_child]
+        pub drawer_history_scroll: TemplateChild<gtk::ScrolledWindow>,
+        #[template_child]
+        pub drawer_history_meta_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub drawer_history_subtitle_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub drawer_history_list: TemplateChild<gtk::ListBox>,
 
         pub(super) queue_drag_scroller: OnceCell<Rc<QueueDragAutoScroller>>,
@@ -2495,6 +2504,9 @@ mod imp {
                 drawer_up_next_scroll: Default::default(),
                 drawer_up_next_list: Default::default(),
                 drawer_history_stack: Default::default(),
+                drawer_history_scroll: Default::default(),
+                drawer_history_meta_box: Default::default(),
+                drawer_history_subtitle_label: Default::default(),
                 drawer_history_list: Default::default(),
                 queue_drag_scroller: OnceCell::new(),
                 active_queue_drag_group: RefCell::new(None),
@@ -4527,12 +4539,8 @@ impl HesperWindow {
             if let Some(window) = weak.upgrade()
                 && let Some(body) = window.imp().current_artist_bio.borrow().as_ref()
             {
-                let dialog = adw::AlertDialog::new(
-                    Some(&window.imp().artist_title_label.label()),
-                    Some(body),
-                );
-                dialog.add_response("close", am_core::tr("Close"));
-                dialog.set_close_response("close");
+                let title = window.imp().artist_title_label.label().to_string();
+                let dialog = window.build_long_text_dialog(&title, None, body);
                 dialog.present(Some(&window));
             }
         });
@@ -4865,49 +4873,43 @@ impl HesperWindow {
         }
     }
 
-    pub(crate) fn build_collection_description_dialog(&self) -> Option<adw::Dialog> {
-        let imp = self.imp();
-        let full_text = imp
-            .current_collection_description
-            .borrow()
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_owned();
-        let title = imp.collection_title_label.label().to_string();
-        let subtitle = {
-            let sub = imp.collection_subtitle_label.label().to_string();
-            if sub.trim().is_empty() {
-                None
-            } else {
-                Some(sub)
-            }
-        };
+    pub(crate) fn build_long_text_dialog(
+        &self,
+        title: &str,
+        subtitle: Option<&str>,
+        full_text: &str,
+    ) -> adw::Dialog {
+        let win_w = self.width().max(560);
+        let win_h = self.height().max(520);
+        let target_w = (win_w - 48).clamp(320, 540);
+        let max_dialog_h = ((f64::from(win_h) * 0.70).round() as i32).clamp(260, 560);
+        let max_scroll_h = (max_dialog_h - 96).max(160);
 
         let dialog = adw::Dialog::builder()
-            .content_width(480)
+            .content_width(target_w)
             .follows_content_size(true)
             .build();
         dialog.add_css_class("hesper-description-dialog");
         dialog.add_css_class("hesper-m3-dialog");
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        root.set_width_request(target_w);
         root.add_css_class("hesper-dialog-sheet-content");
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let title_col = gtk::Box::new(gtk::Orientation::Vertical, 3);
         title_col.set_hexpand(true);
         let title_lbl = gtk::Label::builder()
-            .label(&title)
+            .label(title)
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
             .build();
         title_lbl.add_css_class("hesper-dialog-title");
         title_col.append(&title_lbl);
-        if let Some(sub) = subtitle {
+        if let Some(sub) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
             let sub_lbl = gtk::Label::builder()
-                .label(&sub)
+                .label(sub)
                 .xalign(0.0)
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .build();
@@ -4935,7 +4937,7 @@ impl HesperWindow {
         root.append(&header);
 
         let body_lbl = gtk::Label::builder()
-            .label(&full_text)
+            .label(full_text)
             .xalign(0.0)
             .yalign(0.0)
             .wrap(true)
@@ -4946,39 +4948,173 @@ impl HesperWindow {
 
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_width((target_w - 48).max(260))
             .propagate_natural_height(true)
-            .max_content_height(360)
+            .max_content_height(max_scroll_h)
             .overlay_scrolling(true)
             .hexpand(true)
             .child(&body_lbl)
             .build();
         root.append(&scroll);
 
-        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        footer.set_halign(gtk::Align::End);
-        footer.set_margin_top(4);
-        let done_btn = gtk::Button::builder()
-            .label(am_core::tr("Close"))
-            .focus_on_click(false)
-            .build();
-        done_btn.add_css_class("hesper-dialog-done-btn");
-        let dialog_weak = dialog.downgrade();
-        done_btn.connect_clicked(move |_| {
-            if let Some(d) = dialog_weak.upgrade() {
-                d.close();
-            }
-        });
-        footer.append(&done_btn);
-        root.append(&footer);
-
         dialog.set_child(Some(&root));
-        Some(dialog)
+        dialog
+    }
+
+    pub(crate) fn build_collection_description_dialog(&self) -> Option<adw::Dialog> {
+        let imp = self.imp();
+        let full_text = imp
+            .current_collection_description
+            .borrow()
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let title = imp.collection_title_label.label().to_string();
+        let subtitle = imp.collection_subtitle_label.label().to_string();
+        Some(self.build_long_text_dialog(&title, Some(&subtitle), &full_text))
     }
 
     fn present_collection_description_dialog(&self) {
         if let Some(dialog) = self.build_collection_description_dialog() {
             dialog.present(Some(self));
         }
+    }
+
+    /// 构建并展示「查看制作人员 / 歌曲信息」M3 弹窗：
+    /// 460px 统一宽度、左对齐键值两列网格、长值优雅换行，右上角圆形关闭按钮（无底部宽关闭按钮）。
+    pub fn build_track_credits_dialog(&self, title: &str, body: &str) -> adw::Dialog {
+        let win_w = self.width().max(520);
+        let win_h = self.height().max(520);
+        let target_w = (win_w - 48).clamp(320, 460);
+        let max_dialog_h = ((f64::from(win_h) * 0.70).round() as i32).clamp(260, 540);
+        let max_scroll_h = (max_dialog_h - 104).max(160);
+
+        let dialog = adw::Dialog::builder()
+            .content_width(target_w)
+            .follows_content_size(true)
+            .build();
+        dialog.add_css_class("hesper-credits-dialog");
+        dialog.add_css_class("hesper-m3-dialog");
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        root.set_width_request(target_w);
+        root.add_css_class("hesper-dialog-sheet-content");
+
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let title_col = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        title_col.set_hexpand(true);
+        let title_lbl = gtk::Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .lines(2)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        title_lbl.add_css_class("hesper-dialog-title");
+        title_col.append(&title_lbl);
+
+        let credits_label = am_core::tr("View Credits");
+        if title.trim() != credits_label {
+            let sub_lbl = gtk::Label::builder()
+                .label(credits_label)
+                .xalign(0.0)
+                .single_line_mode(true)
+                .build();
+            sub_lbl.add_css_class("hesper-dialog-subtitle");
+            title_col.append(&sub_lbl);
+        }
+        header.append(&title_col);
+
+        let close_btn = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text(am_core::tr("Close"))
+            .valign(gtk::Align::Start)
+            .focus_on_click(false)
+            .build();
+        close_btn.add_css_class("flat");
+        close_btn.add_css_class("circular");
+        close_btn.add_css_class("hesper-dialog-close-btn");
+        let dialog_weak = dialog.downgrade();
+        close_btn.connect_clicked(move |_| {
+            if let Some(d) = dialog_weak.upgrade() {
+                d.close();
+            }
+        });
+        header.append(&close_btn);
+        root.append(&header);
+
+        let rows_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        rows_box.set_hexpand(true);
+        rows_box.add_css_class("hesper-credits-grid-card");
+
+        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let split = line.split_once('：').or_else(|| line.split_once(':'));
+            if let Some((raw_k, raw_v)) = split {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+                row.set_hexpand(true);
+
+                let key_lbl = gtk::Label::builder()
+                    .label(raw_k.trim())
+                    .xalign(0.0)
+                    .yalign(0.0)
+                    .halign(gtk::Align::Start)
+                    .valign(gtk::Align::Start)
+                    .width_request(84)
+                    .single_line_mode(true)
+                    .build();
+                key_lbl.add_css_class("hesper-credits-key");
+
+                let val_lbl = gtk::Label::builder()
+                    .label(raw_v.trim())
+                    .xalign(0.0)
+                    .yalign(0.0)
+                    .halign(gtk::Align::Fill)
+                    .valign(gtk::Align::Start)
+                    .hexpand(true)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .selectable(true)
+                    .build();
+                val_lbl.add_css_class("hesper-credits-value");
+
+                row.append(&key_lbl);
+                row.append(&val_lbl);
+                rows_box.append(&row);
+            } else {
+                let full_lbl = gtk::Label::builder()
+                    .label(line)
+                    .xalign(0.0)
+                    .yalign(0.0)
+                    .hexpand(true)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .selectable(true)
+                    .build();
+                full_lbl.add_css_class("hesper-credits-value");
+                rows_box.append(&full_lbl);
+            }
+        }
+
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_width((target_w - 48).max(260))
+            .propagate_natural_height(true)
+            .max_content_height(max_scroll_h)
+            .overlay_scrolling(true)
+            .hexpand(true)
+            .child(&rows_box)
+            .build();
+        root.append(&scroll);
+
+        dialog.set_child(Some(&root));
+        dialog
+    }
+
+    pub fn present_track_credits_dialog(&self, title: &str, body: &str) {
+        let dialog = self.build_track_credits_dialog(title, body);
+        dialog.present(Some(self));
     }
 
     fn set_collection_artist_links(&self, col: &CollectionViewModel) -> bool {
@@ -6790,51 +6926,53 @@ impl HesperWindow {
     fn sync_drawer_subtitle(&self) {
         let imp = self.imp();
         let src_header = imp.queue_source_header.borrow().clone();
+        let q_n = imp.queue_count.get();
+        let h_n = imp.history_count.get();
+        let autoplay_only = q_n > 0 && !imp.queue_has_manual.get() && imp.queue_has_autoplay.get();
+
+        // 同步「待播清单」ScrolledWindow 内的来源/计数行
+        if autoplay_only {
+            imp.drawer_meta_box.set_visible(false);
+            imp.drawer_source_label.set_visible(false);
+        } else {
+            imp.drawer_meta_box.set_visible(true);
+            let count_label = if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
+                format!("{q_n} 首歌曲")
+            } else {
+                let noun = if q_n == 1 { "track" } else { "tracks" };
+                format!("{q_n} {noun}")
+            };
+            if let Some(src) = src_header {
+                imp.drawer_source_label.set_label(&src);
+                imp.drawer_source_label.set_visible(true);
+                imp.drawer_subtitle_label
+                    .set_label(&format!(" · {count_label}"));
+            } else {
+                imp.drawer_source_label.set_visible(false);
+                imp.drawer_subtitle_label.set_label(&count_label);
+            }
+        }
+
+        // 同步「播放历史」ScrolledWindow 内的计数行（与待播清单完全对称）
+        let history_label = if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
+            format!("{h_n} 条播放历史")
+        } else {
+            let noun = if h_n == 1 { "track" } else { "tracks" };
+            format!("{h_n} {noun} in History")
+        };
+        imp.drawer_history_subtitle_label.set_label(&history_label);
+        imp.drawer_history_meta_box.set_visible(h_n > 0);
+
         match imp.active_drawer_tab.get() {
             DrawerTab::UpNext => {
-                let n = imp.queue_count.get();
-                let autoplay_only =
-                    n > 0 && !imp.queue_has_manual.get() && imp.queue_has_autoplay.get();
-                imp.drawer_clear_btn.set_sensitive(n > 0);
+                imp.drawer_clear_btn.set_sensitive(q_n > 0);
                 imp.drawer_clear_btn
                     .set_tooltip_text(Some(am_core::tr("Clear Up Next")));
-                if autoplay_only {
-                    imp.drawer_meta_box.set_visible(false);
-                    imp.drawer_source_label.set_visible(false);
-                } else {
-                    imp.drawer_meta_box.set_visible(true);
-                    let count_label =
-                        if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
-                            format!("{n} 首歌曲")
-                        } else {
-                            let noun = if n == 1 { "track" } else { "tracks" };
-                            format!("{n} {noun}")
-                        };
-                    if let Some(src) = src_header {
-                        imp.drawer_source_label.set_label(&src);
-                        imp.drawer_source_label.set_visible(true);
-                        imp.drawer_subtitle_label
-                            .set_label(&format!(" · {count_label}"));
-                    } else {
-                        imp.drawer_source_label.set_visible(false);
-                        imp.drawer_subtitle_label.set_label(&count_label);
-                    }
-                }
             }
             DrawerTab::History => {
-                imp.drawer_meta_box.set_visible(true);
-                imp.drawer_source_label.set_visible(false);
-                let n = imp.history_count.get();
-                imp.drawer_clear_btn.set_sensitive(n > 0);
+                imp.drawer_clear_btn.set_sensitive(h_n > 0);
                 imp.drawer_clear_btn
                     .set_tooltip_text(Some(am_core::tr("Clear History")));
-                let label = if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
-                    format!("{n} 条播放历史")
-                } else {
-                    let noun = if n == 1 { "track" } else { "tracks" };
-                    format!("{n} {noun} in History")
-                };
-                imp.drawer_subtitle_label.set_label(&label);
             }
         }
     }
@@ -9402,11 +9540,16 @@ fn build_drawer_autoplay_divider_row() -> gtk::ListBoxRow {
     box_row.set_valign(gtk::Align::Center);
     let icon = gtk::Image::from_icon_name("hesper-autoplay-symbolic");
     icon.set_pixel_size(14);
+    icon.set_valign(gtk::Align::Center);
     icon.add_css_class("hesper-drawer-autoplay-icon");
     let label = gtk::Label::new(Some(am_core::tr("Continue Playing Similar Music")));
     label.set_xalign(0.0);
+    label.set_yalign(0.5);
+    label.set_valign(gtk::Align::Center);
+    label.set_single_line_mode(true);
     label.add_css_class("caption-heading");
     label.add_css_class("dim-label");
+    label.add_css_class("hesper-drawer-divider-label");
     let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
     rule.set_hexpand(true);
     rule.set_valign(gtk::Align::Center);
@@ -9837,7 +9980,10 @@ pub(super) struct QueueDropRowEntry {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct QueueDropChoice {
-    slot_index: usize,
+    /// 规范插入位（`min_insert..=slots.len()`）：「上一行下半区 / 间隙 / 下一行上半区」统一映射到同一个 `insert_index`。
+    insert_index: usize,
+    /// 唯一视觉承载行索引（`insert_index < len` 时固定落在 `insert_index` 顶部；仅末尾插入时落在 `len - 1` 底部）。
+    visual_slot: usize,
     below: bool,
 }
 
@@ -9848,35 +9994,54 @@ struct QueueSlotBounds {
     kind: QueueDropRowKind,
 }
 
-fn queue_drop_choice_interval(
+fn canonical_drop_choice(
     slots: &[QueueSlotBounds],
-    choice: QueueDropChoice,
+    insert_index: usize,
+) -> Option<QueueDropChoice> {
+    if slots.is_empty() {
+        return None;
+    }
+    let min_insert = usize::from(matches!(slots[0].kind, QueueDropRowKind::Current { .. }));
+    let clamped = insert_index.clamp(min_insert, slots.len());
+    if clamped < slots.len() {
+        Some(QueueDropChoice {
+            insert_index: clamped,
+            visual_slot: clamped,
+            below: false,
+        })
+    } else {
+        Some(QueueDropChoice {
+            insert_index: slots.len(),
+            visual_slot: slots.len() - 1,
+            below: true,
+        })
+    }
+}
+
+fn queue_insert_index_interval(
+    slots: &[QueueSlotBounds],
+    insert_index: usize,
 ) -> Option<(f64, f64)> {
-    let slot = *slots.get(choice.slot_index)?;
-    let start_y = if choice.slot_index == 0 {
+    if slots.is_empty() {
+        return None;
+    }
+    let min_insert = usize::from(matches!(slots[0].kind, QueueDropRowKind::Current { .. }));
+    if insert_index < min_insert || insert_index > slots.len() {
+        return None;
+    }
+    let lo = if insert_index == min_insert {
         f64::NEG_INFINITY
     } else {
-        let prev = slots[choice.slot_index - 1];
-        (prev.top_y + prev.height + slot.top_y) * 0.5
+        let prev = slots[insert_index - 1];
+        prev.top_y + prev.height * 0.5
     };
-    let end_y = if choice.slot_index + 1 == slots.len() {
+    let hi = if insert_index == slots.len() {
         f64::INFINITY
     } else {
-        let next = slots[choice.slot_index + 1];
-        (slot.top_y + slot.height + next.top_y) * 0.5
+        let cur = slots[insert_index];
+        cur.top_y + cur.height * 0.5
     };
-    match slot.kind {
-        QueueDropRowKind::Current { .. } => choice.below.then_some((start_y, end_y)),
-        QueueDropRowKind::AutoplayDivider { .. } => (!choice.below).then_some((start_y, end_y)),
-        QueueDropRowKind::Track { .. } => {
-            let mid_y = slot.top_y + slot.height * 0.5;
-            if choice.below {
-                Some((mid_y, end_y))
-            } else {
-                Some((start_y, mid_y))
-            }
-        }
-    }
+    Some((lo, hi))
 }
 
 fn resolve_queue_drop_slot(
@@ -9889,33 +10054,21 @@ fn resolve_queue_drop_slot(
         return None;
     }
     if let Some(prev_choice) = prev
-        && let Some((lo, hi)) = queue_drop_choice_interval(slots, prev_choice)
+        && let Some((lo, hi)) = queue_insert_index_interval(slots, prev_choice.insert_index)
         && pointer_y >= lo - hysteresis_px
         && pointer_y <= hi + hysteresis_px
     {
         return Some(prev_choice);
     }
 
-    for (idx, slot) in slots.iter().enumerate() {
-        let end_y = if idx + 1 == slots.len() {
-            f64::INFINITY
-        } else {
-            let next = slots[idx + 1];
-            (slot.top_y + slot.height + next.top_y) * 0.5
-        };
-        if pointer_y < end_y || idx + 1 == slots.len() {
-            let below = match slot.kind {
-                QueueDropRowKind::Current { .. } => true,
-                QueueDropRowKind::AutoplayDivider { .. } => false,
-                QueueDropRowKind::Track { .. } => pointer_y >= slot.top_y + slot.height * 0.5,
-            };
-            return Some(QueueDropChoice {
-                slot_index: idx,
-                below,
-            });
+    let min_insert = usize::from(matches!(slots[0].kind, QueueDropRowKind::Current { .. }));
+    for k in min_insert..slots.len() {
+        let mid_y = slots[k].top_y + slots[k].height * 0.5;
+        if pointer_y < mid_y {
+            return canonical_drop_choice(slots, k);
         }
     }
-    None
+    canonical_drop_choice(slots, slots.len())
 }
 
 #[derive(Default)]
@@ -10006,10 +10159,30 @@ impl QueueDragGroup {
             QUEUE_DROP_HYSTERESIS_PX,
         )?;
         self.active_drop_choice.set(Some(choice));
+
+        // 若目标规范插入位恰好紧邻被拖拽行自身（原位无变化），隐藏多余指示线
+        let drag_slot_idx = self
+            .active_drag_row
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
+            .and_then(|drag_row| {
+                self.rows
+                    .borrow()
+                    .iter()
+                    .position(|entry| entry.row.upgrade().is_some_and(|r| r == drag_row))
+            });
+        if let Some(drag_idx) = drag_slot_idx
+            && (choice.insert_index == drag_idx || choice.insert_index == drag_idx + 1)
+        {
+            self.clear_drop_visual();
+            return Some(choice);
+        }
+
         let target_row = self
             .rows
             .borrow()
-            .get(choice.slot_index)
+            .get(choice.visual_slot)
             .and_then(|entry| entry.row.upgrade());
         if let Some(row) = target_row {
             self.apply_drop_visual(&row, choice.below);
@@ -10241,55 +10414,60 @@ mod queue_drag_tests {
             },
         ];
 
-        // Current row always targets below (never before currently playing track)
+        // Current row (slot 0) and top half of slot 1 all map to canonical insert_index=1 (visual_slot=1, below=false)
+        let after_current = Some(QueueDropChoice {
+            insert_index: 1,
+            visual_slot: 1,
+            below: false,
+        });
         assert_eq!(
             resolve_queue_drop_slot(&slots, 10.0, None, 6.0),
-            Some(QueueDropChoice {
-                slot_index: 0,
-                below: true
-            })
+            after_current
         );
-
-        // Moving into bottom half of row 1 (mid = 82.0, gap to row 2 = [108.0, 112.0], gap_mid = 110.0)
-        let row1_below = resolve_queue_drop_slot(&slots, 96.0, None, 6.0);
         assert_eq!(
-            row1_below,
-            Some(QueueDropChoice {
-                slot_index: 1,
-                below: true
-            })
+            resolve_queue_drop_slot(&slots, 65.0, after_current, 6.0),
+            after_current
         );
 
-        // Hovering anywhere inside the 4px gap (108..112) or up to +6px past gap_mid stays sticky without flicker
-        for gap_y in [108.0, 110.0, 112.0, 115.0] {
+        // Row 1 bottom half (mid=82), inter-row gap (108..112), AND Row 2 top half (112..138)
+        // MUST all map to the EXACT SAME canonical insert_index=2 (visual_slot=2, below=false) with zero flicker!
+        let between_1_and_2 = Some(QueueDropChoice {
+            insert_index: 2,
+            visual_slot: 2,
+            below: false,
+        });
+        for y in [96.0, 108.0, 110.0, 112.0, 120.0, 130.0] {
             assert_eq!(
-                resolve_queue_drop_slot(&slots, gap_y, row1_below, 6.0),
-                row1_below,
-                "gap y={gap_y} must stay stable within hysteresis band"
+                resolve_queue_drop_slot(&slots, y, between_1_and_2, 6.0),
+                between_1_and_2,
+                "A-bottom / gap / B-top y={y} must map to the exact same canonical insert_index=2"
             );
         }
 
-        // Moving cleanly into row 2 top half switches to (2, below=false)
-        let row2_above = resolve_queue_drop_slot(&slots, 120.0, row1_below, 6.0);
+        // Hysteresis around row 2 midpoint (138.0) prevents wobble when hovering near center
         assert_eq!(
-            row2_above,
-            Some(QueueDropChoice {
-                slot_index: 2,
-                below: false
-            })
-        );
-        // Jittering back slightly into the gap stays sticky on row2_above
-        assert_eq!(
-            resolve_queue_drop_slot(&slots, 109.0, row2_above, 6.0),
-            row2_above
+            resolve_queue_drop_slot(&slots, 142.0, between_1_and_2, 6.0),
+            between_1_and_2
         );
 
-        // Autoplay divider always targets above (promote to end of manual queue)
+        // Moving cleanly below row 2 midpoint switches to insert_index=3 (above autoplay divider)
+        let before_divider = Some(QueueDropChoice {
+            insert_index: 3,
+            visual_slot: 3,
+            below: false,
+        });
         assert_eq!(
-            resolve_queue_drop_slot(&slots, 190.0, None, 6.0),
+            resolve_queue_drop_slot(&slots, 150.0, between_1_and_2, 6.0),
+            before_divider
+        );
+
+        // Past last slot midpoint maps to canonical tail insert_index=4 (visual_slot=3, below=true)
+        assert_eq!(
+            resolve_queue_drop_slot(&slots, 200.0, None, 6.0),
             Some(QueueDropChoice {
-                slot_index: 3,
-                below: false
+                insert_index: 4,
+                visual_slot: 3,
+                below: true,
             })
         );
     }
@@ -10621,7 +10799,7 @@ impl HesperWindow {
                 group
                     .rows
                     .borrow()
-                    .get(c.slot_index)
+                    .get(c.visual_slot)
                     .map(|e| (e.kind, c.below))
             });
             let snapshot = payload.group.snapshot.clone();
@@ -10661,12 +10839,25 @@ impl HesperWindow {
                         first_autoplay_index,
                     },
                     _,
-                )) => payload_is_autoplay.then_some(UiAction::MoveQueueIndex {
-                    from,
-                    to: first_autoplay_index,
-                    promote_to_manual: true,
-                    expected: snapshot,
-                }),
+                )) => {
+                    if payload_is_autoplay {
+                        Some(UiAction::MoveQueueIndex {
+                            from,
+                            to: first_autoplay_index,
+                            promote_to_manual: true,
+                            expected: snapshot,
+                        })
+                    } else {
+                        payload
+                            .destination(&group, first_autoplay_index, false, false)
+                            .map(|to| UiAction::MoveQueueIndex {
+                                from,
+                                to,
+                                promote_to_manual: false,
+                                expected: snapshot,
+                            })
+                    }
+                }
                 None => None,
             };
             group.finish_drag();
@@ -13956,7 +14147,8 @@ mod tests {
                 win.imp().drawer_stack.visible_child_name().as_deref(),
                 Some("history")
             );
-            assert!(!win.imp().drawer_source_label.get_visible());
+            assert!(!win.imp().drawer_source_label.is_visible());
+            assert!(win.imp().drawer_history_meta_box.get_visible());
             win.imp().drawer_tab_up_next.set_active(true);
             assert!(!win.imp().drawer_tab_history.is_active());
             win.set_queue_drawer_open(false);
@@ -15755,8 +15947,10 @@ mod tests {
             win.navigate_to(SidebarPage::LibraryArtists);
             assert_eq!(imp.library_artists_divider.margin_top(), 0);
             assert_eq!(imp.library_artists_divider.margin_bottom(), 12);
-            win.allocate(1120, 740, -1, None);
             drain();
+            let _ = imp.content_stack.measure(gtk::Orientation::Horizontal, -1);
+            let _ = imp.content_stack.measure(gtk::Orientation::Vertical, 880);
+            imp.content_stack.allocate(880, 650, -1, None);
             let heading_x = imp
                 .library_heading_label
                 .compute_bounds(&*imp.content_stack)
@@ -15773,10 +15967,14 @@ mod tests {
                 .unwrap()
                 .x();
             assert!(
+                (artist_row_x - 24.0).abs() <= 0.5,
+                "artist row left outer margin should be 24px, got {artist_row_x}"
+            );
+            assert!(
                 (avatar_x - heading_x).abs() <= 0.5,
                 "artist avatar x ({avatar_x}) must align with heading x ({heading_x})"
             );
-            assert!((6.0..=10.0).contains(&(avatar_x - artist_row_x)));
+            assert!((10.0..=14.0).contains(&(avatar_x - artist_row_x)));
             let master_scroll_bounds = imp
                 .library_artists_master_scroll
                 .compute_bounds(&*imp.content_stack)
@@ -15883,9 +16081,10 @@ mod tests {
                     "创建电台",
                     "个人收藏",
                     "减少推荐",
+                    "前往艺人",
                     "查看制作人员",
                 ],
-                "album track menu must match Apple Music Web order, official zh-CN labels, and omit share links for non-catalog track IDs"
+                "album track menu must match Apple Music Web order, official zh-CN labels, include Go to Artist, omit redundant Go to Album, and omit share links for non-catalog track IDs"
             );
             assert!(win.has_css_class(crate::LANG_CLASS_ZH));
             assert!(!win.has_css_class(crate::LANG_CLASS_EN));
@@ -17047,11 +17246,22 @@ mod tests {
             let repeat_b = imp.drawer_repeat_btn.compute_bounds(drawer_ref).unwrap();
             let autoplay_b = imp.drawer_autoplay_btn.compute_bounds(drawer_ref).unwrap();
             let meta_b = drawer_meta_box.compute_bounds(drawer_ref).unwrap();
-            let div_child_b = q_div_after
+            let div_child_box = q_div_after
                 .child()
-                .unwrap()
-                .compute_bounds(drawer_ref)
-                .unwrap();
+                .and_downcast::<gtk::Box>()
+                .expect("autoplay divider inner box");
+            let div_child_b = div_child_box.compute_bounds(drawer_ref).unwrap();
+            let div_icon = div_child_box.first_child().expect("autoplay icon");
+            let div_label = div_icon.next_sibling().expect("autoplay label");
+            let div_line = div_label.next_sibling().expect("autoplay separator");
+            let div_icon_cy = div_icon.compute_bounds(drawer_ref).unwrap().center().y();
+            let div_label_cy = div_label.compute_bounds(drawer_ref).unwrap().center().y();
+            let div_line_cy = div_line.compute_bounds(drawer_ref).unwrap().center().y();
+            assert!(
+                (div_icon_cy - div_label_cy).abs() <= 0.5
+                    && (div_line_cy - div_label_cy).abs() <= 0.5,
+                "autoplay divider icon ({div_icon_cy}), label ({div_label_cy}), and line ({div_line_cy}) must share the same vertical center"
+            );
             assert!(
                 (modes_b.x() - header_b.x()).abs() <= 0.5
                     && ((modes_b.x() + modes_b.width()) - (header_b.x() + header_b.width())).abs()
@@ -17169,11 +17379,20 @@ mod tests {
                 q_dur_b.x() + q_dur_b.width()
             );
 
-            let h_meta_box_b = drawer_meta_box.compute_bounds(drawer_ref).unwrap();
+            let h_meta_box_b = imp
+                .drawer_history_meta_box
+                .compute_bounds(drawer_ref)
+                .unwrap();
             assert!(
                 ((h_outer_b.y() - (h_meta_box_b.y() + h_meta_box_b.height())) - 8.0).abs() <= 0.5,
                 "expected 8px gap from history subtitle to first history card, got {}px",
                 h_outer_b.y() - (h_meta_box_b.y() + h_meta_box_b.height())
+            );
+            assert!(
+                imp.drawer_history_meta_box
+                    .ancestor(gtk::ScrolledWindow::static_type())
+                    .is_some(),
+                "history count header must scroll inside drawer_history_scroll just like Up Next source header"
             );
 
             // 3. Autoplay-only Up Next hides stale source row (drawer_meta_box) and keeps unified 12px top gap + 8px below divider
@@ -17474,7 +17693,10 @@ mod tests {
             layout_drawer();
 
             // ScrolledWindow spans full drawer width while list rows keep symmetric 12px left/right margins
-            let scroll_parent = imp.drawer_up_next_list.parent().unwrap().parent().unwrap();
+            let scroll_parent = imp
+                .drawer_up_next_list
+                .ancestor(gtk::ScrolledWindow::static_type())
+                .expect("drawer_up_next_list inside ScrolledWindow");
             let scroll_b = scroll_parent.compute_bounds(&drawer_box).unwrap();
             let man_outer_b = man_outer.compute_bounds(&drawer_box).unwrap();
             let left_margin = man_outer_b.x() - scroll_b.x();

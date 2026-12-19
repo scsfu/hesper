@@ -2729,14 +2729,7 @@ fn present_sleep_timer_dialog(
 }
 
 fn present_track_info_dialog(win: &HesperWindow, title: &str, body: &str) {
-    let dialog = adw::AlertDialog::builder()
-        .heading(title)
-        .body(body)
-        .build();
-    dialog.add_response("close", "关闭");
-    dialog.set_default_response(Some("close"));
-    dialog.set_close_response("close");
-    dialog.present(Some(win));
+    win.present_track_credits_dialog(title, body);
 }
 
 fn present_playlist_picker_dialog(
@@ -2753,7 +2746,9 @@ fn present_playlist_picker_dialog(
             "{}「{track_title}」",
             am_core::tr("Choose a playlist for")
         ))
+        .content_width(460)
         .build();
+    dialog.add_css_class("hesper-m3-dialog");
     dialog.add_response("close", "取消");
     dialog.set_close_response("close");
 
