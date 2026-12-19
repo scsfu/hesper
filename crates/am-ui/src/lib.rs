@@ -132,6 +132,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lossless_waveform_keeps_three_distinct_bands_at_native_and_double_scale() {
+        run_gtk_test(|| {
+            use gtk4::{cairo, prelude::*};
+
+            load_base_stylesheet();
+            let theme = gtk4::IconTheme::for_display(&gdk::Display::default().unwrap());
+            for scale in [1, 2] {
+                let icon = theme.lookup_icon(
+                    "hesper-lossless-symbolic",
+                    &[],
+                    19,
+                    scale,
+                    gtk4::TextDirection::None,
+                    gtk4::IconLookupFlags::FORCE_SYMBOLIC,
+                );
+                let snapshot = gtk4::Snapshot::new();
+                snapshot.scale(scale as f32, scale as f32);
+                icon.snapshot_symbolic(&snapshot, 19.0, 12.0, &[gdk::RGBA::WHITE]);
+                let node = snapshot.to_node().unwrap();
+                let mut surface =
+                    cairo::ImageSurface::create(cairo::Format::A8, 19 * scale, 12 * scale).unwrap();
+                node.draw(&cairo::Context::new(&surface).unwrap());
+                let stride = surface.stride() as usize;
+                let pixels = surface.data().unwrap();
+                let scale = scale as usize;
+                let alpha = |x: usize| pixels[6 * scale * stride + x * scale + scale / 2];
+                // Sample the three descending ribbons, their gaps and the thinner outer tails.
+                for x in [5, 9, 13] {
+                    assert!(alpha(x) > 205, "faint ribbon at {x} on {scale}×");
+                }
+                for x in [2, 7, 11, 16] {
+                    assert!(alpha(x) < 48, "filled gap at {x} on {scale}×");
+                }
+                for x in [0, 18] {
+                    assert!(alpha(x) > 150, "faint tail at {x} on {scale}×");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn gresource_bundle_contains_all_blueprint_templates_and_css() {
         init_resources();
         let expected_paths = [
@@ -176,6 +217,7 @@ mod tests {
 
         for path in [
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-explicit-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lossless-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-link-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-station-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-play-next-symbolic.svg",
