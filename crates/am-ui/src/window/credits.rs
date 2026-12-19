@@ -96,12 +96,7 @@ impl HesperWindow {
         }
     }
 
-    fn credits_sheet(
-        &self,
-        heading: &str,
-        loading: bool,
-        controls: Option<&gtk::Box>,
-    ) -> (adw::Dialog, gtk::Box, gtk::Spinner) {
+    fn credits_sheet(&self, heading: &str, loading: bool) -> (adw::Dialog, gtk::Box, gtk::Spinner) {
         let width = (self.width() - 48).clamp(320, 480);
         let dialog = adw::Dialog::builder()
             .title(heading)
@@ -138,9 +133,6 @@ impl HesperWindow {
         });
         header.append(&close);
         root.append(&header);
-        if let Some(controls) = controls {
-            root.append(controls);
-        }
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 20);
         content.set_margin_end(12);
@@ -189,7 +181,8 @@ impl HesperWindow {
         row.append(&gtk::Label::new(Some(am_core::tr("View Full Lyrics"))));
         row.append(&gtk::Image::from_icon_name("go-next-symbolic"));
         let open = gtk::Button::builder()
-            .css_classes(["flat", "accent"])
+            .css_classes(["flat", "hesper-full-lyrics"])
+            .focus_on_click(false)
             .halign(gtk::Align::Start)
             .child(&row)
             .build();
@@ -205,28 +198,7 @@ impl HesperWindow {
     }
 
     fn present_static_lyrics(&self, lyrics: &ParsedLyrics) {
-        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-        let translation = gtk::CheckButton::with_label(am_core::tr("Show Translations"));
-        let romanization = gtk::CheckButton::with_label(am_core::tr("Show Transliteration"));
-        if lyrics
-            .lines
-            .iter()
-            .any(|line| !line.translations.is_empty())
-        {
-            controls.append(&translation);
-        }
-        if lyrics
-            .lines
-            .iter()
-            .any(|line| !line.transliterations.is_empty())
-        {
-            controls.append(&romanization);
-        }
-        let (dialog, content, _) = self.credits_sheet(
-            am_core::tr("Lyrics"),
-            false,
-            controls.first_child().is_some().then_some(&controls),
-        );
+        let (dialog, content, _) = self.credits_sheet(am_core::tr("Lyrics"), false);
         content.set_spacing(8);
         for line in &lyrics.lines {
             let verse = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -235,19 +207,6 @@ impl HesperWindow {
             }
             if let Some(bg) = &line.background_text {
                 verse.append(&label(bg, "hesper-dialog-subtitle"));
-            }
-            for (toggle, entries) in [
-                (&translation, &line.translations),
-                (&romanization, &line.transliterations),
-            ] {
-                for (_, text) in entries {
-                    let sub = label(text, "hesper-dialog-subtitle");
-                    toggle
-                        .bind_property("active", &sub, "visible")
-                        .sync_create()
-                        .build();
-                    verse.append(&sub);
-                }
             }
             content.append(&verse);
         }
@@ -260,7 +219,7 @@ impl HesperWindow {
         pending: Option<async_channel::Receiver<TrackCreditsUpdate>>,
     ) {
         let (dialog, content, spinner) =
-            self.credits_sheet(am_core::tr("Credits"), pending.is_some(), None);
+            self.credits_sheet(am_core::tr("Credits"), pending.is_some());
         self.render_credits(&content, &basic);
         dialog.present(Some(self));
 
@@ -303,7 +262,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn lyrics_preview_survives_late_metadata_and_opens_scrollable_lyrics_with_optional_languages() {
+    fn credits_preview_stays_aligned_after_metadata_and_opens_original_lyrics_only() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let app = adw::Application::builder()
@@ -333,6 +292,8 @@ mod tests {
                 "<p>More</p>".repeat(40)
             );
             let lyrics = Arc::new(am_lyrics::parse_ttml(&xml).unwrap());
+            assert!(!lyrics.lines[0].translations.is_empty());
+            assert!(!lyrics.lines[0].transliterations.is_empty());
             tx.try_send(TrackCreditsUpdate::Lyrics(lyrics)).unwrap();
             tx.try_send(TrackCreditsUpdate::Metadata(credits)).unwrap();
             drop(tx);
@@ -358,13 +319,38 @@ mod tests {
             let (_, content) = scroll_content(&dialog);
             assert_eq!(content.observe_children().n_items(), 3);
             let section = content.first_child().unwrap().next_sibling().unwrap();
+            section.allocate(
+                380,
+                section.measure(gtk::Orientation::Vertical, 380).1,
+                -1,
+                None,
+            );
+            let heading = section.first_child().and_downcast::<gtk::Label>().unwrap();
             let card = section.last_child().unwrap();
+            assert_eq!(heading.label(), am_core::tr("Lyrics"));
+            assert_eq!(heading.xalign(), 0.0);
+            assert_eq!(
+                heading.compute_bounds(&section).unwrap().x(),
+                card.compute_bounds(&section).unwrap().x()
+            );
             let mut child = card.first_child().unwrap();
+            let start = child.compute_bounds(&section).unwrap().x();
             for text in ["A & B", "Two", "Three"] {
                 assert_eq!(child.downcast_ref::<gtk::Label>().unwrap().label(), text);
+                assert_eq!(child.compute_bounds(&section).unwrap().x(), start);
                 child = child.next_sibling().unwrap();
             }
-            child.downcast::<gtk::Button>().unwrap().emit_clicked();
+            let link = child.downcast::<gtk::Button>().unwrap();
+            assert!(link.has_css_class("hesper-full-lyrics"));
+            let caption = link
+                .child()
+                .unwrap()
+                .first_child()
+                .and_downcast::<gtk::Label>()
+                .unwrap();
+            assert_eq!(caption.label(), am_core::tr("View Full Lyrics"));
+            assert_eq!(caption.compute_bounds(&section).unwrap().x(), start);
+            link.emit_clicked();
             let full = win.visible_dialog().unwrap();
             assert_ne!(full, dialog);
             let (scroll, content) = scroll_content(&full);
@@ -372,24 +358,17 @@ mod tests {
                 content.measure(gtk::Orientation::Vertical, 380).1 > scroll.max_content_height()
             );
             assert_eq!(content.observe_children().n_items(), 44);
-            let controls = scroll.prev_sibling().unwrap();
-            let translation = controls
-                .first_child()
-                .and_downcast::<gtk::CheckButton>()
-                .unwrap();
-            let romanization = controls
-                .last_child()
-                .and_downcast::<gtk::CheckButton>()
-                .unwrap();
+            assert_eq!(full.child().unwrap().observe_children().n_items(), 2);
             let first = content.first_child().unwrap();
-            let translated = first.first_child().unwrap().next_sibling().unwrap();
-            let romanized = translated.next_sibling().unwrap();
-            assert!(!translated.get_visible() && !romanized.get_visible());
-            translation.set_active(true);
-            assert!(translated.get_visible() && !romanized.get_visible());
-            romanization.set_active(true);
-            translation.set_active(false);
-            assert!(!translated.get_visible() && romanized.get_visible());
+            assert_eq!(first.observe_children().n_items(), 1);
+            assert_eq!(
+                first
+                    .first_child()
+                    .and_downcast::<gtk::Label>()
+                    .unwrap()
+                    .label(),
+                "A & B"
+            );
             full.force_close();
             dialog.force_close();
             win.close();

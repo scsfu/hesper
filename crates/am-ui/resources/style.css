@@ -883,16 +883,19 @@ label.hesper-collection-description-more {
   font-feature-settings: "tnum";
 }
 
-button.hesper-complete-album {
+button.hesper-complete-album,
+button.hesper-full-lyrics {
   min-height: 24px;
   min-width: 0;
   padding: 0;
+  border: none;
   background: none;
   box-shadow: none;
   color: var(--accent-color);
 }
 
-button.hesper-complete-album:hover label {
+button.hesper-complete-album:hover label,
+button.hesper-full-lyrics:hover label {
   text-decoration-line: underline;
 }
 
@@ -2048,6 +2051,8 @@ label.hesper-dialog-body {
 }
 
 label.hesper-credits-heading {
+  margin-left: 0;
+  padding-left: 0;
   font-size: 15px;
   font-weight: 700;
 }

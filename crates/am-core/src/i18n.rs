@@ -673,7 +673,6 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Credits", "制作人员"),
     ("Lyrics", "歌词"),
     ("View Full Lyrics", "查看完整歌词"),
-    ("Show Transliteration", "显示音译"),
     ("Create Station", "创建电台"),
     ("Sleep Timer", "定时关闭"),
     ("Favorite", "个人收藏"),
