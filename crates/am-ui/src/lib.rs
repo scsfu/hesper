@@ -239,6 +239,27 @@ mod tests {
         )
         .expect("lookup style.css");
         let css = std::str::from_utf8(&css_bytes).expect("utf-8 style.css");
+        // GSK rejects negative blur radii when a spring overshoots a zero-blur
+        // shadow. Keep the shadow fixed and animate only the artwork transform.
+        let rule = |selector: &str| {
+            css.split_once(selector)
+                .unwrap()
+                .1
+                .split_once('}')
+                .unwrap()
+                .0
+        };
+        let artwork = rule(".hesper-lyrics-artwork-frame {");
+        let transition = artwork
+            .split_once("transition:")
+            .unwrap()
+            .1
+            .split_once(';')
+            .unwrap()
+            .0;
+        assert!(transition.trim().starts_with("transform "));
+        assert!(!transition.contains("box-shadow"));
+        assert!(!rule(".hesper-lyrics-artwork-frame.is-paused {").contains("box-shadow"));
         assert!(css.contains(".hesper-window.hesper-dark"));
         assert!(css.contains(".hesper-window.hesper-light"));
         assert!(!css.contains(".hesper-opaque"));

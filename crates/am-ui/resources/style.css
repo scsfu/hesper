@@ -1472,7 +1472,8 @@ button.hesper-lyrics-top-btn.hesper-mode-btn:checked {
   background-color: alpha(currentColor, 0.08);
   box-shadow: 0px 0px 0px 1px rgba(255, 255, 255, 0.08), 0px 18px 42px rgba(0, 0, 0, 0.42), 0px 4px 12px rgba(0, 0, 0, 0.22);
   transform: scale(1.0);
-  transition: transform 500ms cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 500ms ease-out;
+  /* Keep the shadow static. GTK can apply spring overshoot to its zero-radius layer. */
+  transition: transform 500ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hesper-lyrics-controls-wrap {
@@ -1557,7 +1558,6 @@ button.hesper-lyrics-bottom-side > image {
 
 .hesper-lyrics-artwork-frame.is-paused {
   transform: scale(0.90);
-  box-shadow: 0px 8px 22px rgba(0, 0, 0, 0.28), 0px 2px 8px rgba(0, 0, 0, 0.16);
 }
 
 .hesper-lyrics-artwork-compact {
