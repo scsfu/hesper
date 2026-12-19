@@ -868,6 +868,18 @@ impl LyricsView {
         self.imp().blend_plus_lighter.get()
     }
 
+    /// Position the first static lyric's ink inside the scrollable content, in logical pixels.
+    pub fn set_unsynced_top_padding(&self, padding: f64) {
+        let imp = self.imp();
+        let mut engine = imp.engine.borrow_mut();
+        if engine.calculator.set_unsynced_top_padding(padding)
+            && engine.processed.as_ref().is_some_and(|p| p.is_unsynced)
+        {
+            imp.needs_resume_snap.set(true);
+            self.queue_draw();
+        }
+    }
+
     pub fn set_show_translations(&self, show: bool) {
         let imp = self.imp();
         if imp.show_translations.replace(show) != show {

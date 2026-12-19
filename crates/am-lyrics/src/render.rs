@@ -15,8 +15,8 @@ use gtk4::{gdk, graphene, gsk, prelude::*};
 
 use crate::interlude::InterludeDotsSnapshot;
 use crate::layout_engine::{
-    BlurCacheKey, CachedLineVisuals, CharUnit, GlyphTexture, LineAnimEntry, LyricsLayoutEngine,
-    WordUnit,
+    BlurCacheKey, CachedLineVisuals, CharUnit, GlyphTexture, LINE_PAD_EM, LineAnimEntry,
+    LyricsLayoutEngine, WordUnit,
 };
 use crate::timeline::ProcessedLine;
 use crate::word_anim::{DEFAULT_WORD_FADE_WIDTH, WordCharTransform, compute_line_wave_pos};
@@ -292,7 +292,7 @@ pub fn prepare_blurred_line_caches(
             tmp.push_clip(&clip_rect);
             tmp.push_blur(f64::from(gtk_blur_radius));
 
-            let line_spacing_pad = main_font_px * 0.42;
+            let line_spacing_pad = main_font_px * LINE_PAD_EM;
             let sub_gap = main_font_px * 0.16;
             let mut cur_y = line_spacing_pad;
 
@@ -341,7 +341,7 @@ pub fn prepare_blurred_line_caches(
 #[must_use]
 pub fn compute_secondary_line_alpha(bright_mix: f32, hover_boost: f32, is_unsynced: bool) -> f32 {
     if is_unsynced {
-        0.58
+        0.42
     } else {
         let base = lerp_f32(SUB_ALPHA_INACTIVE, SUB_ALPHA_ACTIVE, bright_mix);
         lerp_f32(base, SUB_ALPHA_ACTIVE, hover_boost * 0.55)
@@ -913,7 +913,7 @@ fn capture_single_line_group(
         0.0
     };
     let anchor_y = anim.current_height * 0.45;
-    let line_spacing_pad = main_font_px * 0.42;
+    let line_spacing_pad = main_font_px * LINE_PAD_EM;
     let sub_gap = main_font_px * 0.16;
     let bg_gap = main_font_px * 0.22;
 
@@ -1096,7 +1096,7 @@ struct LineInkSpanParams {
 
 fn compute_line_ink_y_span(p: LineInkSpanParams) -> (f32, f32) {
     let anchor_y = p.current_height * 0.45;
-    let line_spacing_pad = p.main_font_px * 0.42;
+    let line_spacing_pad = p.main_font_px * LINE_PAD_EM;
     let sub_gap = p.main_font_px * 0.16;
     let bg_gap = p.main_font_px * 0.22;
 
@@ -1194,7 +1194,7 @@ fn draw_main_line(
 ) {
     let line_x_off = line_x_off + cached.main_ink_offset_x;
     if is_unsynced {
-        let color = with_alpha(colors.active, 0.92);
+        let color = with_alpha(colors.active, 0.68);
         snapshot.save();
         snapshot.translate(&graphene::Point::new(line_x_off, y_top));
         snapshot.append_layout(&cached.main_layout, &color);
@@ -1728,7 +1728,7 @@ mod tests {
     fn hover_pill_centers_asymmetric_cjk_ink_vertically_without_line_overlap() {
         let draw_y = 240.0;
         let main_font_px = 36.0;
-        let line_spacing_pad = main_font_px * 0.42;
+        let line_spacing_pad = main_font_px * LINE_PAD_EM;
         let main_height = 48.0;
         let current_height = main_height + line_spacing_pad * 2.0;
 

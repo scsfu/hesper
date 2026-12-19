@@ -21,7 +21,9 @@ use crate::word_anim::{
 
 pub const ALIGN_POSITION: f64 = 0.35;
 const NARROW_FULLSCREEN_ALIGN_POSITION: f64 = 0.19;
-pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 62;
+pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 34;
+const UNSYNCED_FONT_SCALE: f32 = 0.73;
+pub(crate) const LINE_PAD_EM: f32 = 0.42;
 pub const OVERSCAN_PX: f64 = 300.0;
 pub const UNSYNCED_TOP_PAD_PX: f64 = 32.0;
 pub const UNSYNCED_BOTTOM_PAD_PX: f64 = 48.0;
@@ -175,6 +177,8 @@ pub struct RenderInstruction {
 #[derive(Debug, Default)]
 pub struct LayoutCalculator {
     narrow_fullscreen_layout: bool,
+    unsynced_top_padding: Option<f64>,
+    first_ink_offset: f64,
     heights: Vec<f64>,
     prefix_sums: Vec<f64>,
     total_height: f64,
@@ -183,6 +187,16 @@ pub struct LayoutCalculator {
 }
 
 impl LayoutCalculator {
+    // The cover aligns with the ink, not the invisible leading in the first line box.
+    fn unsynced_start_y(&self) -> f64 {
+        self.unsynced_top_padding.unwrap_or(UNSYNCED_TOP_PAD_PX) - self.first_ink_offset
+    }
+
+    pub(crate) fn set_unsynced_top_padding(&mut self, padding: f64) -> bool {
+        let padding = padding.max(0.0);
+        self.unsynced_top_padding.replace(padding) != Some(padding)
+    }
+
     fn align_position(&self) -> f64 {
         if self.narrow_fullscreen_layout {
             NARROW_FULLSCREEN_ALIGN_POSITION
@@ -244,7 +258,7 @@ impl LayoutCalculator {
         }
 
         if is_unsynced {
-            let content_h = self.total_height + UNSYNCED_TOP_PAD_PX + UNSYNCED_BOTTOM_PAD_PX;
+            let content_h = self.total_height + self.unsynced_start_y() + UNSYNCED_BOTTOM_PAD_PX;
             let max_scroll = (content_h - container_height).max(0.0);
             return (0.0, max_scroll, 0.0, 0.0);
         }
@@ -309,8 +323,9 @@ impl LayoutCalculator {
         if is_unsynced {
             let top_bound = -OVERSCAN_PX;
             let bot_bound = container_height + OVERSCAN_PX;
+            let start_y = self.unsynced_start_y() - scroll_offset;
             for i in 0..n {
-                let y = UNSYNCED_TOP_PAD_PX + self.prefix_sums[i] - scroll_offset;
+                let y = start_y + self.prefix_sums[i];
                 let h = self.prefix_sums[i + 1] - self.prefix_sums[i];
                 self.instructions[i] = RenderInstruction {
                     y,
@@ -518,8 +533,6 @@ impl LyricsLayoutEngine {
         } else {
             (h_f * 0.036).clamp(18.0, 28.0)
         };
-        self.bg_font_px = (self.main_font_px * 0.7).max(10.0);
-        self.sub_font_px = (self.main_font_px * 0.5).max(10.0);
         self.horizontal_padding = if self.calculator.narrow_fullscreen_layout {
             NARROW_FULLSCREEN_LYRICS_INSET_PX as f32
         } else if width <= 500 {
@@ -529,16 +542,24 @@ impl LyricsLayoutEngine {
         };
         self.content_width = (w_f - self.horizontal_padding * 2.0).max(80.0);
 
+        if lyrics_changed || self.processed.is_none() {
+            self.processed = lyrics.map(|p| ProcessedLyrics::from_parsed(p));
+        }
+        let main_weight = if self.processed.as_ref().is_some_and(|p| p.is_unsynced) {
+            self.main_font_px *= UNSYNCED_FONT_SCALE;
+            pango::Weight::Medium
+        } else {
+            pango::Weight::Bold
+        };
+        self.bg_font_px = (self.main_font_px * 0.7).max(10.0);
+        self.sub_font_px = (self.main_font_px * 0.5).max(10.0);
+
         let dot_d = self.main_font_px * 0.3;
         let dot_gap = self.main_font_px * 0.18;
         self.interlude_dots_width = dot_d * 3.0 + dot_gap * 2.0;
         self.interlude_box_height = (self.main_font_px * 0.65).max(16.0);
         self.interlude_margin = self.main_font_px * 0.4;
         self.interlude_total_height = self.interlude_box_height + self.interlude_margin * 2.0;
-
-        if lyrics_changed || self.processed.is_none() {
-            self.processed = lyrics.map(|p| ProcessedLyrics::from_parsed(p));
-        }
 
         let Some(ref proc_lyrics) = self.processed else {
             self.cached_lines.clear();
@@ -547,10 +568,10 @@ impl LyricsLayoutEngine {
             return true;
         };
 
-        let main_desc = Self::font_desc(self.main_font_px, pango::Weight::Bold);
+        let main_desc = Self::font_desc(self.main_font_px, main_weight);
         let bg_desc = Self::font_desc(self.bg_font_px, pango::Weight::Semibold);
         let sub_desc = Self::font_desc(self.sub_font_px, pango::Weight::Medium);
-        let line_spacing_pad = self.main_font_px * 0.42;
+        let line_spacing_pad = self.main_font_px * LINE_PAD_EM;
         let has_duet = proc_lyrics.has_duet_line;
 
         self.cached_lines.clear();
@@ -711,6 +732,10 @@ impl LyricsLayoutEngine {
         }
 
         self.calculator.set_heights(&heights);
+        self.calculator.first_ink_offset = self
+            .cached_lines
+            .first()
+            .map_or(0.0, |line| f64::from(line_spacing_pad + line.main_ink_y.0));
         true
     }
 
@@ -1148,6 +1173,68 @@ mod tests {
         let iy = inter_y.expect("interlude y");
         assert!((inst[0].y + 60.0 - iy).abs() < 1e-6);
         assert!((inst[1].y - (iy + 50.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn static_padding_tracks_first_ink_and_scrolls_away_with_the_content() {
+        let mut calc = LayoutCalculator::default();
+        calc.set_heights(&[60.0; 12]);
+        calc.first_ink_offset = 12.5;
+        for padding in [140.0, 0.0, 72.0] {
+            calc.set_unsynced_top_padding(padding);
+            let (_, max, _, _) = calc.scroll_bounds(480.0, FocalTarget::Line(0), None, true);
+            let (start, _) = calc.commit(480.0, 0.0, 0.0, 0.0, None, true);
+            assert_eq!(start[0].y + 12.5, padding);
+            let (end, _) = calc.commit(480.0, max, 0.0, 0.0, None, true);
+            assert!(end[0].y < 0.0);
+            assert_eq!(end[11].y + end[11].height, 480.0 - UNSYNCED_BOTTOM_PAD_PX);
+        }
+    }
+
+    #[test]
+    fn static_type_is_lighter_and_smaller_with_the_same_column_inset() {
+        crate::run_gtk_test(|| {
+            use gtk4::prelude::WidgetExt;
+            let context = gtk4::Label::new(None).pango_context();
+            let mut engine = LyricsLayoutEngine::default();
+            let timed = Arc::new(crate::parse_ttml(
+                r#"<tt xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions" itunes:timing="Line"><body><p begin="2s">One</p></body></tt>"#,
+            ).unwrap());
+            let plain = Arc::new(
+                crate::parse_ttml(
+                    "<tt><body><div><p>One</p></div><div><p>Two</p></div></body></tt>",
+                )
+                .unwrap(),
+            );
+            for narrow in [false, true] {
+                engine.set_narrow_fullscreen_layout(narrow);
+                engine.ensure_measured(&context, 600, 800, Some(&timed), true, true);
+                let bold_px = engine.main_font_px;
+                let inset = engine.horizontal_padding;
+                assert_eq!(
+                    engine.cached_lines[0]
+                        .main_layout
+                        .font_description()
+                        .unwrap()
+                        .weight(),
+                    pango::Weight::Bold
+                );
+                engine.ensure_measured(&context, 600, 800, Some(&plain), true, true);
+                assert!((0.70..=0.75).contains(&(engine.main_font_px / bold_px)));
+                assert_eq!(engine.horizontal_padding, inset);
+                assert_eq!(
+                    engine.cached_lines[0]
+                        .main_layout
+                        .font_description()
+                        .unwrap()
+                        .weight(),
+                    pango::Weight::Medium
+                );
+                assert_eq!(engine.cached_lines.len(), 3);
+                assert!(engine.cached_lines[1].base_height > engine.main_font_px);
+                assert_eq!(engine.cached_lines[1].main_layout.text(), "");
+            }
+        });
     }
 
     #[test]
