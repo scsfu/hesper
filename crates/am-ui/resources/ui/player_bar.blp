@@ -326,8 +326,9 @@ template $HesperPlayerBar: Gtk.Box {
           styles ["flat", "circular", "hesper-icon-button", "hesper-volume-trigger"]
 
           popover: Gtk.Popover volume_popover {
-            has-arrow: true;
+            has-arrow: false;
             position: top;
+            styles ["hesper-context-menu", "hesper-audio-popover"]
 
             child: Gtk.Box volume_box {
               orientation: horizontal;

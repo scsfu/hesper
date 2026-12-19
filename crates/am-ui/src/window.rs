@@ -8782,6 +8782,8 @@ impl HesperWindow {
                 .focus_on_click(false)
                 .build();
             action_btn.add_css_class("flat");
+            action_btn.add_css_class("circular");
+            action_btn.add_css_class("hesper-utility-btn");
             row.add_suffix(&action_btn);
 
             if let Some(prefetch) = detail_prefetch_for_open(make_action(item.clone())) {
@@ -9274,6 +9276,8 @@ fn build_track_list_row(
         .focus_on_click(false)
         .build();
     queue_btn.add_css_class("flat");
+    queue_btn.add_css_class("circular");
+    queue_btn.add_css_class("hesper-utility-btn");
     let tx_q = win.imp().action_tx.clone();
     let id_q = track.track_id.clone();
     queue_btn.connect_clicked(move |_| {
@@ -14116,8 +14120,7 @@ mod tests {
             assert_eq!(TRACK_TABLE_CONTENT_MARGIN, 36);
             assert_eq!(track_table::TRACK_TABLE_HOVER_MARGIN, 30);
             assert_eq!(track_table::ROW_INSET, 6);
-            assert_eq!(track_table::ROW_RIGHT_INSET, 2);
-            assert_eq!(track_table::MENU_ICON_RIGHT_INSET, 10);
+            assert_eq!(track_table::MENU_ICON_RIGHT_INSET, 12);
             assert_eq!(TRACK_TABLE_LIST_MARGIN_START, 12);
             assert_eq!(TRACK_TABLE_LIST_MARGIN_END, 24);
             let actions = win.imp().artist_top_songs_actions.borrow().clone().unwrap();
@@ -15786,8 +15789,16 @@ mod tests {
             assert!(imp.player_bar.queue_drawer_button().get_visible());
             assert!(imp.player_bar.imp().volume_menu_button.get_visible());
 
-            // Check audio popover has no arrow and translates in zh-CN.
-            assert!(!imp.player_bar.imp().quality_popover.has_arrow());
+            // Both volume surfaces inherit the same album colours as the quality menu.
+            for popup in [
+                imp.player_bar.imp().quality_popover.get(),
+                imp.player_bar.imp().volume_menu_button.popover().unwrap(),
+                imp.lyrics_page.volume_popover().clone(),
+            ] {
+                assert!(!popup.has_arrow());
+                assert!(popup.has_css_class("hesper-context-menu"));
+                assert!(popup.has_css_class("hesper-audio-popover"));
+            }
             assert_eq!(
                 imp.player_bar.imp().quality_headline_label.label(),
                 "音频输出空闲"
@@ -16398,7 +16409,8 @@ mod tests {
                     track_table::ROW_INSET
                 );
                 let visual_left = lead_b.x();
-                // 扣除 24px `⋮` 按钮右侧 10px 透明留白，按三点图标视觉右沿校验左右严格等距。
+                assert_eq!((menu_b.width(), menu_b.height()), (28.0, 28.0));
+                // 扣除圆形按钮右侧透明留白，按三点图标视觉右沿校验左右严格等距。
                 let visual_dots_right = viewport_w
                     - (menu_b.x() + menu_b.width() - track_table::MENU_ICON_RIGHT_INSET as f32);
                 assert!(

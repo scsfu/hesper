@@ -18,27 +18,26 @@ const STAR_WIDTH: i32 = 14;
 const STAR_TO_HOVER_GAP: i32 = 4;
 /// 曲目行悬停/播放框上、下、左三边等距内边距（与 6px 内封面圆角构成严格同心外圆角 `6 + 6 = 12px`）。
 pub(super) const ROW_INSET: i32 = 6;
-/// 曲目行悬停框右侧内边距（配合 24px 宽 `⋮` 按钮的 4px 内部留白，使 16px 图标框右侧同样保持 `4 + 2 = 6px` 对称留白）。
-pub(super) const ROW_RIGHT_INSET: i32 = 2;
-/// `24px` 宽 `view-more-symbolic` 按钮内，居中 16px SVG 的三点视觉右沿（x=14）距按钮右沿（x=24）的透明留白。
-pub(super) const MENU_ICON_RIGHT_INSET: i32 = 10;
+/// 28px 的圆形按钮已经给居中的 16px 图标留出了与行左侧一致的 6px。
+const MENU_WIDTH: i32 = 28;
+/// 三点图案距中心线最远 2px，余下的透明区域仍可点击。
+pub(super) const MENU_ICON_RIGHT_INSET: i32 = MENU_WIDTH / 2 - 2;
 pub(super) const STAR_GUTTER_WIDTH: i32 = STAR_WIDTH + STAR_TO_HOVER_GAP;
 /// 全站曲目列表统一水平边距（与一级页面 36px 主轴线对齐，且按视觉实体边界严格左右等距）：
 /// - 左侧视觉边距（侧边栏分隔线 → 大标题/小封面/序号/专辑大封面/分割线左沿）：
 ///   `TRACK_TABLE_LIST_MARGIN_START (12) + STAR_GUTTER_WIDTH (18) + ROW_INSET (6) = 36px`
 /// - 右侧视觉边距（`⋮` 三点图标视觉右沿/分割线右沿 → 窗口右沿）：
-///   `TRACK_TABLE_LIST_MARGIN_END (24) + ROW_RIGHT_INSET (2) + MENU_ICON_RIGHT_INSET (10) = 36px`
+///   `TRACK_TABLE_LIST_MARGIN_END (24) + MENU_ICON_RIGHT_INSET (12) = 36px`
 pub(super) const TRACK_TABLE_CONTENT_MARGIN: i32 = 36;
 pub(super) const TRACK_TABLE_HOVER_MARGIN: i32 = TRACK_TABLE_CONTENT_MARGIN - ROW_INSET;
 pub(super) const TRACK_TABLE_LIST_MARGIN_START: i32 = TRACK_TABLE_HOVER_MARGIN - STAR_GUTTER_WIDTH;
 pub(super) const TRACK_TABLE_LIST_MARGIN_END: i32 =
-    TRACK_TABLE_CONTENT_MARGIN - ROW_RIGHT_INSET - MENU_ICON_RIGHT_INSET;
+    TRACK_TABLE_CONTENT_MARGIN - MENU_ICON_RIGHT_INSET;
 pub(super) const TRACK_TABLE_DIVIDER_START_IN_ROW: i32 = STAR_GUTTER_WIDTH + ROW_INSET;
-pub(super) const TRACK_TABLE_DIVIDER_END_IN_ROW: i32 = ROW_RIGHT_INSET + MENU_ICON_RIGHT_INSET;
+pub(super) const TRACK_TABLE_DIVIDER_END_IN_ROW: i32 = MENU_ICON_RIGHT_INSET;
 const ALBUM_NUMBER_WIDTH: i32 = 18;
 const ALBUM_PLAY_ICON_PX: i32 = 12;
 const DURATION_WIDTH: i32 = 44;
-const MENU_WIDTH: i32 = 24;
 const SONG_LEAD_WIDTH: i32 = PLAYLIST_COVER_WIDTH;
 const LEAD_COLUMN: i32 = 1;
 const SONG_COLUMN: i32 = 2;

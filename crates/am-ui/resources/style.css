@@ -350,7 +350,6 @@ headerbar.hesper-content-header button.hesper-content-back:active,
 headerbar.hesper-content-header button.hesper-content-action:active,
 headerbar.hesper-content-header windowcontrols button:active {
   background-color: var(--hesper-header-button-active);
-  transform: scale(0.94);
 }
 
 headerbar.hesper-content-header windowcontrols button > image {
@@ -767,7 +766,6 @@ button.hesper-collection-circle:hover {
   background-color: alpha(currentColor, 0.14);
 }
 
-button.hesper-collection-circle:active,
 button.hesper-collection-play:active {
   transform: scale(0.96);
 }
@@ -987,10 +985,6 @@ button.hesper-artist-secondary {
   background-color: alpha(#393941, 0.92);
 }
 
-.hesper-artist-hero-controls button.hesper-artist-secondary:active {
-  transform: scale(0.94);
-}
-
 .hesper-artist-hero-controls button.hesper-artist-secondary:disabled {
   opacity: 0.42;
 }
@@ -1017,7 +1011,7 @@ button.hesper-artist-top-songs-heading:hover {
 .hesper-artist-top-songs {
   margin-top: 0px;
   margin-left: -6px;
-  /* 抵消最右列 6px 悬停内边距 + 24px `⋮` 按钮右侧 10px 透明热区，使三点视觉右沿严格落在距窗右 36px，与左侧对称 */
+  /* 抵消最右列 4px 内边距与圆形按钮右侧 12px 透明热区。 */
   margin-right: -16px;
 }
 
@@ -1137,10 +1131,6 @@ button.hesper-play-button:hover {
   background-color: alpha(var(--hesper-on-surface), 0.90);
 }
 
-button.hesper-play-button:active {
-  transform: scale(0.95);
-}
-
 button.hesper-play-button image {
   transform: none;
 }
@@ -1149,37 +1139,24 @@ button.hesper-play-button.hesper-play-paused image {
   transform: translateX(0.75px);
 }
 
-button.hesper-transport-btn {
-  min-width: 34px;
-  min-height: 34px;
-  padding: 0px;
-  border-radius: 9999px;
-}
-
-.hesper-player-bar.is-compact button.hesper-transport-btn {
-  min-width: 32px;
-  min-height: 32px;
-}
-
 menubutton.hesper-volume-trigger,
 menubutton.hesper-quality-button {
   margin: 0px;
   padding: 0px;
 }
 
+/* 32px 基准，常规底栏和全屏前后曲键由模板分别扩至 34、36px。 */
+button.hesper-utility-btn,
+button.hesper-transport-btn,
 button.hesper-icon-button,
-togglebutton.hesper-icon-button,
-menubutton.hesper-volume-trigger > button {
-  min-width: 34px;
-  min-height: 34px;
-  padding: 0px;
-  border-radius: 9999px;
-}
-
-button.hesper-mode-btn,
-togglebutton.hesper-mode-btn {
-  min-width: 34px;
-  min-height: 34px;
+menubutton.hesper-volume-trigger > button,
+button.hesper-lyrics-top-btn,
+menubutton.hesper-lyrics-top-btn > button {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
 }
 
 /* 纤细统一的进度条与弹出音量滑块：统一 4px 圆角细条，悬停浮现 10px 圆点 */
@@ -1461,41 +1438,22 @@ button.hesper-track-trigger-btn:focus-visible {
   box-shadow: none;
 }
 
+/* GtkToggleButton 的 CSS 节点也是 button。GtkMenuButton 的实际热区是内部按钮。 */
 button.hesper-mode-btn.hesper-mode-active,
-togglebutton.hesper-mode-btn.hesper-mode-active,
-togglebutton.hesper-mode-btn:checked {
+button.hesper-mode-btn:checked,
+button.hesper-drawer-toggle:checked {
   background-color: alpha(var(--accent-bg-color), 0.20);
   color: var(--accent-bg-color);
 }
 
-.hesper-window button.hesper-mode-btn,
-.hesper-window togglebutton.hesper-mode-btn,
-.hesper-window button.hesper-compact-btn,
-.hesper-window togglebutton.hesper-compact-btn,
-.hesper-window button.hesper-lyrics-top-btn,
-.hesper-window togglebutton.hesper-lyrics-top-btn,
-.hesper-window button.hesper-artist-top-songs-heading {
-  transition: background-color 240ms ease, color 240ms ease, border-color 240ms ease;
-}
-
 button.hesper-lyrics-top-btn.hesper-mode-btn.hesper-mode-active,
-togglebutton.hesper-lyrics-top-btn.hesper-mode-btn.hesper-mode-active,
-togglebutton.hesper-lyrics-top-btn.hesper-mode-btn:checked {
+button.hesper-lyrics-top-btn.hesper-mode-btn:checked {
   background-color: alpha(var(--accent-bg-color), 0.24);
   color: var(--accent-bg-color);
 }
 
-button.hesper-compact-btn,
-togglebutton.hesper-compact-btn {
-  min-width: 26px;
-  min-height: 26px;
-  padding: 0px;
-  border-radius: 9999px;
-}
-
-togglebutton.hesper-drawer-toggle:checked {
-  background-color: alpha(var(--accent-bg-color), 0.18);
-  color: var(--accent-bg-color);
+.hesper-window button.hesper-artist-top-songs-heading {
+  transition: background-color 240ms ease, color 240ms ease, border-color 240ms ease;
 }
 
 /* SPlayer-Next 风格全屏沉浸歌词页前景（底层为 FluidBackgroundView 纹理，零内部 backdrop-filter） */
@@ -1563,8 +1521,8 @@ button.hesper-lyrics-bottom-side > image {
   transform: translateX(-1px);
 }
 
-.hesper-lyrics-tools > button.hesper-lyrics-corner-btn,
-.hesper-lyrics-tools > menubutton.hesper-lyrics-corner-btn > button {
+.hesper-lyrics-tools > button,
+.hesper-lyrics-tools > menubutton > button {
   background: transparent;
   box-shadow: none;
 }
@@ -1645,14 +1603,6 @@ scale.hesper-lyrics-seek-scale trough highlight {
   background-color: rgba(255, 255, 255, 0.88);
 }
 
-button.hesper-lyrics-top-btn,
-togglebutton.hesper-lyrics-top-btn,
-menubutton.hesper-lyrics-top-btn > button {
-  min-width: 32px;
-  min-height: 32px;
-  border-radius: 9999px;
-}
-
 menubutton.hesper-lyrics-corner-btn {
   min-width: 36px;
   min-height: 36px;
@@ -1661,19 +1611,13 @@ menubutton.hesper-lyrics-corner-btn {
 }
 
 button.hesper-lyrics-corner-btn,
-togglebutton.hesper-lyrics-corner-btn,
 menubutton.hesper-lyrics-corner-btn > button {
+  border-radius: 50%;
   min-width: 36px;
   min-height: 36px;
   margin: 0;
   padding: 0;
   border: none;
-}
-
-button.hesper-lyrics-top-btn:hover,
-togglebutton.hesper-lyrics-top-btn:hover,
-menubutton.hesper-lyrics-top-btn > button:hover {
-  background-color: alpha(currentColor, 0.12);
 }
 
 button.hesper-play-button.hesper-lyrics-play-button {
@@ -2296,14 +2240,6 @@ label.hesper-drawer-count {
   opacity: 0.60;
 }
 
-button.hesper-drawer-action-btn {
-  min-width: 28px;
-  min-height: 28px;
-  padding: 0px;
-  margin: 0px;
-  border: none;
-}
-
 .hesper-window .hesper-drawer-list:not(.is-reordering) > row:hover > .hesper-drawer-row-content,
 .hesper-window .hesper-drawer-list:not(.is-reordering) > row.is-hovered > .hesper-drawer-row-content,
 .hesper-window .hesper-drawer-list:not(.is-reordering) > row.is-menu-open > .hesper-drawer-row-content {
@@ -2460,7 +2396,7 @@ separator.hesper-drawer-divider-rule {
 
 .hesper-window .hesper-track-table-line,
 .hesper-track-table-line {
-  padding: 6px 2px 6px 6px;
+  padding: 6px 0 6px 6px;
   min-height: 32px;
   border: none;
   box-shadow: none;
@@ -2473,7 +2409,7 @@ separator.hesper-drawer-divider-rule {
 .hesper-window .hesper-track-table-header .hesper-track-table-line,
 .hesper-track-table-header .hesper-track-table-line {
   min-height: 22px;
-  padding: 5px 2px 5px 6px;
+  padding: 5px 0 5px 6px;
   border-radius: 0px;
   background-image: none;
 }
@@ -2504,7 +2440,7 @@ separator.hesper-drawer-divider-rule {
 }
 
 .hesper-artist-top-songs .hesper-track-table > row.hesper-track-table-row {
-  /* 左端对齐 44px 封面左沿（6px），右端扣除 24px `⋮` 按钮右侧 10px 透明热区（6 + 10 = 16px）与三点右沿对称收齐 */
+  /* 对齐左侧封面与右侧三点图案 (4 + 12 = 16px)。 */
   background-image: linear-gradient(
     to right,
     transparent 6px,
@@ -2531,7 +2467,7 @@ separator.hesper-drawer-divider-rule {
 
 .hesper-artist-top-songs .hesper-track-table-row > .hesper-artist-track-content {
   min-height: 0px;
-  padding: 6px;
+  padding: 6px 4px 6px 6px;
   margin: 0px;
   border: none;
   box-shadow: none;
@@ -2667,6 +2603,11 @@ button.hesper-track-column-link label,
   color: rgba(22, 22, 28, 0.65);
 }
 
+/* 没有封面的专辑行由序号列撑到网格高度，保持各列共同居中。 */
+label.hesper-track-number {
+  min-height: 32px;
+}
+
 .hesper-track-duration,
 .hesper-track-number {
   font-variant-numeric: tabular-nums;
@@ -2716,13 +2657,14 @@ button.hesper-track-column-link:hover label {
   text-decoration-line: underline;
 }
 
+button.hesper-drawer-action-btn,
 button.hesper-track-menu {
   padding: 0;
   margin: 0;
   border: none;
-  border-radius: 8px;
-  min-width: 24px;
-  min-height: 32px;
+  border-radius: 50%;
+  min-width: 28px;
+  min-height: 28px;
 }
 
 /* 对话框/列表内保留的通用徽章药丸 */
@@ -2918,11 +2860,6 @@ button.hesper-shelf-pager-btn:hover {
   border-color: alpha(white, 0.24);
 }
 
-button.hesper-shelf-pager-btn:active,
-button.hesper-shelf-pager-btn.is-pressed {
-  transform: scale(0.94);
-}
-
 button.hesper-shelf-pager-btn:focus:not(:focus-visible) {
   outline-width: 0px;
   outline-color: transparent;
@@ -3017,4 +2954,42 @@ button.hesper-genre-chip.is-selected {
 
 .hesper-dialog-textarea-wrap > scrollbar.vertical {
   margin: 10px 3px 10px 0px;
+}
+
+/* 平面图标共用悬停底色。保留标题栏、封面和主播放键各自的对比色。 */
+button.hesper-utility-btn,
+button.hesper-transport-btn,
+button.hesper-icon-button,
+button.hesper-drawer-action-btn,
+button.hesper-track-menu,
+button.hesper-lyrics-top-btn,
+button.hesper-lyrics-corner-btn,
+menubutton.hesper-lyrics-top-btn > button,
+menubutton.hesper-volume-trigger > button {
+  transition: background-color 100ms ease-out, color 100ms ease-out, opacity 100ms ease-out;
+}
+
+button.hesper-utility-btn:hover,
+button.hesper-transport-btn:hover,
+button.hesper-icon-button:hover,
+button.hesper-drawer-action-btn:hover,
+button.hesper-track-menu:hover,
+button.hesper-lyrics-top-btn:hover,
+button.hesper-lyrics-corner-btn:hover,
+menubutton.hesper-lyrics-top-btn > button:hover,
+menubutton.hesper-volume-trigger > button:hover {
+  background-color: alpha(currentColor, 0.12);
+}
+
+/* 按下即反馈。只改变不透明度，保持按钮边缘的命中区域和图标光学偏移。 */
+button.circular:active,
+menubutton.circular > button:active,
+windowcontrols button:active,
+button.hesper-lyrics-corner-btn:active,
+menubutton.hesper-lyrics-corner-btn > button:active,
+button.hesper-collection-circle:active,
+button.hesper-track-menu:active,
+button.hesper-shelf-pager-btn.is-pressed {
+  transition: none;
+  opacity: 0.68;
 }

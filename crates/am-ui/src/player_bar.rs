@@ -1152,6 +1152,10 @@ impl HesperPlayerBar {
         let play_btn_px = if compact { 38 } else { 42 };
         imp.prev_button.set_size_request(side_btn_px, side_btn_px);
         imp.next_button.set_size_request(side_btn_px, side_btn_px);
+        imp.volume_menu_button
+            .set_size_request(side_btn_px, side_btn_px);
+        imp.queue_drawer_button
+            .set_size_request(side_btn_px, side_btn_px);
         imp.play_pause_button
             .set_size_request(play_btn_px, play_btn_px);
     }
@@ -1501,6 +1505,89 @@ mod tests {
                 am_core::ResolvedLanguage::ZhCn => am_core::AppLanguage::ZhCn,
                 am_core::ResolvedLanguage::En => am_core::AppLanguage::En,
             });
+            win.close();
+        });
+    }
+
+    #[test]
+    fn icon_controls_keep_square_targets_while_pressed() {
+        use gtk::cairo;
+
+        fn check(button: &gtk::Widget, side: i32) {
+            let parent = button.parent().unwrap();
+            let bounds = button.compute_bounds(&parent).unwrap();
+            assert_eq!(
+                (bounds.width(), bounds.height()),
+                (side as f32, side as f32),
+                "{button:?}"
+            );
+            let flags = gtk::StateFlags::PRELIGHT | gtk::StateFlags::ACTIVE;
+            button.set_state_flags(flags, false);
+            // Snapshot the first pressed frame, before a transition could run.
+            button.queue_draw();
+            let snap = gtk::Snapshot::new();
+            parent.snapshot_child(button, &snap);
+            let mut mask = cairo::ImageSurface::create(cairo::Format::A8, side, side).unwrap();
+            {
+                let cr = cairo::Context::new(&mask).unwrap();
+                cr.translate(-f64::from(bounds.x()), -f64::from(bounds.y()));
+                snap.to_node().unwrap().draw(&cr);
+            }
+            let stride = mask.stride() as usize;
+            let pixels = mask.data().unwrap();
+            let center = side as usize / 2;
+            assert_eq!(pixels[stride + 1], 0, "square hover for {button:?}");
+            assert!(pixels[stride + center] > 4, "missing hover on {button:?}");
+            assert!(
+                (125..=180).contains(pixels.iter().max().unwrap()),
+                "icon must dim immediately on {button:?}"
+            );
+            assert_eq!(button.compute_bounds(&parent).unwrap(), bounds);
+            button.unset_state_flags(flags);
+        }
+
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let win = gtk::Window::new();
+            win.add_css_class("hesper-window");
+            win.add_css_class("hesper-dark");
+            let bar = HesperPlayerBar::new();
+            win.set_child(Some(&bar));
+            win.set_default_size(1200, 85);
+            win.present();
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            let imp = bar.imp();
+            let volume = imp.volume_menu_button.first_child().unwrap();
+            for (width, compact, size) in [(1200, false, 34), (500, true, 32)] {
+                bar.set_compact(compact);
+                let _ = bar.measure(gtk::Orientation::Horizontal, -1);
+                let _ = bar.measure(gtk::Orientation::Vertical, width);
+                bar.allocate(width, 85, -1, None);
+                let buttons: [&gtk::Widget; 6] = [
+                    imp.prev_button.upcast_ref(),
+                    imp.next_button.upcast_ref(),
+                    imp.queue_drawer_button.upcast_ref(),
+                    &volume,
+                    imp.shuffle_button.upcast_ref(),
+                    imp.repeat_button.upcast_ref(),
+                ];
+                for button in buttons.into_iter().filter(|b| b.get_visible()) {
+                    check(button, size);
+                }
+            }
+
+            let page = crate::HesperLyricsPage::new();
+            win.set_child(Some(&page));
+            let volume = page.volume_menu_button().first_child().unwrap();
+            for (width, side) in [(1200, 36), (500, 30)] {
+                page.prepare_for_window_size(width, 800);
+                page.allocate(width, 800, -1, None);
+                check(&volume, side);
+                check(page.fullscreen_button().upcast_ref(), 36);
+            }
             win.close();
         });
     }
