@@ -708,6 +708,10 @@ button.hesper-category-card:focus:not(:focus-visible) {
   letter-spacing: -0.02em;
 }
 
+.hesper-collection-info {
+  margin-left: -8px;
+}
+
 flowbox.hesper-album-artist-links {
   margin-left: -8px;
 }
@@ -877,7 +881,7 @@ label.hesper-collection-description-more {
 
 .hesper-collection-footer-line {
   font-size: 13px;
-  line-height: 1.35;
+  line-height: 1.12;
   min-height: 16px;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";

@@ -1705,34 +1705,49 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             }
                                           }
 
-                                          Gtk.FlowBox collection_artist_links {
-                                            visible: false;
-                                            selection-mode: none;
-                                            min-children-per-line: 1;
-                                            max-children-per-line: 30;
-                                            halign: start;
-                                            styles ["hesper-album-artist-links"]
-                                          }
+                                          // 常规空间只显示原来的行。艺人或音质信息过长时，单独限制中段高度。
+                                          Gtk.ScrolledWindow collection_info_scroll {
+                                            hscrollbar-policy: never;
+                                            vscrollbar-policy: automatic;
+                                            overlay-scrolling: true;
+                                            propagate-natural-height: true;
+                                            styles ["hesper-collection-info"]
 
-                                          Gtk.Label collection_subtitle_label {
-                                            visible: false;
-                                            xalign: 0.0;
-                                            ellipsize: end;
-                                            width-chars: 1;
-                                            max-width-chars: 56;
-                                            styles ["dim-label", "hesper-collection-metadata"]
-                                          }
+                                            Gtk.Box collection_info_rows {
+                                              orientation: vertical;
+                                              spacing: 6;
+                                              margin-start: 8;
 
-                                          Gtk.FlowBox collection_metadata_flow {
-                                            visible: false;
-                                            selection-mode: none;
-                                            homogeneous: false;
-                                            column-spacing: 0;
-                                            row-spacing: 3;
-                                            min-children-per-line: 1;
-                                            max-children-per-line: 12;
-                                            halign: start;
-                                            styles ["hesper-collection-metadata-flow"]
+                                              Gtk.FlowBox collection_artist_links {
+                                                visible: false;
+                                                selection-mode: none;
+                                                min-children-per-line: 1;
+                                                max-children-per-line: 30;
+                                                halign: start;
+                                                styles ["hesper-album-artist-links"]
+                                              }
+
+                                              Gtk.Label collection_subtitle_label {
+                                                visible: false;
+                                                xalign: 0.0;
+                                                ellipsize: end;
+                                                width-chars: 1;
+                                                max-width-chars: 56;
+                                                styles ["dim-label", "hesper-collection-metadata"]
+                                              }
+
+                                              Gtk.FlowBox collection_metadata_flow {
+                                                visible: false;
+                                                selection-mode: none;
+                                                homogeneous: false;
+                                                column-spacing: 0;
+                                                row-spacing: 3;
+                                                min-children-per-line: 1;
+                                                max-children-per-line: 12;
+                                                halign: start;
+                                                styles ["hesper-collection-metadata-flow"]
+                                              }
+                                            }
                                           }
 
                                           Gtk.Box collection_description_row {

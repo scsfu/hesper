@@ -84,7 +84,9 @@ fn collection_title_trim(label: &gtk::Label, width: i32) -> f32 {
     if ink.height() <= 0 {
         return 0.0;
     }
-    ((ink.y() - logical.y()) as f32 / gtk::pango::SCALE as f32).max(0.0)
+    // Trim only whole empty pixels. A fractional translation can rasterize
+    // the first row of antialiased glyphs above the square cover.
+    ((ink.y() - logical.y()).max(0) / gtk::pango::SCALE) as f32
 }
 
 mod optical_top_align_layout_imp {
@@ -120,9 +122,9 @@ mod optical_top_align_layout_imp {
             if orientation == gtk::Orientation::Horizontal {
                 return (min, nat, -1, -1);
             }
-            let trim = child.downcast_ref::<gtk::Label>().map_or(0, |label| {
-                collection_title_trim(label, for_size).round() as i32
-            });
+            let trim = child
+                .downcast_ref::<gtk::Label>()
+                .map_or(0, |label| collection_title_trim(label, for_size) as i32);
             ((min - trim).max(1), (nat - trim).max(1), -1, -1)
         }
 
@@ -1973,6 +1975,8 @@ mod imp {
         #[template_child]
         pub collection_tint: TemplateChild<gtk::DrawingArea>,
         #[template_child]
+        pub collection_info_scroll: TemplateChild<gtk::ScrolledWindow>,
+        #[template_child]
         pub collection_artist_links: TemplateChild<gtk::FlowBox>,
         #[template_child]
         pub collection_library_btn: TemplateChild<gtk::Button>,
@@ -2416,6 +2420,7 @@ mod imp {
                 collection_header: Default::default(),
                 collection_header_content: Default::default(),
                 collection_tint: Default::default(),
+                collection_info_scroll: Default::default(),
                 collection_artist_links: Default::default(),
                 collection_library_btn: Default::default(),
                 collection_complete_btn: Default::default(),
@@ -4652,6 +4657,10 @@ impl HesperWindow {
         let traits = collect_collection_audio_traits(col);
         *imp.current_collection_meta_items.borrow_mut() = (metadata.clone(), traits.clone());
         self.render_collection_metadata_flow(&metadata, &traits);
+        imp.collection_info_scroll.vadjustment().set_value(0.0);
+        imp.collection_info_scroll.set_visible(
+            imp.collection_metadata_flow.get_visible() || imp.collection_artist_links.get_visible(),
+        );
 
         let description = col
             .description
@@ -4765,6 +4774,7 @@ impl HesperWindow {
             imp.collection_description_row.set_cursor(None);
             imp.collection_description_row.set_tooltip_text(None);
             imp.collection_description_row.set_visible(false);
+            self.sync_collection_description_truncation();
             return;
         };
 
@@ -4789,8 +4799,36 @@ impl HesperWindow {
         });
     }
 
+    // Re-evaluate the full text on viewport or content changes so a wider window
+    // restores the preview. Keep the artists and audio badges reachable even
+    // when a long list cannot fit between a single-line title and the actions.
+    fn fit_collection_header(&self, width: i32) {
+        if width <= 0 {
+            return;
+        }
+        let imp = self.imp();
+        let info = &imp.collection_info_scroll;
+        let column = &imp.collection_meta_column;
+        let height = imp.collection_artwork.height_request();
+        info.set_max_content_height(-1);
+        info.set_vscrollbar_policy(gtk::PolicyType::External);
+        for (title_lines, desc_lines, gap) in [(2, 2, 6), (2, 1, 3), (1, 2, 6), (1, 1, 2)] {
+            imp.collection_title_label.set_lines(title_lines);
+            imp.collection_description_label.set_lines(desc_lines);
+            column.set_spacing(gap);
+            if column.measure(gtk::Orientation::Vertical, width).1 <= height {
+                return;
+            }
+        }
+        let overflow = column.measure(gtk::Orientation::Vertical, width).1 - height;
+        let rows = info.measure(gtk::Orientation::Vertical, width).1;
+        info.set_max_content_height((rows - overflow).max(1));
+        info.set_vscrollbar_policy(gtk::PolicyType::Automatic);
+    }
+
     pub(crate) fn sync_collection_description_truncation(&self) {
         let imp = self.imp();
+        self.fit_collection_header(imp.collection_meta_column.width());
         if !imp.collection_description_row.get_visible() {
             imp.collection_description_expandable.set(false);
             imp.collection_description_more_label.set_visible(false);
@@ -4813,13 +4851,13 @@ impl HesperWindow {
             .collection_meta_column
             .width()
             .max(imp.collection_description_label.width());
-        let overflows_two_lines = if avail_w > 24 {
+        let preview_truncated = if avail_w > 24 {
             let layout = imp
                 .collection_description_label
                 .create_pango_layout(Some(preview.as_str()));
             layout.set_width(avail_w * gtk::pango::SCALE);
             layout.set_wrap(gtk::pango::WrapMode::WordChar);
-            layout.line_count() > 2 || imp.collection_description_label.layout().is_ellipsized()
+            layout.line_count() > imp.collection_description_label.lines()
         } else {
             preview.chars().count() > 110
                 || imp
@@ -4829,11 +4867,10 @@ impl HesperWindow {
                     .is_some_and(|s| s.contains('\n'))
         };
 
-        imp.collection_description_expandable
-            .set(overflows_two_lines);
+        imp.collection_description_expandable.set(preview_truncated);
         imp.collection_description_more_label
-            .set_visible(overflows_two_lines);
-        if overflows_two_lines {
+            .set_visible(preview_truncated);
+        if preview_truncated {
             imp.collection_description_row
                 .add_css_class("is-expandable");
             imp.collection_description_row
@@ -5737,6 +5774,8 @@ impl HesperWindow {
             col.title.as_str()
         };
         imp.collection_title_label.set_label(display_title);
+        imp.collection_title_label
+            .set_tooltip_text(Some(display_title));
         self.set_collection_header(col);
         self.set_collection_footer(col);
 
@@ -11884,6 +11923,123 @@ mod tests {
                         (row_center - child_center).abs() <= 1.0,
                         "{child:?} at {child_center}px, row center at {row_center}px"
                     );
+                }
+            }
+            win.present();
+            // Exercise automatic viewport changes and real rasterization. 0 artists
+            // denotes a playlist. The final album has no description.
+            for (count, prefix) in [
+                (0, "Favorite Songs"),
+                (1, "专辑测试"),
+                (3, "Álbum"),
+                (4, "Orchestra"),
+            ] {
+                if count == 0 {
+                    collection.album = None;
+                } else {
+                    collection.album = Some(AlbumDetailViewModel {
+                        artists: (0..count)
+                            .map(|i| ArtistLink {
+                                id: i.to_string(),
+                                name: Some(format!("Long Example Artist {i}")),
+                                is_library: false,
+                            })
+                            .collect(),
+                        genre: Some("Alternative Rock".into()),
+                        year: Some("2024".into()),
+                        release_date: Some("2024-05-31".into()),
+                        copyright: Some("℗ Example Records".into()),
+                        complete_album_id: Some("402".into()),
+                        audio_traits: vec!["atmos".into(), "hi-res-lossless".into()],
+                        ..Default::default()
+                    });
+                }
+                collection.title = format!(
+                    "{prefix} {}",
+                    "A long title across multiple lines 很长的标题 ".repeat(3)
+                );
+                collection.description = (count != 4)
+                    .then(|| "专辑简介歌曲描述 Multiple lines of text here. ".repeat(20));
+                win.present_loaded_collection(&collection, SidebarPage::Collection);
+                for width in [500, 650, 651, 900, 1280] {
+                    win.set_track_columns_compact(width <= 650);
+                    imp.collection_scroll.allocate(width, 760, -1, None);
+                    imp.collection_scroll.allocate(width, 760, -1, None);
+                    let cover = imp
+                        .collection_artwork
+                        .compute_bounds(&*imp.collection_scroll)
+                        .unwrap();
+                    let title = imp
+                        .collection_title_label
+                        .compute_bounds(&*imp.collection_artwork)
+                        .unwrap();
+                    let btn = imp
+                        .collection_play_all_btn
+                        .compute_bounds(&*imp.collection_artwork)
+                        .unwrap();
+                    let first_ink = title.y() + visible_title_inset();
+                    assert!(
+                        (0.0..=1.0).contains(&first_ink),
+                        "{count}/{width} title at {first_ink}"
+                    );
+                    assert_eq!(btn.y() + btn.height(), cover.height(), "{count}/{width}");
+                    assert_eq!(imp.collection_meta_column.height() as f32, cover.height());
+                    assert_eq!(imp.collection_description_expandable.get(), count != 4);
+                    assert_eq!(
+                        imp.collection_description_more_label.get_visible(),
+                        count != 4
+                    );
+                    let snap = gtk::Snapshot::new();
+                    imp.collection_title_slot
+                        .snapshot_child(&*imp.collection_title_label, &snap);
+                    let mut surface =
+                        gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 800, 128)
+                            .unwrap();
+                    let cr = gtk::cairo::Context::new(&surface).unwrap();
+                    cr.translate(0.0, 16.0);
+                    snap.to_node().unwrap().draw(&cr);
+                    drop(cr);
+                    let stride = surface.stride() as usize;
+                    let pixels = surface.data().unwrap();
+                    let first_row = pixels
+                        .chunks_exact(stride)
+                        .position(|row| {
+                            row.as_chunks::<4>()
+                                .0
+                                .iter()
+                                .any(|pixel| u32::from_ne_bytes(*pixel) >> 24 > 32)
+                        })
+                        .unwrap() as i32
+                        - 16;
+                    assert!(
+                        (0..=1).contains(&first_row),
+                        "{count}/{width} first ink at y={first_row}"
+                    );
+                    if count > 0 {
+                        let layout = imp.collection_footer_meta.layout();
+                        assert_eq!(layout.line_count(), 3);
+                        let mut iter = layout.iter();
+                        let first = iter.baseline();
+                        while iter.next_line() {}
+                        let line_height =
+                            (iter.baseline() - first) as f32 / (2 * gtk::pango::SCALE) as f32;
+                        let font = layout.context().metrics(None, None);
+                        let em = (font.ascent() + font.descent()) as f32 / gtk::pango::SCALE as f32;
+                        assert!(
+                            line_height < em * 1.25,
+                            "line height {line_height}, font {em}"
+                        );
+                        let label = imp
+                            .collection_footer_meta
+                            .compute_bounds(&*imp.collection_tracks_list)
+                            .unwrap();
+                        let complete = imp
+                            .collection_complete_btn
+                            .compute_bounds(&*imp.collection_tracks_list)
+                            .unwrap();
+                        assert_eq!(label.y() - imp.collection_tracks_list.height() as f32, 16.);
+                        assert_eq!(complete.y() - label.y() - label.height(), 12.);
+                    }
                 }
             }
             win.close();
