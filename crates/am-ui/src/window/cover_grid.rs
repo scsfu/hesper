@@ -11,7 +11,7 @@ use super::{COVER_CARD_PX, COVER_CARD_SPACING};
 /// 以常量而非子项文本自然宽度决定列数，消除主页、新发现、广播与资料库网格之间的列宽偏移。
 pub(super) const COVER_GRID_TARGET_CARD_WIDTH: i32 = COVER_CARD_PX + 16;
 pub(super) const COVER_CARD_COLUMN_SPACING: i32 = 12;
-pub(super) const COVER_CARD_MAX_COLUMNS: i32 = 10;
+const COVER_CARD_MAX_COLUMNS: i32 = 6;
 
 pub(super) fn cover_column_geometry(width: i32, gap: i32, max_columns: i32) -> (usize, i32, i32) {
     let columns =
@@ -28,9 +28,9 @@ mod imp {
     #[derive(glib::Properties)]
     #[properties(wrapper_type = super::CoverGrid)]
     pub struct CoverGrid {
-        #[property(get, set = Self::set_column_spacing, minimum = 0, default = 12)]
+        #[property(get, set = Self::set_column_spacing, minimum = 0, default = COVER_CARD_COLUMN_SPACING)]
         column_spacing: Cell<i32>,
-        #[property(get, set = Self::set_max_columns, minimum = 1, default = 10)]
+        #[property(get, set = Self::set_max_columns, minimum = 1, default = COVER_CARD_MAX_COLUMNS)]
         max_columns: Cell<i32>,
     }
 
@@ -160,9 +160,9 @@ mod rail_imp {
     #[derive(glib::Properties)]
     #[properties(wrapper_type = super::CoverRail)]
     pub struct CoverRail {
-        #[property(get, set = Self::set_column_spacing, minimum = 0, default = 12)]
+        #[property(get, set = Self::set_column_spacing, minimum = 0, default = COVER_CARD_COLUMN_SPACING)]
         column_spacing: Cell<i32>,
-        #[property(get, set = Self::set_max_columns, minimum = 1, default = 10)]
+        #[property(get, set = Self::set_max_columns, minimum = 1, default = COVER_CARD_MAX_COLUMNS)]
         max_columns: Cell<i32>,
         #[property(get, set = Self::set_viewport_width, minimum = 0, default = 0)]
         viewport_width: Cell<i32>,

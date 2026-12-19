@@ -1713,6 +1713,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_and_account_share_centered_form_edges_at_tile_and_desktop_widths() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let settings: HesperSettingsPage = glib::Object::new();
+            let account = settings.account_page().unwrap();
+            let root = &*settings.imp().settings_page;
+            let subpage = &*account.imp().account_scroll;
+            let root_group = settings
+                .imp()
+                .account_wrapper_row
+                .ancestor(adw::PreferencesGroup::static_type())
+                .unwrap();
+            let account_group = account
+                .imp()
+                .account_status_row
+                .ancestor(adw::PreferencesGroup::static_type())
+                .unwrap();
+            assert!(settings.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
+            assert!(subpage.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
+            for width in [500, 870, 1400] {
+                root.allocate(width, 740, -1, None);
+                subpage.allocate(width, 740, -1, None);
+                let a = root_group.compute_bounds(root).unwrap();
+                let b = account_group.compute_bounds(subpage).unwrap();
+                let title = settings
+                    .settings_heading_label()
+                    .compute_bounds(root)
+                    .unwrap();
+                assert_eq!(title.x(), a.x());
+                assert_eq!((a.x(), a.width()), (b.x(), b.width()), "width {width}");
+                let right = width as f32 - a.x() - a.width();
+                assert!(a.x() >= 36.0 && (right - a.x()).abs() <= 1.0, "{a:?}");
+                if width == 500 {
+                    assert_eq!((a.x(), right), (36.0, 36.0));
+                } else if width == 1400 {
+                    assert_eq!(a.width(), 760.0);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn validates_wrapper_loopback_urls_strictly() {
         // 允许的回环地址
         for valid in [

@@ -156,6 +156,16 @@ impl HesperWindow {
                 icon.set_valign(gtk::Align::Center);
                 avatar_box.add_overlay(&icon);
             }
+            if self.is_artist_pinned(&item.id) {
+                // Keep the full name column available even for pinned artists.
+                let pin = gtk::Image::from_icon_name("view-pin-symbolic");
+                pin.set_pixel_size(10);
+                pin.set_halign(gtk::Align::End);
+                pin.set_valign(gtk::Align::End);
+                pin.set_can_target(false);
+                pin.add_css_class("hesper-library-artist-pin");
+                avatar_box.add_overlay(&pin);
+            }
             child.append(&avatar_box);
             let name_lbl = gtk::Label::builder()
                 .label(&item.title)
@@ -164,13 +174,6 @@ impl HesperWindow {
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .build();
             child.append(&name_lbl);
-            if self.is_artist_pinned(&item.id) {
-                let pin_icon = gtk::Image::from_icon_name("view-pin-symbolic");
-                pin_icon.set_pixel_size(12);
-                pin_icon.set_valign(gtk::Align::Center);
-                pin_icon.add_css_class("dim-label");
-                child.append(&pin_icon);
-            }
             row.set_child(Some(&child));
             let artist_item = item.clone();
             self.attach_right_click_menu(&row, move |win, rect| {
@@ -384,7 +387,6 @@ mod tests {
             let detail = &*imp.library_artists_detail_scroll;
             let minimum = overlay.measure(gtk::Orientation::Horizontal, -1).0;
             assert!(minimum <= 500, "artist panes need {minimum}px");
-            overlay.allocate(500, 640, -1, None);
             assert_ne!(master.vadjustment(), detail.vadjustment());
             overlay.allocate(760, 640, -1, None);
             assert_eq!(master.width(), SIDEBAR_WIDTH_PX);
@@ -427,7 +429,7 @@ mod tests {
             );
             let row_to_sb = sb_bounds.x() - artist_row_bounds.x() - artist_row_bounds.width();
             assert_eq!(sb_right_to_divider, 2.0);
-            assert_eq!(row_to_sb, 12.0);
+            assert_eq!(row_to_sb, 24.0);
 
             imp.library_artist_open.emit_clicked();
             let mut catalog_artist = beta.clone();
@@ -446,7 +448,7 @@ mod tests {
             let artwork_bounds = artwork.compute_bounds(detail).unwrap();
             let artwork_x = artwork_bounds.x();
             let actions = imp.library_artist_more.compute_bounds(detail).unwrap();
-            assert_eq!(title_x, 24.0);
+            assert_eq!(title_x, TRACK_TABLE_CONTENT_MARGIN as f32);
             assert_eq!(div_bounds.x() - name.x() - name.width(), artwork_x);
             assert_eq!(
                 artwork_x, title_x,
@@ -572,22 +574,32 @@ mod tests {
             // Start each layout with a fresh split view to avoid measuring the
             // transition between a pinned sidebar and the collapsed drawer.
             let desktop = [
-                (1104, 5, 3),
-                (1105, 5, 4),
-                (1120, 5, 4),
-                (1252, 6, 4),
-                (1253, 6, 5),
-                (1440, 7, 6),
+                (1120, 4, 3),
+                (1276, 5, 3),
+                (1277, 5, 4),
+                (1280, 5, 4),
+                (1440, 6, 4),
+                (1456, 6, 4),
+                (1457, 6, 5),
+                (1920, 6, 6),
+                (2560, 6, 6),
+                (3840, 6, 6),
             ];
-            let compact = [(760, 4, 3), (500, 3, 1)];
-            for widths in [&desktop[..], &compact[..]] {
+            let compact = [(760, 3, 2)];
+            let tiled = [(500, 2, 1)];
+            for widths in [&desktop[..], &compact[..], &tiled[..]] {
                 let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
                 win.restore_startup_page(SidebarPage::LibraryArtists);
                 let imp = win.imp();
+                win.set_pinned_artists(&["r.alpha".into()]);
                 win.set_library(&LibraryViewModel {
                     tab: LibraryTab::Artists,
                     signed_in: true,
-                    items: vec![item("r.alpha", "Alpha", SearchResultKind::Artist)],
+                    items: vec![item(
+                        "r.alpha",
+                        "Alpha and the Long Artist Name",
+                        SearchResultKind::Artist,
+                    )],
                     ..Default::default()
                 });
                 win.present();
@@ -609,7 +621,11 @@ mod tests {
                     items: albums.clone(),
                     ..Default::default()
                 });
-                win.set_library_artist(imp.library_artist_request.get(), None, Some(Ok(albums)));
+                win.set_library_artist(
+                    imp.library_artist_request.get(),
+                    Some((Some("101".into()), false)),
+                    Some(Ok(albums)),
+                );
                 let content = &*imp.content_stack;
                 let covers_in = |grid: &CoverGrid| {
                     std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
@@ -633,7 +649,32 @@ mod tests {
                         width as f32 - covers.iter().map(|b| b.x() + b.width()).fold(0.0, f32::max)
                     };
                     let heading = imp.library_heading_label.compute_bounds(content).unwrap();
+                    let name = avatar
+                        .next_sibling()
+                        .unwrap()
+                        .compute_bounds(content)
+                        .unwrap();
+                    let pin = avatar.last_child().unwrap();
+                    assert!(pin.has_css_class("hesper-library-artist-pin"));
+                    let pin = pin.compute_bounds(content).unwrap();
                     let avatar = avatar.compute_bounds(content).unwrap();
+                    assert_eq!(pin.x() + pin.width(), avatar.x() + avatar.width());
+                    assert_eq!(pin.y() + pin.height(), avatar.y() + avatar.height());
+                    let divider = imp.library_artists_divider.compute_bounds(content).unwrap();
+                    let action = imp.library_artist_more.compute_bounds(content).unwrap();
+                    let artist = imp.library_artist_name.compute_bounds(content).unwrap();
+                    assert_eq!(divider.x() - name.x() - name.width(), avatar.x());
+                    assert_eq!(covers[0].x() - divider.x() - divider.width(), avatar.x());
+                    assert_eq!(width as f32 - action.x() - action.width(), avatar.x());
+                    assert_eq!(artist.x(), covers[0].x());
+                    assert_eq!(
+                        action.y() >= artist.y() + artist.height(),
+                        window_width == 500
+                    );
+                    assert!(
+                        artist.width() >= 48.0,
+                        "artist title at {window_width}px: {artist:?}"
+                    );
                     assert_eq!(reference[0].x(), TRACK_TABLE_CONTENT_MARGIN as f32);
                     assert_eq!(heading.x(), reference[0].x(), "heading at {width}px");
                     assert_eq!(avatar.x(), reference[0].x(), "avatar at {width}px");
@@ -644,10 +685,12 @@ mod tests {
                         "album gutter at {width}px"
                     );
                     assert_eq!(master.width(), SIDEBAR_WIDTH_PX);
-                    if matches!(window_width, 1105 | 1253) {
+                    if matches!(window_width, 1277 | 1457) {
                         assert_eq!(covers[0].width(), COVER_CARD_PX as f32);
                     }
                     for (row, count) in [(&reference, album_cols), (&covers, artist_cols)] {
+                        assert_eq!(row[0].width(), row[0].height());
+                        assert!(row[0].width() >= COVER_CARD_PX as f32);
                         assert_eq!(row[count - 1].y(), row[0].y());
                         assert!(row[count].y() > row[0].y());
                         for pair in row[..count].windows(2) {

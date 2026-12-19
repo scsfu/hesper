@@ -68,9 +68,9 @@ const ARTIST_HERO_MIN_HEIGHT: i32 = 240;
 const ARTIST_HERO_MAX_HEIGHT: i32 = 702;
 const ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX: f64 = 262.0;
 /// Navigation (docked or overlaid) and the library artist list use the same logical width.
-const SIDEBAR_WIDTH_PX: i32 = 240;
-/// A 120px cover plus two 8px insets and a 12px gap gives a 148px column pitch.
-const COVER_CARD_PX: i32 = 120;
+const SIDEBAR_WIDTH_PX: i32 = 256;
+/// A 180px pitch keeps four artist albums across a 1280–1440px desktop window.
+const COVER_CARD_PX: i32 = 152;
 const COVER_CARD_SPACING: i32 = 16;
 const COLLECTION_INITIAL_BATCH: usize = 36;
 const COLLECTION_SCROLL_BATCH: usize = 36;
@@ -2757,6 +2757,8 @@ impl HesperWindow {
         }
         imp.collection_footer
             .set_margin_start(TRACK_TABLE_DIVIDER_START_IN_ROW);
+        imp.collection_footer
+            .set_margin_end(TRACK_TABLE_DIVIDER_END_IN_ROW);
         imp.collection_header
             .set_measure_overlay(&*imp.collection_header_content, true);
         imp.collection_header
@@ -11834,13 +11836,12 @@ mod tests {
                         .unwrap()
                         .x()
                 );
-                assert_eq!(
-                    cover.x(),
-                    imp.collection_footer_meta
-                        .compute_bounds(&*imp.collection_scroll)
-                        .unwrap()
-                        .x()
-                );
+                let footer = imp
+                    .collection_footer_meta
+                    .compute_bounds(&*imp.collection_scroll)
+                    .unwrap();
+                assert_eq!(footer.x(), cover.x());
+                assert_eq!(width as f32 - footer.x() - footer.width(), cover.x());
                 let title_cell = row.child_at(2, 0).unwrap().last_child().unwrap();
                 let title = title_cell
                     .first_child()
@@ -14845,7 +14846,7 @@ mod tests {
                     page_failed: false,
                     status_message: "Loaded 7".to_string(),
                 });
-                for (width, columns) in [(497, 3), (820, 5), (960, 6)] {
+                for (width, columns) in [(497, 2), (820, 4), (1060, 6)] {
                     let (_, height, _, _) = grid.measure(gtk::Orientation::Vertical, width);
                     grid.allocate(width, height, -1, None);
                     let card = |index| grid.observe_children().item(index).and_downcast::<gtk::Button>().unwrap();
@@ -16064,6 +16065,27 @@ mod tests {
             );
             win.sync_artist_highlights_layout(960);
 
+            // Populate every sidebar row before measuring their common alignment axis.
+            win.set_sidebar_playlists(&[
+                SidebarPlaylistItem {
+                    id: "p.u1".into(),
+                    name: "User Playlist 1".into(),
+                    description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
+                    is_favorite_songs: false,
+                },
+                SidebarPlaylistItem {
+                    id: "p.u2".into(),
+                    name: "User Playlist 2".into(),
+                    description: None,
+                    can_edit: None,
+                    can_delete: None,
+                    catalog_id: None,
+                    is_favorite_songs: false,
+                },
+            ]);
             // Check sidebar brand [App Logo + Hesper] left-aligns with sidebar nav icons and tightens vertical gap.
             win.present();
             win.allocate(1120, 740, -1, None);
@@ -16148,28 +16170,6 @@ mod tests {
             );
             // Verify Playlists section rows flow seamlessly without an extra gap before user playlists,
             // and user playlist icons/labels share the exact same vertical alignment axis.
-            win.set_sidebar_playlists(&[
-                SidebarPlaylistItem {
-                    id: "p.u1".into(),
-                    name: "User Playlist 1".into(),
-                    description: None,
-                    can_edit: None,
-                    can_delete: None,
-                    catalog_id: None,
-                    is_favorite_songs: false,
-                },
-                SidebarPlaylistItem {
-                    id: "p.u2".into(),
-                    name: "User Playlist 2".into(),
-                    description: None,
-                    can_edit: None,
-                    can_delete: None,
-                    catalog_id: None,
-                    is_favorite_songs: false,
-                },
-            ]);
-            drain();
-            win.allocate(1120, 740, -1, None);
             let user_row0 = imp.nav_playlists_user_list.row_at_index(0).unwrap();
             let user_icon_b = user_row0
                 .child()
@@ -16699,6 +16699,10 @@ mod tests {
                     "track row GSK render nodes must have exact R_outer=12px and R_inner=6px, got {clip_radii:?}"
                 );
             }
+            // Draining the main context above can apply a compositor resize.
+            imp.split_view.set_collapsed(false);
+            win.sync_content_header();
+            imp.content_stack.allocate(900, 760, -1, None);
             let songs_heading_b = imp
                 .library_heading_label
                 .compute_bounds(&*imp.content_stack)
@@ -16820,10 +16824,12 @@ mod tests {
                 }
             }
             // Switch to New page and verify its top-level heading sits at the exact same (36, 36) origin.
-            imp.new_stack.set_visible_child_name("content");
+            win.set_new_data(&NewPageViewModel {
+                top_songs: vec![mk_track(0)],
+                ..Default::default()
+            });
             win.navigate_to(SidebarPage::New);
             imp.content_stack.allocate(900, 760, -1, None);
-            drain();
             let new_heading_b = imp
                 .new_status_label
                 .prev_sibling()
@@ -16835,6 +16841,23 @@ mod tests {
                     && (new_heading_b.y() - songs_heading_b.y()).abs() <= 1.0,
                 "New heading ({new_heading_b:?}) must match Songs heading ({songs_heading_b:?}) with zero jump"
             );
+
+            // Boxed lists use the same outer gutter, keeping their row padding inside.
+            let assert_list_gutters = |list: &gtk::ListBox| {
+                for width in [500, 1024] {
+                    imp.content_stack.allocate(width, 760, -1, None);
+                    let rect = list.compute_bounds(&*imp.content_stack).unwrap();
+                    assert_eq!(rect.x(), TRACK_TABLE_CONTENT_MARGIN as f32);
+                    assert_eq!(width as f32 - rect.x() - rect.width(), rect.x());
+                }
+            };
+            assert_list_gutters(&imp.new_top_songs_list);
+            win.present_browse_drilldown(&BrowseDrilldownViewModel {
+                title: "Charts".into(),
+                songs: vec![mk_track(0)],
+                ..Default::default()
+            });
+            assert_list_gutters(&imp.browse_drilldown_songs_list);
 
             // Verify bottom quality popover temporary switcher works without mutating Settings global priority.
             while win.action_receiver().try_recv().is_ok() {}
@@ -18407,15 +18430,15 @@ mod tests {
                 imp.content_stack.allocate(width, 800, -1, None);
             };
 
-            // The default window has room for five columns across all regular pages.
-            for content_w in [500, 783, 784, 880, 1120, 1328] {
+            // Include both sides of the fifth column threshold and the six-column cap.
+            for content_w in [500, 864, 943, 944, 1024, 1184, 1664, 2304, 3584] {
                 win.navigate_to(SidebarPage::LibraryAlbums);
                 allocate_content(content_w);
                 let albums_metrics = measure_first_two(
                     imp.library_albums_grid.upcast_ref(),
                     imp.library_albums_scroll.upcast_ref(),
                 );
-                if matches!(content_w, 783 | 784) {
+                if matches!(content_w, 943 | 944) {
                     let grid = &*imp.library_albums_grid;
                     let fifth = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
                         .nth(4)
@@ -18423,7 +18446,7 @@ mod tests {
                     let first = grid.first_child().unwrap().compute_bounds(grid).unwrap();
                     assert_eq!(
                         fifth.compute_bounds(grid).unwrap().y() == first.y(),
-                        content_w == 784
+                        content_w == 944
                     );
                 }
                 win.navigate_to(SidebarPage::LibraryRecentlyAdded);
@@ -18504,6 +18527,27 @@ mod tests {
                         && (top_albums_metrics.3 - albums_metrics.3).abs() <= 1.0,
                     "new top albums rail ({top_albums_metrics:?}) must match library albums ({albums_metrics:?}) at {content_w}px"
                 );
+
+                win.present_artist_detail(&ArtistDetailViewModel {
+                    id: "r.alpha".into(),
+                    name: "Artist".into(),
+                    library_albums: albums.items.clone(),
+                    catalog_albums: albums.items.clone(),
+                    singles: albums.items.clone(),
+                    appears_on: albums.items.clone(),
+                    ..Default::default()
+                });
+                allocate_content(content_w);
+                for grid in [
+                    &imp.artist_library_albums_grid,
+                    &imp.artist_catalog_albums_grid,
+                    &imp.artist_singles_grid,
+                    &imp.artist_appears_on_grid,
+                ] {
+                    let artist_albums =
+                        measure_first_two(grid.upcast_ref(), imp.content_stack.upcast_ref());
+                    assert_eq!(artist_albums, albums_metrics);
+                }
             }
 
             win.close();
@@ -18592,6 +18636,12 @@ mod tests {
             imp.content_stack.allocate(1120, 760, -1, None);
             drain();
 
+            let songs = imp
+                .search_results_list
+                .compute_bounds(&*imp.content_stack)
+                .unwrap();
+            assert_eq!(songs.x(), TRACK_TABLE_CONTENT_MARGIN as f32);
+            assert_eq!(1120.0 - songs.x() - songs.width(), songs.x());
             let cards_section = imp
                 .search_results_cards_box
                 .first_child()

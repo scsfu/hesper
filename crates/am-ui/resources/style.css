@@ -487,6 +487,14 @@ row.hesper-library-artist-row:selected:hover {
   opacity: 0;
 }
 
+image.hesper-library-artist-pin {
+  min-width: 14px;
+  min-height: 14px;
+  border-radius: 50%;
+  color: var(--accent-fg-color);
+  background-color: var(--accent-bg-color);
+}
+
 button.hesper-library-artist-open {
   min-width: 0px;
   min-height: 0px;
@@ -2983,4 +2991,16 @@ button.hesper-track-menu:active,
 button.hesper-shelf-pager-btn.is-pressed {
   transition: none;
   opacity: 0.68;
+}
+
+/* Apply the page gutter outside the clamp so both settings forms reach 760px. */
+preferencespage.hesper-settings-preferences-page > scrolledwindow > viewport > clamp,
+scrolledwindow.hesper-settings-surface > viewport > clamp {
+  padding-left: 36px;
+  padding-right: 36px;
+}
+
+preferencespage.hesper-settings-preferences-page > scrolledwindow > viewport > clamp > box {
+  margin-left: 0;
+  margin-right: 0;
 }
