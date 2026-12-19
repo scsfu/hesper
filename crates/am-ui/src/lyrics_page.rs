@@ -30,7 +30,16 @@ use crate::window::UiAction;
 pub const CONTROLS_IDLE_HIDE_DELAY_MS: u64 = 2_500;
 
 const COMPACT_COVER_SIDE: i32 = 92;
-const WIDE_INSET: i32 = 24;
+// FullPlayer Classic: the side-by-side content sits between the two bars.
+// Keep the body itself full-height so poster transitions share one coordinate space.
+const WIDE_TOP: i32 = 56;
+const WIDE_BOTTOM: i32 = 80;
+const WIDE_LYRICS_END: i32 = 80;
+const COVER_COLUMN_RATIO: f64 = 0.45;
+const COVER_COLUMN_PADDING: i32 = 48;
+const COVER_INFO_GAP: i32 = 24;
+// At 12px: title 30, quality 24 + 8, artist and album 22 each, three 6px gaps.
+const SHORT_WINDOW_RESERVE: i32 = COVER_INFO_GAP + 124 + WIDE_BOTTOM;
 // The compact header shares its row with three 36px controls.
 const RIGHT_TOOLS_EXTENT: i32 = 24 + 3 * 36 + 2 * 8;
 const TRANSPORT_BUTTONS_WIDTH: i32 = 32 + 36 + 44 + 36 + 32;
@@ -181,9 +190,10 @@ impl TrackMenuCapabilities {
 
 /// 宽屏歌词页的封面和下方曲目信息共用此宽度。
 pub fn compute_lyrics_cover_side(width: i32, height: i32) -> i32 {
-    let by_h = ((height as f64) * 0.50).round() as i32;
-    let by_w = ((width as f64) * 0.34).round() as i32;
-    by_h.min(by_w).clamp(280, 480)
+    let inset_width = f64::from(width) * COVER_COLUMN_RATIO - f64::from(2 * COVER_COLUMN_PADDING);
+    let side = (inset_width * 0.85).min(f64::from(height) * 0.5).max(200.0);
+    // At very short heights leave enough room for four metadata rows and controls.
+    (side.round() as i32).min((height - SHORT_WINDOW_RESERVE).max(120))
 }
 
 /// 计算单栏居中海报模式封面边长（关闭歌词或无歌词时按可用空间优雅放大）。
@@ -211,18 +221,14 @@ pub struct FullscreenLayoutMetrics {
 pub fn compute_fullscreen_layout_metrics(width: i32, height: i32) -> FullscreenLayoutMetrics {
     let w = f64::from(width.max(760));
     let cover_side = compute_lyrics_cover_side(width, height);
-    let column_gap = (w * 0.036).round().clamp(40.0, 56.0) as i32;
-    // Divide only the space available to the two columns. The outside
-    // insets and the gutter are independent of the artwork/lyrics ratio.
-    let columns = w - f64::from(2 * WIDE_INSET + column_gap);
-    let left_column_width = ((columns * 0.45).round() as i32).max(cover_side + 16);
+    let left_column_width = (w * COVER_COLUMN_RATIO).round() as i32;
     // GTK allocates both the center column and its children on integral pixels.
     // An even width keeps the play button centered when the scale sets the column width.
     let seek_bar_width = ((w * 0.17).round() as i32 * 2).clamp(260, 400);
     FullscreenLayoutMetrics {
         left_column_width,
         cover_side,
-        column_gap,
+        column_gap: 0,
         seek_bar_width,
     }
 }
@@ -970,7 +976,7 @@ mod imp {
         pub track_fade_anim: RefCell<Option<adw::TimedAnimation>>,
         pub last_cover_side: Cell<i32>,
         pub last_left_col_w: Cell<i32>,
-        pub last_col_gap: Cell<i32>,
+        pub last_wide_height: Cell<i32>,
         pub last_seek_bar_w: Cell<i32>,
         pub last_alloc_size: Cell<(i32, i32)>,
         pub known_size: Cell<(i32, i32)>,
@@ -1090,7 +1096,7 @@ mod imp {
                 track_fade_anim: RefCell::new(None),
                 last_cover_side: Cell::new(0),
                 last_left_col_w: Cell::new(0),
-                last_col_gap: Cell::new(0),
+                last_wide_height: Cell::new(0),
                 last_seek_bar_w: Cell::new(0),
                 last_alloc_size: Cell::new((0, 0)),
                 known_size: Cell::new((0, 0)),
@@ -1303,7 +1309,7 @@ impl HesperLyricsPage {
             };
             if imp.last_cover_side.get() != cover_side
                 || imp.last_left_col_w.get() != metrics.left_column_width
-                || imp.last_col_gap.get() != metrics.column_gap
+                || imp.last_wide_height.get() != height
                 || imp.last_seek_bar_w.get() != metrics.seek_bar_width
             {
                 self.apply_lyrics_layout_mode();
@@ -1351,7 +1357,6 @@ impl HesperLyricsPage {
         let poster_mode = self.is_poster_mode();
         imp.last_cover_side.set(cover_side);
         imp.last_left_col_w.set(metrics.left_column_width);
-        imp.last_col_gap.set(metrics.column_gap);
         imp.last_seek_bar_w.set(metrics.seek_bar_width);
         if poster_mode {
             imp.body_box.set_spacing(0);
@@ -2446,6 +2451,60 @@ impl HesperLyricsPage {
         }
     }
 
+    fn position_wide_content(&self, height: i32, cover: Option<i32>) {
+        let imp = self.imp();
+        let wide = cover.is_some();
+        imp.lyrics_slot
+            .set_margin_top(if wide { WIDE_TOP } else { 0 });
+        imp.lyrics_slot
+            .set_margin_bottom(if wide { WIDE_BOTTOM } else { 0 });
+        imp.lyrics_slot
+            .set_margin_end(if wide { WIDE_LYRICS_END } else { 0 });
+        // PlayerData has 8px horizontal insets, a half-em gap and 4px margins
+        // around its quality row. Only the split layout uses viewport typography.
+        let em = (f64::from(height) * 14.0 / 1080.0).clamp(12.0, 16.0);
+        let gap = if wide { (em * 0.5).round() as i32 } else { 6 };
+        imp.meta_text_box.set_margin_start(if wide { 8 } else { 0 });
+        imp.meta_text_box.set_margin_end(if wide { 8 } else { 0 });
+        imp.meta_text_box.set_spacing(gap);
+        imp.secondary_meta_box.set_spacing(gap);
+        imp.quality_badge_button
+            .set_margin_top(if wide { 4 } else { 0 });
+        imp.quality_badge_button
+            .set_margin_bottom(if wide { 4 } else { 0 });
+        for (label, factor, leading) in [
+            (&*imp.title_label, 2.0, 1.25),
+            (&*imp.subtitle_label, 1.2, 1.5),
+            (&*imp.album_label, 1.2, 1.5),
+        ] {
+            if wide {
+                let attrs = gtk::pango::AttrList::new();
+                let px = em * factor;
+                attrs.insert(gtk::pango::AttrSize::new_size_absolute(
+                    (px * f64::from(gtk::pango::SCALE)).round() as i32,
+                ));
+                label.set_attributes(Some(&attrs));
+                label.set_height_request((px * leading).round() as i32);
+            } else {
+                label.set_attributes(None);
+                label.set_height_request(-1);
+            }
+        }
+
+        let top = cover.map_or(0, |side| {
+            // Position the square alone. Text, translations and album availability
+            // must never move the artwork or the focus of the opposite column.
+            let middle = f64::from(height + WIDE_TOP - WIDE_BOTTOM) * 0.5;
+            let y = middle - 0.11 * f64::from(height) - f64::from(side) * 0.5;
+            // Some fonts exceed the nominal line height. Reserve the measured
+            // text and controls when a short window cannot fit the 11vh lift.
+            let (_, info, _, _) = imp.meta_text_box.measure(gtk::Orientation::Vertical, side);
+            let reserve = SHORT_WINDOW_RESERVE.max(COVER_INFO_GAP + info + WIDE_BOTTOM);
+            (y.round() as i32).clamp(0, (height - side - reserve).max(0))
+        });
+        imp.left_column.set_margin_top(top);
+    }
+
     fn apply_lyrics_layout_mode(&self) {
         let imp = self.imp();
         self.cancel_poster_animation();
@@ -2506,10 +2565,14 @@ impl HesperLyricsPage {
             imp.foreground_box.set_margin_bottom(0);
             imp.foreground_box.set_spacing(0);
             imp.body_box.set_orientation(gtk::Orientation::Horizontal);
-            imp.body_box.set_margin_start(WIDE_INSET);
-            imp.body_box.set_margin_end(WIDE_INSET);
+            imp.last_wide_height.set(vh);
+            self.position_wide_content(vh, (!poster_mode).then_some(target_cover_side));
             imp.left_column.set_vexpand(false);
-            imp.left_column.set_valign(gtk::Align::Center);
+            imp.left_column.set_valign(if poster_mode {
+                gtk::Align::Center
+            } else {
+                gtk::Align::Start
+            });
             if poster_mode {
                 imp.body_box.set_spacing(0);
                 imp.left_width_guide.set_content_width(0);
@@ -2524,13 +2587,15 @@ impl HesperLyricsPage {
             imp.meta_header_box
                 .set_orientation(gtk::Orientation::Vertical);
             imp.meta_header_box.set_halign(gtk::Align::Fill);
-            imp.meta_header_box.set_spacing(20);
+            imp.meta_header_box
+                .set_spacing(if poster_mode { 20 } else { COVER_INFO_GAP });
             imp.cover_frame
                 .remove_css_class("hesper-lyrics-artwork-compact");
             imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
         } else {
+            self.position_wide_content(vh, None);
             imp.last_left_col_w.set(0);
-            imp.last_col_gap.set(0);
+            imp.last_wide_height.set(0);
             imp.left_width_guide.set_content_width(0);
             imp.left_inner_box.set_size_request(-1, -1);
             self.apply_narrow_controls_layout(vw);
@@ -2543,8 +2608,6 @@ impl HesperLyricsPage {
                 .set_margin_bottom(if compact_header { 12 } else { 0 });
             imp.foreground_box.set_spacing(0);
             imp.body_box.set_orientation(gtk::Orientation::Vertical);
-            imp.body_box.set_margin_start(0);
-            imp.body_box.set_margin_end(0);
             if poster_mode {
                 let target_cover_side = compute_poster_cover_side(vw, vh);
                 imp.last_cover_side.set(target_cover_side);
@@ -3340,30 +3403,114 @@ mod tests {
                 imp.album_row.first_child().as_ref(),
                 Some(imp.album_label.upcast_ref())
             );
-            for width in [NARROW_LYRICS_WIDTH, 1280, 1920] {
-                allocate(width);
-                let m = compute_fullscreen_layout_metrics(width, 800);
+            assert_eq!(
+                lyrics.width(),
+                am_lyrics::layout_engine::FULLSCREEN_SPLIT_LYRICS_WIDTH
+            );
+            // Reference geometry from FullPlayer Classic, including a height-only
+            // resize at fixed width where the left column limits the cover.
+            for (width, height, side, center_y) in [
+                (880, 500, 250, 183.0_f32),
+                (880, 800, 255, 300.0),
+                (1120, 740, 347, 276.6),
+                (1120, 900, 347, 339.0),
+                (1280, 800, 400, 300.0),
+                (1440, 900, 450, 339.0),
+                (1920, 1080, 540, 409.2),
+                (2560, 1440, 720, 549.6),
+            ] {
+                page.prepare_for_window_size(width, height);
+                page.allocate(width, height, -1, None);
                 let slot = lyrics.compute_bounds(&page).unwrap();
-                if width == NARROW_LYRICS_WIDTH {
-                    assert_eq!(
-                        lyrics.width(),
-                        am_lyrics::layout_engine::FULLSCREEN_SPLIT_LYRICS_WIDTH
-                    );
-                }
                 let cover = imp.cover_frame.compute_bounds(&page).unwrap();
-                let meta = imp.meta_text_box.compute_bounds(&page).unwrap();
-                let x = WIDE_INSET + m.left_column_width + m.column_gap;
+                let title = imp.title_label.compute_bounds(&page).unwrap();
+                let artist = imp.subtitle_label.compute_bounds(&page).unwrap();
+                let left = (width as f32 * 0.45).round();
                 assert_eq!(
                     slot,
-                    graphene::Rect::new(x as f32, 0.0, (width - x - WIDE_INSET) as f32, 800.0)
+                    graphene::Rect::new(
+                        left,
+                        56.0,
+                        width as f32 - left - 80.0,
+                        height as f32 - 136.0
+                    )
                 );
-                assert_eq!(cover.width(), m.cover_side as f32);
-                let center = WIDE_INSET as f32 + m.left_column_width as f32 * 0.5;
-                assert!((cover.center().x() - center).abs() <= 0.5);
-                assert_eq!(meta.y() - cover.y() - cover.height(), 20.0);
-                let block_center = (cover.y() + meta.y() + meta.height()) * 0.5;
-                assert!((block_center - slot.center().y()).abs() <= 1.0);
+                assert_eq!((cover.width(), cover.height()), (side as f32, side as f32));
+                assert!((cover.center().x() - left * 0.5).abs() <= 0.5);
+                let info = imp.meta_text_box.compute_bounds(&page).unwrap();
+                let center_y =
+                    center_y.min(height as f32 - 80.0 - info.height() - 24.0 - side as f32 * 0.5);
+                assert!(
+                    (cover.center().y() - center_y).abs() <= 0.5,
+                    "{width}x{height} {cover:?}"
+                );
+                assert_eq!(title.y() - cover.y() - cover.height(), 24.0);
+                assert_eq!(title.x(), cover.x() + 8.0);
+                assert_eq!(artist.x(), title.x());
+                let em = (height as f32 * 14.0 / 1080.0).clamp(12.0, 16.0);
+                let badge = imp.quality_badge_button.compute_bounds(&page).unwrap();
+                assert_eq!(
+                    badge.y() - title.y() - title.height(),
+                    (em * 0.5).round() + 4.0
+                );
+                assert_eq!(
+                    artist.y() - badge.y() - badge.height(),
+                    (em * 0.5).round() + 4.0
+                );
+                assert!(
+                    imp.album_label
+                        .compute_bounds(&page)
+                        .unwrap()
+                        .bottom_left()
+                        .y()
+                        <= height as f32 - 80.0
+                );
             }
+        });
+    }
+
+    #[test]
+    fn wide_timed_lyric_centers_in_the_classic_viewport() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let page = HesperLyricsPage::new();
+            let clock = Arc::new(am_core::AtomicClockStore::new());
+            clock.publish(am_core::AudioClockSnapshot {
+                generation: 1,
+                logical_base_pts_ns: 2_000_000_000,
+                pw_rate_num: 1,
+                pw_rate_denom: 48_000,
+                sample_rate_hz: 48_000,
+                ..Default::default()
+            });
+            let lyrics = LyricsView::new(clock);
+            page.mount_lyrics_view(&lyrics);
+            lyrics.set_blend_plus_lighter(false);
+            lyrics.set_lyrics(Some(Arc::new(
+                am_lyrics::parse_ttml(
+                    "<tt><body><div><p begin='0s' end='4s'>Playing</p></div></body></tt>",
+                )
+                .unwrap(),
+            )));
+            page.bind_snapshot(&playing_snapshot("focus"));
+            page.set_has_lyrics(true);
+            let window = gtk::Window::builder().child(&page).build();
+            window.present();
+            for (width, height) in [(1280, 800), (1920, 1080)] {
+                page.prepare_for_window_size(width, height);
+                page.allocate(width, height, -1, None);
+                let snapshot = gtk::Snapshot::new();
+                lyrics.parent().unwrap().snapshot_child(&lyrics, &snapshot);
+                let ink = snapshot.to_node().unwrap().bounds();
+                let offset = lyrics.compute_bounds(&page).unwrap().y();
+                let expected = 56.0 + 0.35 * (height - 136) as f32;
+                // Pango's glyph ink is not perfectly symmetric around the line box.
+                assert!(
+                    (offset + ink.center().y() - expected).abs() < lyrics.main_font_px() * 0.15,
+                    "{width}x{height}: {ink:?} in viewport at {offset}, expected {expected}"
+                );
+            }
+            window.close();
         });
     }
 
@@ -4073,19 +4220,18 @@ mod tests {
         );
 
         assert!((280..=480).contains(&compute_lyrics_cover_side(1280, 800)));
-        assert_eq!(compute_lyrics_cover_side(800, 500), 280);
-        assert_eq!(compute_lyrics_cover_side(2560, 1440), 480);
+        assert_eq!(compute_lyrics_cover_side(880, 500), 250);
+        assert_eq!(compute_lyrics_cover_side(2560, 1440), 720);
 
         assert!(compute_poster_cover_side(960, 1040) > compute_lyrics_cover_side(960, 1040));
         assert!(compute_poster_cover_side(1280, 800) >= 400);
-        assert_eq!(compute_poster_cover_side(2560, 1440), 480);
+        assert_eq!(compute_poster_cover_side(2560, 1440), 720);
         assert!((180..=340).contains(&compute_poster_cover_side(640, 900)));
 
         let m = compute_fullscreen_layout_metrics(1280, 800);
-        let usable = 1280 - 2 * WIDE_INSET - m.column_gap;
-        assert!((m.left_column_width as f64 / usable as f64 - 0.45).abs() < 0.001);
-        assert!((40..=56).contains(&m.column_gap));
-        assert!((280..=480).contains(&m.cover_side));
+        assert_eq!(m.left_column_width, 576);
+        assert_eq!(m.column_gap, 0);
+        assert_eq!(m.cover_side, 400);
         assert_eq!(m.seek_bar_width, 400);
         assert_eq!(
             compute_fullscreen_layout_metrics(800, 600).seek_bar_width,

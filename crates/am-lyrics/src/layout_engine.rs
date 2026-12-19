@@ -19,12 +19,12 @@ use crate::word_anim::{
     split_syllables_for_line,
 };
 
-pub const ALIGN_POSITION: f64 = 0.5;
+pub const ALIGN_POSITION: f64 = 0.35;
 const NARROW_FULLSCREEN_ALIGN_POSITION: f64 = 0.19;
 pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 34;
 /// Window and lyric column widths at the switch to the two-column layout.
 pub const FULLSCREEN_SPLIT_WIDTH: i32 = 880;
-pub const FULLSCREEN_SPLIT_LYRICS_WIDTH: i32 = 436;
+pub const FULLSCREEN_SPLIT_LYRICS_WIDTH: i32 = 404;
 const UNSYNCED_FONT_SCALE: f32 = 0.73;
 pub(crate) const LINE_PAD_EM: f32 = 0.42;
 pub const OVERSCAN_PX: f64 = 300.0;
@@ -1256,9 +1256,9 @@ mod tests {
         engine.calculator.set_heights(&[60.0; 10]);
 
         for (narrow, focus_y, max_scroll) in [
-            (false, 400.0, 625.0),
+            (false, 280.0, 505.0),
             (true, 152.0, 377.0),
-            (false, 400.0, 625.0),
+            (false, 280.0, 505.0),
         ] {
             engine.set_narrow_fullscreen_layout(narrow);
             let calc = &mut engine.calculator;
