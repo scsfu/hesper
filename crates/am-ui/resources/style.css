@@ -804,6 +804,13 @@ button.hesper-collection-play:hover {
   background-color: mix(var(--accent-bg-color), black, 0.08);
 }
 
+/* Keep digits, separators and CJK on one face. Fallback fonts with different
+ * ascents otherwise shift both the header baseline and footer line spacing. */
+.hesper-collection-metadata-flow,
+.hesper-collection-footer-line {
+  font-family: "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif;
+}
+
 .hesper-collection-metadata,
 .hesper-collection-meta-item,
 .hesper-collection-meta-sep,
@@ -824,6 +831,10 @@ button.hesper-collection-play:hover {
 
 .hesper-collection-meta-sep {
   opacity: 0.50;
+}
+
+.hesper-collection-audio-badge > :first-child {
+  transform: translateY(0.5px);
 }
 
 flowbox.hesper-collection-metadata-flow {
@@ -874,7 +885,7 @@ label.hesper-collection-description-more {
 
 .hesper-collection-footer-line {
   font-size: 13px;
-  line-height: 1.12;
+  line-height: 1.0;
   min-height: 16px;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";

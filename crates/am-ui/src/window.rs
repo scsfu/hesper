@@ -4882,21 +4882,15 @@ impl HesperWindow {
         subtitle: Option<&str>,
         full_text: &str,
     ) -> adw::Dialog {
-        let win_w = self.width().max(560);
         let win_h = self.height().max(520);
-        let target_w = (win_w - 48).clamp(320, 540);
+        let target_w = (self.width() - 48).clamp(320, 540);
         let max_dialog_h = ((f64::from(win_h) * 0.70).round() as i32).clamp(260, 560);
-        let max_scroll_h = (max_dialog_h - 96).max(160);
 
-        let dialog = adw::Dialog::builder()
-            .content_width(target_w)
-            .follows_content_size(true)
-            .build();
+        let dialog = adw::Dialog::builder().content_width(target_w).build();
         dialog.add_css_class("hesper-description-dialog");
         dialog.add_css_class("hesper-m3-dialog");
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        root.set_width_request(target_w);
         root.add_css_class("hesper-dialog-sheet-content");
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -4904,6 +4898,10 @@ impl HesperWindow {
         title_col.set_hexpand(true);
         let title_lbl = gtk::Label::builder()
             .label(title)
+            .tooltip_text(title)
+            .width_chars(1)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .lines(2)
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -4943,6 +4941,7 @@ impl HesperWindow {
             .label(full_text)
             .xalign(0.0)
             .yalign(0.0)
+            .valign(gtk::Align::Start)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
             .margin_end(12)
@@ -4952,18 +4951,26 @@ impl HesperWindow {
             .build();
         body_lbl.add_css_class("hesper-dialog-body");
 
+        // Album dialogs add a subtitle and can wrap their title. Reserve the
+        // measured header, 24px sheet padding and 12px gap before capping the body.
+        let content_width = target_w - 48;
+        let header_h = header.measure(gtk::Orientation::Vertical, content_width).0;
+        let viewport = gtk::Viewport::builder()
+            .scroll_to_focus(false)
+            .child(&body_lbl)
+            .build();
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_width((target_w - 48).max(260))
             .propagate_natural_height(true)
-            .max_content_height(max_scroll_h)
+            .max_content_height((max_dialog_h - 48 - 12 - header_h).max(120))
             .overlay_scrolling(true)
             .hexpand(true)
-            .child(&body_lbl)
+            .child(&viewport)
             .build();
         root.append(&scroll);
 
         dialog.set_child(Some(&root));
+        dialog.set_focus(Some(&close_btn));
         dialog
     }
 
@@ -11573,6 +11580,140 @@ mod tests {
                 if item.kind == SearchResultKind::Artist && item.id == "r.saved"
             ));
             assert_eq!(open_artist_picker(&other_grid), picker);
+            win.close();
+        });
+    }
+
+    #[test]
+    fn album_metadata_keeps_mixed_scripts_on_the_same_baseline() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperAlbumMetaTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            let footer = &imp.collection_footer_meta;
+            footer.set_visible(true);
+            let scale = gtk::pango::SCALE as f32;
+            for text in [
+                "2025-01-02\n12 首歌曲 · 43:13\n℗ 2025 Example Records",
+                "2025-01-02\n12 songs · 43:13\n℗ 2025 Example Records",
+                "2025年1月2日\n12 首歌曲 · 43:13\n℗ 2025 中文 Records",
+            ] {
+                footer.set_label(text);
+                footer.allocate(460, 100, -1, None);
+                let layout = footer.layout();
+                assert_eq!(layout.line_count(), 3);
+                let mut iter = layout.iter();
+                let first = iter.baseline();
+                assert!(iter.next_line());
+                let middle = iter.baseline();
+                assert!(iter.next_line());
+                let last = iter.baseline();
+                let delta = ((middle - first) - (last - middle)).abs() as f32 / scale;
+                assert!(delta <= 0.5, "uneven leading for {text:?}: {delta}px");
+            }
+            win.render_collection_metadata_flow(
+                &["流派".into(), "2024".into()],
+                &["lossless".into()],
+            );
+            let flow = &imp.collection_metadata_flow;
+            let cell = |index| flow.child_at_index(index).unwrap().child().unwrap();
+            let genre = cell(0).first_child().and_downcast::<gtk::Label>().unwrap();
+            let year = cell(1).first_child().and_downcast::<gtk::Label>().unwrap();
+            let icon = cell(2).first_child().unwrap().first_child().unwrap();
+            let badge = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            let dot = cell(0).last_child().and_downcast::<gtk::Label>().unwrap();
+            badge.set_label(
+                CollectionAudioBadgeKind::Lossless.label_for(am_core::ResolvedLanguage::ZhCn),
+            );
+            flow.allocate(
+                460,
+                flow.measure(gtk::Orientation::Vertical, 460).1,
+                -1,
+                None,
+            );
+            let icon_y = icon.compute_bounds(&**flow).unwrap().center().y();
+            let baseline = |label: &gtk::Label| {
+                label.compute_bounds(&**flow).unwrap().y()
+                    + label.layout_offsets().1 as f32
+                    + label.layout().baseline() as f32 / scale
+            };
+            for label in [&genre, &year, &dot, &badge] {
+                let layout = label.layout();
+                let ink = layout.extents().0;
+                let ink_y = baseline(label)
+                    + (ink.y() + ink.height() / 2 - layout.baseline()) as f32 / scale;
+                assert!((baseline(label) - baseline(&year)).abs() <= 0.5);
+                assert!(
+                    (ink_y - icon_y).abs() <= 0.75,
+                    "{:?}: {ink_y} vs icon {icon_y}",
+                    label.label()
+                );
+            }
+            win.close();
+        });
+    }
+
+    #[test]
+    fn album_and_artist_descriptions_keep_the_header_clear_while_scrolling() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperDescriptionScroll")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            let title = "A Long Chinese Album 中文测试示例 ".repeat(32);
+            let text = "简介开头 A long description 多行长正文，滚动到底部。\n".repeat(40);
+            imp.collection_title_label.set_label(&title);
+            imp.collection_subtitle_label.set_label("流行 · 2025");
+            imp.current_collection_description
+                .replace(Some(text.clone()));
+            win.present();
+            for (width, album) in [(500, true), (500, false), (1280, true)] {
+                win.allocate(width, 520, -1, None);
+                let dialog = if album {
+                    win.build_collection_description_dialog().unwrap()
+                } else {
+                    win.build_long_text_dialog(&title, None, text.trim())
+                };
+                dialog.present(Some(&win));
+                win.allocate(width, 520, -1, None);
+                let root = dialog.child().unwrap();
+                let header = root.first_child().unwrap();
+                let body = root
+                    .last_child()
+                    .and_downcast::<gtk::ScrolledWindow>()
+                    .unwrap();
+                let viewport = body.child().and_downcast::<gtk::Viewport>().unwrap();
+                let label = viewport.child().and_downcast::<gtk::Label>().unwrap();
+                let bounds = root.compute_bounds(&root).unwrap();
+                let head = header.compute_bounds(&root).unwrap();
+                let scroll = viewport.compute_bounds(&root).unwrap();
+                assert!(bounds.width() <= 540.0 && bounds.height() <= 520.0);
+                assert_eq!(head.y() - bounds.y(), 24.0);
+                assert_eq!(scroll.x() - bounds.x(), 24.0);
+                assert_eq!(bounds.top_right().x() - scroll.top_right().x(), 24.0);
+                assert_eq!(bounds.bottom_left().y() - scroll.bottom_left().y(), 24.0);
+                assert_eq!(scroll.y() - head.bottom_left().y(), 12.0);
+                assert_eq!(viewport.width() - label.width(), 12);
+                let adj = body.vadjustment();
+                assert_eq!(adj.value(), 0.0);
+                assert!(adj.page_size() >= 120.0 && adj.upper() > adj.page_size());
+                let text = label.compute_bounds(&viewport).unwrap();
+                assert!(text.y() >= 2.0);
+                adj.set_value(adj.upper() - adj.page_size());
+                assert!(adj.value() > 0.0);
+                assert!(text.bottom_left().y() - adj.value() as f32 <= scroll.height() - 2.0);
+                assert_eq!(header.compute_bounds(&root).unwrap(), head);
+                dialog.force_close();
+            }
             win.close();
         });
     }
