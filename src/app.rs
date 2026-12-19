@@ -54,8 +54,8 @@ use am_ui::{
     CollectionViewModel, DiscoveryCardItem, DiscoveryCardKind, EntityRatingKind, HesperWindow,
     HomePageViewModel, LibraryTab, LibraryViewModel, NewPageViewModel, OffsetState, PalettePair,
     RadioPageViewModel, SearchLandingViewModel, SearchResultItem, SearchResultKind, SidebarPage,
-    SidebarPlaylistItem, TrackListItem, TrackMenuCapabilities, TrackQualityState, UiAction,
-    WrapperHealth, format_duration_ms, present_hires_guide_dialog, validate_wrapper_loopback_url,
+    SidebarPlaylistItem, TrackCredits, TrackListItem, TrackMenuCapabilities, TrackQualityState,
+    UiAction, WrapperHealth, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
 use gtk4 as gtk;
 use gtk4::{gdk, glib, prelude::*};
@@ -532,9 +532,6 @@ enum BackendAction {
     CopyTrackLink {
         track_id: String,
     },
-    RequestTrackInfo {
-        track_id: String,
-    },
     CreateTrackStation {
         track_id: String,
     },
@@ -882,9 +879,9 @@ enum UiUpdate {
         text: String,
         toast: String,
     },
-    ShowTrackInfo {
-        title: String,
-        body: String,
+    ShowTrackCredits {
+        basic: TrackCredits,
+        pending: Option<async_channel::Receiver<TrackCredits>>,
     },
     ShowPlaylistPicker {
         track_id: String,
@@ -2063,11 +2060,8 @@ fn wire_glib_event_loops(
                 UiAction::CopyTrackEmbedCode { track_id } => {
                     let _ = backend_act.try_send(BackendAction::CopyTrackEmbedCode { track_id });
                 }
-                UiAction::ViewTrackCredits { track_id } => {
+                UiAction::ViewTrackCredits { track_id } | UiAction::OpenTrackInfo { track_id } => {
                     let _ = backend_act.try_send(BackendAction::ViewTrackCredits { track_id });
-                }
-                UiAction::OpenTrackInfo { track_id } => {
-                    let _ = backend_act.try_send(BackendAction::RequestTrackInfo { track_id });
                 }
                 UiAction::CreateTrackStation { track_id } => {
                     let _ = backend_act.try_send(BackendAction::CreateTrackStation { track_id });
@@ -2623,8 +2617,8 @@ fn wire_glib_event_loops(
                     win.clipboard().set_text(&text);
                     win.show_toast(&toast);
                 }
-                UiUpdate::ShowTrackInfo { title, body } => {
-                    present_track_info_dialog(&win, &title, &body);
+                UiUpdate::ShowTrackCredits { basic, pending } => {
+                    win.present_track_credits_dialog(basic, pending);
                 }
                 UiUpdate::ShowPlaylistPicker {
                     track_id,
@@ -2726,10 +2720,6 @@ fn present_sleep_timer_dialog(
 
     dialog.set_extra_child(Some(&list_box));
     dialog.present(Some(win));
-}
-
-fn present_track_info_dialog(win: &HesperWindow, title: &str, body: &str) {
-    win.present_track_credits_dialog(title, body);
 }
 
 fn present_playlist_picker_dialog(
@@ -9428,24 +9418,41 @@ async fn run_backend_coordinator(
                         #[cfg(not(feature = "online"))]
                         let _ = track_id;
                     }
-                    BackendAction::ViewTrackCredits { track_id }
-                    | BackendAction::RequestTrackInfo { track_id } => {
-                        let snap = engine.controller().snapshot();
-                        let track_opt = queue_engine
-                            .current_track()
-                            .filter(|t| t.id == track_id)
-                            .or_else(|| search_song_cache.get(&track_id))
-                            .or_else(|| queue_engine.current_track());
-                        let (title, body) = build_track_info_dialog_text(
-                            track_opt,
-                            &snap,
-                            &track_id,
-                            #[cfg(feature = "online")]
-                            current_online_plan.as_ref().and_then(|(id, plan)| {
-                                (id == &track_id).then_some(plan.quality_tier)
-                            }),
-                        );
-                        let _ = ui_tx.send(UiUpdate::ShowTrackInfo { title, body }).await;
+                    BackendAction::ViewTrackCredits { track_id } => {
+                        let track = search_song_cache.get(&track_id).or_else(|| {
+                            queue_engine.queue().iter().chain(queue_engine.history())
+                                .find(|track| track.id == track_id)
+                        });
+                        let basic = basic_track_credits(&track_id, track, &engine.controller().snapshot());
+                        #[cfg(feature = "online")]
+                        let pending = amp_client.as_ref()
+                            .filter(|_| track_id.starts_with("i.") || (!track_id.is_empty()
+                                && track_id.bytes().all(|b| b.is_ascii_digit())))
+                            .map(|amp| {
+                                let amp = Arc::clone(amp);
+                                let sf = storefront.clone();
+                                let ui = ui_tx.clone();
+                                let mut credits = basic.clone();
+                                // Each dialog owns its reply. A late response can't reopen a closed
+                                // dialog or replace the credits of another song.
+                                let (tx, rx) = async_channel::bounded(1);
+                                tokio::spawn(async move {
+                                    match amp.fetch_song_credits(&sf, &track_id).await {
+                                        Ok(result) => {
+                                            apply_song_credits(&mut credits, result);
+                                            let _ = tx.send(credits).await;
+                                        }
+                                        Err(error) if error.is_auth_expired() => {
+                                            let _ = ui.send(UiUpdate::Toast(error.user_toast_message())).await;
+                                        }
+                                        Err(_) => {} // Keep the cached metadata visible.
+                                    }
+                                });
+                                rx
+                            });
+                        #[cfg(not(feature = "online"))]
+                        let pending = None;
+                        let _ = ui_tx.send(UiUpdate::ShowTrackCredits { basic, pending }).await;
                     }
                     BackendAction::CreateTrackStation { track_id } => {
                         #[cfg(feature = "online")]
@@ -12674,95 +12681,57 @@ fn spawn_interactive_worker(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_track_info_dialog_text(
+fn basic_track_credits(
+    id: &str,
     track: Option<&QueueTrack>,
     snap: &PlaybackSnapshot,
-    fallback_track_id: &str,
-    #[cfg(feature = "online")] quality_tier: Option<OnlineQualityTier>,
-) -> (String, String) {
-    let title = track
-        .map(|t| t.title.clone())
-        .or_else(|| snap.current_track.as_ref().map(|m| m.title.clone()))
-        .unwrap_or_else(|| "曲目信息".to_string());
-    let artist = track
-        .map(|t| t.artist.as_str())
-        .or_else(|| snap.current_track.as_ref().map(|m| m.artist.as_str()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("未知艺人");
-    let album = track
-        .map(|t| t.album.as_str())
-        .or_else(|| snap.current_track.as_ref().map(|m| m.album.as_str()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("未知专辑");
-    let duration_ms = track
-        .map(|t| t.duration_ms)
-        .filter(|&d| d > 0)
-        .or_else(|| snap.current_track.as_ref().map(|m| m.duration_ms))
-        .unwrap_or(0);
-    let track_id = track
-        .map(|t| t.id.as_str())
-        .or_else(|| snap.current_track.as_ref().map(|m| m.track_id.as_str()))
-        .unwrap_or(fallback_track_id);
+) -> TrackCredits {
+    if let Some(track) = track {
+        return TrackCredits {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            artwork_url: track.artwork_url.clone(),
+            ..Default::default()
+        };
+    }
+    let current = snap.current_track.as_ref().filter(|t| t.track_id == id);
+    TrackCredits {
+        title: current.map_or_else(|| id.to_owned(), |t| t.title.clone()),
+        artist: current.map(|t| t.artist.clone()).unwrap_or_default(),
+        album: current.map(|t| t.album.clone()).unwrap_or_default(),
+        ..Default::default()
+    }
+}
 
-    let quality = {
-        #[cfg(feature = "online")]
-        {
-            match quality_tier {
-                Some(OnlineQualityTier::HiResAlac {
-                    sample_rate_hz,
-                    bit_depth,
-                }) => format!("Hi-Res Lossless · ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
-                Some(OnlineQualityTier::LosslessAlac {
-                    sample_rate_hz,
-                    bit_depth,
-                }) => format!("Lossless · ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
-                Some(OnlineQualityTier::Aac256Fallback) => "AAC 256 kbps Fallback".to_string(),
-                Some(OnlineQualityTier::DolbyAtmosEac3 { channels }) => {
-                    format!("Dolby Atmos · E-AC-3 JOC ({channels}ch / 48000Hz)")
-                }
-                None => snap
-                    .current_track
-                    .as_ref()
-                    .map(|m| format!("{} {}bit/{}Hz", m.codec, m.bit_depth, m.sample_rate_hz))
-                    .unwrap_or_else(|| "未播放 / 待解析".to_string()),
-            }
-        }
-        #[cfg(not(feature = "online"))]
-        {
-            snap.current_track
-                .as_ref()
-                .map(|m| format!("{} {}bit/{}Hz", m.codec, m.bit_depth, m.sample_rate_hz))
-                .unwrap_or_else(|| "本地曲目".to_string())
-        }
+#[cfg(feature = "online")]
+fn apply_song_credits(credits: &mut TrackCredits, result: am_api::amp::SongCredits) {
+    let song = result.song;
+    credits.title = song.name;
+    credits.artist = song.artist_name;
+    if !song.album_name.is_empty() {
+        credits.album = song.album_name;
+    }
+    if song.artwork_url.is_some() {
+        credits.artwork_url = song.artwork_url;
+    }
+    credits.release_date = result.release_date;
+    let separator = match am_core::active_language() {
+        am_core::ResolvedLanguage::ZhCn => "、",
+        am_core::ResolvedLanguage::En => ", ",
     };
-
-    let sink = if snap.active_sink_name.is_empty() {
-        "默认输出设备"
-    } else {
-        snap.active_sink_name.as_str()
-    };
-    let bit_perfect = match &snap.badge {
-        BitPerfectBadge::BitPerfect { rate_hz, bit_depth } => {
-            format!("是（{bit_depth}bit/{rate_hz} Hz 原生锁定）")
-        }
-        BitPerfectBadge::NonBitPerfect {
-            track_hz,
-            output_hz,
-            reason,
-        } => format!("否（{track_hz} Hz -> {output_hz} Hz，{reason:?}）"),
-        BitPerfectBadge::PassthroughIec61937 { carrier_hz } => {
-            format!("直通 IEC61937（{carrier_hz} Hz）")
-        }
-        BitPerfectBadge::AtmosRendered { renderer } => format!("空间渲染（{renderer}）"),
-        BitPerfectBadge::Inactive => "未激活".to_string(),
-    };
-
-    let body = format!(
-        "艺人：{artist}\n专辑：{album}\n时长：{}\n曲目 ID：{track_id}\n音质流：{quality}\n输出设备：{sink}\nBit-Perfect：{bit_perfect}",
-        format_duration_ms(duration_ms)
-    );
-    (title, body)
+    credits.groups = result
+        .groups
+        .into_iter()
+        .map(|group| am_ui::TrackCreditGroup {
+            title: group.title,
+            members: group
+                .artists
+                .into_iter()
+                .map(|person| (person.name, person.roles.join(separator)))
+                .collect(),
+        })
+        .collect();
 }
 
 #[cfg(feature = "online")]
@@ -12860,8 +12829,30 @@ fn build_track_quality_state(
             }
         })
         .collect();
+    // During a pending switch the selected option can differ from the resolved stream.
+    let stream_description = match plan.quality_tier {
+        OnlineQualityTier::HiResAlac {
+            sample_rate_hz,
+            bit_depth,
+        } => format!(
+            "Hi-Res ALAC {bit_depth}-bit / {}",
+            format_sample_rate_khz(sample_rate_hz)
+        ),
+        OnlineQualityTier::LosslessAlac {
+            sample_rate_hz,
+            bit_depth,
+        } => format!(
+            "Lossless ALAC {bit_depth}-bit / {}",
+            format_sample_rate_khz(sample_rate_hz)
+        ),
+        OnlineQualityTier::Aac256Fallback => "AAC 256 kbps Fallback".to_string(),
+        OnlineQualityTier::DolbyAtmosEac3 { channels } => {
+            format!("Dolby Atmos · E-AC-3 JOC ({channels}ch / 48 kHz)")
+        }
+    };
     TrackQualityState {
         track_id: track_id.to_string(),
+        stream_description,
         switching,
         options,
     }
@@ -13128,20 +13119,7 @@ async fn start_track_session_with_quality(
             Ok(plan) => {
                 *current_online_plan = Some((track.id.clone(), Arc::clone(&plan)));
                 let quality_state = build_track_quality_state(&track.id, &plan, None, false);
-                let _ = ui_tx
-                    .send(UiUpdate::TrackQualityState(Some(quality_state)))
-                    .await;
-
                 let tier_label = match plan.quality_tier {
-                    OnlineQualityTier::HiResAlac {
-                        sample_rate_hz,
-                        bit_depth,
-                    } => format!("Hi-Res ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
-                    OnlineQualityTier::LosslessAlac {
-                        sample_rate_hz,
-                        bit_depth,
-                    } => format!("Lossless ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
-                    OnlineQualityTier::Aac256Fallback => "AAC 256 kbps Fallback".to_string(),
                     OnlineQualityTier::DolbyAtmosEac3 { channels } => {
                         let orender_ready = am_audio::OrenderDiscovery::probe().is_ready();
                         let allow_passthrough = engine.hdmi_passthrough_enabled();
@@ -13161,10 +13139,14 @@ async fn start_track_session_with_quality(
                             am_core::AudioFallbackState::CoreEac3PcmFallback { .. } => {
                                 format!("Dolby Atmos ({channels}ch · 5.1 Core PCM Fallback)")
                             }
-                            _ => format!("Dolby Atmos E-AC-3 JOC ({channels}ch)"),
+                            _ => quality_state.stream_description.clone(),
                         }
                     }
+                    _ => quality_state.stream_description.clone(),
                 };
+                let _ = ui_tx
+                    .send(UiUpdate::TrackQualityState(Some(quality_state)))
+                    .await;
                 let _ = ui_tx
                     .send(UiUpdate::Status(format!(
                         "Playing \"{}\" · {tier_label}",
@@ -14978,6 +14960,36 @@ mod live_tests {
             parsed.timing_mode,
             parsed.lines.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod track_credit_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_never_substitutes_an_unrelated_playing_track() {
+        let snapshot = PlaybackSnapshot {
+            current_track: Some(TrackMetadata {
+                track_id: "123".into(),
+                title: "Playing song".into(),
+                artist: "Playing artist".into(),
+                album: "Playing album".into(),
+                codec: "FLAC".into(),
+                sample_rate_hz: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                duration_ms: 90_000,
+            }),
+            ..Default::default()
+        };
+        let other = basic_track_credits("456", None, &snapshot);
+        assert_eq!(other.title, "456");
+        assert!(other.artist.is_empty() && other.album.is_empty());
+        let playing = basic_track_credits("123", None, &snapshot);
+        assert_eq!(playing.title, "Playing song");
+        assert_eq!(playing.artist, "Playing artist");
+        assert!(playing.groups.is_empty());
     }
 }
 

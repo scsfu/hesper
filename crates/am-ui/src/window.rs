@@ -37,6 +37,8 @@ use crate::player_bar::{
 
 mod context_menu;
 mod cover_grid;
+mod credits;
+pub use credits::{TrackCreditGroup, TrackCredits};
 mod library_artists;
 mod library_pagination;
 mod track_table;
@@ -4979,142 +4981,6 @@ impl HesperWindow {
         if let Some(dialog) = self.build_collection_description_dialog() {
             dialog.present(Some(self));
         }
-    }
-
-    /// 构建并展示「查看制作人员 / 歌曲信息」M3 弹窗：
-    /// 460px 统一宽度、左对齐键值两列网格、长值优雅换行，右上角圆形关闭按钮（无底部宽关闭按钮）。
-    pub fn build_track_credits_dialog(&self, title: &str, body: &str) -> adw::Dialog {
-        let win_w = self.width().max(520);
-        let win_h = self.height().max(520);
-        let target_w = (win_w - 48).clamp(320, 460);
-        let max_dialog_h = ((f64::from(win_h) * 0.70).round() as i32).clamp(260, 540);
-        let max_scroll_h = (max_dialog_h - 104).max(160);
-
-        let dialog = adw::Dialog::builder()
-            .content_width(target_w)
-            .follows_content_size(true)
-            .build();
-        dialog.add_css_class("hesper-credits-dialog");
-        dialog.add_css_class("hesper-m3-dialog");
-
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
-        root.set_width_request(target_w);
-        root.add_css_class("hesper-dialog-sheet-content");
-
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        let title_col = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        title_col.set_hexpand(true);
-        let title_lbl = gtk::Label::builder()
-            .label(title)
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .lines(2)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .build();
-        title_lbl.add_css_class("hesper-dialog-title");
-        title_col.append(&title_lbl);
-
-        let credits_label = am_core::tr("View Credits");
-        if title.trim() != credits_label {
-            let sub_lbl = gtk::Label::builder()
-                .label(credits_label)
-                .xalign(0.0)
-                .single_line_mode(true)
-                .build();
-            sub_lbl.add_css_class("hesper-dialog-subtitle");
-            title_col.append(&sub_lbl);
-        }
-        header.append(&title_col);
-
-        let close_btn = gtk::Button::builder()
-            .icon_name("window-close-symbolic")
-            .tooltip_text(am_core::tr("Close"))
-            .valign(gtk::Align::Start)
-            .focus_on_click(false)
-            .build();
-        close_btn.add_css_class("flat");
-        close_btn.add_css_class("circular");
-        close_btn.add_css_class("hesper-dialog-close-btn");
-        let dialog_weak = dialog.downgrade();
-        close_btn.connect_clicked(move |_| {
-            if let Some(d) = dialog_weak.upgrade() {
-                d.close();
-            }
-        });
-        header.append(&close_btn);
-        root.append(&header);
-
-        let rows_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        rows_box.set_hexpand(true);
-        rows_box.add_css_class("hesper-credits-grid-card");
-
-        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let split = line.split_once('：').or_else(|| line.split_once(':'));
-            if let Some((raw_k, raw_v)) = split {
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-                row.set_hexpand(true);
-
-                let key_lbl = gtk::Label::builder()
-                    .label(raw_k.trim())
-                    .xalign(0.0)
-                    .yalign(0.0)
-                    .halign(gtk::Align::Start)
-                    .valign(gtk::Align::Start)
-                    .width_request(84)
-                    .single_line_mode(true)
-                    .build();
-                key_lbl.add_css_class("hesper-credits-key");
-
-                let val_lbl = gtk::Label::builder()
-                    .label(raw_v.trim())
-                    .xalign(0.0)
-                    .yalign(0.0)
-                    .halign(gtk::Align::Fill)
-                    .valign(gtk::Align::Start)
-                    .hexpand(true)
-                    .wrap(true)
-                    .wrap_mode(gtk::pango::WrapMode::WordChar)
-                    .selectable(true)
-                    .build();
-                val_lbl.add_css_class("hesper-credits-value");
-
-                row.append(&key_lbl);
-                row.append(&val_lbl);
-                rows_box.append(&row);
-            } else {
-                let full_lbl = gtk::Label::builder()
-                    .label(line)
-                    .xalign(0.0)
-                    .yalign(0.0)
-                    .hexpand(true)
-                    .wrap(true)
-                    .wrap_mode(gtk::pango::WrapMode::WordChar)
-                    .selectable(true)
-                    .build();
-                full_lbl.add_css_class("hesper-credits-value");
-                rows_box.append(&full_lbl);
-            }
-        }
-
-        let scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_width((target_w - 48).max(260))
-            .propagate_natural_height(true)
-            .max_content_height(max_scroll_h)
-            .overlay_scrolling(true)
-            .hexpand(true)
-            .child(&rows_box)
-            .build();
-        root.append(&scroll);
-
-        dialog.set_child(Some(&root));
-        dialog
-    }
-
-    pub fn present_track_credits_dialog(&self, title: &str, body: &str) {
-        let dialog = self.build_track_credits_dialog(title, body);
-        dialog.present(Some(self));
     }
 
     fn set_collection_artist_links(&self, col: &CollectionViewModel) -> bool {
@@ -16543,6 +16409,7 @@ mod tests {
             win.set_audio_quality_priority(am_core::AudioQualityPriority::HiResLossless);
             win.set_track_quality_state(Some(&crate::TrackQualityState {
                 track_id: "track-q".to_string(),
+                stream_description: "ALAC 24-bit / 192 kHz".to_string(),
                 switching: false,
                 options: vec![
                     crate::TrackQualityOption {

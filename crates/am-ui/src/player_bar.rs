@@ -31,6 +31,8 @@ pub struct TrackQualityOption {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackQualityState {
     pub track_id: String,
+    /// 当前已解析的流，切换时仍与实际播放档位一致。
+    pub stream_description: String,
     pub switching: bool,
     pub options: Vec<TrackQualityOption>,
 }
@@ -319,6 +321,8 @@ mod imp {
         #[template_child]
         pub quality_explanation_label: TemplateChild<gtk::Label>,
         #[template_child]
+        pub quality_route_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub quality_switcher_sep: TemplateChild<gtk::Separator>,
         #[template_child]
         pub quality_switcher_section: TemplateChild<gtk::Box>,
@@ -358,6 +362,8 @@ mod imp {
         pub last_badge: RefCell<BitPerfectBadge>,
         pub last_error: RefCell<Option<PlaybackError>>,
         pub track_quality_state: RefCell<Option<TrackQualityState>>,
+        pub decoded_stream: RefCell<Option<String>>,
+        pub active_sink_name: RefCell<String>,
     }
 
     impl Default for HesperPlayerBar {
@@ -390,6 +396,7 @@ mod imp {
                 badge_label: Default::default(),
                 quality_headline_label: Default::default(),
                 quality_explanation_label: Default::default(),
+                quality_route_label: Default::default(),
                 quality_switcher_sep: Default::default(),
                 quality_switcher_section: Default::default(),
                 quality_switcher_heading: Default::default(),
@@ -417,6 +424,8 @@ mod imp {
                 last_badge: RefCell::new(BitPerfectBadge::Inactive),
                 last_error: RefCell::new(None),
                 track_quality_state: RefCell::new(None),
+                decoded_stream: RefCell::default(),
+                active_sink_name: RefCell::default(),
             }
         }
     }
@@ -811,7 +820,33 @@ impl HesperPlayerBar {
         self.render_track_quality_switcher();
     }
 
+    fn render_quality_route(&self) {
+        let imp = self.imp();
+        let state = imp.track_quality_state.borrow();
+        let decoded = imp.decoded_stream.borrow();
+        let stream = state
+            .as_ref()
+            .filter(|s| imp.current_track_id.borrow().as_ref() == Some(&s.track_id))
+            .map(|s| s.stream_description.as_str())
+            .or(decoded.as_deref())
+            .unwrap_or("—");
+        let sink_name = imp.active_sink_name.borrow();
+        let sink = if sink_name.is_empty() {
+            am_core::tr("Default PipeWire Sink")
+        } else {
+            sink_name.as_str()
+        };
+        let route = match am_core::active_language() {
+            am_core::ResolvedLanguage::ZhCn => format!("音质流：{stream}\n输出设备：{sink}"),
+            am_core::ResolvedLanguage::En => {
+                format!("Audio stream: {stream}\nOutput device: {sink}")
+            }
+        };
+        imp.quality_route_label.set_label(&route);
+    }
+
     fn render_track_quality_switcher(&self) {
+        self.render_quality_route();
         let imp = self.imp();
         while let Some(child) = imp.quality_options_box.first_child() {
             imp.quality_options_box.remove(&child);
@@ -939,6 +974,24 @@ impl HesperPlayerBar {
             imp.clock_sampler.borrow_mut().reset();
             imp.has_valid_clock_sample.set(false);
         }
+
+        imp.active_sink_name.replace(snap.active_sink_name.clone());
+        // Restored sessions have estimated metadata until the decoder reports real channels.
+        let decoded_stream = snap
+            .current_track
+            .as_ref()
+            .filter(|t| t.channels > 0)
+            .map(|t| {
+                let codec = t.codec.to_ascii_uppercase();
+                let rate = crate::badges::format_khz(t.sample_rate_hz);
+                if t.bit_depth > 0 {
+                    format!("{codec} {}-bit / {rate} kHz", t.bit_depth)
+                } else {
+                    format!("{codec} / {rate} kHz")
+                }
+            });
+        imp.decoded_stream.replace(decoded_stream);
+        self.render_quality_route();
 
         if let Some(track) = &snap.current_track {
             imp.track_title_label.set_label(&track.title);
@@ -1240,6 +1293,59 @@ mod tests {
     }
 
     #[test]
+    fn quality_popover_tracks_resolved_stream_device_and_decoder_fallback() {
+        crate::run_gtk_test(|| {
+            let bar = HesperPlayerBar::new();
+            let imp = bar.imp();
+            let mut snapshot = PlaybackSnapshot {
+                state: PlaybackState::Playing,
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: "song".into(),
+                    title: "Title".into(),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    codec: "alac".into(),
+                    sample_rate_hz: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    duration_ms: 180_000,
+                }),
+                badge: BitPerfectBadge::BitPerfect {
+                    rate_hz: 96_000,
+                    bit_depth: 24,
+                },
+                active_sink_name: "USB DAC & Headphones".into(),
+                ..Default::default()
+            };
+            bar.bind_snapshot(&snapshot);
+            bar.set_track_quality_state(Some(&TrackQualityState {
+                track_id: "song".into(),
+                stream_description: "Hi-Res ALAC 24-bit / 96 kHz".into(),
+                ..Default::default()
+            }));
+            let route = imp.quality_route_label.label();
+            assert!(route.contains("Hi-Res ALAC 24-bit / 96 kHz"));
+            assert!(route.contains("USB DAC & Headphones"));
+            assert_eq!(
+                imp.quality_headline_label.label(),
+                describe_badge(&snapshot.badge).headline
+            );
+
+            let track = snapshot.current_track.as_mut().unwrap();
+            track.track_id = "local".into();
+            track.codec = "flac".into();
+            snapshot.active_sink_name.clear();
+            bar.bind_snapshot(&snapshot);
+            let route = imp.quality_route_label.label();
+            assert!(!route.contains("ALAC"));
+            assert!(route.contains("FLAC 24-bit / 96 kHz"));
+            assert!(route.contains(am_core::tr("Default PipeWire Sink")));
+            bar.bind_snapshot(&PlaybackSnapshot::default());
+            assert!(!imp.quality_route_label.label().contains("FLAC"));
+        });
+    }
+
+    #[test]
     fn quality_popover_keeps_long_status_and_single_line_options_compact() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -1254,6 +1360,10 @@ mod tests {
                 ..Default::default()
             }));
             let imp = bar.imp();
+            bar.bind_snapshot(&PlaybackSnapshot {
+                active_sink_name: "y".repeat(120),
+                ..Default::default()
+            });
             imp.quality_explanation_label.set_label(&"x".repeat(210));
             let surface = imp.quality_popover.first_child().unwrap();
             let (_, width, _, _) = surface.measure(gtk::Orientation::Horizontal, -1);

@@ -245,6 +245,15 @@ template $HesperPlayerBar: Gtk.Box {
                   max-width-chars: 24;
                   styles ["caption", "dim-label"]
                 }
+
+                Gtk.Label quality_route_label {
+                  xalign: 0.0;
+                  wrap: true;
+                  wrap-mode: word_char;
+                  max-width-chars: 24;
+                  margin-top: 4;
+                  styles ["caption"]
+                }
               }
 
               Gtk.Separator quality_switcher_sep {
