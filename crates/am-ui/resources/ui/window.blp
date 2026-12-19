@@ -49,8 +49,8 @@ template $HesperWindow: Adw.ApplicationWindow {
             bottom-bar-style: flat;
 
             content: Adw.OverlaySplitView split_view {
-              min-sidebar-width: 272;
-              max-sidebar-width: 272;
+              min-sidebar-width: 220;
+              max-sidebar-width: 240;
               sidebar-width-unit: px;
               styles ["hesper-navigation-split"]
 
@@ -1290,6 +1290,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             hexpand: true;
                                             vexpand: true;
                                             hscrollbar-policy: never;
+                                            overlay-scrolling: true;
                                             styles ["hesper-main-scroll", "hesper-library-artists-detail"]
                                             Gtk.Box {
                                               orientation: vertical;
@@ -1297,7 +1298,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               margin-top: 0;
                                               margin-bottom: 24;
                                               margin-start: 16;
-                                              margin-end: 24;
+                                              styles ["hesper-library-artists-content"]
                                               Gtk.Box {
                                                 valign: start;
                                                 spacing: 2;
@@ -1863,31 +1864,12 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       spacing: 0;
                                       margin-top: 16;
 
-                                      Gtk.Box collection_footer_meta {
-                                        orientation: vertical;
-                                        spacing: 4;
-
-                                        Gtk.Label collection_release_date {
-                                          visible: false;
-                                          xalign: 0.0;
-                                          ellipsize: end;
-                                          styles ["dim-label", "hesper-collection-footer-line"]
-                                        }
-
-                                        Gtk.Label collection_track_summary {
-                                          visible: false;
-                                          xalign: 0.0;
-                                          ellipsize: end;
-                                          styles ["dim-label", "hesper-collection-footer-line"]
-                                        }
-
-                                        Gtk.Label collection_copyright {
-                                          visible: false;
-                                          xalign: 0.0;
-                                          wrap: true;
-                                          wrap-mode: word_char;
-                                          styles ["dim-label", "hesper-collection-footer-line"]
-                                        }
+                                      Gtk.Label collection_footer_meta {
+                                        visible: false;
+                                        xalign: 0.0;
+                                        wrap: true;
+                                        wrap-mode: word_char;
+                                        styles ["dim-label", "hesper-collection-footer-line"]
                                       }
 
                                       Gtk.Button collection_complete_btn {

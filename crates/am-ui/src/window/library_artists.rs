@@ -12,8 +12,7 @@ impl HesperWindow {
 
     pub(super) fn wire_library_artists(&self) {
         let imp = self.imp();
-        // Bind external overlay scrollbar to master pane vadjustment and place it 2px left of the 1px divider
-        // so it never overlaps the divider hairline or crowds the selected artist pill.
+        // The master scrollbar floats in the gutter between the row and the divider.
         let vadj = imp.library_artists_master_scroll.vadjustment();
         imp.library_artists_master_scrollbar
             .set_adjustment(Some(&vadj));
@@ -63,8 +62,8 @@ impl HesperWindow {
                             (overlay.height() - 12).max(1),
                         )
                     });
-                // 3–4px 细覆盖滚动条紧贴 1px 竖线左侧 2px（距蓝底选中胶囊右侧保留 10px 呼吸空间）
-                let x = (divider_left_x - 2.0 - sb_w as f32).round().max(0.0) as i32;
+                let gutter = imp.library_artists_list.margin_end();
+                let x = divider_left_x.round() as i32 - (gutter + sb_w) / 2;
                 Some(gdk::Rectangle::new(x, y, sb_w, height))
             });
 
@@ -397,7 +396,7 @@ mod tests {
             );
             assert!(master.width() < detail.width());
 
-            // Verify thin 3-4px vertical scrollbar sits 2px left of the 1px divider (no overlap, no pill collision).
+            // Check both sides of the thin scrollbar against actual allocated bounds.
             master
                 .vadjustment()
                 .configure(0.0, 0.0, 2000.0, 20.0, 200.0, 640.0);
@@ -409,12 +408,7 @@ mod tests {
                 .compute_bounds(overlay)
                 .unwrap();
             let sb_right_to_divider = div_bounds.x() - (sb_bounds.x() + sb_bounds.width());
-            assert!(
-                (sb_right_to_divider - 2.0).abs() <= 0.5,
-                "scrollbar right edge ({}) should sit 2px left of divider left edge ({}), got {sb_right_to_divider}",
-                sb_bounds.x() + sb_bounds.width(),
-                div_bounds.x()
-            );
+            assert!((3.0..=4.0).contains(&sb_bounds.width()));
             let artist_row_bounds = imp
                 .library_artists_list
                 .row_at_index(0)
@@ -432,12 +426,8 @@ mod tests {
                 (row_to_divider - 16.0).abs() <= 0.5,
                 "artist list right gap to 1px divider should be 16px, got {row_to_divider}"
             );
-            assert!(
-                sb_bounds.x() >= artist_row_bounds.x() + artist_row_bounds.width() + 8.0,
-                "scrollbar left edge ({}) must not touch selected artist pill right edge ({})",
-                sb_bounds.x(),
-                artist_row_bounds.x() + artist_row_bounds.width()
-            );
+            let row_to_sb = sb_bounds.x() - artist_row_bounds.x() - artist_row_bounds.width();
+            assert!((row_to_sb - sb_right_to_divider).abs() <= 1.0);
 
             imp.library_artist_open.emit_clicked();
             let mut catalog_artist = beta.clone();
@@ -534,7 +524,7 @@ mod tests {
             imp.library_artist_name.set_label(&beta.title);
             overlay.allocate(760, 640, -1, None);
             album_card.emit_clicked();
-            assert_eq!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(album)));
+            assert_eq!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(album.clone())));
             for (button, shuffle) in [
                 (&imp.library_artist_play, false),
                 (&imp.library_artist_shuffle, true),
@@ -565,6 +555,17 @@ mod tests {
                 "artist more button should open entity context menu"
             );
 
+            // Include a complete row and enough overflow to exercise the right scrollbar.
+            win.set_library_artist(beta_request, None, Some(Ok(vec![album.clone(); 12])));
+            for width in [500, 760, 1024] {
+                overlay.allocate(width, 440, -1, None);
+                let grid = &*imp.library_artist_albums;
+                let covers = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
+                    .map(|card| card.first_child().unwrap().first_child().unwrap())
+                    .map(|cover| cover.compute_bounds(overlay).unwrap());
+                let right = covers.map(|b| b.x() + b.width()).fold(0.0, f32::max);
+                assert_eq!(width as f32 - right, 24.0, "album gutter at {width}px");
+            }
             library.items.swap(0, 1);
             win.set_library(&library);
             assert_eq!(imp.library_artists_list.selected_row().unwrap().index(), 0);

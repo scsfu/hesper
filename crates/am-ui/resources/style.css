@@ -448,6 +448,11 @@ scrolledwindow.hesper-library-artists-detail > viewport {
   box-shadow: none;
 }
 
+/* Reserve the outer gutter inside the scrolling column, including full grid rows. */
+.hesper-library-artists-content {
+  padding-right: 24px;
+}
+
 scrolledwindow.hesper-library-artists-master > undershoot {
   background: none;
   box-shadow: none;
@@ -871,7 +876,7 @@ label.hesper-collection-description-more {
 
 .hesper-collection-footer-line {
   font-size: 13px;
-  line-height: 1.25;
+  line-height: 1.35;
   min-height: 16px;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";
@@ -1902,37 +1907,6 @@ button.hesper-track-menu-item:hover .hesper-context-menu-icon {
   opacity: 0.96;
 }
 
-scrollbar.hesper-library-artists-scrollbar {
-  background-color: transparent;
-  border: none;
-  box-shadow: none;
-  padding: 4px 0px;
-  margin: 0px;
-  min-width: 4px;
-  transition: opacity 220ms ease;
-}
-
-scrollbar.hesper-library-artists-scrollbar trough {
-  background-color: transparent;
-  border: none;
-  min-width: 4px;
-}
-
-scrollbar.hesper-library-artists-scrollbar slider {
-  min-width: 3px;
-  min-height: 28px;
-  border-radius: 9999px;
-  background-color: alpha(currentColor, 0.24);
-  transition: background-color 140ms ease, min-width 140ms ease;
-}
-
-scrollbar.hesper-library-artists-scrollbar:hover slider,
-scrollbar.hesper-library-artists-scrollbar.hovering slider,
-scrollbar.hesper-library-artists-scrollbar slider:active {
-  min-width: 4px;
-  background-color: alpha(currentColor, 0.44);
-}
-
 /* 待播清单与播放历史沿用主导航抽屉的全不透明 M3 表面。 */
 .hesper-queue-drawer {
   background-color: var(--hesper-drawer-bg);
@@ -2029,7 +2003,7 @@ dialog.hesper-m3-dialog .response-area > button.suggested-action:hover {
 .hesper-dialog-sheet-content {
   background-color: transparent;
   color: var(--hesper-on-surface);
-  padding: 22px 24px 22px 24px;
+  padding: 24px;
 }
 
 label.hesper-dialog-title {
@@ -2987,4 +2961,19 @@ button.hesper-genre-chip.is-selected {
 
 .hesper-window scrollbar slider:active {
   background-color: alpha(currentColor, 0.56);
+}
+
+/* Keep thin scrollbars within their reserved gutters even when GTK expands
+ * the overlay indicator on hover. */
+.hesper-window scrollbar.hesper-library-artists-scrollbar,
+.hesper-window scrollbar.hesper-library-artists-scrollbar > range > trough,
+.hesper-window scrollbar.hesper-library-artists-scrollbar slider,
+.hesper-dialog-textarea-wrap > scrollbar.vertical,
+.hesper-dialog-textarea-wrap > scrollbar.vertical > range > trough,
+.hesper-dialog-textarea-wrap > scrollbar.vertical slider {
+  min-width: 4px;
+}
+
+.hesper-dialog-textarea-wrap > scrollbar.vertical {
+  margin: 10px 3px 10px 0px;
 }

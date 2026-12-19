@@ -71,19 +71,18 @@ const COLLECTION_INITIAL_BATCH: usize = 36;
 const COLLECTION_SCROLL_BATCH: usize = 36;
 const TRACK_SCROLL_PREFETCH_PX: f64 = 640.0;
 
-fn compute_pango_cap_top_inset(label: &gtk::Label) -> f32 {
-    let ref_layout = label.create_pango_layout(Some("H汉"));
-    if let Some(attrs) = label.layout().attributes() {
-        ref_layout.set_attributes(Some(&attrs));
+// The ascender and fallback font depend on the actual first line. A mixed-script
+// probe over-trims Latin titles and misses accents extending above cap height.
+fn collection_title_trim(label: &gtk::Label, width: i32) -> f32 {
+    let layout = label.layout().copy();
+    if width > 0 {
+        layout.set_width(width.saturating_mul(gtk::pango::SCALE));
     }
-    let (ink, logical) = ref_layout.extents();
-    if ink.height() <= 0 || logical.height() <= 0 {
+    let (ink, logical) = layout.iter().line_extents();
+    if ink.height() <= 0 {
         return 0.0;
     }
-    let raw = (ink.y() - logical.y()) as f32 / gtk::pango::SCALE as f32;
-    // Back off 2px so CJK/Latin top ink sits optically flush with the rounded cover top edge
-    // instead of protruding ~2px above it.
-    (raw - 2.0).clamp(0.0, 12.0)
+    ((ink.y() - logical.y()) as f32 / gtk::pango::SCALE as f32).max(0.0)
 }
 
 mod optical_top_align_layout_imp {
@@ -119,9 +118,9 @@ mod optical_top_align_layout_imp {
             if orientation == gtk::Orientation::Horizontal {
                 return (min, nat, -1, -1);
             }
-            let trim = child
-                .downcast_ref::<gtk::Label>()
-                .map_or(0, |label| compute_pango_cap_top_inset(label).round() as i32);
+            let trim = child.downcast_ref::<gtk::Label>().map_or(0, |label| {
+                collection_title_trim(label, for_size).round() as i32
+            });
             ((min - trim).max(1), (nat - trim).max(1), -1, -1)
         }
 
@@ -136,7 +135,7 @@ mod optical_top_align_layout_imp {
             let child_h = nat_h.max(min_h).max(1);
             let trim = child
                 .downcast_ref::<gtk::Label>()
-                .map_or(0.0, compute_pango_cap_top_inset);
+                .map_or(0.0, |label| collection_title_trim(label, width));
             if trim > 1e-3 {
                 let transform =
                     gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(0.0, -trim));
@@ -1978,11 +1977,7 @@ mod imp {
         #[template_child]
         pub collection_footer: TemplateChild<gtk::Box>,
         #[template_child]
-        pub collection_release_date: TemplateChild<gtk::Label>,
-        #[template_child]
-        pub collection_track_summary: TemplateChild<gtk::Label>,
-        #[template_child]
-        pub collection_copyright: TemplateChild<gtk::Label>,
+        pub collection_footer_meta: TemplateChild<gtk::Label>,
         #[template_child]
         pub collection_artwork: TemplateChild<HesperArtworkFrame>,
         #[template_child]
@@ -2422,9 +2417,7 @@ mod imp {
                 collection_library_btn: Default::default(),
                 collection_complete_btn: Default::default(),
                 collection_footer: Default::default(),
-                collection_release_date: Default::default(),
-                collection_track_summary: Default::default(),
-                collection_copyright: Default::default(),
+                collection_footer_meta: Default::default(),
                 collection_artwork: Default::default(),
                 collection_artwork_row: Default::default(),
                 collection_meta_column: Default::default(),
@@ -2928,7 +2921,6 @@ impl HesperWindow {
         if imp.split_view.is_collapsed() {
             imp.split_view.add_css_class("hesper-sidebar-collapsed");
         }
-        self.sync_navigation_drawer_width();
         let win_weak = self.downgrade();
         imp.split_view.connect_collapsed_notify(move |split| {
             if split.is_collapsed() {
@@ -2937,7 +2929,6 @@ impl HesperWindow {
                 split.remove_css_class("hesper-sidebar-collapsed");
             }
             if let Some(win) = win_weak.upgrade() {
-                win.sync_navigation_drawer_width();
                 if split.is_collapsed() && win.is_queue_drawer_open() {
                     split.set_show_sidebar(false);
                 }
@@ -4895,7 +4886,7 @@ impl HesperWindow {
         dialog.add_css_class("hesper-description-dialog");
         dialog.add_css_class("hesper-m3-dialog");
 
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
         root.set_width_request(target_w);
         root.add_css_class("hesper-dialog-sheet-content");
 
@@ -4945,6 +4936,9 @@ impl HesperWindow {
             .yalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .margin_end(12)
+            .margin_top(2)
+            .margin_bottom(2)
             .selectable(true)
             .build();
         body_lbl.add_css_class("hesper-dialog-body");
@@ -5059,13 +5053,6 @@ impl HesperWindow {
         let album = col.album.as_ref();
         let release_date = album.and_then(|album| album.release_date.as_deref());
         let copyright = album.and_then(|album| album.copyright.as_deref());
-        for (label, value) in [
-            (&imp.collection_release_date, release_date),
-            (&imp.collection_copyright, copyright),
-        ] {
-            label.set_label(value.unwrap_or_default());
-            label.set_visible(value.is_some_and(|value| !value.is_empty()));
-        }
         let track_count = album
             .and_then(|album| album.track_count)
             .map_or(col.tracks.len(), |count| count as usize);
@@ -5079,8 +5066,19 @@ impl HesperWindow {
             summary.push_str(" · ");
             summary.push_str(&format_duration_ms(duration_ms));
         }
-        imp.collection_track_summary.set_label(&summary);
-        imp.collection_track_summary.set_visible(track_count != 0);
+        let metadata = [
+            release_date,
+            (track_count != 0).then_some(summary.as_str()),
+            copyright,
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+        imp.collection_footer_meta.set_label(&metadata);
+        imp.collection_footer_meta.set_visible(!metadata.is_empty());
         let complete = album.and_then(|album| album.complete_album_id.clone());
         imp.collection_complete_btn.set_visible(complete.is_some());
         *imp.collection_complete_album.borrow_mut() = complete;
@@ -6906,19 +6904,6 @@ impl HesperWindow {
         let split = &self.imp().split_view;
         if split.is_collapsed() {
             split.set_show_sidebar(false);
-        }
-    }
-
-    fn sync_navigation_drawer_width(&self) {
-        let imp = self.imp();
-        let split = &imp.split_view;
-        if split.is_collapsed() {
-            split.set_min_sidebar_width(imp.queue_drawer_split.min_sidebar_width());
-            split.set_max_sidebar_width(imp.queue_drawer_split.max_sidebar_width());
-            split.set_sidebar_width_fraction(0.45);
-        } else {
-            split.set_min_sidebar_width(272.0);
-            split.set_max_sidebar_width(272.0);
         }
     }
 
@@ -10467,6 +10452,16 @@ mod queue_drag_tests {
                 .expect("full description M3 dialog");
             assert!(dialog.has_css_class("hesper-description-dialog"));
             assert!(dialog.has_css_class("hesper-m3-dialog"));
+            let sheet = dialog.child().and_downcast::<gtk::Box>().unwrap();
+            assert_eq!(sheet.spacing(), 12);
+            let body = sheet
+                .last_child()
+                .and_downcast::<gtk::ScrolledWindow>()
+                .unwrap();
+            let viewport = body.child().and_downcast::<gtk::Viewport>().unwrap();
+            let text = viewport.child().and_downcast::<gtk::Label>().unwrap();
+            assert_eq!(text.margin_end(), 12);
+            assert!(text.margin_top() > 0 && text.margin_bottom() > 0);
 
             // Unified DropTarget lives on parent ListBox (not per-row)
             let list_has_drop = (0..imp.drawer_up_next_list.observe_controllers().n_items())
@@ -10557,7 +10552,7 @@ mod queue_drag_tests {
     }
 
     #[test]
-    fn narrow_navigation_and_playback_drawers_share_bounds_and_close_mutually() {
+    fn navigation_drawer_stays_compact_and_closes_queue_only_when_collapsed() {
         crate::run_gtk_test(|| {
             let app = adw::Application::builder()
                 .application_id("io.github.scsfu.HesperNarrowDrawerParity")
@@ -10566,15 +10561,13 @@ mod queue_drag_tests {
             app.register(None::<&gio::Cancellable>).unwrap();
             let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
             let imp = win.imp();
-            imp.split_view.set_collapsed(true);
-            assert_eq!(
-                imp.split_view.min_sidebar_width(),
-                imp.queue_drawer_split.min_sidebar_width()
-            );
-            assert_eq!(
-                imp.split_view.max_sidebar_width(),
-                imp.queue_drawer_split.max_sidebar_width()
-            );
+            for collapsed in [false, true] {
+                imp.split_view.set_collapsed(collapsed);
+                assert_eq!(imp.split_view.min_sidebar_width(), 220.0);
+                assert_eq!(imp.split_view.max_sidebar_width(), 240.0);
+                assert_eq!(imp.queue_drawer_split.min_sidebar_width(), 300.0);
+                assert_eq!(imp.queue_drawer_split.max_sidebar_width(), 360.0);
+            }
             imp.split_view.set_show_sidebar(true);
             assert!(!win.is_queue_drawer_open());
             win.set_queue_drawer_open(true);
@@ -11082,7 +11075,7 @@ mod tests {
             win.allocate(500, 740, -1, None);
             assert!(imp.split_view.shows_sidebar());
             let drawer_width = imp.split_view.sidebar().unwrap().width();
-            assert!((300..=360).contains(&drawer_width));
+            assert!((220..=240).contains(&drawer_width));
             assert_eq!(imp.content_nav_page.width(), imp.split_view.width());
             assert_eq!(
                 imp.library_tabs_stack.visible_child_name().as_deref(),
@@ -11469,7 +11462,7 @@ mod tests {
             };
             win.present_loaded_collection(&collection, SidebarPage::Collection);
             let imp = win.imp();
-            assert_eq!(imp.collection_track_summary.label(), "1 song · 10:00:00");
+            assert_eq!(imp.collection_footer_meta.label(), "1 song · 10:00:00");
             let list = &*imp.collection_tracks_list;
             let table_container = list
                 .parent()
@@ -11490,6 +11483,11 @@ mod tests {
             assert_eq!(table_container.margin_end(), TRACK_TABLE_LIST_MARGIN_END);
             let header = track_row_grid(&list.row_at_index(0).unwrap());
             let row = track_row_grid(&list.row_at_index(1).unwrap());
+            let visible_title_inset = || {
+                let label = &imp.collection_title_label;
+                let (ink, _) = label.layout().iter().line_extents();
+                label.layout_offsets().1 as f32 + ink.y() as f32 / gtk::pango::SCALE as f32
+            };
             for width in [500, 650, 651, 900] {
                 win.set_track_columns_compact(width <= 650);
                 // Flush unmapped CSS style invalidation before final layout allocation.
@@ -11506,7 +11504,7 @@ mod tests {
                     .collection_title_label
                     .compute_bounds(&*imp.collection_scroll)
                     .unwrap();
-                let cap_inset = compute_pango_cap_top_inset(&imp.collection_title_label);
+                let cap_inset = visible_title_inset();
                 assert!(
                     (title_bounds.y() + cap_inset - cover.y()).abs() <= 1.0,
                     "playlist title cap top ({} + {cap_inset}) must align with cover top ({}) at {width}px",
@@ -11533,6 +11531,11 @@ mod tests {
                 assert!(!imp.collection_library_btn.get_visible());
                 assert_eq!(shuffle.height(), 40.0);
                 assert_eq!(shuffle.width(), 40.0);
+                let play_content = imp.collection_play_all_btn.child().unwrap();
+                assert!(
+                    play_content.width()
+                        >= play_content.measure(gtk::Orientation::Horizontal, -1).0
+                );
                 assert_eq!(play.height(), 40.0);
                 assert_eq!(shuffle.y(), play.y());
                 assert!(play.x() > shuffle.x() + shuffle.width());
@@ -11583,7 +11586,7 @@ mod tests {
                 );
                 assert_eq!(
                     cover.x(),
-                    imp.collection_track_summary
+                    imp.collection_footer_meta
                         .compute_bounds(&*imp.collection_scroll)
                         .unwrap()
                         .x()
@@ -11623,6 +11626,7 @@ mod tests {
                 }
             }
             collection.id = "album".into();
+            collection.title = "Álbum 专辑".into();
             collection.album = Some(AlbumDetailViewModel {
                 release_date: Some("2024-05-31".into()),
                 copyright: Some("℗ Example Records".into()),
@@ -11634,6 +11638,9 @@ mod tests {
             second_track.row_metadata.track_number = Some(112);
             collection.tracks.push(second_track);
             win.present_loaded_collection(&collection, SidebarPage::Collection);
+            // The preceding playlist pass ended at 900px. This unmapped test bypasses
+            // the breakpoint that normally applies compact play-button padding.
+            win.set_track_columns_compact(true);
             imp.collection_scroll.allocate(500, 760, -1, None);
             let cover = imp
                 .collection_artwork
@@ -11643,7 +11650,7 @@ mod tests {
                 .collection_title_label
                 .compute_bounds(&*imp.collection_scroll)
                 .unwrap();
-            let album_cap_inset = compute_pango_cap_top_inset(&imp.collection_title_label);
+            let album_cap_inset = visible_title_inset();
             assert!(
                 (album_title_bounds.y() + album_cap_inset - cover.y()).abs() <= 1.0,
                 "album title cap top ({} + {album_cap_inset}) must align with cover top ({})",
@@ -11669,6 +11676,7 @@ mod tests {
             assert_eq!((alb_lib.width(), alb_lib.height()), (40.0, 40.0));
             assert_eq!(alb_shuffle.y(), alb_play.y());
             assert_eq!(alb_play.y(), alb_lib.y());
+            assert_eq!(alb_play.y() + alb_play.height(), cover.y() + cover.height());
             assert!(
                 ((alb_play.x() - (alb_shuffle.x() + alb_shuffle.width())) - 12.0).abs() <= 0.5
                     && ((alb_lib.x() - (alb_play.x() + alb_play.width())) - 12.0).abs() <= 0.5,
@@ -11689,9 +11697,7 @@ mod tests {
                 cover.height()
             );
             for metadata in [
-                imp.collection_release_date.upcast_ref::<gtk::Widget>(),
-                imp.collection_track_summary.upcast_ref(),
-                imp.collection_copyright.upcast_ref(),
+                imp.collection_footer_meta.upcast_ref::<gtk::Widget>(),
                 imp.collection_complete_btn.upcast_ref(),
             ] {
                 assert_eq!(
@@ -13720,9 +13726,10 @@ mod tests {
                 Some("list-add-symbolic")
             );
             win.set_album_in_library("l.alb1", true);
-            assert_eq!(win.imp().collection_release_date.label(), "2024-05-31");
-            assert_eq!(win.imp().collection_track_summary.label(), "9 songs");
-            assert_eq!(win.imp().collection_copyright.label(), "℗ 2024 Example Records");
+            assert_eq!(
+                win.imp().collection_footer_meta.label(),
+                "2024-05-31\n9 songs\n℗ 2024 Example Records"
+            );
             while win.action_receiver().try_recv().is_ok() {}
             win.imp().collection_library_btn.emit_clicked();
             assert_eq!(
@@ -15095,10 +15102,11 @@ mod tests {
             }
             assert_eq!(active_indicators, 1);
 
-            // Measure Playlist row metrics at 900px width.
+            // Finish pending window resizes before imposing the same 900px viewport on both
+            // pages. A compositor configure after allocate() can change the measured width.
             win.present();
-            imp.collection_scroll.allocate(900, 760, -1, None);
             drain();
+            imp.collection_scroll.allocate(900, 760, -1, None);
             let pl_list_bounds = imp
                 .collection_tracks_list
                 .compute_bounds(&*imp.collection_scroll)
@@ -15141,8 +15149,8 @@ mod tests {
                 tracks: (0..5).map(make_track).collect(),
             };
             win.present_loaded_collection(&album, SidebarPage::Collection);
-            imp.collection_scroll.allocate(900, 760, -1, None);
             drain();
+            imp.collection_scroll.allocate(900, 760, -1, None);
             let alb_list_bounds = imp
                 .collection_tracks_list
                 .compute_bounds(&*imp.collection_scroll)
@@ -15717,6 +15725,10 @@ mod tests {
                 .compute_bounds(&*imp.split_view)
                 .unwrap()
                 .width();
+            assert!(
+                (220.0..=240.0).contains(&sidebar_w),
+                "sidebar is {sidebar_w}px"
+            );
             assert!(
                 (brand_logo_bounds.center().x() - icon_bounds.center().x()).abs() <= 0.5,
                 "sidebar brand icon center x ({}) must match nav icon center x ({})",

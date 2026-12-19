@@ -373,7 +373,7 @@ impl HesperWindow {
                 .collection_header_content
                 .remove_css_class("hesper-collection-compact");
         }
-        self.imp().collection_actions_box.queue_resize();
+        self.imp().collection_play_all_btn.queue_resize();
         state.album_columns.borrow_mut().retain(|column| {
             let Some(column) = column.upgrade() else {
                 return false;

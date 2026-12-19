@@ -1128,8 +1128,8 @@ fn build_playlist_form_fields(
     let description_view = gtk::TextView::builder()
         .wrap_mode(gtk::WrapMode::WordChar)
         .accepts_tab(false)
-        .top_margin(8)
-        .bottom_margin(8)
+        .top_margin(10)
+        .bottom_margin(10)
         .left_margin(12)
         .right_margin(12)
         .hexpand(true)
@@ -1142,6 +1142,7 @@ fn build_playlist_form_fields(
         .min_content_height(96)
         .max_content_height(152)
         .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
         .overlay_scrolling(true)
         .hexpand(true)
         .child(&description_view)
@@ -1376,6 +1377,30 @@ pub(super) fn popover_stack(popover: &gtk::Popover) -> gtk::Stack {
 mod tests {
     use super::*;
     use am_core::AtomicClockStore;
+
+    #[test]
+    fn playlist_description_scrolls_within_the_text_insets() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let (fields, _, _) = build_playlist_form_fields(Some("Mix"), &"line\n".repeat(40));
+            fields.add_css_class("hesper-window");
+            fields.allocate(440, 208, -1, None);
+            let scroll = fields
+                .last_child()
+                .unwrap()
+                .last_child()
+                .and_downcast::<gtk::ScrolledWindow>()
+                .unwrap();
+            assert_eq!(scroll.vscrollbar_policy(), gtk::PolicyType::Automatic);
+            assert!(scroll.is_overlay_scrolling());
+            let text = scroll.child().and_downcast::<gtk::TextView>().unwrap();
+            assert_eq!((text.top_margin(), text.bottom_margin()), (10, 10));
+            assert_eq!((text.left_margin(), text.right_margin()), (12, 12));
+            let bar = scroll.vscrollbar();
+            assert!(bar.is_child_visible());
+            assert!((3..=4).contains(&bar.width()));
+        });
+    }
 
     #[test]
     fn playlist_delete_requires_explicit_confirmation() {
