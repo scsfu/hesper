@@ -2261,7 +2261,7 @@ label.hesper-drawer-count {
   border-radius: 12px;
   padding: 6px 8px 6px 6px;
   margin: 2px 0px;
-  transition: background-color 140ms ease, box-shadow 140ms ease, transform 120ms ease, opacity 140ms ease, margin-top 140ms ease-out, margin-bottom 140ms ease-out;
+  transition: background-color 140ms ease, box-shadow 140ms ease, transform 120ms ease, opacity 140ms ease;
 }
 
 .hesper-window .hesper-drawer-meta label.heading {
@@ -2295,14 +2295,14 @@ button.hesper-drawer-action-btn {
   border: none;
 }
 
-.hesper-window .hesper-drawer-list > row:hover > .hesper-drawer-row-content,
-.hesper-window .hesper-drawer-list > row.is-hovered > .hesper-drawer-row-content,
-.hesper-window .hesper-drawer-list > row.is-menu-open > .hesper-drawer-row-content {
+.hesper-window .hesper-drawer-list:not(.is-reordering) > row:hover > .hesper-drawer-row-content,
+.hesper-window .hesper-drawer-list:not(.is-reordering) > row.is-hovered > .hesper-drawer-row-content,
+.hesper-window .hesper-drawer-list:not(.is-reordering) > row.is-menu-open > .hesper-drawer-row-content {
   background-color: var(--hesper-surface-container-high);
   border-radius: 12px;
 }
 
-.hesper-window .hesper-drawer-list > row:active > .hesper-drawer-row-content {
+.hesper-window .hesper-drawer-list:not(.is-reordering) > row:active > .hesper-drawer-row-content {
   transform: scale(0.992);
 }
 
@@ -2316,9 +2316,9 @@ button.hesper-drawer-action-btn {
   border-radius: 12px;
 }
 
-.hesper-window .hesper-drawer-row-current:hover > .hesper-drawer-row-content,
-.hesper-window .hesper-drawer-row-current.is-hovered > .hesper-drawer-row-content,
-.hesper-window .hesper-drawer-row-current.is-menu-open > .hesper-drawer-row-content {
+.hesper-window .hesper-drawer-list:not(.is-reordering) > .hesper-drawer-row-current:hover > .hesper-drawer-row-content,
+.hesper-window .hesper-drawer-list:not(.is-reordering) > .hesper-drawer-row-current.is-hovered > .hesper-drawer-row-content,
+.hesper-window .hesper-drawer-list:not(.is-reordering) > .hesper-drawer-row-current.is-menu-open > .hesper-drawer-row-content {
   background-color: var(--hesper-secondary-container);
   box-shadow: inset 0px 0px 0px 1px alpha(var(--accent-bg-color), 0.38);
 }
@@ -2332,16 +2332,15 @@ button.hesper-drawer-action-btn {
   opacity: 0.78;
 }
 
-.hesper-drawer-row-drop-target > .hesper-drawer-row-content {
-  margin-top: 10px;
-  background-color: alpha(var(--accent-bg-color), 0.08);
-  box-shadow: inset 0px 2px 0px var(--accent-bg-color);
+.hesper-window .hesper-drawer-list:drop(active) {
+  outline: none;
+  box-shadow: none;
+  background: transparent;
 }
 
-.hesper-drawer-row-drop-target.hesper-drawer-row-drop-below > .hesper-drawer-row-content {
-  margin-top: 2px;
-  margin-bottom: 10px;
-  box-shadow: inset 0px -2px 0px var(--accent-bg-color);
+.hesper-drawer-insertion-line {
+  background-color: var(--accent-bg-color);
+  border-radius: 0;
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider {
@@ -2352,10 +2351,6 @@ button.hesper-drawer-action-btn {
   background-color: transparent;
   box-shadow: none;
   transition: box-shadow 140ms ease, background-color 140ms ease;
-}
-
-.hesper-drawer-list > row.hesper-drawer-divider.hesper-drawer-row-drop-target {
-  box-shadow: inset 0px 2px 0px var(--accent-bg-color);
 }
 
 .hesper-drawer-list > row.hesper-drawer-divider:first-child {

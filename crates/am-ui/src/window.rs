@@ -32,7 +32,8 @@ use crate::palette::{
     page_background, sync_window_language_class, sync_window_theme_class,
 };
 use crate::player_bar::{
-    HesperPlayerBar, format_duration_ms, repeat_mode_icon_name, repeat_mode_tooltip,
+    HesperPlayerBar, OpticalCenterLayout, format_duration_ms, repeat_mode_icon_name,
+    repeat_mode_tooltip,
 };
 
 mod context_menu;
@@ -6256,7 +6257,9 @@ impl HesperWindow {
         if let Some(scroller) = imp.queue_drag_scroller.get() {
             scroller.stop();
         }
-        *imp.active_queue_drag_group.borrow_mut() = None;
+        if let Some(group) = imp.active_queue_drag_group.take() {
+            group.finish_drag();
+        }
         clear_list_box(&imp.drawer_up_next_list);
         self.prune_dead_thumb_slots();
 
@@ -9416,12 +9419,15 @@ fn build_drawer_autoplay_divider_row() -> gtk::ListBoxRow {
     label.add_css_class("caption-heading");
     label.add_css_class("dim-label");
     label.add_css_class("hesper-drawer-divider-label");
+    let label_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    label_slot.append(&label);
+    label_slot.set_layout_manager(Some(glib::Object::new::<OpticalCenterLayout>()));
     let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
     rule.set_hexpand(true);
     rule.set_valign(gtk::Align::Center);
     rule.add_css_class("hesper-drawer-divider-rule");
     box_row.append(&icon);
-    box_row.append(&label);
+    box_row.append(&label_slot);
     box_row.append(&rule);
     row.set_child(Some(&box_row));
     row
@@ -9848,8 +9854,8 @@ pub(super) struct QueueDropRowEntry {
 struct QueueDropChoice {
     /// 规范插入位（`min_insert..=slots.len()`）：「上一行下半区 / 间隙 / 下一行上半区」统一映射到同一个 `insert_index`。
     insert_index: usize,
-    /// 唯一视觉承载行索引（`insert_index < len` 时固定落在 `insert_index` 顶部；仅末尾插入时落在 `len - 1` 底部）。
-    visual_slot: usize,
+    /// 用于解析队列操作的目标行。指示线位置仅由插入位决定。
+    target_slot: usize,
     below: bool,
 }
 
@@ -9872,13 +9878,13 @@ fn canonical_drop_choice(
     if clamped < slots.len() {
         Some(QueueDropChoice {
             insert_index: clamped,
-            visual_slot: clamped,
+            target_slot: clamped,
             below: false,
         })
     } else {
         Some(QueueDropChoice {
             insert_index: slots.len(),
-            visual_slot: slots.len() - 1,
+            target_slot: slots.len() - 1,
             below: true,
         })
     }
@@ -9937,13 +9943,77 @@ fn resolve_queue_drop_slot(
     canonical_drop_choice(slots, slots.len())
 }
 
+/// The line is a sibling of the list in scrollable content coordinates. Moving it
+/// never changes row allocation, hit testing, or the list's measured size.
+struct QueueDropIndicator {
+    layer: gtk::Fixed,
+    line: gtk::Box,
+    animation: adw::TimedAnimation,
+}
+
+impl QueueDropIndicator {
+    fn new(overlay: &gtk::Overlay, x: f32, y: f64) -> Self {
+        let layer = gtk::Fixed::new();
+        layer.set_can_target(false);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        line.add_css_class("hesper-drawer-insertion-line");
+        line.set_can_target(false);
+        line.set_height_request(2);
+        layer.put(&line, f64::from(x), y);
+        overlay.add_overlay(&layer);
+        let target = adw::CallbackAnimationTarget::new({
+            let layer = layer.clone();
+            let line = line.clone();
+            move |y| {
+                let translate =
+                    gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(x, y as f32));
+                layer.set_child_transform(&line, Some(&translate));
+            }
+        });
+        let animation = adw::TimedAnimation::new(&layer, y, y, 100, target);
+        Self {
+            layer,
+            line,
+            animation,
+        }
+    }
+
+    fn move_to(&self, width: i32, y: f64) {
+        self.line.set_width_request(width);
+        if (self.animation.value_to() - y).abs() > f64::EPSILON {
+            self.animation.set_value_from(self.animation.value());
+            self.animation.set_value_to(y);
+            self.animation.play();
+        }
+    }
+}
+
+impl Drop for QueueDropIndicator {
+    fn drop(&mut self) {
+        self.animation.pause();
+        if let Some(overlay) = self.layer.parent().and_downcast::<gtk::Overlay>() {
+            overlay.remove_overlay(&self.layer);
+        }
+    }
+}
+
+fn queue_insertion_y(slots: &[QueueSlotBounds], index: usize) -> f64 {
+    // Center the 2px line over the gap, keeping the very first pixel inside the list.
+    let (before, after) = slots.split_at(index);
+    match (before.last(), after.first()) {
+        (Some(prev), Some(next)) => (prev.top_y + prev.height + next.top_y) * 0.5 - 1.0,
+        (Some(prev), None) => prev.top_y + prev.height - 1.0,
+        _ => 0.0,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct QueueDragGroup {
     snapshot: Vec<(usize, String)>,
     rows: RefCell<Vec<QueueDropRowEntry>>,
     rest_bounds: RefCell<Vec<QueueSlotBounds>>,
     list_weak: glib::WeakRef<gtk::ListBox>,
-    active_drop_row: RefCell<Option<glib::WeakRef<gtk::ListBoxRow>>>,
+    indicator: RefCell<Option<QueueDropIndicator>>,
     active_drop_choice: Cell<Option<QueueDropChoice>>,
     active_drag_row: RefCell<Option<glib::WeakRef<gtk::ListBoxRow>>>,
     is_dragging: Cell<bool>,
@@ -9961,7 +10031,7 @@ impl QueueDragGroup {
             rows: RefCell::new(Vec::new()),
             rest_bounds: RefCell::new(Vec::new()),
             list_weak: list.downgrade(),
-            active_drop_row: RefCell::new(None),
+            indicator: RefCell::new(None),
             active_drop_choice: Cell::new(None),
             active_drag_row: RefCell::new(None),
             is_dragging: Cell::new(false),
@@ -10010,6 +10080,9 @@ impl QueueDragGroup {
 
     fn begin_drag(&self, row: &gtk::ListBoxRow) {
         self.is_dragging.set(true);
+        if let Some(list) = self.list_weak.upgrade() {
+            list.add_css_class("is-reordering");
+        }
         self.clear_drop_target();
         self.snapshot_rest_bounds();
         *self.active_drag_row.borrow_mut() = Some(row.downgrade());
@@ -10017,6 +10090,9 @@ impl QueueDragGroup {
     }
 
     fn update_drop_from_y(&self, pointer_y: f64) -> Option<QueueDropChoice> {
+        if !self.is_dragging.get() {
+            return None;
+        }
         let slots = self.current_slot_bounds();
         let choice = resolve_queue_drop_slot(
             &slots,
@@ -10041,64 +10117,35 @@ impl QueueDragGroup {
         if let Some(drag_idx) = drag_slot_idx
             && (choice.insert_index == drag_idx || choice.insert_index == drag_idx + 1)
         {
-            self.clear_drop_visual();
+            self.indicator.take();
             return Some(choice);
         }
 
-        let target_row = self
-            .rows
-            .borrow()
-            .get(choice.visual_slot)
-            .and_then(|entry| entry.row.upgrade());
-        if let Some(row) = target_row {
-            self.apply_drop_visual(&row, choice.below);
+        if let Some(list) = self.list_weak.upgrade()
+            && let Some(overlay) = list.parent().and_downcast::<gtk::Overlay>()
+            && let Some(origin) = list.compute_point(&overlay, &gtk::graphene::Point::zero())
+        {
+            let y = f64::from(origin.y()) + queue_insertion_y(&slots, choice.insert_index);
+            self.indicator
+                .borrow_mut()
+                .get_or_insert_with(|| QueueDropIndicator::new(&overlay, origin.x(), y))
+                .move_to(list.width(), y);
         }
         Some(choice)
     }
 
-    fn apply_drop_visual(&self, row: &gtk::ListBoxRow, below: bool) {
-        if self
-            .active_drag_row
-            .borrow()
-            .as_ref()
-            .and_then(glib::WeakRef::upgrade)
-            .is_some_and(|drag_row| drag_row == *row)
-        {
-            self.clear_drop_visual();
-            return;
-        }
-        let mut active = self.active_drop_row.borrow_mut();
-        if let Some(prev) = active.as_ref().and_then(glib::WeakRef::upgrade)
-            && prev != *row
-        {
-            prev.remove_css_class("hesper-drawer-row-drop-target");
-            prev.remove_css_class("hesper-drawer-row-drop-below");
-        }
-        row.add_css_class("hesper-drawer-row-drop-target");
-        if below {
-            row.add_css_class("hesper-drawer-row-drop-below");
-        } else {
-            row.remove_css_class("hesper-drawer-row-drop-below");
-        }
-        *active = Some(row.downgrade());
-    }
-
-    fn clear_drop_visual(&self) {
-        let mut active = self.active_drop_row.borrow_mut();
-        if let Some(prev) = active.as_ref().and_then(glib::WeakRef::upgrade) {
-            prev.remove_css_class("hesper-drawer-row-drop-target");
-            prev.remove_css_class("hesper-drawer-row-drop-below");
-        }
-        *active = None;
-    }
-
     fn clear_drop_target(&self) {
         self.active_drop_choice.set(None);
-        self.clear_drop_visual();
+        self.indicator.take();
     }
 
     fn finish_drag(&self) {
-        self.is_dragging.set(false);
+        if !self.is_dragging.replace(false) {
+            return;
+        }
+        if let Some(list) = self.list_weak.upgrade() {
+            list.remove_css_class("is-reordering");
+        }
         self.clear_drop_target();
         self.rest_bounds.borrow_mut().clear();
         if let Some(drag_row) = self
@@ -10280,10 +10327,14 @@ mod queue_drag_tests {
             },
         ];
 
-        // Current row (slot 0) and top half of slot 1 all map to canonical insert_index=1 (visual_slot=1, below=false)
+        assert_eq!(queue_insertion_y(&slots, 0), 0.0);
+        assert_eq!(queue_insertion_y(&slots, 2), 109.0);
+        assert_eq!(queue_insertion_y(&slots, 4), 199.0);
+
+        // Current row (slot 0) and top half of slot 1 all map to canonical insert_index=1 (target_slot=1, below=false)
         let after_current = Some(QueueDropChoice {
             insert_index: 1,
-            visual_slot: 1,
+            target_slot: 1,
             below: false,
         });
         assert_eq!(
@@ -10296,10 +10347,10 @@ mod queue_drag_tests {
         );
 
         // Row 1 bottom half (mid=82), inter-row gap (108..112), AND Row 2 top half (112..138)
-        // MUST all map to the EXACT SAME canonical insert_index=2 (visual_slot=2, below=false) with zero flicker!
+        // MUST all map to the EXACT SAME canonical insert_index=2 (target_slot=2, below=false) with zero flicker!
         let between_1_and_2 = Some(QueueDropChoice {
             insert_index: 2,
-            visual_slot: 2,
+            target_slot: 2,
             below: false,
         });
         for y in [96.0, 108.0, 110.0, 112.0, 120.0, 130.0] {
@@ -10319,7 +10370,7 @@ mod queue_drag_tests {
         // Moving cleanly below row 2 midpoint switches to insert_index=3 (above autoplay divider)
         let before_divider = Some(QueueDropChoice {
             insert_index: 3,
-            visual_slot: 3,
+            target_slot: 3,
             below: false,
         });
         assert_eq!(
@@ -10327,12 +10378,12 @@ mod queue_drag_tests {
             before_divider
         );
 
-        // Past last slot midpoint maps to canonical tail insert_index=4 (visual_slot=3, below=true)
+        // Past last slot midpoint maps to canonical tail insert_index=4 (target_slot=3, below=true)
         assert_eq!(
             resolve_queue_drop_slot(&slots, 200.0, None, 6.0),
             Some(QueueDropChoice {
                 insert_index: 4,
-                visual_slot: 3,
+                target_slot: 3,
                 below: true,
             })
         );
@@ -10665,7 +10716,7 @@ impl HesperWindow {
                 group
                     .rows
                     .borrow()
-                    .get(c.visual_slot)
+                    .get(c.target_slot)
                     .map(|e| (e.kind, c.below))
             });
             let snapshot = payload.group.snapshot.clone();
@@ -17119,10 +17170,19 @@ mod tests {
                 .expect("autoplay divider inner box");
             let div_child_b = div_child_box.compute_bounds(drawer_ref).unwrap();
             let div_icon = div_child_box.first_child().expect("autoplay icon");
-            let div_label = div_icon.next_sibling().expect("autoplay label");
-            let div_line = div_label.next_sibling().expect("autoplay separator");
+            let label_slot = div_icon.next_sibling().expect("autoplay label slot");
+            let div_label = label_slot
+                .first_child()
+                .and_downcast::<gtk::Label>()
+                .unwrap();
+            let div_line = label_slot.next_sibling().expect("autoplay separator");
+            div_label.set_label("正在自动播放类似音乐");
+            layout_drawer();
             let div_icon_cy = div_icon.compute_bounds(drawer_ref).unwrap().center().y();
-            let div_label_cy = div_label.compute_bounds(drawer_ref).unwrap().center().y();
+            let (ink, _) = div_label.layout().extents();
+            let div_label_cy = div_label.compute_bounds(drawer_ref).unwrap().y()
+                + div_label.layout_offsets().1 as f32
+                + (ink.y() as f32 + ink.height() as f32 * 0.5) / gtk::pango::SCALE as f32;
             let div_line_cy = div_line.compute_bounds(drawer_ref).unwrap().center().y();
             assert!(
                 (div_icon_cy - div_label_cy).abs() <= 0.5
@@ -17574,11 +17634,38 @@ mod tests {
                 "expected symmetric 12px drawer list margins inside full-width ScrolledWindow (left={left_margin}, right={right_margin})"
             );
 
+            // A single non-interactive overlay straddles the gap without reflowing either row.
+            let group = imp.active_queue_drag_group.borrow().clone().unwrap();
+            group.begin_drag(&r_ap);
+            group.update_drop_from_y(0.0).unwrap();
+            layout_drawer();
+            let line = group.indicator.borrow().as_ref().unwrap().line.clone();
+            let layer = line.parent().and_downcast::<gtk::Fixed>().unwrap();
+            assert_eq!(layer.parent(), imp.drawer_up_next_list.parent());
+            assert!(!layer.can_target() && !line.can_target());
+            let line_b = line.compute_bounds(&drawer_box).unwrap();
+            let current_b = r_cur.child().unwrap().compute_bounds(&drawer_box).unwrap();
+            let gap_mid = (current_b.y() + current_b.height() + man_outer_b.y()) * 0.5;
+            assert_eq!(line_b.height(), 2.0);
+            assert_eq!(line_b.x(), man_outer_b.x());
+            assert_eq!(line_b.width(), man_outer_b.width());
+            assert!((line_b.center().y() - gap_mid).abs() <= 0.5);
+            assert_eq!(
+                man_outer_b.y(),
+                man_outer.compute_bounds(&drawer_box).unwrap().y()
+            );
+            let divider = r_div.compute_bounds(&*imp.drawer_up_next_list).unwrap();
+            group.update_drop_from_y(f64::from(divider.y())).unwrap();
+            assert_eq!(group.indicator.borrow().as_ref().unwrap().line, line);
+            group.finish_drag();
+            assert!(layer.parent().is_none());
+
             // Divider includes localized label and trailing hairline separator
             let div_box = r_div.child().and_downcast::<gtk::Box>().unwrap();
             let div_lbl = div_box
                 .first_child()
                 .and_then(|w| w.next_sibling())
+                .and_then(|w| w.first_child())
                 .and_downcast::<gtk::Label>()
                 .unwrap();
             assert_eq!(div_lbl.label().as_str(), "Continue Playing Similar Music");
