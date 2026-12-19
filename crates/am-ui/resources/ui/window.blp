@@ -49,8 +49,6 @@ template $HesperWindow: Adw.ApplicationWindow {
             bottom-bar-style: flat;
 
             content: Adw.OverlaySplitView split_view {
-              min-sidebar-width: 232;
-              max-sidebar-width: 232;
               sidebar-width-unit: px;
               styles ["hesper-navigation-split"]
 
@@ -592,13 +590,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       styles ["hesper-shelf-title"]
                                     }
 
-                                    Gtk.FlowBox search_categories_grid {
-                                      selection-mode: none;
-                                      homogeneous: true;
-                                      row-spacing: 12;
-                                      column-spacing: 12;
-                                      min-children-per-line: 1;
-                                      max-children-per-line: 5;
+                                    $HesperCoverGrid search_categories_grid {
                                       valign: start;
                                     }
                                   }
@@ -943,10 +935,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       vscrollbar-policy: never;
                                       propagate-natural-height: true;
 
-                                      $HesperCoverRail new_top_albums_box {
-                                        column-spacing: 12;
-                                        max-columns: 10;
-                                      }
+                                      $HesperCoverRail new_top_albums_box {}
                                     }
                                   }
                                 }
@@ -970,10 +959,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       vscrollbar-policy: never;
                                       propagate-natural-height: true;
 
-                                      $HesperCoverRail new_top_playlists_box {
-                                        column-spacing: 12;
-                                        max-columns: 10;
-                                      }
+                                      $HesperCoverRail new_top_playlists_box {}
                                     }
                                   }
                                 }
@@ -1228,8 +1214,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           margin-end: 36;
 
                                           $HesperCoverGrid library_recently_added_grid {
-                                            column-spacing: 12;
-                                            max-columns: 10;
                                             valign: start;
                                           }
 
@@ -1265,8 +1249,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             vexpand: true;
                                             hscrollbar-policy: never;
                                             vscrollbar-policy: external;
-                                            // Keep the album grid width when reserving the full 36px right gutter.
-                                            width-request: 230;
                                             styles ["hesper-library-artists-master"]
                                             Gtk.Box {
                                               orientation: vertical;
@@ -1382,8 +1364,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                                 styles ["dim-label"]
                                               }
                                               $HesperCoverGrid library_artist_albums {
-                                                max-columns: 10;
-                                                column-spacing: 12;
                                                 valign: start;
                                               }
                                             }
@@ -1434,8 +1414,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           margin-end: 36;
 
                                           $HesperCoverGrid library_albums_grid {
-                                            column-spacing: 12;
-                                            max-columns: 10;
                                             valign: start;
                                           }
 
@@ -1519,8 +1497,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           margin-end: 36;
 
                                           $HesperCoverGrid library_made_for_you_grid {
-                                            column-spacing: 12;
-                                            max-columns: 10;
                                             valign: start;
                                           }
 
@@ -1562,8 +1538,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           margin-end: 36;
 
                                           $HesperCoverGrid library_playlists_grid {
-                                            column-spacing: 12;
-                                            max-columns: 10;
                                             valign: start;
                                           }
 
@@ -2217,10 +2191,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           styles ["title-3"]
                                         }
 
-                                        $HesperCoverGrid artist_library_albums_grid {
-                                          column-spacing: 12;
-                                          max-columns: 10;
-                                        }
+                                        $HesperCoverGrid artist_library_albums_grid {}
                                       }
 
                                       Gtk.Box artist_catalog_albums_section {
@@ -2234,10 +2205,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           styles ["title-3"]
                                         }
 
-                                        $HesperCoverGrid artist_catalog_albums_grid {
-                                          column-spacing: 12;
-                                          max-columns: 10;
-                                        }
+                                        $HesperCoverGrid artist_catalog_albums_grid {}
                                       }
 
                                       Gtk.Box artist_singles_section {
@@ -2251,10 +2219,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           styles ["title-3"]
                                         }
 
-                                        $HesperCoverGrid artist_singles_grid {
-                                          column-spacing: 12;
-                                          max-columns: 10;
-                                        }
+                                        $HesperCoverGrid artist_singles_grid {}
                                       }
 
                                       Gtk.Box artist_appears_on_section {
@@ -2268,10 +2233,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           styles ["title-3"]
                                         }
 
-                                        $HesperCoverGrid artist_appears_on_grid {
-                                          column-spacing: 12;
-                                          max-columns: 10;
-                                        }
+                                        $HesperCoverGrid artist_appears_on_grid {}
                                       }
 
                                       Adw.StatusPage artist_empty_content_status {

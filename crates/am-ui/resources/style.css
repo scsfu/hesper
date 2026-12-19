@@ -424,7 +424,7 @@ row.hesper-library-artist-row * {
 }
 
 .hesper-nav-footer {
-  border-top: 1px solid alpha(currentColor, 0.08);
+  border: none;
   padding-top: 6px;
   margin-top: 2px;
 }

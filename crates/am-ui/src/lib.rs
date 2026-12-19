@@ -277,7 +277,7 @@ mod tests {
         assert!(css.contains("padding: 1px 2px 0px 2px;"));
         assert!(css.contains(".hesper-nav-icon"));
         assert!(css.contains(".hesper-nav-section-header"));
-        assert!(css.contains(".hesper-nav-footer"));
+        assert!(rule(".hesper-nav-footer {").contains("border: none;"));
         assert!(css.contains("button.hesper-cover-card"));
         assert!(css.contains(".hesper-detail-artwork"));
         assert!(css.contains("hesper-play-paused"));

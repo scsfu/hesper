@@ -67,7 +67,10 @@ const ARTIST_TOP_SONGS_TWO_COLUMNS_MIN_PX: i32 = 280;
 const ARTIST_HERO_MIN_HEIGHT: i32 = 240;
 const ARTIST_HERO_MAX_HEIGHT: i32 = 702;
 const ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX: f64 = 262.0;
-const COVER_CARD_PX: i32 = 168;
+/// Navigation (docked or overlaid) and the library artist list use the same logical width.
+const SIDEBAR_WIDTH_PX: i32 = 240;
+/// A 120px cover plus two 8px insets and a 12px gap gives a 148px column pitch.
+const COVER_CARD_PX: i32 = 120;
 const COVER_CARD_SPACING: i32 = 16;
 const COLLECTION_INITIAL_BATCH: usize = 36;
 const COLLECTION_SCROLL_BATCH: usize = 36;
@@ -1773,7 +1776,7 @@ mod imp {
         #[template_child]
         pub search_categories_heading: TemplateChild<gtk::Label>,
         #[template_child]
-        pub search_categories_grid: TemplateChild<gtk::FlowBox>,
+        pub search_categories_grid: TemplateChild<CoverGrid>,
         #[template_child]
         pub search_results_songs_section: TemplateChild<gtk::Box>,
         #[template_child]
@@ -2704,6 +2707,12 @@ impl HesperWindow {
         });
 
         let imp = window.imp();
+        imp.split_view
+            .set_min_sidebar_width(f64::from(SIDEBAR_WIDTH_PX));
+        imp.split_view
+            .set_max_sidebar_width(f64::from(SIDEBAR_WIDTH_PX));
+        imp.library_artists_master_scroll
+            .set_width_request(SIDEBAR_WIDTH_PX);
         let header_height_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
         header_height_group.add_widget(&*imp.sidebar_header);
         header_height_group.add_widget(&*imp.content_header);
@@ -3840,8 +3849,6 @@ impl HesperWindow {
                 .build();
             title.add_css_class("hesper-shelf-title");
             let grid: CoverGrid = glib::Object::new();
-            grid.set_column_spacing(cover_grid::COVER_CARD_COLUMN_SPACING);
-            grid.set_max_columns(cover_grid::COVER_CARD_MAX_COLUMNS);
             self.append_square_cover_cards(&grid, &group, UiAction::OpenSearchResult);
             section.append(&title);
             section.append(&grid);
@@ -4251,7 +4258,7 @@ impl HesperWindow {
             .set_visible_child_name(if is_empty { "empty" } else { "content" });
     }
 
-    /// 绑定并渲染「搜索空态」5 列彩色「类别浏览」网格。
+    /// 搜索分类与搜索结果共用列宽，分类封面保留 1.75:1 的比例。
     pub fn set_search_landing(&self, vm: &SearchLandingViewModel) {
         let imp = self.imp();
         self.prune_dead_thumb_slots();
@@ -4260,19 +4267,14 @@ impl HesperWindow {
         imp.search_landing_status_label
             .set_visible(vm.categories.is_empty());
 
-        clear_flow_box(&imp.search_categories_grid);
+        clear_box_children(imp.search_categories_grid.upcast_ref());
         imp.search_categories_grid
             .add_css_class("hesper-cover-grid");
         imp.search_categories_section
             .set_visible(!vm.categories.is_empty());
         for cat in &vm.categories {
-            let btn = self.build_category_card_button(cat);
-            imp.search_categories_grid.insert(&btn, -1);
-            if let Some(fb_child) = btn.parent().and_downcast::<gtk::FlowBoxChild>() {
-                fb_child.set_focusable(false);
-                fb_child.set_halign(gtk::Align::Fill);
-                fb_child.set_hexpand(true);
-            }
+            imp.search_categories_grid
+                .append(&self.build_category_card_button(cat));
         }
 
         if imp.search_entry.text().trim().is_empty() {
@@ -8937,7 +8939,7 @@ impl HesperWindow {
 
     fn build_category_card_button(&self, cat: &BrowseCategoryViewModel) -> gtk::Button {
         let frame = HesperArtworkFrame::new();
-        frame.set_responsive_dimensions(132, 216, 100, 124, Some(1.75));
+        frame.set_responsive_dimensions(COVER_CARD_PX, 216, 1, 124, Some(1.75));
         frame.add_css_class("hesper-category-card-frame");
         frame.set_hexpand(true);
         frame.set_halign(gtk::Align::Fill);
@@ -9158,7 +9160,10 @@ impl HesperWindow {
             section.append(&title_lbl);
 
             let scroll = if shelf.is_hero || shelf.is_wide_hero {
-                let row_box = gtk::Box::new(gtk::Orientation::Horizontal, COVER_CARD_SPACING);
+                let row_box = gtk::Box::new(
+                    gtk::Orientation::Horizontal,
+                    cover_grid::COVER_CARD_COLUMN_SPACING,
+                );
                 self.append_horizontal_discovery_cards(
                     &row_box,
                     &shelf.items,
@@ -10712,8 +10717,14 @@ mod queue_drag_tests {
             let imp = win.imp();
             for collapsed in [false, true] {
                 imp.split_view.set_collapsed(collapsed);
-                assert_eq!(imp.split_view.min_sidebar_width(), 232.0);
-                assert_eq!(imp.split_view.max_sidebar_width(), 232.0);
+                assert_eq!(
+                    imp.split_view.min_sidebar_width(),
+                    f64::from(SIDEBAR_WIDTH_PX)
+                );
+                assert_eq!(
+                    imp.split_view.max_sidebar_width(),
+                    f64::from(SIDEBAR_WIDTH_PX)
+                );
                 assert_eq!(imp.queue_drawer_split.min_sidebar_width(), 300.0);
                 assert_eq!(imp.queue_drawer_split.max_sidebar_width(), 360.0);
             }
@@ -11177,7 +11188,7 @@ mod tests {
             win.allocate(500, 740, -1, None);
             assert!(imp.split_view.shows_sidebar());
             let drawer_width = imp.split_view.sidebar().unwrap().width();
-            assert_eq!(drawer_width, 232);
+            assert_eq!(drawer_width, SIDEBAR_WIDTH_PX);
             let drawer_row_width = imp.nav_search_row.width();
             assert_eq!(imp.content_nav_page.width(), imp.split_view.width());
             assert_eq!(
@@ -14834,7 +14845,7 @@ mod tests {
                     page_failed: false,
                     status_message: "Loaded 7".to_string(),
                 });
-                for (width, columns) in [(497, 2), (820, 4), (1167, 6)] {
+                for (width, columns) in [(497, 3), (820, 5), (960, 6)] {
                     let (_, height, _, _) = grid.measure(gtk::Orientation::Vertical, width);
                     grid.allocate(width, height, -1, None);
                     let card = |index| grid.observe_children().item(index).and_downcast::<gtk::Button>().unwrap();
@@ -15006,9 +15017,8 @@ mod tests {
             });
             assert!(win.imp().radio_guest_banner.property::<bool>("visible"));
 
-            // Search 空态（5 列彩色类别浏览网格 1.75:1 HeightForWidth，无 Trending Songs） -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
+            // Search 空态（动态列宽的类别浏览网格 1.75:1 HeightForWidth，无 Trending Songs） -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
             win.imp().search_entry.set_text("");
-            assert_eq!(win.imp().search_categories_grid.max_children_per_line(), 5);
             win.set_search_landing(&SearchLandingViewModel {
                 categories: vec![BrowseCategoryViewModel {
                     id: "cat1".to_string(),
@@ -15024,8 +15034,6 @@ mod tests {
                 .imp()
                 .search_categories_grid
                 .first_child()
-                .and_downcast::<gtk::FlowBoxChild>()
-                .and_then(|c| c.child())
                 .and_downcast::<gtk::Button>()
                 .expect("category card button");
             assert!(cat_btn.has_css_class("hesper-category-card"));
@@ -16094,7 +16102,7 @@ mod tests {
                 .compute_bounds(&*imp.split_view)
                 .unwrap()
                 .width();
-            assert!((sidebar_w - 232.0).abs() <= 0.5, "sidebar is {sidebar_w}px");
+            assert_eq!(sidebar_w, SIDEBAR_WIDTH_PX as f32);
             assert!(
                 (brand_logo_bounds.center().x() - icon_bounds.center().x()).abs() <= 0.5,
                 "sidebar brand icon center x ({}) must match nav icon center x ({})",
@@ -18287,7 +18295,7 @@ mod tests {
             };
 
             let make_discovery = |prefix: &str| -> Vec<DiscoveryCardItem> {
-                (0..8)
+                (0..12)
                     .map(|idx| DiscoveryCardItem {
                         id: format!("{prefix}.{idx}"),
                         kind: DiscoveryCardKind::Album,
@@ -18328,7 +18336,7 @@ mod tests {
                 shelves: vec![make_shelf("radio")],
                 status_message: "1 section".into(),
             });
-            win.set_library(&LibraryViewModel {
+            let albums = LibraryViewModel {
                 tab: LibraryTab::Albums,
                 signed_in: true,
                 items: (0..12)
@@ -18348,6 +18356,23 @@ mod tests {
                 has_more: false,
                 page_failed: false,
                 status_message: "12 albums".into(),
+            };
+            win.set_library(&albums);
+            win.set_library(&LibraryViewModel {
+                tab: LibraryTab::RecentlyAdded,
+                ..albums.clone()
+            });
+            win.set_search_landing(&SearchLandingViewModel {
+                categories: (0..12)
+                    .map(|index| BrowseCategoryViewModel {
+                        id: index.to_string(),
+                        name: format!("Category {index}"),
+                        artwork_url: None,
+                        bg_color: None,
+                        target: BrowseCategoryTargetUi::Grouping(index.to_string()),
+                    })
+                    .collect(),
+                status_message: String::new(),
             });
             let measure_first_two = |container: &gtk::Widget, ref_widget: &gtk::Widget| {
                 let first = container.first_child().expect("first square card");
@@ -18359,6 +18384,16 @@ mod tests {
                 let b0 = first.compute_bounds(ref_widget).unwrap();
                 let b1 = second.compute_bounds(ref_widget).unwrap();
                 let a0 = art0.compute_bounds(ref_widget).unwrap();
+                let width = ref_widget.width() as f32;
+                let right_edge = std::iter::successors(Some(first), WidgetExt::next_sibling)
+                    .map(|card| card.first_child().unwrap().first_child().unwrap())
+                    .map(|cover| cover.compute_bounds(ref_widget).unwrap())
+                    .map(|bounds| bounds.x() + bounds.width())
+                    .filter(|edge| *edge <= width)
+                    .fold(0.0, f32::max);
+                assert_eq!(a0.x(), TRACK_TABLE_CONTENT_MARGIN as f32);
+                assert_eq!(width - right_edge, a0.x());
+                assert_eq!(b1.x() - b0.x() - a0.width(), 28.0);
                 (a0.width(), a0.height(), b0.width(), b1.x() - b0.x())
             };
 
@@ -18372,15 +18407,15 @@ mod tests {
                 imp.content_stack.allocate(width, 800, -1, None);
             };
 
-            // With a 232px docked sidebar, a 1256px window is the first to fit five covers.
-            for content_w in [848, 1023, 1024, 1120, 1328] {
+            // The default window has room for five columns across all regular pages.
+            for content_w in [500, 783, 784, 880, 1120, 1328] {
                 win.navigate_to(SidebarPage::LibraryAlbums);
                 allocate_content(content_w);
                 let albums_metrics = measure_first_two(
                     imp.library_albums_grid.upcast_ref(),
                     imp.library_albums_scroll.upcast_ref(),
                 );
-                if matches!(content_w, 1023 | 1024) {
+                if matches!(content_w, 783 | 784) {
                     let grid = &*imp.library_albums_grid;
                     let fifth = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
                         .nth(4)
@@ -18388,9 +18423,25 @@ mod tests {
                     let first = grid.first_child().unwrap().compute_bounds(grid).unwrap();
                     assert_eq!(
                         fifth.compute_bounds(grid).unwrap().y() == first.y(),
-                        content_w == 1024
+                        content_w == 784
                     );
                 }
+                win.navigate_to(SidebarPage::LibraryRecentlyAdded);
+                allocate_content(content_w);
+                let recent = measure_first_two(
+                    imp.library_recently_added_grid.upcast_ref(),
+                    imp.library_recently_added_scroll.upcast_ref(),
+                );
+                assert_eq!(recent, albums_metrics);
+                win.navigate_to(SidebarPage::Search);
+                allocate_content(content_w);
+                let category = measure_first_two(
+                    imp.search_categories_grid.upcast_ref(),
+                    imp.content_stack.upcast_ref(),
+                );
+                assert_eq!(category.0, albums_metrics.0);
+                assert_eq!(category.3, albums_metrics.3);
+                assert!((category.0 / 1.75 - category.1).abs() <= 0.5);
                 assert!(
                     (albums_metrics.0 - albums_metrics.1).abs() <= 0.5,
                     "albums artwork must remain square at {content_w}px: {albums_metrics:?}"

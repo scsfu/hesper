@@ -7,7 +7,7 @@ use gtk4 as gtk;
 
 use super::{COVER_CARD_PX, COVER_CARD_SPACING};
 
-/// 统一卡片网格与横向货架的单卡目标宽度（`COVER_CARD_PX (168)` + `.hesper-cover-card` 左右各 `8px` 内边距）。
+/// 统一卡片网格与横向货架的单卡目标宽度（`COVER_CARD_PX` + `.hesper-cover-card` 左右各 `8px` 内边距）。
 /// 以常量而非子项文本自然宽度决定列数，消除主页、新发现、广播与资料库网格之间的列宽偏移。
 pub(super) const COVER_GRID_TARGET_CARD_WIDTH: i32 = COVER_CARD_PX + 16;
 pub(super) const COVER_CARD_COLUMN_SPACING: i32 = 12;

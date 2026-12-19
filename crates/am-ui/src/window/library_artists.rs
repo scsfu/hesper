@@ -387,7 +387,7 @@ mod tests {
             overlay.allocate(500, 640, -1, None);
             assert_ne!(master.vadjustment(), detail.vadjustment());
             overlay.allocate(760, 640, -1, None);
-            assert_eq!(master.width(), 230);
+            assert_eq!(master.width(), SIDEBAR_WIDTH_PX);
             assert!(master.width() < detail.width());
 
             // Check both sides of the thin scrollbar against actual allocated bounds.
@@ -552,56 +552,111 @@ mod tests {
                 "artist more button should open entity context menu"
             );
 
-            // Include a complete row and enough overflow to exercise the right scrollbar.
-            let albums = vec![album.clone(); 12];
-            win.set_library(&LibraryViewModel {
-                tab: LibraryTab::Albums,
-                signed_in: true,
-                items: albums.clone(),
-                ..Default::default()
-            });
-            win.set_library_artist(beta_request, None, Some(Ok(albums)));
-            let content = &*imp.content_stack;
-            let covers_in = |grid: &CoverGrid| {
-                std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
-                    .map(|card| card.first_child().unwrap().first_child().unwrap())
-                    .map(|cover| cover.compute_bounds(content).unwrap())
-                    .collect::<Vec<_>>()
-            };
-            for width in [500, 760, 1024, 1242, 1243] {
-                let right_margin = |covers: &[gtk::graphene::Rect]| {
-                    width as f32 - covers.iter().map(|b| b.x() + b.width()).fold(0.0, f32::max)
-                };
-                win.switch_library_tab_immediate(LibraryTab::Albums);
-                content.allocate(width, 540, -1, None);
-                let reference = covers_in(&imp.library_albums_grid);
-                win.switch_library_tab_immediate(LibraryTab::Artists);
-                content.allocate(width, 540, -1, None);
-                let covers = covers_in(&imp.library_artist_albums);
-                let heading = imp.library_heading_label.compute_bounds(content).unwrap();
-                let avatar = avatar.compute_bounds(content).unwrap();
-                assert_eq!(heading.x(), reference[0].x(), "heading at {width}px");
-                assert_eq!(avatar.x(), reference[0].x(), "avatar at {width}px");
-                assert_eq!(right_margin(&covers), avatar.x(), "symmetry at {width}px");
-                assert_eq!(
-                    right_margin(&covers),
-                    right_margin(&reference),
-                    "album gutter at {width}px"
-                );
-                if width == 1242 {
-                    assert!(covers[4].y() > covers[0].y());
-                } else if width == 1243 {
-                    // Original five-column threshold, with full-size covers.
-                    assert_eq!(covers[4].y(), covers[0].y());
-                    assert!(covers[5].y() > covers[0].y());
-                    assert_eq!(covers[0].width(), COVER_CARD_PX as f32);
-                }
-            }
             library.items.swap(0, 1);
             win.set_library(&library);
             assert_eq!(imp.library_artists_list.selected_row().unwrap().index(), 0);
             assert_eq!(imp.library_artist_name.label(), beta.title);
             win.close();
+        });
+    }
+
+    #[test]
+    fn library_artist_panels_share_the_navigation_width_and_album_grid_rhythm() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperLibraryGridTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            // Start each layout with a fresh split view to avoid measuring the
+            // transition between a pinned sidebar and the collapsed drawer.
+            let desktop = [
+                (1104, 5, 3),
+                (1105, 5, 4),
+                (1120, 5, 4),
+                (1252, 6, 4),
+                (1253, 6, 5),
+                (1440, 7, 6),
+            ];
+            let compact = [(760, 4, 3), (500, 3, 1)];
+            for widths in [&desktop[..], &compact[..]] {
+                let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+                win.restore_startup_page(SidebarPage::LibraryArtists);
+                let imp = win.imp();
+                win.set_library(&LibraryViewModel {
+                    tab: LibraryTab::Artists,
+                    signed_in: true,
+                    items: vec![item("r.alpha", "Alpha", SearchResultKind::Artist)],
+                    ..Default::default()
+                });
+                win.present();
+                let master = &*imp.library_artists_master_scroll;
+                let avatar = imp
+                    .library_artists_list
+                    .selected_row()
+                    .unwrap()
+                    .child()
+                    .unwrap()
+                    .first_child()
+                    .unwrap();
+                let album = item("l.album", "Saved album", SearchResultKind::Album);
+                // Include a complete row and enough overflow to exercise the right scrollbar.
+                let albums = vec![album; 12];
+                win.set_library(&LibraryViewModel {
+                    tab: LibraryTab::Albums,
+                    signed_in: true,
+                    items: albums.clone(),
+                    ..Default::default()
+                });
+                win.set_library_artist(imp.library_artist_request.get(), None, Some(Ok(albums)));
+                let content = &*imp.content_stack;
+                let covers_in = |grid: &CoverGrid| {
+                    std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
+                        .map(|card| card.first_child().unwrap().first_child().unwrap())
+                        .map(|cover| cover.compute_bounds(content).unwrap())
+                        .collect::<Vec<_>>()
+                };
+                for &(window_width, album_cols, artist_cols) in widths {
+                    let allocate = || {
+                        win.allocate(window_width, 740, -1, None);
+                        content.allocate(content.width(), content.height(), -1, None);
+                    };
+                    win.switch_library_tab_immediate(LibraryTab::Albums);
+                    allocate();
+                    let width = content.width();
+                    let reference = covers_in(&imp.library_albums_grid);
+                    win.switch_library_tab_immediate(LibraryTab::Artists);
+                    allocate();
+                    let covers = covers_in(&imp.library_artist_albums);
+                    let right_margin = |covers: &[gtk::graphene::Rect]| {
+                        width as f32 - covers.iter().map(|b| b.x() + b.width()).fold(0.0, f32::max)
+                    };
+                    let heading = imp.library_heading_label.compute_bounds(content).unwrap();
+                    let avatar = avatar.compute_bounds(content).unwrap();
+                    assert_eq!(reference[0].x(), TRACK_TABLE_CONTENT_MARGIN as f32);
+                    assert_eq!(heading.x(), reference[0].x(), "heading at {width}px");
+                    assert_eq!(avatar.x(), reference[0].x(), "avatar at {width}px");
+                    assert_eq!(right_margin(&covers), avatar.x(), "symmetry at {width}px");
+                    assert_eq!(
+                        right_margin(&covers),
+                        right_margin(&reference),
+                        "album gutter at {width}px"
+                    );
+                    assert_eq!(master.width(), SIDEBAR_WIDTH_PX);
+                    if matches!(window_width, 1105 | 1253) {
+                        assert_eq!(covers[0].width(), COVER_CARD_PX as f32);
+                    }
+                    for (row, count) in [(&reference, album_cols), (&covers, artist_cols)] {
+                        assert_eq!(row[count - 1].y(), row[0].y());
+                        assert!(row[count].y() > row[0].y());
+                        for pair in row[..count].windows(2) {
+                            assert_eq!(pair[1].x() - pair[0].x() - pair[0].width(), 28.0);
+                        }
+                    }
+                }
+                win.close();
+            }
         });
     }
 }
