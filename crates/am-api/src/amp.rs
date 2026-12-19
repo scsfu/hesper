@@ -7111,13 +7111,27 @@ track_gr128.m3u8
                             "application/json",
                             br#"{"data":[{"id":"1800580288","type":"songs"}]}"#.to_vec(),
                         )
+                    } else if path == "/v1/me/library/songs/i.fallback/catalog" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            br#"{"data":[{"id":"i.fallback"}]}"#.to_vec(),
+                        )
+                    } else if path == "/v1/me/library/songs/i.fallback?include=catalog" {
+                        ("200 OK", "application/json", br#"{"data":[{"attributes":{"hasLyrics":false,"playParams":{"catalogId":""}},"relationships":{"catalog":{"data":[{"id":42}]}}}]}"#.to_vec())
+                    } else if path.starts_with("/v1/catalog/cn/songs/42/syllable-lyrics?") {
+                        ("200 OK", "application/json", br#"{"data":[{"attributes":{"ttmlLocalizations":"<tt><body/></tt>"}}]}"#.to_vec())
                     } else if path.contains("/syllable-lyrics") {
                         (
                             "400 Bad Request",
                             "application/json",
                             br#"{"errors":[{"status":"400"}]}"#.to_vec(),
                         )
-                    } else if path.contains("/lyrics") {
+                    } else if path.starts_with("/v1/catalog/us/songs/1800580288/lyrics?")
+                        || (path.starts_with("/v1/catalog/cn/songs/42/lyrics?")
+                            && path.contains("zh-Hans-CN")
+                            && path.contains("ttmlLocalizations"))
+                    {
                         (
                             "200 OK",
                             "application/json",
@@ -7180,6 +7194,15 @@ track_gr128.m3u8
             .expect("fallback lyrics result")
             .expect("ttml body");
         assert!(ttml.contains("Fallback Line"));
+
+        let valid = amp
+            .fetch_song_lyrics("cn", "i.fallback", am_core::ResolvedLanguage::ZhCn, |xml| {
+                xml.contains("<p ").then(|| xml.to_owned())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(valid.contains("Fallback Line"));
 
         let art = amp
             .download_bytes(&format!("{base_url}/cover.jpg"))

@@ -36,10 +36,10 @@ use am_audio::{
     TrackEndReason,
 };
 use am_core::{
-    AudioClockReader, BitPerfectBadge, HesperConfig, OutputRouteMode, PlaybackCommand,
-    PlaybackControlState, PlaybackError, PlaybackEvent, PlaybackQueueEngine, PlaybackSession,
-    PlaybackSnapshot, PlaybackState, QueueAdvance, QueueEntryOrigin, QueueSource, QueueTrackId,
-    RemoveQueueOutcome, RepeatMode, SessionTrack, TrackMetadata, XdgCacheStore, format_human_size,
+    AudioClockReader, HesperConfig, OutputRouteMode, PlaybackCommand, PlaybackControlState,
+    PlaybackError, PlaybackEvent, PlaybackQueueEngine, PlaybackSession, PlaybackSnapshot,
+    PlaybackState, QueueAdvance, QueueEntryOrigin, QueueSource, QueueTrackId, RemoveQueueOutcome,
+    RepeatMode, SessionTrack, TrackMetadata, XdgCacheStore, format_human_size,
 };
 use am_lyrics::ParsedLyrics;
 use am_ui::window::TrackCreditsUpdate;
@@ -13018,7 +13018,7 @@ async fn start_track_session_with_quality(
     let snapshot = engine.controller().snapshot();
     let resume_restored_track = !is_same_track_seek
         && snapshot.state == PlaybackState::Paused
-        && snapshot.badge == BitPerfectBadge::Inactive
+        && snapshot.badge == am_core::BitPerfectBadge::Inactive
         && snapshot
             .current_track
             .as_ref()
