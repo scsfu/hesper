@@ -449,7 +449,7 @@ scrolledwindow.hesper-library-artists-detail > viewport {
   box-shadow: none;
 }
 
-/* Match the visible avatar edge (18px row margin + 12px padding). */
+/* Match the visible avatar edge (24px row margin + 6px padding). */
 .hesper-library-artists-content {
   padding-right: 30px;
 }
@@ -467,8 +467,8 @@ separator.hesper-library-artists-divider {
 }
 
 row.hesper-library-artist-row {
-  min-height: 40px;
-  padding: 3px 10px 3px 12px;
+  min-height: 34px;
+  padding: 6px;
   margin: 2px 0px;
   border-radius: 8px;
   font-weight: 500;

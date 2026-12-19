@@ -403,7 +403,7 @@ mod tests {
                 .unwrap();
             let sb_right_to_divider = div_bounds.x() - (sb_bounds.x() + sb_bounds.width());
             assert!((3.0..=4.0).contains(&sb_bounds.width()));
-            let artist_row = imp.library_artists_list.row_at_index(0).unwrap();
+            let artist_row = imp.library_artists_list.selected_row().unwrap();
             let artist_row_bounds = artist_row.compute_bounds(overlay).unwrap();
             let avatar = artist_row.child().unwrap().first_child().unwrap();
             let name = avatar
@@ -411,11 +411,23 @@ mod tests {
                 .unwrap()
                 .compute_bounds(overlay)
                 .unwrap();
-            let avatar_x = avatar.compute_bounds(overlay).unwrap().x();
+            let frame = avatar
+                .first_child()
+                .unwrap()
+                .compute_bounds(overlay)
+                .unwrap();
+            let avatar_x = frame.x();
             assert_eq!(avatar_x, 30.0);
+            assert_eq!(avatar_x - artist_row_bounds.x(), 6.0);
+            assert_eq!(frame.y() - artist_row_bounds.y(), 6.0);
+            assert_eq!(artist_row_bounds.height() - frame.height(), 12.0);
+            assert_eq!(
+                artist_row_bounds.x() + artist_row_bounds.width() - name.x() - name.width(),
+                6.0
+            );
             let row_to_sb = sb_bounds.x() - artist_row_bounds.x() - artist_row_bounds.width();
             assert_eq!(sb_right_to_divider, 2.0);
-            assert!(row_to_sb >= 8.0, "capsule to scrollbar gap {row_to_sb}");
+            assert_eq!(row_to_sb, 12.0);
 
             imp.library_artist_open.emit_clicked();
             let mut catalog_artist = beta.clone();
@@ -542,7 +554,7 @@ mod tests {
 
             // Include a complete row and enough overflow to exercise the right scrollbar.
             win.set_library_artist(beta_request, None, Some(Ok(vec![album.clone(); 12])));
-            for width in [500, 760, 1024, 1243] {
+            for width in [500, 760, 1024, 1242, 1243] {
                 overlay.allocate(width, 440, -1, None);
                 let grid = &*imp.library_artist_albums;
                 let covers = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
@@ -551,7 +563,9 @@ mod tests {
                 let covers = covers.collect::<Vec<_>>();
                 let right = covers.iter().map(|b| b.x() + b.width()).fold(0.0, f32::max);
                 assert_eq!(width as f32 - right, avatar_x, "album gutter at {width}px");
-                if width == 1243 {
+                if width == 1242 {
+                    assert!(covers[4].y() > covers[0].y());
+                } else if width == 1243 {
                     // Original five-column threshold, with full-size covers.
                     assert_eq!(covers[4].y(), covers[0].y());
                     assert!(covers[5].y() > covers[0].y());

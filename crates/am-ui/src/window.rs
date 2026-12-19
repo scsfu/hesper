@@ -16024,14 +16024,14 @@ mod tests {
                 .unwrap()
                 .x();
             assert!(
-                (artist_row_x - 18.0).abs() <= 0.5,
-                "artist row left outer margin should be 18px, got {artist_row_x}"
+                (artist_row_x - 24.0).abs() <= 0.5,
+                "artist row left outer margin should be 24px, got {artist_row_x}"
             );
             assert!(
                 (avatar_x - heading_x).abs() <= 0.5,
                 "artist avatar x ({avatar_x}) must align with heading x ({heading_x})"
             );
-            assert!((10.0..=14.0).contains(&(avatar_x - artist_row_x)));
+            assert_eq!(avatar_x - artist_row_x, 6.0);
             let master_scroll_bounds = imp
                 .library_artists_master_scroll
                 .compute_bounds(&*imp.content_stack)
@@ -18003,13 +18003,25 @@ mod tests {
                 imp.content_stack.allocate(width, 800, -1, None);
             };
 
-            for content_w in [848, 1120, 1328] {
+            // With a 232px docked sidebar, a 1256px window is the first to fit five covers.
+            for content_w in [848, 1023, 1024, 1120, 1328] {
                 win.navigate_to(SidebarPage::LibraryAlbums);
                 allocate_content(content_w);
                 let albums_metrics = measure_first_two(
                     imp.library_albums_grid.upcast_ref(),
                     imp.library_albums_scroll.upcast_ref(),
                 );
+                if matches!(content_w, 1023 | 1024) {
+                    let grid = &*imp.library_albums_grid;
+                    let fifth = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
+                        .nth(4)
+                        .unwrap();
+                    let first = grid.first_child().unwrap().compute_bounds(grid).unwrap();
+                    assert_eq!(
+                        fifth.compute_bounds(grid).unwrap().y() == first.y(),
+                        content_w == 1024
+                    );
+                }
                 assert!(
                     (albums_metrics.0 - albums_metrics.1).abs() <= 0.5,
                     "albums artwork must remain square at {content_w}px: {albums_metrics:?}"
