@@ -1479,7 +1479,7 @@ button.hesper-lyrics-top-btn.hesper-mode-btn:checked {
   box-shadow: 0px 0px 0px 1px rgba(255, 255, 255, 0.08), 0px 18px 42px rgba(0, 0, 0, 0.42), 0px 4px 12px rgba(0, 0, 0, 0.22);
   transform: scale(1.0);
   /* Keep the shadow static. GTK can apply spring overshoot to its zero-radius layer. */
-  transition: transform 500ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hesper-lyrics-controls-wrap {
@@ -1502,10 +1502,6 @@ button.hesper-lyrics-top-btn.hesper-mode-btn:checked {
 
 .hesper-lyrics-floating-bar {
   padding-bottom: 8px;
-}
-
-.hesper-lyrics-classic .hesper-lyrics-artwork-frame {
-  border-radius: 32px;
 }
 
 button.hesper-lyrics-play-button image.hesper-triangle {
@@ -1563,7 +1559,7 @@ button.hesper-lyrics-bottom-side > image {
 }
 
 .hesper-lyrics-artwork-frame.is-paused {
-  transform: scale(0.90);
+  transform: scale(0.92);
 }
 
 .hesper-lyrics-artwork-compact {

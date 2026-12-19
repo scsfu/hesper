@@ -12555,14 +12555,15 @@ mod tests {
                         .upcast_ref::<gtk::Widget>()
                 )
             );
-            assert_eq!(win.lyrics_page().imp().seek_section_box.width_request(), 448);
+            let metrics = crate::compute_fullscreen_layout_metrics(1280, 800);
+            assert_eq!(win.lyrics_page().seek_scale().width_request(), metrics.seek_bar_width);
             assert!(
                 win.lyrics_page()
                     .top_bar()
                     .has_css_class("hesper-lyrics-controls-wrap")
             );
-            assert_eq!(win.lyrics_page().imp().left_width_guide.content_width(), 576);
-            assert_eq!(win.lyrics_page().imp().body_box.spacing(), 0);
+            assert_eq!(win.lyrics_page().imp().left_width_guide.content_width(), metrics.left_column_width);
+            assert_eq!(win.lyrics_page().imp().body_box.spacing(), metrics.column_gap);
 
             // 底栏曲目卡片与纯点击触发按钮禁用 click 焦点残留
             assert!(

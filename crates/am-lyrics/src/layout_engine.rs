@@ -19,9 +19,12 @@ use crate::word_anim::{
     split_syllables_for_line,
 };
 
-pub const ALIGN_POSITION: f64 = 0.35;
+pub const ALIGN_POSITION: f64 = 0.5;
 const NARROW_FULLSCREEN_ALIGN_POSITION: f64 = 0.19;
 pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 34;
+/// Window and lyric column widths at the switch to the two-column layout.
+pub const FULLSCREEN_SPLIT_WIDTH: i32 = 880;
+pub const FULLSCREEN_SPLIT_LYRICS_WIDTH: i32 = 436;
 const UNSYNCED_FONT_SCALE: f32 = 0.73;
 pub(crate) const LINE_PAD_EM: f32 = 0.42;
 pub const OVERSCAN_PX: f64 = 300.0;
@@ -51,6 +54,7 @@ pub struct GlyphTexture {
 pub struct CharUnit {
     pub layout: pango::Layout,
     pub glyph_tex: Option<GlyphTexture>,
+    pub(crate) ink_y: (f32, f32),
     pub x_left: f32,
     pub y_top: f32,
     pub width: f32,
@@ -66,6 +70,7 @@ pub struct CharUnit {
 pub struct WordUnit {
     pub layout: pango::Layout,
     pub glyph_tex: Option<GlyphTexture>,
+    pub(crate) ink_y: (f32, f32),
     pub x_left: f32,
     pub y_top: f32,
     pub width: f32,
@@ -523,18 +528,22 @@ impl LyricsLayoutEngine {
         let h_f = (height.max(1)) as f32;
 
         self.main_font_px = if immersive_style {
-            if self.narrow_font_cap || self.calculator.narrow_fullscreen_layout {
-                (w_f * 0.072).clamp(22.0, 34.0)
-            } else if w_f <= 768.0 {
-                (w_f * 0.072).clamp(22.0, 42.0)
+            // Meet at 34px when the full-width lyric moves into its own
+            // column, then reach 48px at a 1080px column.
+            if self.calculator.narrow_fullscreen_layout {
+                (22.0 + 12.0 * w_f / FULLSCREEN_SPLIT_WIDTH as f32).min(34.0)
             } else {
-                (h_f * 0.05).max(w_f * 0.025).clamp(26.0, 50.0)
+                let cap = if self.narrow_font_cap { 34.0 } else { 50.0 };
+                let start = FULLSCREEN_SPLIT_LYRICS_WIDTH as f32;
+                (34.0 + 14.0 * (w_f - start) / (1080.0 - start)).clamp(22.0, cap)
             }
         } else {
             (h_f * 0.036).clamp(18.0, 28.0)
         };
         self.horizontal_padding = if self.calculator.narrow_fullscreen_layout {
             NARROW_FULLSCREEN_LYRICS_INSET_PX as f32
+        } else if immersive_style {
+            (w_f * 0.04).clamp(20.0, 48.0)
         } else if width <= 500 {
             20.0
         } else {
@@ -852,6 +861,14 @@ impl LyricsLayoutEngine {
     }
 }
 
+fn glyph_ink_y(ink: &pango::Rectangle) -> (f32, f32) {
+    let scale = pango::SCALE as f32;
+    (
+        ink.y() as f32 / scale,
+        (ink.y() + ink.height()) as f32 / scale,
+    )
+}
+
 fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32, (f32, f32)) {
     let scale = pango::SCALE as f32;
     let (ink, log) = layout.extents();
@@ -863,15 +880,9 @@ fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32, 
     }
     let h = ((log.height() as f32) / scale).max(min_h);
     let ink_y = if ink.height() > 0 {
-        (
-            (ink.y() as f32) / scale,
-            ((ink.y() + ink.height()) as f32) / scale,
-        )
+        glyph_ink_y(&ink)
     } else if log.height() > 0 {
-        (
-            (log.y() as f32) / scale,
-            ((log.y() + log.height()) as f32) / scale,
-        )
+        glyph_ink_y(&log)
     } else {
         (0.0, h)
     };
@@ -1027,7 +1038,7 @@ fn build_word_units(
             word_layout.set_font_description(Some(font_desc));
             word_layout.set_width(-1);
             word_layout.set_text(&full_text[c_start..c_end]);
-            let (_, w_log) = word_layout.extents();
+            let (w_ink, w_log) = word_layout.extents();
             let word_baseline = (word_layout.iter().baseline() as f32) / scale;
             let word_height = ((w_log.height() as f32) / scale).max(1.0);
             let word_y_top = vline.baseline_y - word_baseline;
@@ -1067,7 +1078,7 @@ fn build_word_units(
                     char_layout.set_font_description(Some(font_desc));
                     char_layout.set_width(-1);
                     char_layout.set_text(&full_text[abs_s..abs_e]);
-                    let (_, c_log) = char_layout.extents();
+                    let (c_ink, c_log) = char_layout.extents();
                     let char_baseline = (char_layout.iter().baseline() as f32) / scale;
                     let char_height = ((c_log.height() as f32) / scale).max(1.0);
                     let char_y_top = vline.baseline_y - char_baseline;
@@ -1092,6 +1103,7 @@ fn build_word_units(
 
                     unit_emp_chars.push(CharUnit {
                         layout: char_layout,
+                        ink_y: glyph_ink_y(&c_ink),
                         glyph_tex: None,
                         x_left: cx_left,
                         y_top: char_y_top,
@@ -1118,6 +1130,7 @@ fn build_word_units(
 
             words.push(WordUnit {
                 layout: word_layout,
+                ink_y: glyph_ink_y(&w_ink),
                 glyph_tex: None,
                 x_left,
                 y_top: word_y_top,
@@ -1243,9 +1256,9 @@ mod tests {
         engine.calculator.set_heights(&[60.0; 10]);
 
         for (narrow, focus_y, max_scroll) in [
-            (false, 280.0, 505.0),
+            (false, 400.0, 625.0),
             (true, 152.0, 377.0),
-            (false, 280.0, 505.0),
+            (false, 400.0, 625.0),
         ] {
             engine.set_narrow_fullscreen_layout(narrow);
             let calc = &mut engine.calculator;
@@ -1276,13 +1289,58 @@ mod tests {
         engine.set_narrow_fullscreen_layout(true);
         for width in [500, 768, 879] {
             assert!(engine.ensure_measured(&context, width, 600, None, true, true));
-            assert!((engine.main_font_px - 34.0).abs() < f32::EPSILON);
             assert!((engine.horizontal_padding - inset).abs() < f32::EPSILON);
             assert!((engine.content_width - (width as f32 - inset * 2.0)).abs() < f32::EPSILON);
         }
         engine.set_narrow_fullscreen_layout(false);
         assert!(engine.ensure_measured(&context, 879, 600, None, true, true));
-        assert!((engine.horizontal_padding - 30.0).abs() < f32::EPSILON);
+        assert!((engine.horizontal_padding - 35.16).abs() < 0.001);
+    }
+
+    #[test]
+    fn immersive_type_scales_continuously_with_column_width_unless_explicitly_capped() {
+        let context = pango::Context::new();
+        let mut engine = LyricsLayoutEngine::default();
+        for narrow in [false, true] {
+            engine.set_narrow_fullscreen_layout(narrow);
+            let mut prev = None;
+            let end = if narrow {
+                FULLSCREEN_SPLIT_WIDTH - 1
+            } else {
+                1080
+            };
+            for width in 360..=end {
+                assert!(engine.ensure_measured(&context, width, 600, None, true, true));
+                let px = engine.main_font_px;
+                if let Some((last_px, last_padding)) = prev {
+                    assert!((0.0..0.05).contains(&(px - last_px)) && px > last_px);
+                    assert!((0.0..0.05).contains(&(engine.horizontal_padding - last_padding)));
+                }
+                assert_eq!(engine.sub_font_px, px * 0.5);
+                assert_eq!(engine.bg_font_px, px * 0.7);
+                assert!(engine.ensure_measured(&context, width, 900, None, true, true));
+                assert_eq!(engine.main_font_px, px);
+                assert!(!engine.ensure_measured(&context, width, 900, None, true, true));
+                prev = Some((px, engine.horizontal_padding));
+            }
+        }
+        let stacked = engine.main_font_px;
+        engine.set_narrow_fullscreen_layout(false);
+        assert!(engine.ensure_measured(
+            &context,
+            FULLSCREEN_SPLIT_LYRICS_WIDTH,
+            900,
+            None,
+            true,
+            true
+        ));
+        assert!((engine.main_font_px - stacked).abs() < 0.02);
+        assert!(engine.set_narrow_font_cap(true));
+        assert!(engine.ensure_measured(&context, 1080, 900, None, true, true));
+        assert_eq!(engine.main_font_px, 34.0);
+        assert!(engine.set_narrow_font_cap(false));
+        assert!(engine.ensure_measured(&context, 1080, 900, None, true, true));
+        assert_eq!(engine.main_font_px, 48.0);
     }
 
     #[test]

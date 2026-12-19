@@ -211,6 +211,8 @@ template $HesperLyricsPage: Gtk.Widget {
 
       [end]
       Gtk.Box top_right_controls {
+        margin-top: 24;
+        margin-end: 24;
         orientation: horizontal;
         spacing: 8;
         halign: end;
@@ -574,6 +576,8 @@ template $HesperLyricsPage: Gtk.Widget {
       styles ["hesper-lyrics-controls-wrap", "hesper-lyrics-floating-bar"]
 
       $HesperControlsBox bottom_controls_row {
+        margin-start: 24;
+        margin-end: 24;
         layout-manager: Gtk.BinLayout {};
         hexpand: true;
         halign: fill;

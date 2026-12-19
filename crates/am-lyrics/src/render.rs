@@ -928,57 +928,8 @@ fn capture_single_line_group(
     let slide_y = anim.bg_slide_y.position() as f32;
     let bg_active_prog = (1.0 - slide_y.abs() / 80.0).clamp(0.0, 1.0);
     let bg_visible = cached.bg_layout.is_some() && (anim.is_active || bg_active_prog > 0.01);
-    let bg_spring_scale = ((anim.bg_scale.position() as f32) / 100.0).clamp(0.5, 1.2);
-    let bg_scale = bg_spring_scale * (0.8 + 0.2 * bg_active_prog);
-
-    let hover_pill = if !is_unsynced && anim.hover_alpha > 0.004 {
-        let (ink_top, ink_bottom) = compute_line_ink_y_span(LineInkSpanParams {
-            draw_y,
-            current_height: anim.current_height,
-            main_font_px,
-            main_scale,
-            main_height: cached.main_height,
-            main_ink_y: cached.main_ink_y,
-            bg_ink: if bg_visible {
-                cached.bg_ink_y.map(|(y0, y1)| (cached.bg_height, y0, y1))
-            } else {
-                None
-            },
-            is_bg_first: line.is_bg_first,
-            slide_y,
-            bg_active_prog,
-            bg_scale,
-            trans_ink: if show_translations && cached.trans_layout.is_some() {
-                cached
-                    .trans_ink_y
-                    .map(|(y0, y1)| (cached.trans_height, y0, y1))
-            } else {
-                None
-            },
-            roman_ink: if show_translations && cached.roman_layout.is_some() {
-                cached
-                    .roman_ink_y
-                    .map(|(y0, y1)| (cached.roman_height, y0, y1))
-            } else {
-                None
-            },
-        });
-        let hover_rect = compute_hover_pill_rect(
-            h_pad,
-            content_w,
-            draw_y,
-            anim.current_height,
-            main_font_px,
-            ink_top,
-            ink_bottom,
-        );
-        let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
-        let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
-        let color = gsk::ColorNode::new(&pill_color, &hover_rect);
-        Some(gsk::RoundedClipNode::new(color, &rounded).upcast())
-    } else {
-        None
-    };
+    let track_ink = !is_unsynced && anim.hover_alpha > 0.004;
+    let mut ink = VerticalInk::default();
 
     if (main_scale - 1.0).abs() > 1e-5 {
         snapshot.translate(&graphene::Point::new(anchor_x, anchor_y));
@@ -992,7 +943,7 @@ fn capture_single_line_group(
     if bg_visible && line.is_bg_first {
         let bg_total = cached.bg_height + bg_gap;
         let bg_y = cur_y + (slide_y / 100.0) * bg_total;
-        draw_bg_line(
+        let bg_ink = draw_bg_line(
             &snapshot,
             cached,
             anim,
@@ -1004,12 +955,16 @@ fn capture_single_line_group(
             is_unsynced,
             is_non_dynamic,
             colors,
+            track_ink,
         );
+        if let Some(span) = bg_ink {
+            ink.include(bg_y, span);
+        }
         cur_y += bg_total * bg_active_prog;
     }
 
     // 绘制主歌词行
-    draw_main_line(
+    let main_ink = draw_main_line(
         &snapshot,
         cached,
         anim,
@@ -1020,7 +975,9 @@ fn capture_single_line_group(
         is_unsynced,
         is_non_dynamic,
         colors,
+        track_ink,
     );
+    ink.include(cur_y, main_ink);
     cur_y += cached.main_height;
 
     // 翻译与音译副行（位于同一 Screen/Multiply 混合通道内，保持柔和次要层次）
@@ -1038,6 +995,9 @@ fn capture_single_line_group(
             snapshot.translate(&graphene::Point::new(line_x_off, cur_y));
             snapshot.append_layout(tr, &sub_color);
             snapshot.restore();
+            if let Some(span) = cached.trans_ink_y {
+                ink.include(cur_y, span);
+            }
             cur_y += cached.trans_height;
         }
         if let Some(ref rm) = cached.roman_layout {
@@ -1046,13 +1006,16 @@ fn capture_single_line_group(
             snapshot.translate(&graphene::Point::new(line_x_off, cur_y));
             snapshot.append_layout(rm, &sub_color);
             snapshot.restore();
+            if let Some(span) = cached.roman_ink_y {
+                ink.include(cur_y, span);
+            }
             cur_y += cached.roman_height;
         }
     }
 
     if bg_visible && !line.is_bg_first {
         let bg_y = cur_y + bg_gap + (slide_y / 100.0) * (cached.bg_height + bg_gap);
-        draw_bg_line(
+        let bg_ink = draw_bg_line(
             &snapshot,
             cached,
             anim,
@@ -1064,8 +1027,37 @@ fn capture_single_line_group(
             is_unsynced,
             is_non_dynamic,
             colors,
+            track_ink,
         );
+        if let Some(span) = bg_ink {
+            ink.include(bg_y, span);
+        }
     }
+
+    let hover_pill = if track_ink {
+        let (ink_top, ink_bottom) = scaled_ink_y(
+            ink.bounds
+                .unwrap_or((line_spacing_pad, anim.current_height - line_spacing_pad)),
+            draw_y,
+            anchor_y,
+            main_scale,
+        );
+        let hover_rect = compute_hover_pill_rect(
+            h_pad,
+            content_w,
+            draw_y,
+            anim.current_height,
+            main_font_px,
+            ink_top,
+            ink_bottom,
+        );
+        let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
+        let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
+        let color = gsk::ColorNode::new(&pill_color, &hover_rect);
+        Some(gsk::RoundedClipNode::new(color, &rounded).upcast())
+    } else {
+        None
+    };
 
     let sharp = snapshot.to_node()?;
     let ink_bounds = cached.ink_bounds.scale(main_scale, main_scale).offset_r(
@@ -1085,85 +1077,32 @@ fn capture_single_line_group(
     })
 }
 
-struct LineInkSpanParams {
-    draw_y: f32,
-    current_height: f32,
-    main_font_px: f32,
-    main_scale: f32,
-    main_height: f32,
-    main_ink_y: (f32, f32),
-    bg_ink: Option<(f32, f32, f32)>,
-    is_bg_first: bool,
-    slide_y: f32,
-    bg_active_prog: f32,
-    bg_scale: f32,
-    trans_ink: Option<(f32, f32, f32)>,
-    roman_ink: Option<(f32, f32, f32)>,
+/// Union of visible glyphs only. Shadows, transparent texture padding and
+/// whitespace must not move the hover target away from the rendered letters.
+#[derive(Default)]
+struct VerticalInk {
+    bounds: Option<(f32, f32)>,
 }
 
-fn compute_line_ink_y_span(p: LineInkSpanParams) -> (f32, f32) {
-    let anchor_y = p.current_height * 0.45;
-    let line_spacing_pad = p.main_font_px * LINE_PAD_EM;
-    let sub_gap = p.main_font_px * 0.16;
-    let bg_gap = p.main_font_px * 0.22;
-
-    let mut cur_y = line_spacing_pad;
-    let mut local_top = f32::INFINITY;
-    let mut local_bot = f32::NEG_INFINITY;
-
-    let bg_span = |bg_y: f32, bg_h: f32, by0: f32, by1: f32| -> (f32, f32) {
-        let ay = bg_h * 0.5;
-        (
-            bg_y + ay + (by0 - ay) * p.bg_scale,
-            bg_y + ay + (by1 - ay) * p.bg_scale,
-        )
-    };
-
-    if p.is_bg_first
-        && let Some((bg_h, by0, by1)) = p.bg_ink
-    {
-        let bg_total = bg_h + bg_gap;
-        let bg_y = cur_y + (p.slide_y / 100.0) * bg_total;
-        let (y0, y1) = bg_span(bg_y, bg_h, by0, by1);
-        local_top = local_top.min(y0);
-        local_bot = local_bot.max(y1);
-        cur_y += bg_total * p.bg_active_prog;
+impl VerticalInk {
+    fn include(&mut self, offset: f32, (top, bottom): (f32, f32)) {
+        if bottom <= top {
+            return;
+        }
+        let top = offset + top;
+        let bottom = offset + bottom;
+        self.bounds = Some(match self.bounds {
+            Some((lo, hi)) => (lo.min(top), hi.max(bottom)),
+            None => (top, bottom),
+        });
     }
+}
 
-    local_top = local_top.min(cur_y + p.main_ink_y.0);
-    local_bot = local_bot.max(cur_y + p.main_ink_y.1);
-    cur_y += p.main_height;
-
-    if let Some((th, ty0, ty1)) = p.trans_ink {
-        cur_y += sub_gap;
-        local_top = local_top.min(cur_y + ty0);
-        local_bot = local_bot.max(cur_y + ty1);
-        cur_y += th;
-    }
-    if let Some((rh, ry0, ry1)) = p.roman_ink {
-        cur_y += sub_gap * 0.8;
-        local_top = local_top.min(cur_y + ry0);
-        local_bot = local_bot.max(cur_y + ry1);
-        cur_y += rh;
-    }
-
-    if !p.is_bg_first
-        && let Some((bg_h, by0, by1)) = p.bg_ink
-    {
-        let bg_y = cur_y + bg_gap + (p.slide_y / 100.0) * (bg_h + bg_gap);
-        let (y0, y1) = bg_span(bg_y, bg_h, by0, by1);
-        local_top = local_top.min(y0);
-        local_bot = local_bot.max(y1);
-    }
-
-    if !(local_top.is_finite() && local_bot.is_finite() && local_bot > local_top) {
-        local_top = line_spacing_pad;
-        local_bot = (p.current_height - line_spacing_pad).max(local_top + 1.0);
-    }
-
-    let ink_top = p.draw_y + anchor_y + (local_top - anchor_y) * p.main_scale;
-    let ink_bottom = p.draw_y + anchor_y + (local_bot - anchor_y) * p.main_scale;
-    (ink_top, ink_bottom)
+fn scaled_ink_y((top, bottom): (f32, f32), offset: f32, anchor: f32, scale: f32) -> (f32, f32) {
+    (
+        offset + anchor + (top - anchor) * scale,
+        offset + anchor + (bottom - anchor) * scale,
+    )
 }
 
 fn compute_hover_pill_rect(
@@ -1198,7 +1137,8 @@ fn draw_main_line(
     is_unsynced: bool,
     is_non_dynamic: bool,
     colors: &LyricsColorSet,
-) {
+    track_ink: bool,
+) -> (f32, f32) {
     let line_x_off = line_x_off + cached.main_ink_offset_x;
     if is_unsynced {
         let color = with_alpha(colors.active, 0.68);
@@ -1206,7 +1146,7 @@ fn draw_main_line(
         snapshot.translate(&graphene::Point::new(line_x_off, y_top));
         snapshot.append_layout(&cached.main_layout, &color);
         snapshot.restore();
-        return;
+        return cached.main_ink_y;
     }
 
     let mix = anim.main_anim.bright_mix as f32;
@@ -1219,7 +1159,7 @@ fn draw_main_line(
         snapshot.translate(&graphene::Point::new(line_x_off, y_top));
         snapshot.append_layout(&cached.main_layout, &color);
         snapshot.restore();
-        return;
+        return cached.main_ink_y;
     }
 
     // 纯静止且亮层完全退出：走整行 L1 零开销快路径
@@ -1229,7 +1169,7 @@ fn draw_main_line(
         snapshot.translate(&graphene::Point::new(line_x_off, y_top));
         snapshot.append_layout(&cached.main_layout, &color);
         snapshot.restore();
-        return;
+        return cached.main_ink_y;
     }
 
     let bright_alpha = lerp_f32(rest_alpha, 0.85, mix);
@@ -1251,7 +1191,7 @@ fn draw_main_line(
 
     snapshot.save();
     snapshot.translate(&graphene::Point::new(line_x_off, y_top));
-    draw_word_units(
+    let ink = draw_word_units(
         snapshot,
         &cached.main_words,
         &anim.main_anim.floats,
@@ -1264,8 +1204,10 @@ fn draw_main_line(
         colors.glow,
         colors.glow_strength,
         mix,
+        track_ink,
     );
     snapshot.restore();
+    ink.unwrap_or(cached.main_ink_y)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1281,10 +1223,9 @@ fn draw_bg_line(
     is_unsynced: bool,
     is_non_dynamic: bool,
     colors: &LyricsColorSet,
-) {
-    let Some(ref bg_layout) = cached.bg_layout else {
-        return;
-    };
+    track_ink: bool,
+) -> Option<(f32, f32)> {
+    let bg_layout = cached.bg_layout.as_ref()?;
     let bg_spring_scale = ((anim.bg_scale.position() as f32) / 100.0).clamp(0.5, 1.2);
     let bg_scale = bg_spring_scale * (0.8 + 0.2 * bg_active_prog);
     let mix = anim.bg_anim.bright_mix as f32;
@@ -1293,8 +1234,9 @@ fn draw_bg_line(
 
     snapshot.save();
     snapshot.translate(&graphene::Point::new(line_x_off, y_top));
+    let ay = cached.bg_height * 0.5;
+    let scaled = |ink| scaled_ink_y(ink, 0.0, ay, bg_scale);
     if (bg_scale - 1.0).abs() > 1e-5 {
-        let ay = cached.bg_height * 0.5;
         snapshot.translate(&graphene::Point::new(local_anchor_x, ay));
         snapshot.scale(bg_scale, bg_scale);
         snapshot.translate(&graphene::Point::new(-local_anchor_x, -ay));
@@ -1310,7 +1252,7 @@ fn draw_bg_line(
         let color = with_alpha(colors.bg_active, alpha);
         snapshot.append_layout(bg_layout, &color);
         snapshot.restore();
-        return;
+        return cached.bg_ink_y.filter(|_| base_op > 0.0).map(scaled);
     }
 
     let bright_rgba = with_alpha(colors.bg_active, lerp_f32(rest_alpha, 0.85 * base_op, mix));
@@ -1330,7 +1272,7 @@ fn draw_bg_line(
         anim.bg_anim.frozen_wave_ms,
     );
 
-    draw_word_units(
+    let ink = draw_word_units(
         snapshot,
         &cached.bg_words,
         &anim.bg_anim.floats,
@@ -1343,8 +1285,12 @@ fn draw_bg_line(
         colors.glow,
         colors.glow_strength * 0.45 * bg_active_prog,
         mix,
+        track_ink,
     );
     snapshot.restore();
+    ink.or(cached.bg_ink_y)
+        .filter(|_| base_op > 0.0)
+        .map(scaled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1361,10 +1307,26 @@ fn draw_word_units(
     glow_base: gdk::RGBA,
     glow_strength: f32,
     bright_mix: f32,
-) {
+    track_ink: bool,
+) -> Option<(f32, f32)> {
+    let mut ink = VerticalInk::default();
     let ambient_radius =
         (AMBIENT_GLOW_RADIUS_EM * font_px * GTK_SHADOW_RADIUS_SCALE).clamp(4.0, 26.0);
     let full_ambient_alpha = (AMBIENT_GLOW_ALPHA * bright_mix * glow_strength).clamp(0.0, 0.30);
+
+    // Share the same floating baseline for the fast texture path, the layout
+    // fallback and the sweep. Reuse this frame's transform for hover bounds.
+    let word_origin = |word: &WordUnit, ink: &mut VerticalInk| {
+        let dy = word
+            .float_runtime_idx
+            .and_then(|idx| floats.get(idx))
+            .map_or(0.0, |r| r.offset_y_em() * font_px);
+        let y = word.y_top + dy;
+        if track_ink {
+            ink.include(y, word.ink_y);
+        }
+        graphene::Point::new(word.x_left, y)
+    };
 
     let is_fully_sung_normal = |word: &WordUnit| -> bool {
         if !word.emp_chars.is_empty() {
@@ -1392,13 +1354,8 @@ fn draw_word_units(
                 let Some(ref gt) = word.glyph_tex else {
                     continue;
                 };
-                let float_y_px = word
-                    .float_runtime_idx
-                    .and_then(|idx| floats.get(idx))
-                    .map(|r| r.offset_y_em() * font_px)
-                    .unwrap_or(0.0);
                 snapshot.save();
-                snapshot.translate(&graphene::Point::new(word.x_left, word.y_top + float_y_px));
+                snapshot.translate(&word_origin(word, &mut ink));
                 snapshot.append_texture(&gt.texture, &gt.logical_rect);
                 snapshot.restore();
             }
@@ -1408,13 +1365,8 @@ fn draw_word_units(
             if !is_fully_sung_normal(word) || word.glyph_tex.is_some() {
                 continue;
             }
-            let float_y_px = word
-                .float_runtime_idx
-                .and_then(|idx| floats.get(idx))
-                .map(|r| r.offset_y_em() * font_px)
-                .unwrap_or(0.0);
             snapshot.save();
-            snapshot.translate(&graphene::Point::new(word.x_left, word.y_top + float_y_px));
+            snapshot.translate(&word_origin(word, &mut ink));
             snapshot.append_layout(&word.layout, &bright_rgba);
             snapshot.restore();
         }
@@ -1431,6 +1383,17 @@ fn draw_word_units(
                     .get(ch.emp_runtime_idx)
                     .map(|r| r.transform())
                     .unwrap_or(WordCharTransform::IDENTITY);
+                if track_ink {
+                    ink.include(
+                        ch.y_top,
+                        scaled_ink_y(
+                            ch.ink_y,
+                            xform.offset_y_em * font_px,
+                            ch.baseline_local,
+                            xform.scale,
+                        ),
+                    );
+                }
                 draw_char_unit(
                     snapshot,
                     ch,
@@ -1448,19 +1411,13 @@ fn draw_word_units(
             continue;
         }
 
-        let float_y_px = word
-            .float_runtime_idx
-            .and_then(|idx| floats.get(idx))
-            .map(|r| r.offset_y_em() * font_px)
-            .unwrap_or(0.0);
-
         let local_front = wave_pos - (word.width_before + fade_width);
         let sung_frac = (local_front / (word.width + fade_width * 0.5)).clamp(0.0, 1.0);
         let ambient_alpha =
             (AMBIENT_GLOW_ALPHA * bright_mix * sung_frac * glow_strength).clamp(0.0, 0.30);
 
         snapshot.save();
-        snapshot.translate(&graphene::Point::new(word.x_left, word.y_top + float_y_px));
+        snapshot.translate(&word_origin(word, &mut ink));
         let use_ambient = ambient_alpha > 0.015;
         if use_ambient {
             let shadow_color = with_alpha(glow_base, ambient_alpha);
@@ -1483,6 +1440,7 @@ fn draw_word_units(
         }
         snapshot.restore();
     }
+    ink.bounds
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1745,21 +1703,12 @@ mod tests {
         // Simulate CJK glyph ink shifted visibly downward inside logical_rect (12px top vs 2px bottom)
         let cjk_ink_y = (12.0, 46.0);
         for main_scale in [0.97_f32, 1.0_f32, 1.05_f32] {
-            let (ink_top, ink_bot) = compute_line_ink_y_span(LineInkSpanParams {
-                draw_y,
-                current_height,
-                main_font_px,
+            let (ink_top, ink_bot) = scaled_ink_y(
+                cjk_ink_y,
+                draw_y + line_spacing_pad * main_scale,
+                current_height * 0.45,
                 main_scale,
-                main_height,
-                main_ink_y: cjk_ink_y,
-                bg_ink: None,
-                is_bg_first: false,
-                slide_y: 0.0,
-                bg_active_prog: 0.0,
-                bg_scale: 1.0,
-                trans_ink: None,
-                roman_ink: None,
-            });
+            );
             let rect = compute_hover_pill_rect(
                 36.0,
                 500.0,
@@ -1789,21 +1738,13 @@ mod tests {
         let sub_gap = main_font_px * 0.16;
         let bg_gap = main_font_px * 0.22;
         let total_h = main_height + sub_gap + trans_h + line_spacing_pad * 2.0 + bg_h + bg_gap;
-        let (ink_top, ink_bot) = compute_line_ink_y_span(LineInkSpanParams {
-            draw_y,
-            current_height: total_h,
-            main_font_px,
-            main_scale: 1.0,
-            main_height,
-            main_ink_y: (11.0, 45.0),
-            bg_ink: Some((bg_h, 7.0, 27.0)),
-            is_bg_first: false,
-            slide_y: 0.0,
-            bg_active_prog: 1.0,
-            bg_scale: 1.0,
-            trans_ink: Some((trans_h, 5.0, 20.0)),
-            roman_ink: None,
-        });
+        let mut ink = VerticalInk::default();
+        let main_y = draw_y + line_spacing_pad;
+        let trans_y = main_y + main_height + sub_gap;
+        ink.include(main_y, (11.0, 45.0));
+        ink.include(trans_y, (5.0, 20.0));
+        ink.include(trans_y + trans_h + bg_gap, (7.0, 27.0));
+        let (ink_top, ink_bot) = ink.bounds.unwrap();
         let rect =
             compute_hover_pill_rect(36.0, 500.0, draw_y, total_h, main_font_px, ink_top, ink_bot);
         let top_pad = ink_top - rect.y();
@@ -1813,53 +1754,97 @@ mod tests {
     }
 
     #[test]
-    fn hover_pill_centers_real_pango_cjk_and_latin_lines() {
+    fn hover_pill_centers_rasterized_lyrics_with_word_motion_and_sublines() {
         crate::run_gtk_test(|| {
             let mut engine = LyricsLayoutEngine::default();
-            let context = gtk::Label::new(None).pango_context();
+            let context =
+                crate::LyricsView::new(Arc::new(am_core::AtomicClockStore::new())).pango_context();
             let lyrics = Arc::new(
                 crate::parse_ttml(
-                    "<tt><body><div>\
-                     <p begin='1s' end='4s'>中文歌词居中测试</p>\
-                     <p begin='4s' end='8s'>English Lyric Line</p>\
-                     <p begin='8s' end='12s'>中英 Mixed 歌词</p>\
+                    "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
+                     <p begin='0s' end='4s'>中文歌词居中测试</p>\
+                     <p begin='4s' end='8s'>English Lyric Line that wraps over several rows at smaller widths</p>\
+                     <p begin='8s' end='12s'><span begin='8s' end='8.4s'>中英 </span><span begin='8.4s' end='12s'>Mixed</span>\
+                     <span ttm:role='x-translation' xml:lang='zh'>中文翻译</span>\
+                     <span ttm:role='x-roman' xml:lang='en-Latn'>zhong ying</span></p>\
+                     <p begin='12s' end='16s'><span begin='12s' end='12.4s'>Good </span><span begin='12.4s' end='16s'>night</span></p>\
+                     <p begin='16s' end='20s'>Test <span ttm:role='x-bg'>(echo)</span></p>\
                      </div></body></tt>",
                 )
                 .unwrap(),
             );
-            assert!(engine.ensure_measured(&context, 900, 700, Some(&lyrics), true, true));
-            for (cached, anim) in engine.cached_lines.iter().zip(engine.anims.iter()) {
-                let draw_y = 120.0;
-                let (ink_top, ink_bot) = compute_line_ink_y_span(LineInkSpanParams {
-                    draw_y,
-                    current_height: anim.current_height,
-                    main_font_px: engine.main_font_px,
-                    main_scale: 0.97,
-                    main_height: cached.main_height,
-                    main_ink_y: cached.main_ink_y,
-                    bg_ink: None,
-                    is_bg_first: false,
-                    slide_y: 0.0,
-                    bg_active_prog: 0.0,
-                    bg_scale: 1.0,
-                    trans_ink: None,
-                    roman_ink: None,
-                });
-                let rect = compute_hover_pill_rect(
-                    engine.horizontal_padding,
-                    engine.content_width,
-                    draw_y,
-                    anim.current_height,
-                    engine.main_font_px,
-                    ink_top,
-                    ink_bot,
-                );
-                let top_pad = ink_top - rect.y();
-                let bot_pad = (rect.y() + rect.height()) - ink_bot;
-                assert!(
-                    (top_pad - bot_pad).abs() <= 0.5,
-                    "expected symmetric pill padding, got top={top_pad}, bot={bot_pad}"
-                );
+            let mut colors = build_lyrics_color_set(&DynamicPalette::default_dark(), true);
+            // Ignore the diffuse halo when measuring actual glyph edges.
+            colors.glow_strength = 0.0;
+            for width in [480, 900] {
+                engine.ensure_measured(&context, width, 700, Some(&lyrics), true, true);
+                for idx in 0..engine.cached_lines.len() {
+                    engine.ensure_line_words(&context, idx);
+                    let line = &engine.processed.as_ref().unwrap().lines[idx];
+                    let cached = &engine.cached_lines[idx];
+                    if idx == 2 {
+                        assert!(cached.trans_layout.is_some() && cached.roman_layout.is_some());
+                        assert!(!cached.main_words.is_empty());
+                    }
+                    for active in [false, true] {
+                        let anim = &mut engine.anims[idx];
+                        anim.is_active = active;
+                        anim.hover_alpha = 1.0;
+                        anim.pos_y.set_position(30.25);
+                        anim.main_scale
+                            .set_position(if active { 100.0 } else { 97.0 });
+                        anim.main_anim
+                            .set_active(active, line.raw_start_ms as f64 + 2200.0, true);
+                        anim.bg_anim
+                            .set_active(active, line.raw_start_ms as f64 + 2200.0, true);
+                        anim.bg_slide_y
+                            .set_position(if active { 0.0 } else { -80.0 });
+                        if active {
+                            anim.current_height = cached.base_height + cached.bg_extra_height;
+                        }
+                        let group = capture_single_line_group(
+                            line,
+                            cached,
+                            anim,
+                            engine.horizontal_padding,
+                            engine.content_width,
+                            engine.main_font_px,
+                            false,
+                            1.0,
+                            true,
+                            true,
+                            true,
+                            false,
+                            false,
+                            true,
+                            &colors,
+                        )
+                        .unwrap();
+                        let rect = group.hover_pill.unwrap().bounds();
+                        let mut surface =
+                            gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, width, 500)
+                                .unwrap();
+                        group
+                            .sharp
+                            .draw(&gtk::cairo::Context::new(&surface).unwrap());
+                        let stride = surface.stride() as usize;
+                        let pixels = surface.data().unwrap();
+                        let mut rows =
+                            pixels
+                                .chunks_exact(stride)
+                                .enumerate()
+                                .filter_map(|(y, row)| {
+                                    row.iter().any(|&alpha| alpha >= 12).then_some(y)
+                                });
+                        let top = rows.next().unwrap() as f32;
+                        let bottom = rows.next_back().unwrap() as f32 + 1.0;
+                        let delta = (top + bottom) * 0.5 - rect.center().y();
+                        assert!(
+                            delta.abs() <= 1.25,
+                            "width {width} idx {idx} active {active} hover center offset {delta}"
+                        );
+                    }
+                }
             }
         });
     }

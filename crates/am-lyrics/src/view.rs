@@ -23,7 +23,7 @@ use gtk4::subclass::prelude::*;
 use crate::fluid::FluidBackground;
 use crate::fluid_view::FluidBackgroundView;
 use crate::interlude::InterludeDotsState;
-use crate::layout_engine::LyricsLayoutEngine;
+use crate::layout_engine::{LineAnimEntry, LyricsLayoutEngine};
 use crate::metrics::{
     ClockTracker, FrameLatencyStats, FrameLatencyTracker, MAX_FRAME_DT_SECS, RESUME_SNAP_GAP_SECS,
 };
@@ -40,6 +40,21 @@ use crate::ttml::ParsedLyrics;
 const WHEEL_IDLE_TIMEOUT_US: i64 = 150_000;
 const AUTO_ALIGN_RESUME_DELAY_US: i64 = 500_000;
 const BRIGHTNESS_WINDOW_LINES: usize = 2;
+
+fn sync_line_scale(anim: &mut LineAnimEntry, dynamic_playback: bool, immediate: bool) {
+    let (main, bg) = if dynamic_playback && !anim.is_active {
+        (97.0, 75.0)
+    } else {
+        (100.0, 100.0)
+    };
+    if immediate {
+        anim.main_scale.set_position(main);
+        anim.bg_scale.set_position(bg);
+    } else {
+        anim.main_scale.set_target(main, 0.0);
+        anim.bg_scale.set_target(bg, 0.0);
+    }
+}
 
 /// Retained lyrics foreground for the fullscreen page's visibility animation.
 #[derive(Clone)]
@@ -824,7 +839,16 @@ impl LyricsView {
 
     pub fn set_playing(&self, playing: bool) {
         let imp = self.imp();
-        imp.is_playing.set(playing);
+        if imp.is_playing.replace(playing) != playing {
+            // Only retarget the scale springs. Rebuilding the layout here would
+            // also retarget the scroll position, background vocals and clock.
+            let mut engine = imp.engine.borrow_mut();
+            if engine.processed.as_ref().is_some_and(|p| !p.is_unsynced) {
+                for anim in &mut engine.anims {
+                    sync_line_scale(anim, playing, false);
+                }
+            }
+        }
         if playing {
             imp.interlude_dots.borrow_mut().resume();
         } else {
@@ -916,7 +940,7 @@ impl LyricsView {
         }
     }
 
-    /// Use the stacked fullscreen layout's compact font, symmetric inset and higher focus.
+    /// Use the stacked fullscreen layout's symmetric inset and higher focus.
     pub fn set_narrow_fullscreen_layout(&self, enabled: bool) {
         let imp = self.imp();
         let changed = imp
@@ -1551,21 +1575,12 @@ impl LyricsView {
                 level.min(5.5)
             };
 
-            let main_scale_target = if is_unsynced || is_active {
-                100.0
-            } else {
-                97.0
-            };
-            let bg_scale_target = if is_unsynced || is_active {
-                100.0
-            } else {
-                75.0
-            };
             let hidden_slide = if is_bg_first { 80.0 } else { -80.0 };
             let target_bg_slide = if is_active { 0.0 } else { hidden_slide };
 
             let anim = &mut engine.anims[i];
             anim.is_active = is_active;
+            sync_line_scale(anim, !is_unsynced && imp.is_playing.get(), immediate);
             anim.blur_px = blur_px;
             anim.in_brightness_window = in_bw;
             anim.main_anim.set_active(is_active, now_ms, immediate);
@@ -1574,13 +1589,9 @@ impl LyricsView {
             if immediate {
                 anim.pos_y.set_position(inst.y);
                 anim.bg_slide_y.set_position(target_bg_slide);
-                anim.main_scale.set_position(main_scale_target);
-                anim.bg_scale.set_position(bg_scale_target);
             } else {
                 anim.pos_y.set_target(inst.y, delay_secs);
                 anim.bg_slide_y.set_target(target_bg_slide, delay_secs);
-                anim.main_scale.set_target(main_scale_target, 0.0);
-                anim.bg_scale.set_target(bg_scale_target, 0.0);
             }
 
             if !strategy.disable_stagger && !immediate && (inst.y + inst.height) >= 0.0 {
@@ -1590,5 +1601,93 @@ impl LyricsView {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_and_resume_animate_only_the_inactive_line_scales_on_frame_ticks() {
+        crate::run_gtk_test(|| {
+            let clock = Arc::new(am_core::AtomicClockStore::new());
+            clock.publish(am_core::AudioClockSnapshot {
+                generation: 1,
+                logical_base_pts_ns: 2_000_000_000,
+                pw_rate_num: 1,
+                pw_rate_denom: 48_000,
+                sample_rate_hz: 48_000,
+                ..Default::default()
+            });
+            let view = LyricsView::new(clock);
+            view.set_render_background(false);
+            view.set_playing(true);
+            view.set_lyrics(Some(Arc::new(
+                crate::parse_ttml(
+                    "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
+                     <p begin='0s' end='4s'>Active</p>\
+                     <p begin='4s' end='8s'>Next <span ttm:role='x-bg'>(echo)</span></p>\
+                     </div></body></tt>",
+                )
+                .unwrap(),
+            )));
+            let window = gtk::Window::builder()
+                .default_width(500)
+                .default_height(400)
+                .opacity(0.0)
+                .child(&view)
+                .build();
+            window.set_visible(true);
+            let imp = view.imp();
+            let wait_for_frame = |ready: &dyn Fn() -> bool| {
+                let start = Instant::now();
+                let context = glib::MainContext::default();
+                while !ready() {
+                    assert!(start.elapsed().as_secs() < 3, "no lyrics frame");
+                    context.iteration(false);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            wait_for_frame(&|| {
+                imp.last_tick_mono_us.get().is_some()
+                    && !imp.needs_resume_snap.get()
+                    && !imp.engine.borrow().anims.is_empty()
+            });
+            let initial = imp.engine.borrow().anims[1].clone();
+            assert_eq!(initial.main_scale.position(), 97.0);
+            assert_eq!(initial.bg_scale.position(), 75.0);
+            assert!(initial.blur_px > 0.0);
+            assert_eq!(imp.last_effective_ms.get(), 2000.0);
+            view.set_playing(false);
+            assert!(imp.tick_id.borrow().is_some());
+            assert_eq!(imp.engine.borrow().anims[1].main_scale.position(), 97.0);
+            wait_for_frame(&|| imp.engine.borrow().anims[1].main_scale.position() > 97.0);
+            let mid = imp.engine.borrow().anims[1].clone();
+            assert!(mid.main_scale.position() < 100.0);
+            assert!(mid.bg_scale.position() > 75.0);
+            view.set_playing(false);
+            assert_eq!(
+                imp.engine.borrow().anims[1].main_scale.position(),
+                mid.main_scale.position()
+            );
+            wait_for_frame(&|| imp.engine.borrow().anims[1].main_scale.position() > 99.0);
+            let paused = imp.engine.borrow().anims[1].clone();
+            assert_eq!(paused.main_scale.target(), 100.0);
+            assert_eq!(paused.bg_scale.target(), 100.0);
+            assert_eq!(paused.blur_px, initial.blur_px);
+            assert_eq!(paused.pos_y.position(), initial.pos_y.position());
+            assert_eq!(paused.bg_slide_y.position(), initial.bg_slide_y.position());
+            assert_eq!(paused.current_height, initial.current_height);
+            assert_eq!(imp.last_effective_ms.get(), 2000.0);
+            assert_eq!(imp.engine.borrow().anims[0].main_scale.position(), 100.0);
+            view.set_playing(true);
+            wait_for_frame(&|| imp.engine.borrow().anims[1].main_scale.position() < 99.0);
+            let resumed = imp.engine.borrow().anims[1].clone();
+            assert!(resumed.main_scale.position() > 97.0);
+            assert_eq!(resumed.main_scale.target(), 97.0);
+            assert_eq!(resumed.bg_scale.target(), 75.0);
+            window.close();
+        });
     }
 }
