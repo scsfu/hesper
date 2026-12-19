@@ -1668,7 +1668,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     Gtk.Box collection_header_content {
                                       orientation: vertical;
                                       spacing: 8;
-                                      margin-top: 56;
+                                      margin-top: 64;
                                       margin-bottom: 12;
                                       margin-start: 36;
                                       margin-end: 36;
@@ -1682,9 +1682,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           styles ["hesper-detail-artwork"]
                                         }
 
-                                        Gtk.Box {
+                                        Gtk.Box collection_meta_column {
                                           orientation: vertical;
-                                          spacing: 6;
+                                          spacing: 5;
                                           hexpand: true;
 
                                           Gtk.Box collection_title_slot {
@@ -1714,6 +1714,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           }
 
                                           Gtk.Label collection_subtitle_label {
+                                            visible: false;
                                             xalign: 0.0;
                                             ellipsize: end;
                                             width-chars: 1;
@@ -1721,16 +1722,16 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             styles ["dim-label", "hesper-collection-metadata"]
                                           }
 
-                                          Gtk.FlowBox collection_audio_badges_box {
+                                          Gtk.FlowBox collection_metadata_flow {
                                             visible: false;
                                             selection-mode: none;
                                             homogeneous: false;
-                                            column-spacing: 12;
-                                            row-spacing: 4;
+                                            column-spacing: 0;
+                                            row-spacing: 3;
                                             min-children-per-line: 1;
-                                            max-children-per-line: 4;
+                                            max-children-per-line: 12;
                                             halign: start;
-                                            styles ["hesper-collection-audio-badges"]
+                                            styles ["hesper-collection-metadata-flow"]
                                           }
 
                                           Gtk.Label collection_description_label {
@@ -1747,7 +1748,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                           Gtk.Box collection_actions_box {
                                             orientation: horizontal;
-                                            spacing: 10;
+                                            spacing: 12;
                                             halign: start;
                                             valign: end;
                                             vexpand: true;
@@ -1756,21 +1757,25 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               icon-name: "media-playlist-shuffle-symbolic";
                                               tooltip-text: "Shuffle";
                                               focus-on-click: false;
-                                              styles ["circular", "hesper-collection-circle"]
+                                              width-request: 40;
+                                              height-request: 40;
+                                              styles ["hesper-collection-circle"]
                                             }
 
                                             Gtk.Button collection_play_all_btn {
                                               focus-on-click: false;
+                                              height-request: 40;
                                               styles ["suggested-action", "hesper-collection-play"]
 
                                               child: Gtk.Box {
-                                                spacing: 6;
+                                                spacing: 7;
                                                 halign: center;
                                                 valign: center;
 
                                                 Gtk.Image {
                                                   icon-name: "media-playback-start-symbolic";
-                                                  pixel-size: 14;
+                                                  pixel-size: 15;
+                                                  styles ["hesper-collection-play-icon"]
                                                 }
 
                                                 Gtk.Label {
@@ -1784,7 +1789,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               tooltip-text: "Add Album to Library";
                                               focus-on-click: false;
                                               visible: false;
-                                              styles ["circular", "hesper-collection-circle"]
+                                              width-request: 40;
+                                              height-request: 40;
+                                              styles ["hesper-collection-circle"]
                                             }
 
                                             Gtk.Button collection_queue_all_btn {
@@ -1792,7 +1799,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               tooltip-text: "Queue All";
                                               focus-on-click: false;
                                               visible: false;
-                                              styles ["circular", "hesper-collection-circle"]
+                                              width-request: 40;
+                                              height-request: 40;
+                                              styles ["hesper-collection-circle"]
                                             }
 
                                             Gtk.Button collection_more_btn {
@@ -1800,7 +1809,9 @@ template $HesperWindow: Adw.ApplicationWindow {
                                               tooltip-text: "More Actions";
                                               focus-on-click: false;
                                               visible: false;
-                                              styles ["circular", "hesper-collection-circle"]
+                                              width-request: 40;
+                                              height-request: 40;
+                                              styles ["hesper-collection-circle"]
                                             }
                                           }
                                         }
@@ -1821,35 +1832,40 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                     Gtk.Box collection_footer {
                                       orientation: vertical;
-                                      spacing: 4;
-                                      margin-top: 12;
+                                      spacing: 0;
+                                      margin-top: 16;
 
-                                      Gtk.Label collection_release_date {
-                                        visible: false;
-                                        xalign: 0.0;
-                                        ellipsize: end;
-                                        styles ["dim-label", "hesper-collection-metadata"]
-                                      }
+                                      Gtk.Box collection_footer_meta {
+                                        orientation: vertical;
+                                        spacing: 2;
 
-                                      Gtk.Label collection_track_summary {
-                                        visible: false;
-                                        xalign: 0.0;
-                                        ellipsize: end;
-                                        styles ["dim-label", "hesper-collection-metadata"]
-                                      }
+                                        Gtk.Label collection_release_date {
+                                          visible: false;
+                                          xalign: 0.0;
+                                          ellipsize: end;
+                                          styles ["dim-label", "hesper-collection-footer-line"]
+                                        }
 
-                                      Gtk.Label collection_copyright {
-                                        visible: false;
-                                        xalign: 0.0;
-                                        wrap: true;
-                                        wrap-mode: word_char;
-                                        styles ["dim-label", "hesper-collection-metadata"]
+                                        Gtk.Label collection_track_summary {
+                                          visible: false;
+                                          xalign: 0.0;
+                                          ellipsize: end;
+                                          styles ["dim-label", "hesper-collection-footer-line"]
+                                        }
+
+                                        Gtk.Label collection_copyright {
+                                          visible: false;
+                                          xalign: 0.0;
+                                          wrap: true;
+                                          wrap-mode: word_char;
+                                          styles ["dim-label", "hesper-collection-footer-line"]
+                                        }
                                       }
 
                                       Gtk.Button collection_complete_btn {
                                         label: "Show Complete Album";
                                         halign: start;
-                                        margin-top: 8;
+                                        margin-top: 12;
                                         visible: false;
                                         focus-on-click: false;
                                         styles ["flat", "hesper-complete-album"]

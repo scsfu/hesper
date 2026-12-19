@@ -1394,4 +1394,84 @@ mod tests {
             win.close();
         });
     }
+
+    #[test]
+    fn player_bar_three_zones_share_vertical_center_without_seek_displacement() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let win = gtk::Window::new();
+            let bar = HesperPlayerBar::new();
+            bar.track_title_label().set_label("夜曲 Nocturne");
+            bar.track_subtitle_label()
+                .set_label("周杰伦 — 十一月的萧邦");
+            bar.set_position_ms(45_000, 226_000);
+            win.set_child(Some(&bar));
+            win.set_default_size(1200, 85);
+            win.present();
+
+            let ctx = glib::MainContext::default();
+            let drain = || {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            };
+            drain();
+
+            let imp = bar.imp();
+            for bar_height in [85, 96] {
+                let _ = bar.measure(gtk::Orientation::Horizontal, -1);
+                let _ = bar.measure(gtk::Orientation::Vertical, 1200);
+                bar.allocate(1200, bar_height, -1, None);
+                drain();
+
+                let row_b = imp.main_row_box.compute_bounds(&bar).unwrap();
+                assert!(
+                    (row_b.y() - 7.0).abs() <= 0.5,
+                    "main_row_box must start cleanly below 7px top border/seek bar, got y={}",
+                    row_b.y()
+                );
+
+                let left_btn_b = imp.open_lyrics_button.compute_bounds(&bar).unwrap();
+                let left_art_b = imp.artwork_frame.compute_bounds(&bar).unwrap();
+                let left_meta_b = imp.track_meta_box.compute_bounds(&bar).unwrap();
+                let center_box_b = imp.transport_buttons_box.compute_bounds(&bar).unwrap();
+                let play_b = imp.play_pause_button.compute_bounds(&bar).unwrap();
+                let right_box_b = imp.controls_right_box.compute_bounds(&bar).unwrap();
+                let time_b = imp.time_display_box.compute_bounds(&bar).unwrap();
+                let quality_b = imp.quality_menu_button.compute_bounds(&bar).unwrap();
+                let vol_b = imp.volume_menu_button.compute_bounds(&bar).unwrap();
+                let queue_b = imp.queue_drawer_button.compute_bounds(&bar).unwrap();
+
+                let expected_cy = (7.0 + bar_height as f32) * 0.5;
+                let centers = [
+                    ("left_btn", left_btn_b.center().y()),
+                    ("left_art", left_art_b.center().y()),
+                    ("left_meta", left_meta_b.center().y()),
+                    ("center_box", center_box_b.center().y()),
+                    ("play_btn", play_b.center().y()),
+                    ("right_box", right_box_b.center().y()),
+                    ("time_box", time_b.center().y()),
+                    ("quality_btn", quality_b.center().y()),
+                    ("volume_btn", vol_b.center().y()),
+                    ("queue_btn", queue_b.center().y()),
+                ];
+                for (name, cy) in centers {
+                    assert!(
+                        (cy - expected_cy).abs() <= 1.0,
+                        "h={bar_height}: {name} center_y={cy} deviates from expected {expected_cy}"
+                    );
+                }
+                let left_cy = left_btn_b.center().y();
+                let center_cy = play_b.center().y();
+                let right_cy = right_box_b.center().y();
+                assert!(
+                    (left_cy - center_cy).abs() <= 1.0
+                        && (right_cy - center_cy).abs() <= 1.0
+                        && (left_cy - right_cy).abs() <= 1.0,
+                    "h={bar_height}: three zones must be strictly collinear (left={left_cy}, center={center_cy}, right={right_cy})"
+                );
+            }
+            win.close();
+        });
+    }
 }

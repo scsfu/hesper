@@ -152,6 +152,89 @@ impl OpticalTopAlignLayout {
     }
 }
 
+mod symbolic_aspect_icon_imp {
+    use std::cell::{Cell, RefCell};
+
+    use gtk4 as gtk;
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use gtk4::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct SymbolicAspectIcon {
+        pub icon_name: RefCell<String>,
+        pub icon_width: Cell<i32>,
+        pub icon_height: Cell<i32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for SymbolicAspectIcon {
+        const NAME: &'static str = "HesperSymbolicAspectIcon";
+        type Type = super::SymbolicAspectIcon;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for SymbolicAspectIcon {}
+
+    impl WidgetImpl for SymbolicAspectIcon {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let size = match orientation {
+                gtk::Orientation::Horizontal => self.icon_width.get().max(1),
+                gtk::Orientation::Vertical => self.icon_height.get().max(1),
+                _ => self.icon_height.get().max(1),
+            };
+            (size, size, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let widget = self.obj();
+            let w = widget.width();
+            let h = widget.height();
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            let name = self.icon_name.borrow();
+            if name.is_empty() {
+                return;
+            }
+            let theme = gtk::IconTheme::for_display(&widget.display());
+            let paintable = theme.lookup_icon(
+                name.as_str(),
+                &[],
+                w.max(h),
+                widget.scale_factor().max(1),
+                gtk::TextDirection::None,
+                gtk::IconLookupFlags::FORCE_SYMBOLIC,
+            );
+            let fg = widget.color();
+            paintable.snapshot_symbolic(snapshot, f64::from(w), f64::from(h), &[fg]);
+        }
+    }
+}
+
+glib::wrapper! {
+    /// Renders a symbolic SVG icon at its true non-square aspect ratio using `currentColor`.
+    pub struct SymbolicAspectIcon(ObjectSubclass<symbolic_aspect_icon_imp::SymbolicAspectIcon>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl SymbolicAspectIcon {
+    pub fn new(icon_name: &str, width: i32, height: i32) -> Self {
+        let obj: Self = glib::Object::new();
+        *obj.imp().icon_name.borrow_mut() = icon_name.to_owned();
+        obj.imp().icon_width.set(width.max(1));
+        obj.imp().icon_height.set(height.max(1));
+        obj.set_valign(gtk::Align::Center);
+        obj.set_halign(gtk::Align::Center);
+        obj
+    }
+
+    pub fn icon_name(&self) -> String {
+        self.imp().icon_name.borrow().clone()
+    }
+}
+
 struct CollectionPendingRows {
     collection_id: String,
     album_number_width: Option<i32>,
@@ -1794,13 +1877,15 @@ mod imp {
         #[template_child]
         pub collection_artwork_row: TemplateChild<gtk::Box>,
         #[template_child]
+        pub collection_meta_column: TemplateChild<gtk::Box>,
+        #[template_child]
         pub collection_title_slot: TemplateChild<gtk::Box>,
         #[template_child]
         pub collection_title_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub collection_subtitle_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub collection_audio_badges_box: TemplateChild<gtk::FlowBox>,
+        pub collection_metadata_flow: TemplateChild<gtk::FlowBox>,
         #[template_child]
         pub collection_description_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -1991,7 +2076,7 @@ mod imp {
         pub current_artist_latest_album: RefCell<Option<SearchResultItem>>,
         pub collection_complete_album: RefCell<Option<String>>,
         pub collection_artwork_color: Cell<Option<(f64, f64, f64)>>,
-        pub current_collection_audio_traits: RefCell<Vec<String>>,
+        pub current_collection_meta_items: RefCell<(Vec<String>, Vec<String>)>,
         pub last_submitted_search_query: RefCell<String>,
         pub active_library_tab: Cell<LibraryTab>,
         pub signed_in: Cell<bool>,
@@ -2219,10 +2304,11 @@ mod imp {
                 collection_copyright: Default::default(),
                 collection_artwork: Default::default(),
                 collection_artwork_row: Default::default(),
+                collection_meta_column: Default::default(),
                 collection_title_slot: Default::default(),
                 collection_title_label: Default::default(),
                 collection_subtitle_label: Default::default(),
-                collection_audio_badges_box: Default::default(),
+                collection_metadata_flow: Default::default(),
                 collection_description_label: Default::default(),
                 collection_actions_box: Default::default(),
                 collection_play_all_btn: Default::default(),
@@ -2337,7 +2423,7 @@ mod imp {
                 current_artist_latest_album: RefCell::new(None),
                 collection_complete_album: RefCell::new(None),
                 collection_artwork_color: Cell::new(None),
-                current_collection_audio_traits: RefCell::new(Vec::new()),
+                current_collection_meta_items: RefCell::new((Vec::new(), Vec::new())),
                 last_submitted_search_query: RefCell::new(String::new()),
                 active_library_tab: Cell::new(LibraryTab::Songs),
                 signed_in: Cell::new(false),
@@ -4422,31 +4508,25 @@ impl HesperWindow {
             {
                 metadata.push(year.trim().to_owned());
             }
-        }
-        let track_count = col
-            .album
-            .as_ref()
-            .and_then(|album| album.track_count)
-            .map_or(col.tracks.len(), |count| count as usize);
-        if track_count > 0 {
-            metadata.push(am_core::format_song_count(track_count));
-        }
-        let total_duration_ms = col.tracks.iter().try_fold(0_u64, |total, track| {
-            (track.duration_ms > 0).then(|| total.saturating_add(track.duration_ms))
-        });
-        if track_count == col.tracks.len()
-            && let Some(duration_ms) = total_duration_ms.filter(|&d| d > 0)
-        {
-            metadata.push(format_collection_duration_ms(duration_ms));
+        } else {
+            let track_count = col.tracks.len();
+            if track_count > 0 {
+                metadata.push(am_core::format_song_count(track_count));
+            }
+            let total_duration_ms = col.tracks.iter().try_fold(0_u64, |total, track| {
+                (track.duration_ms > 0).then(|| total.saturating_add(track.duration_ms))
+            });
+            if let Some(duration_ms) = total_duration_ms.filter(|&d| d > 0) {
+                metadata.push(format_collection_duration_ms(duration_ms));
+            }
         }
         imp.collection_subtitle_label
             .set_label(&metadata.join(" · "));
-        imp.collection_subtitle_label
-            .set_visible(!metadata.is_empty());
+        imp.collection_subtitle_label.set_visible(false);
 
         let traits = collect_collection_audio_traits(col);
-        *imp.current_collection_audio_traits.borrow_mut() = traits.clone();
-        self.render_collection_audio_badges(&traits);
+        *imp.current_collection_meta_items.borrow_mut() = (metadata.clone(), traits.clone());
+        self.render_collection_metadata_flow(&metadata, &traits);
 
         let description = col
             .description
@@ -4488,19 +4568,54 @@ impl HesperWindow {
         imp.collection_tint.queue_draw();
     }
 
-    fn render_collection_audio_badges(&self, traits: &[String]) {
-        let badges_box = &self.imp().collection_audio_badges_box;
-        clear_flow_box(badges_box);
+    fn render_collection_metadata_flow(&self, text_items: &[String], traits: &[String]) {
+        let flow = &self.imp().collection_metadata_flow;
+        clear_flow_box(flow);
         let lang = am_core::active_language();
         let badges = resolve_collection_audio_badges(traits);
+        let total_items = text_items.len() + badges.len();
+        let mut item_idx = 0usize;
+
+        let append_entry = |widget: &gtk::Widget, idx: usize| {
+            let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            cell.set_valign(gtk::Align::Center);
+            cell.append(widget);
+            if idx + 1 < total_items {
+                let sep = gtk::Label::builder()
+                    .label(" · ")
+                    .single_line_mode(true)
+                    .valign(gtk::Align::Center)
+                    .build();
+                sep.add_css_class("dim-label");
+                sep.add_css_class("hesper-collection-meta-sep");
+                cell.append(&sep);
+            }
+            flow.insert(&cell, -1);
+            if let Some(child) = cell.parent().and_downcast::<gtk::FlowBoxChild>() {
+                child.set_focusable(false);
+            }
+        };
+
+        for text in text_items {
+            let lbl = gtk::Label::builder()
+                .label(text)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .valign(gtk::Align::Center)
+                .build();
+            lbl.add_css_class("dim-label");
+            lbl.add_css_class("hesper-collection-meta-item");
+            append_entry(lbl.upcast_ref(), item_idx);
+            item_idx += 1;
+        }
+
         for kind in &badges {
             let item = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             item.set_valign(gtk::Align::Center);
             item.add_css_class("hesper-collection-audio-badge");
 
-            let icon = gtk::Image::from_icon_name(kind.icon_name());
-            icon.set_pixel_size(16);
-            icon.set_valign(gtk::Align::Center);
+            let (icon_w, icon_h) = kind.icon_size();
+            let icon = SymbolicAspectIcon::new(kind.icon_name(), icon_w, icon_h);
             item.append(&icon);
 
             let label = gtk::Label::builder()
@@ -4510,12 +4625,11 @@ impl HesperWindow {
                 .build();
             item.append(&label);
 
-            badges_box.insert(&item, -1);
-            if let Some(child) = item.parent().and_downcast::<gtk::FlowBoxChild>() {
-                child.set_focusable(false);
-            }
+            append_entry(item.upcast_ref(), item_idx);
+            item_idx += 1;
         }
-        badges_box.set_visible(!badges.is_empty());
+
+        flow.set_visible(total_items > 0);
     }
 
     fn set_collection_artist_links(&self, col: &CollectionViewModel) -> bool {
@@ -5225,9 +5339,10 @@ impl HesperWindow {
             imp.collection_library_btn.set_visible(false);
             imp.collection_more_btn.set_visible(false);
             imp.collection_description_label.set_visible(false);
-            imp.current_collection_audio_traits.borrow_mut().clear();
-            clear_flow_box(&imp.collection_audio_badges_box);
-            imp.collection_audio_badges_box.set_visible(false);
+            imp.collection_subtitle_label.set_visible(false);
+            *imp.current_collection_meta_items.borrow_mut() = (Vec::new(), Vec::new());
+            clear_flow_box(&imp.collection_metadata_flow);
+            imp.collection_metadata_flow.set_visible(false);
             self.bind_static_artwork_url(&imp.collection_artwork, None);
             imp.collection_play_all_btn.set_sensitive(false);
             imp.collection_shuffle_btn.set_sensitive(false);
@@ -6950,8 +7065,8 @@ impl HesperWindow {
             self.sync_settings_account_summary();
             self.sync_drawer_subtitle();
             self.sync_content_header();
-            let traits = imp.current_collection_audio_traits.borrow().clone();
-            self.render_collection_audio_badges(&traits);
+            let (meta_items, traits) = imp.current_collection_meta_items.borrow().clone();
+            self.render_collection_metadata_flow(&meta_items, &traits);
         });
         imp.applying_language.set(false);
     }
@@ -8812,6 +8927,13 @@ impl CollectionAudioBadgeKind {
         }
     }
 
+    fn icon_size(self) -> (i32, i32) {
+        match self {
+            Self::DolbyAtmos => (17, 12),
+            Self::HiResLossless | Self::Lossless => (19, 12),
+        }
+    }
+
     fn label_for(self, lang: am_core::ResolvedLanguage) -> &'static str {
         match self {
             Self::DolbyAtmos => "Dolby Atmos",
@@ -8965,14 +9087,21 @@ fn build_drawer_track_row(
     outer.append(&meta_box);
 
     let trail_stack = gtk::Stack::new();
-    trail_stack.set_hhomogeneous(false);
+    let is_queue_row = drag_group.is_some();
+    trail_stack.set_hhomogeneous(is_queue_row);
+    trail_stack.set_vhomogeneous(true);
+    if is_queue_row {
+        trail_stack.set_width_request(38);
+    }
     trail_stack.set_halign(gtk::Align::End);
     trail_stack.set_valign(gtk::Align::Center);
     trail_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     trail_stack.set_transition_duration(110);
 
     let dur_label = gtk::Label::new(Some(&format_duration_ms(track.duration_ms)));
+    dur_label.set_width_request(38);
     dur_label.set_halign(gtk::Align::End);
+    dur_label.set_valign(gtk::Align::Center);
     dur_label.set_xalign(1.0);
     dur_label.add_css_class("caption");
     dur_label.add_css_class("numeric");
@@ -8981,6 +9110,7 @@ fn build_drawer_track_row(
     trail_stack.add_named(&dur_label, Some("duration"));
 
     actions_widget.as_ref().set_halign(gtk::Align::End);
+    actions_widget.as_ref().set_valign(gtk::Align::Center);
     trail_stack.add_named(actions_widget, Some("actions"));
     trail_stack.set_visible_child_name("duration");
     outer.append(&trail_stack);
@@ -9112,8 +9242,8 @@ fn build_drawer_queue_row(
         .valign(gtk::Align::Center)
         .halign(gtk::Align::End)
         .focus_on_click(false)
-        .width_request(26)
-        .height_request(26)
+        .width_request(28)
+        .height_request(28)
         .build();
     remove_btn.add_css_class("flat");
     remove_btn.add_css_class("circular");
@@ -9153,8 +9283,8 @@ fn build_drawer_history_row(
         .tooltip_text(am_core::tr("Add to Up Next"))
         .valign(gtk::Align::Center)
         .focus_on_click(false)
-        .width_request(26)
-        .height_request(26)
+        .width_request(28)
+        .height_request(28)
         .build();
     enqueue_btn.add_css_class("flat");
     enqueue_btn.add_css_class("circular");
@@ -9173,8 +9303,8 @@ fn build_drawer_history_row(
         .tooltip_text(am_core::tr("Remove from History"))
         .valign(gtk::Align::Center)
         .focus_on_click(false)
-        .width_request(26)
-        .height_request(26)
+        .width_request(28)
+        .height_request(28)
         .build();
     remove_btn.add_css_class("flat");
     remove_btn.add_css_class("circular");
@@ -10576,6 +10706,11 @@ mod tests {
             let row = track_row_grid(&list.row_at_index(1).unwrap());
             for width in [500, 650, 651, 900] {
                 win.set_track_columns_compact(width <= 650);
+                // Flush unmapped CSS style invalidation before final layout allocation.
+                let _ = imp
+                    .collection_play_all_btn
+                    .measure(gtk::Orientation::Horizontal, -1);
+                imp.collection_scroll.allocate(width, 760, -1, None);
                 imp.collection_scroll.allocate(width, 760, -1, None);
                 let cover = imp
                     .collection_artwork
@@ -10616,7 +10751,11 @@ mod tests {
                 assert_eq!(shuffle.y(), play.y());
                 assert!(play.x() > shuffle.x() + shuffle.width());
                 let gap_left = play.x() - (shuffle.x() + shuffle.width());
-                assert!((gap_left - 10.0).abs() <= 0.5, "left action gap={gap_left}");
+                assert!(
+                    (gap_left - 12.0).abs() <= 0.5,
+                    "left action gap={gap_left} at width={width}: shuffle={shuffle:?} play={play:?} box_spacing={}",
+                    imp.collection_actions_box.spacing()
+                );
                 let title_b = imp
                     .collection_title_label
                     .compute_bounds(&*imp.collection_scroll)
@@ -10745,13 +10884,23 @@ mod tests {
             assert_eq!(alb_shuffle.y(), alb_play.y());
             assert_eq!(alb_play.y(), alb_lib.y());
             assert!(
-                ((alb_play.x() - (alb_shuffle.x() + alb_shuffle.width())) - 10.0).abs() <= 0.5
-                    && ((alb_lib.x() - (alb_play.x() + alb_play.width())) - 10.0).abs() <= 0.5,
-                "album action bar must keep symmetric 10px spacing: shuffle={alb_shuffle:?} play={alb_play:?} lib={alb_lib:?}"
+                ((alb_play.x() - (alb_shuffle.x() + alb_shuffle.width())) - 12.0).abs() <= 0.5
+                    && ((alb_lib.x() - (alb_play.x() + alb_play.width())) - 12.0).abs() <= 0.5,
+                "album action bar must keep symmetric 12px spacing: shuffle={alb_shuffle:?} play={alb_play:?} lib={alb_lib:?}"
             );
             assert!(
                 alb_lib.x() + alb_lib.width() <= 500.0 - TRACK_TABLE_CONTENT_MARGIN as f32 + 0.5,
                 "album library button clipped at 500px: {alb_lib:?}"
+            );
+            let meta_col_b = imp
+                .collection_meta_column
+                .compute_bounds(&*imp.collection_scroll)
+                .unwrap();
+            assert!(
+                meta_col_b.height() <= cover.height() + 0.5,
+                "album header right column height ({}) must not exceed cover height ({})",
+                meta_col_b.height(),
+                cover.height()
             );
             for metadata in [
                 imp.collection_release_date.upcast_ref::<gtk::Widget>(),
@@ -12716,31 +12865,60 @@ mod tests {
             );
             assert_eq!(
                 win.imp().collection_subtitle_label.label(),
-                "Electronic · 2024 · 9 songs"
+                "Electronic · 2024"
             );
-            assert!(win.imp().collection_audio_badges_box.get_visible());
+            assert!(!win.imp().collection_subtitle_label.get_visible());
+            assert!(win.imp().collection_metadata_flow.get_visible());
+            let mut rendered_items = Vec::new();
             let mut rendered_badges = Vec::new();
-            let mut badge_child = win.imp().collection_audio_badges_box.first_child();
-            while let Some(child) = badge_child {
-                badge_child = child.next_sibling();
+            let mut flow_child = win.imp().collection_metadata_flow.first_child();
+            while let Some(child) = flow_child {
+                flow_child = child.next_sibling();
                 if let Some(fb_child) = child.downcast_ref::<gtk::FlowBoxChild>()
-                    && let Some(row) = fb_child.child().and_downcast::<gtk::Box>()
-                    && let Some(img) = row.first_child().and_downcast::<gtk::Image>()
-                    && let Some(lbl) = img.next_sibling().and_downcast::<gtk::Label>()
+                    && let Some(cell) = fb_child.child().and_downcast::<gtk::Box>()
+                    && let Some(first) = cell.first_child()
                 {
-                    rendered_badges.push((
-                        img.icon_name().map(|s| s.to_string()).unwrap_or_default(),
-                        lbl.label().to_string(),
-                    ));
+                    if let Some(lbl) = first.downcast_ref::<gtk::Label>() {
+                        rendered_items.push(lbl.label().to_string());
+                    } else if let Some(badge_box) = first.downcast_ref::<gtk::Box>()
+                        && let Some(icon) = badge_box
+                            .first_child()
+                            .and_downcast::<SymbolicAspectIcon>()
+                        && let Some(lbl) = icon.next_sibling().and_downcast::<gtk::Label>()
+                    {
+                        let (iw, _, _, _) = icon.measure(gtk::Orientation::Horizontal, -1);
+                        let (ih, _, _, _) = icon.measure(gtk::Orientation::Vertical, -1);
+                        assert!(
+                            iw > ih,
+                            "audio badge icon {} must preserve wide aspect ratio, got {iw}x{ih}",
+                            icon.icon_name()
+                        );
+                        rendered_badges.push((icon.icon_name(), lbl.label().to_string(), iw, ih));
+                    }
                 }
             }
             assert_eq!(
+                rendered_items,
+                vec!["Electronic".to_string(), "2024".to_string()],
+                "album inline metadata flow must contain genre and year dynamically"
+            );
+            assert_eq!(
                 rendered_badges,
                 vec![
-                    ("hesper-dolby-atmos-symbolic".to_string(), "Dolby Atmos".to_string()),
-                    ("hesper-lossless-symbolic".to_string(), "Hi-Res Lossless".to_string()),
+                    (
+                        "hesper-dolby-atmos-symbolic".to_string(),
+                        "Dolby Atmos".to_string(),
+                        17,
+                        12,
+                    ),
+                    (
+                        "hesper-lossless-symbolic".to_string(),
+                        "Hi-Res Lossless".to_string(),
+                        19,
+                        12,
+                    ),
                 ],
-                "Hi-Res Lossless must suppress plain Lossless and keep Atmos + Hi-Res"
+                "Hi-Res Lossless must suppress plain Lossless and keep true aspect-ratio Atmos + Hi-Res badges inline"
             );
             assert!(!win.imp().collection_more_btn.get_visible());
             assert!(win.imp().artist_more_btn.get_visible());
@@ -16257,8 +16435,8 @@ mod tests {
             );
             let gap_after_manual = div_child_b.y() - (q_outer_b.y() + q_outer_b.height());
             assert!(
-                (gap_after_manual - 12.0).abs() <= 0.5,
-                "expected unified 12px spacing above divider after manual row, got {gap_after_manual}px"
+                (gap_after_manual - 8.0).abs() <= 0.5,
+                "expected unified 8px box-model spacing above divider after manual row, got {gap_after_manual}px"
             );
             let gap_div_to_autoplay = q_outer2_b.y() - (div_child_b.y() + div_child_b.height());
             assert!(
@@ -16590,11 +16768,18 @@ mod tests {
                 man_remove.icon_name().as_deref(),
                 Some("list-remove-symbolic")
             );
+            let stack_b_before = man_stack.compute_bounds(&drawer_box).unwrap();
             let dur_b = man_dur.compute_bounds(&drawer_box).unwrap();
             man_stack.set_visible_child_name("actions");
             layout_drawer();
+            let stack_b_after = man_stack.compute_bounds(&drawer_box).unwrap();
             let remove_b = man_remove.compute_bounds(&drawer_box).unwrap();
-            assert_eq!((remove_b.width(), remove_b.height()), (26.0, 26.0));
+            assert_eq!((remove_b.width(), remove_b.height()), (28.0, 28.0));
+            assert!(
+                (stack_b_before.width() - stack_b_after.width()).abs() <= 0.5
+                    && (stack_b_before.x() - stack_b_after.x()).abs() <= 0.5,
+                "fixed-width right slot must not shift on hover: before={stack_b_before:?} after={stack_b_after:?}"
+            );
             assert!(
                 ((remove_b.x() + remove_b.width()) - (dur_b.x() + dur_b.width())).abs() <= 0.5,
                 "remove button right edge ({}) must align with duration right edge ({})",

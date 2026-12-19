@@ -358,6 +358,16 @@ impl HesperWindow {
     pub(super) fn set_track_columns_compact(&self, compact: bool) {
         let state = &self.imp().track_table_state;
         state.compact.set(compact);
+        if compact {
+            self.imp()
+                .collection_header_content
+                .add_css_class("hesper-collection-compact");
+        } else {
+            self.imp()
+                .collection_header_content
+                .remove_css_class("hesper-collection-compact");
+        }
+        self.imp().collection_actions_box.queue_resize();
         state.album_columns.borrow_mut().retain(|column| {
             let Some(column) = column.upgrade() else {
                 return false;

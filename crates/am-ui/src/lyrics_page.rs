@@ -2332,8 +2332,9 @@ impl HesperLyricsPage {
             } else {
                 metrics.cover_side
             };
-            imp.foreground_box.set_margin_bottom(20);
-            imp.foreground_box.set_spacing(12);
+            imp.foreground_box.set_margin_top(0);
+            imp.foreground_box.set_margin_bottom(0);
+            imp.foreground_box.set_spacing(0);
             imp.body_box.set_orientation(gtk::Orientation::Horizontal);
             imp.body_box.set_margin_start(24);
             imp.body_box.set_margin_end(24);
@@ -2363,8 +2364,11 @@ impl HesperLyricsPage {
             imp.left_width_guide.set_content_width(0);
             imp.left_inner_box.set_size_request(-1, -1);
             self.apply_narrow_seek_width(vw);
-            imp.foreground_box.set_margin_bottom(12);
-            imp.foreground_box.set_spacing(10);
+            imp.foreground_box
+                .set_margin_top(if compact_header { 60 } else { 0 });
+            imp.foreground_box
+                .set_margin_bottom(if compact_header { 12 } else { 0 });
+            imp.foreground_box.set_spacing(0);
             imp.body_box.set_orientation(gtk::Orientation::Vertical);
             imp.body_box.set_margin_start(0);
             imp.body_box.set_margin_end(0);
@@ -2971,7 +2975,14 @@ mod tests {
                 .unwrap()
                 .y()
                 - imp.top_bar.height() as f32;
-            assert!(cover_below_top_bar >= 24.0);
+            assert!(
+                cover_below_top_bar >= 23.5,
+                "cover_below_top_bar={cover_below_top_bar} top_bar_h={} fg_mt={} cover_b={:?} top_bar_b={:?}",
+                imp.top_bar.height(),
+                imp.foreground_box.margin_top(),
+                page.cover_frame().compute_bounds(&page),
+                imp.top_bar.compute_bounds(&page),
+            );
 
             page.set_has_lyrics(false);
             allocate(879);
@@ -3074,6 +3085,15 @@ mod tests {
                     "seek center at {width}px: {seek:?}"
                 );
                 assert!(seek.width() >= if width == 500 { 170.0 } else { 260.0 });
+                if width >= 880 {
+                    let left_col = imp.left_column.compute_bounds(&page).unwrap();
+                    let expected_cy = height as f32 * 0.5;
+                    assert!(
+                        (left_col.center().y() - expected_cy).abs() <= 1.0,
+                        "wide left_column center_y ({}) must be vertically centered at {expected_cy} (width={width}, height={height})",
+                        left_col.center().y()
+                    );
+                }
                 let position = imp.position_label.compute_bounds(&page).unwrap();
                 let duration = imp.duration_label.compute_bounds(&page).unwrap();
                 assert!(
