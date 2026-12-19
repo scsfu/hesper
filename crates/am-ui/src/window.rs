@@ -12489,16 +12489,14 @@ mod tests {
                         .upcast_ref::<gtk::Widget>()
                 )
             );
-            assert_eq!(win.lyrics_page().imp().seek_scale.width_request(), 400);
+            assert_eq!(win.lyrics_page().imp().seek_section_box.width_request(), 448);
             assert!(
                 win.lyrics_page()
                     .top_bar()
                     .has_css_class("hesper-lyrics-controls-wrap")
             );
-            assert!(
-                (480..=540).contains(&win.lyrics_page().imp().left_width_guide.content_width())
-            );
-            assert!((40..=56).contains(&win.lyrics_page().imp().body_box.spacing()));
+            assert_eq!(win.lyrics_page().imp().left_width_guide.content_width(), 576);
+            assert_eq!(win.lyrics_page().imp().body_box.spacing(), 0);
 
             // 底栏曲目卡片与纯点击触发按钮禁用 click 焦点残留
             assert!(

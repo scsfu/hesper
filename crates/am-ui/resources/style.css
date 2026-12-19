@@ -1514,7 +1514,7 @@ togglebutton.hesper-drawer-toggle:checked {
   background-color: alpha(currentColor, 0.08);
   box-shadow: 0px 0px 0px 1px rgba(255, 255, 255, 0.08), 0px 18px 42px rgba(0, 0, 0, 0.42), 0px 4px 12px rgba(0, 0, 0, 0.22);
   transform: scale(1.0);
-  transition: box-shadow 420ms ease;
+  transition: transform 500ms cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 500ms ease-out;
 }
 
 .hesper-lyrics-controls-wrap {
@@ -1532,16 +1532,26 @@ togglebutton.hesper-drawer-toggle:checked {
   border: none;
   border-radius: 0px;
   box-shadow: none;
-  padding: 0 24px;
-}
-
-.hesper-lyrics-top-bar {
-  padding-top: 24px;
-  padding-left: 0;
+  padding: 0;
 }
 
 .hesper-lyrics-floating-bar {
   padding-bottom: 8px;
+}
+
+.hesper-lyrics-classic .hesper-lyrics-artwork-frame {
+  border-radius: 32px;
+}
+
+button.hesper-lyrics-play-button image.hesper-triangle {
+  margin-left: 2px;
+}
+
+.hesper-lyrics-tools > button.hesper-lyrics-corner-btn,
+.hesper-lyrics-tools > menubutton.hesper-lyrics-corner-btn,
+.hesper-lyrics-tools > menubutton.hesper-lyrics-corner-btn > button {
+  min-width: 30px;
+  min-height: 30px;
 }
 
 .hesper-lyrics-floating-bar .hesper-lyrics-bottom-side {
@@ -1588,7 +1598,7 @@ button.hesper-lyrics-bottom-side > image {
 }
 
 .hesper-lyrics-artwork-frame.is-paused {
-  transform: scale(0.92);
+  transform: scale(0.90);
   box-shadow: 0px 8px 22px rgba(0, 0, 0, 0.28), 0px 2px 8px rgba(0, 0, 0, 0.16);
 }
 
