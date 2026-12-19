@@ -42,6 +42,8 @@ mod credits;
 pub use credits::{TrackCreditGroup, TrackCredits, TrackCreditsUpdate};
 mod library_artists;
 mod library_pagination;
+mod queue_row;
+use queue_row::QueueRow;
 mod track_table;
 use context_menu::{EntityContextMenuState, EntityContextTarget};
 use cover_grid::{CoverGrid, CoverRail};
@@ -9372,7 +9374,7 @@ fn format_collection_duration_ms(ms: u64) -> String {
 }
 
 fn build_drawer_autoplay_divider_row() -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
+    let row = QueueRow::create();
     row.set_activatable(false);
     row.set_selectable(false);
     row.add_css_class("hesper-drawer-divider");
@@ -9413,7 +9415,11 @@ fn build_drawer_track_row(
     actions_widget: &impl IsA<gtk::Widget>,
     on_activate: impl Fn() + 'static,
 ) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
+    let row = if drag_group.is_some() {
+        QueueRow::create()
+    } else {
+        gtk::ListBoxRow::new()
+    };
     row.set_activatable(true);
     row.set_selectable(false);
     row.add_css_class("hesper-drawer-row");
@@ -9692,8 +9698,8 @@ fn queue_drop_destination(from: usize, target: usize, drop_below: bool) -> Optio
 }
 
 const QUEUE_DRAG_SCROLL_EDGE_PX: f64 = 52.0;
-const QUEUE_DRAG_SCROLL_MIN_STEP_PX: f64 = 2.5;
-const QUEUE_DRAG_SCROLL_MAX_STEP_PX: f64 = 14.0;
+const QUEUE_DRAG_SCROLL_MIN_PX_S: f64 = 150.0;
+const QUEUE_DRAG_SCROLL_MAX_PX_S: f64 = 840.0;
 
 fn queue_drag_scroll_velocity(y: f64, viewport_height: f64) -> f64 {
     if viewport_height <= 1.0 {
@@ -9705,13 +9711,13 @@ fn queue_drag_scroll_velocity(y: f64, viewport_height: f64) -> f64 {
     }
     if y < edge {
         let ratio = ((edge - y) / edge).clamp(0.0, 1.0);
-        let mag = QUEUE_DRAG_SCROLL_MIN_STEP_PX
-            + (QUEUE_DRAG_SCROLL_MAX_STEP_PX - QUEUE_DRAG_SCROLL_MIN_STEP_PX) * ratio * ratio;
+        let mag = QUEUE_DRAG_SCROLL_MIN_PX_S
+            + (QUEUE_DRAG_SCROLL_MAX_PX_S - QUEUE_DRAG_SCROLL_MIN_PX_S) * ratio * ratio;
         -mag
     } else if y > viewport_height - edge {
         let ratio = ((y - (viewport_height - edge)) / edge).clamp(0.0, 1.0);
-        QUEUE_DRAG_SCROLL_MIN_STEP_PX
-            + (QUEUE_DRAG_SCROLL_MAX_STEP_PX - QUEUE_DRAG_SCROLL_MIN_STEP_PX) * ratio * ratio
+        QUEUE_DRAG_SCROLL_MIN_PX_S
+            + (QUEUE_DRAG_SCROLL_MAX_PX_S - QUEUE_DRAG_SCROLL_MIN_PX_S) * ratio * ratio
     } else {
         0.0
     }
@@ -9720,7 +9726,8 @@ fn queue_drag_scroll_velocity(y: f64, viewport_height: f64) -> f64 {
 struct QueueDragAutoScroller {
     scroll: glib::WeakRef<gtk::ScrolledWindow>,
     velocity: Cell<f64>,
-    timer_id: RefCell<Option<glib::SourceId>>,
+    tick: RefCell<Option<gtk::TickCallbackId>>,
+    pointer_y: Cell<f64>,
 }
 
 impl QueueDragAutoScroller {
@@ -9728,7 +9735,8 @@ impl QueueDragAutoScroller {
         let scroller = Rc::new(Self {
             scroll: scroll.downgrade(),
             velocity: Cell::new(0.0),
-            timer_id: RefCell::new(None),
+            tick: RefCell::new(None),
+            pointer_y: Cell::default(),
         });
         let motion = gtk::DropControllerMotion::new();
         let scroller_enter = Rc::clone(&scroller);
@@ -9752,49 +9760,55 @@ impl QueueDragAutoScroller {
             self.stop();
             return;
         };
+        self.pointer_y.set(y);
         let vel = queue_drag_scroll_velocity(y, f64::from(scroll.height()));
         self.velocity.set(vel);
         if vel.abs() < f64::EPSILON {
             self.stop();
             return;
         }
-        if self.timer_id.borrow().is_some() {
+        if self.tick.borrow().is_some() {
             return;
         }
         let scroller_weak = Rc::downgrade(self);
-        let id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+        let last_frame = Cell::new(glib::monotonic_time());
+        let id = scroll.add_tick_callback(move |scroll, clock| {
             let Some(scroller) = scroller_weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let vel = scroller.velocity.get();
-            if vel.abs() < f64::EPSILON {
-                *scroller.timer_id.borrow_mut() = None;
-                return glib::ControlFlow::Break;
-            }
-            let Some(scroll) = scroller.scroll.upgrade() else {
-                *scroller.timer_id.borrow_mut() = None;
-                return glib::ControlFlow::Break;
-            };
             if !scroll.is_mapped() {
-                scroller.velocity.set(0.0);
-                *scroller.timer_id.borrow_mut() = None;
+                scroller.tick.take();
                 return glib::ControlFlow::Break;
             }
+            let now = clock.frame_time();
+            let dt = (now - last_frame.replace(now)).clamp(0, 50_000) as f64 / 1_000_000.0;
+            let vel = scroller.velocity.get() * dt;
             let adj = scroll.vadjustment();
             let lower = adj.lower();
             let max_val = (adj.upper() - adj.page_size()).max(lower);
             let next = (adj.value() + vel).clamp(lower, max_val);
             if (next - adj.value()).abs() > 0.01 {
                 adj.set_value(next);
+                // A stationary pointer does not necessarily emit drag-motion while
+                // the content scrolls underneath it.
+                if let Some(win) = scroll.root().and_downcast::<HesperWindow>()
+                    && let Some(group) = win.imp().active_queue_drag_group.borrow().as_ref()
+                    && let Some(point) = scroll.compute_point(
+                        &*win.imp().drawer_up_next_list,
+                        &gtk::graphene::Point::new(0.0, scroller.pointer_y.get() as f32),
+                    )
+                {
+                    group.update_drop_from_y(f64::from(point.y()));
+                }
             }
             glib::ControlFlow::Continue
         });
-        *self.timer_id.borrow_mut() = Some(id);
+        *self.tick.borrow_mut() = Some(id);
     }
 
     fn stop(&self) {
         self.velocity.set(0.0);
-        if let Some(id) = self.timer_id.borrow_mut().take() {
+        if let Some(id) = self.tick.take() {
             id.remove();
         }
     }
@@ -9942,6 +9956,15 @@ impl QueueDropIndicator {
             move |opacity| line.set_opacity(opacity)
         });
         let fade = adw::TimedAnimation::new(overlay, 0.0, 0.78, Self::TRANSITION_MS, fade_target);
+        let layer_weak = layer.downgrade();
+        fade.connect_done(move |animation| {
+            if animation.value_to() == 0.0
+                && let Some(layer) = layer_weak.upgrade()
+                && let Some(overlay) = layer.parent().and_downcast::<gtk::Overlay>()
+            {
+                overlay.remove_overlay(&layer);
+            }
+        });
         fade.play();
         let target = adw::CallbackAnimationTarget::new({
             let layer = layer.clone();
@@ -9961,7 +9984,22 @@ impl QueueDropIndicator {
         }
     }
 
-    fn move_to(&self, width: i32, y: f64) {
+    fn fade_to(&self, opacity: f64) {
+        if self.fade.value_to() != opacity {
+            self.fade.set_value_from(self.fade.value());
+            self.fade.set_value_to(opacity);
+            self.fade.play();
+        }
+    }
+
+    fn move_to(&self, overlay: &gtk::Overlay, width: i32, y: f64) {
+        if self.layer.parent().is_none() {
+            overlay.add_overlay(&self.layer);
+            self.animation.set_value_from(y);
+            self.animation.set_value_to(y);
+            self.animation.reset();
+        }
+        self.fade_to(0.78);
         self.line.set_width_request(width);
         if (self.animation.value_to() - y).abs() > f64::EPSILON {
             self.animation.set_value_from(self.animation.value());
@@ -9999,7 +10037,8 @@ pub(super) struct QueueDragGroup {
     list_weak: glib::WeakRef<gtk::ListBox>,
     indicator: RefCell<Option<QueueDropIndicator>>,
     active_drop_choice: Cell<Option<QueueDropChoice>>,
-    active_drag_row: RefCell<Option<glib::WeakRef<gtk::ListBoxRow>>>,
+    gap_slot: Cell<Option<usize>>,
+    source_slot: Cell<Option<usize>>,
     is_dragging: Cell<bool>,
     scroll_stop: RefCell<Option<Rc<dyn Fn()>>>,
 }
@@ -10017,7 +10056,8 @@ impl QueueDragGroup {
             list_weak: list.downgrade(),
             indicator: RefCell::new(None),
             active_drop_choice: Cell::new(None),
-            active_drag_row: RefCell::new(None),
+            gap_slot: Cell::new(None),
+            source_slot: Cell::new(None),
             is_dragging: Cell::new(false),
             scroll_stop: RefCell::new(scroll_stop),
         }
@@ -10052,24 +10092,22 @@ impl QueueDragGroup {
         }
     }
 
-    fn current_slot_bounds(&self) -> Vec<QueueSlotBounds> {
-        let cached = self.rest_bounds.borrow();
-        if !cached.is_empty() && cached.len() == self.rows.borrow().len() {
-            return cached.clone();
-        }
-        drop(cached);
-        self.snapshot_rest_bounds();
-        self.rest_bounds.borrow().clone()
-    }
-
     fn begin_drag(&self, row: &gtk::ListBoxRow) {
+        let Some(source) = self
+            .rows
+            .borrow()
+            .iter()
+            .position(|entry| entry.row.upgrade().as_ref() == Some(row))
+        else {
+            return;
+        };
+        self.source_slot.set(Some(source));
         self.is_dragging.set(true);
         if let Some(list) = self.list_weak.upgrade() {
             list.add_css_class("is-reordering");
         }
-        self.clear_drop_target();
+        self.active_drop_choice.set(None);
         self.snapshot_rest_bounds();
-        *self.active_drag_row.borrow_mut() = Some(row.downgrade());
         row.add_css_class("is-dragging");
     }
 
@@ -10077,50 +10115,85 @@ impl QueueDragGroup {
         if !self.is_dragging.get() {
             return None;
         }
-        let slots = self.current_slot_bounds();
+        let slots = self.rest_bounds.borrow();
         let choice = resolve_queue_drop_slot(
             &slots,
             pointer_y,
             self.active_drop_choice.get(),
             QUEUE_DROP_HYSTERESIS_PX,
         )?;
-        self.active_drop_choice.set(Some(choice));
-
-        // 若目标规范插入位恰好紧邻被拖拽行自身（原位无变化），隐藏多余指示线
-        let drag_slot_idx = self
-            .active_drag_row
-            .borrow()
-            .as_ref()
-            .and_then(glib::WeakRef::upgrade)
-            .and_then(|drag_row| {
-                self.rows
-                    .borrow()
-                    .iter()
-                    .position(|entry| entry.row.upgrade().is_some_and(|r| r == drag_row))
-            });
-        if let Some(drag_idx) = drag_slot_idx
-            && (choice.insert_index == drag_idx || choice.insert_index == drag_idx + 1)
-        {
-            self.indicator.take();
+        let source = self.source_slot.get()?;
+        if self.active_drop_choice.replace(Some(choice)) == Some(choice) {
+            return Some(choice);
+        }
+        let index = choice.insert_index;
+        if index == source || index == source + 1 {
+            self.hide_gap();
             return Some(choice);
         }
 
+        // Slide the intervening rows into the source slot. The divider travels
+        // the same distance as a track even though its own height is smaller.
+        let shift = if index < source {
+            slots[source].height
+        } else {
+            -slots[source].height
+        };
+        self.slide_rows(source, index, shift);
         if let Some(list) = self.list_weak.upgrade()
             && let Some(overlay) = list.parent().and_downcast::<gtk::Overlay>()
             && let Some(origin) = list.compute_point(&overlay, &gtk::graphene::Point::zero())
         {
-            let y = f64::from(origin.y()) + queue_insertion_y(&slots, choice.insert_index);
+            let y = f64::from(origin.y()) + queue_insertion_y(&slots, index) + shift * 0.5;
             self.indicator
                 .borrow_mut()
                 .get_or_insert_with(|| QueueDropIndicator::new(&overlay, origin.x(), y))
-                .move_to(list.width(), y);
+                .move_to(&overlay, list.width(), y);
         }
         Some(choice)
     }
 
+    fn slide_rows(&self, source: usize, insert: usize, shift: f64) {
+        let gap = (shift != 0.0).then_some(insert);
+        let previous = self.gap_slot.replace(gap);
+        if previous == gap {
+            return;
+        }
+        let rows = self.rows.borrow();
+        if let Some(row) = rows[source].row.upgrade() {
+            if gap.is_some() {
+                row.add_css_class("has-drag-gap");
+            } else {
+                row.remove_css_class("has-drag-gap");
+            }
+        }
+        // Only rows crossed since the last motion need a new animation.
+        let start = previous.unwrap_or(source);
+        let first = start.min(insert);
+        for (i, entry) in rows[first..start.max(insert)].iter().enumerate() {
+            let slot = first + i;
+            if slot != source
+                && let Some(row) = entry.row.upgrade().and_downcast::<QueueRow>()
+            {
+                let displaced =
+                    (insert..source).contains(&slot) || (source + 1..insert).contains(&slot);
+                row.slide_to(if displaced { shift } else { 0.0 });
+            }
+        }
+    }
+
+    fn hide_gap(&self) {
+        if let Some(source) = self.source_slot.get() {
+            self.slide_rows(source, source, 0.0);
+        }
+        if let Some(indicator) = self.indicator.borrow().as_ref() {
+            indicator.fade_to(0.0);
+        }
+    }
+
     fn clear_drop_target(&self) {
         self.active_drop_choice.set(None);
-        self.indicator.take();
+        self.hide_gap();
     }
 
     fn finish_drag(&self) {
@@ -10132,11 +10205,12 @@ impl QueueDragGroup {
         }
         self.clear_drop_target();
         self.rest_bounds.borrow_mut().clear();
-        if let Some(drag_row) = self
-            .active_drag_row
-            .borrow_mut()
-            .take()
-            .and_then(|w| w.upgrade())
+        if let Some(source) = self.source_slot.take()
+            && let Some(drag_row) = self
+                .rows
+                .borrow()
+                .get(source)
+                .and_then(|entry| entry.row.upgrade())
         {
             drag_row.remove_css_class("is-dragging");
             drag_row.remove_css_class("is-hovered");
@@ -10209,7 +10283,33 @@ fn build_queue_drag_preview(
     );
     snapshot.push_rounded_clip(&rounded);
     snapshot.append_color(&gdk::RGBA::new(color.r, color.g, color.b, 0.96), &bounds);
-    surface.snapshot_child(&artwork, &snapshot);
+    // Use the exact texture already bound to the row. A GtkPicture or its stack
+    // may not have a paintable frame yet when drag-begin fires.
+    if let Some(texture) = artwork
+        .downcast_ref::<HesperArtworkFrame>()
+        .and_then(HesperArtworkFrame::picture)
+        .and_then(|pic| pic.paintable())
+        .and_downcast::<gdk::Texture>()
+        && let Some(rect) = artwork.compute_bounds(surface)
+    {
+        let scale =
+            (rect.width() / texture.width() as f32).max(rect.height() / texture.height() as f32);
+        let w = texture.width() as f32 * scale;
+        let h = texture.height() as f32 * scale;
+        snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(rect, 6.0));
+        snapshot.append_texture(
+            &texture,
+            &gtk::graphene::Rect::new(
+                rect.center().x() - w * 0.5,
+                rect.center().y() - h * 0.5,
+                w,
+                h,
+            ),
+        );
+        snapshot.pop();
+    } else {
+        surface.snapshot_child(&artwork, &snapshot);
+    }
     surface.snapshot_child(&metadata, &snapshot);
     snapshot.pop();
     Some((snapshot.to_paintable(Some(&size))?, offset))
@@ -10259,11 +10359,11 @@ mod queue_drag_tests {
     #[test]
     fn queue_drag_scroll_velocity_and_badge_resolution_rules() {
         // Edge auto-scroll velocity: upward near top, stationary in middle, downward near bottom
-        assert!(queue_drag_scroll_velocity(4.0, 400.0) < -10.0);
+        assert!(queue_drag_scroll_velocity(4.0, 400.0) < -600.0);
         assert!(queue_drag_scroll_velocity(40.0, 400.0) < 0.0);
         assert_eq!(queue_drag_scroll_velocity(200.0, 400.0), 0.0);
         assert!(queue_drag_scroll_velocity(360.0, 400.0) > 0.0);
-        assert!(queue_drag_scroll_velocity(396.0, 400.0) > 10.0);
+        assert!(queue_drag_scroll_velocity(396.0, 400.0) > 600.0);
 
         // Dynamic audioTraits badge resolution rules
         assert_eq!(resolve_collection_audio_badges(&[]), Vec::new());
@@ -17558,10 +17658,17 @@ mod tests {
                     is_autoplay,
                     row_metadata: Default::default(),
                 };
+            let pixels = glib::Bytes::from_owned(vec![245u8; 16 * 16 * 4]);
+            let cached: gdk::Texture =
+                gdk::MemoryTexture::new(16, 16, gdk::MemoryFormat::R8g8b8a8, &pixels, 64).upcast();
+            let cover_url = "https://example.invalid/queue-cover";
+            win.set_artwork_thumbnail(cover_url, 160, &cached);
+            let mut manual = make_track("manual", 1, false, false);
+            manual.artwork_url = Some(cover_url.into());
             win.set_queue(
                 &[
                     make_track("cur", 0, true, false),
-                    make_track("manual", 1, false, false),
+                    manual,
                     make_track("auto", 2, false, true),
                 ],
                 Some("From Album"),
@@ -17665,6 +17772,14 @@ mod tests {
                 );
                 snapshot.to_node().unwrap().serialize()
             };
+            let thumb = man_outer
+                .first_child()
+                .and_downcast::<HesperArtworkFrame>()
+                .unwrap();
+            assert_eq!(
+                thumb.picture().unwrap().paintable().as_ref(),
+                Some(cached.upcast_ref())
+            );
             let hover_preview = render_preview();
             assert_eq!(man_stack.visible_child_name().as_deref(), Some("actions"));
             man_stack.set_visible_child_name("duration");
@@ -17690,7 +17805,7 @@ mod tests {
                 "expected symmetric 12px drawer list margins inside full-width ScrolledWindow (left={left_margin}, right={right_margin})"
             );
 
-            // A single non-interactive overlay straddles the gap without reflowing either row.
+            // The gap is painted without changing hit targets or list allocation.
             let group = imp.active_queue_drag_group.borrow().clone().unwrap();
             group.begin_drag(&r_ap);
             group.update_drop_from_y(0.0).unwrap();
@@ -17709,7 +17824,24 @@ mod tests {
             assert!(!layer.can_target() && !line.can_target());
             let line_b = line.compute_bounds(&drawer_box).unwrap();
             let current_b = r_cur.child().unwrap().compute_bounds(&drawer_box).unwrap();
-            let gap_mid = (current_b.y() + current_b.height() + man_outer_b.y()) * 0.5;
+            let source_height = r_ap.compute_bounds(&drawer_box).unwrap().height();
+            let gap_mid =
+                (current_b.y() + current_b.height() + man_outer_b.y() + source_height) * 0.5;
+            let motion = |row: &gtk::ListBoxRow| {
+                row.downcast_ref::<QueueRow>()
+                    .unwrap()
+                    .imp()
+                    .motion
+                    .get()
+                    .unwrap()
+                    .clone()
+            };
+            for row in [&r_man, &r_div] {
+                let slide = motion(row);
+                slide.skip();
+                assert_eq!(slide.value(), f64::from(source_height));
+            }
+            assert!(r_ap.has_css_class("has-drag-gap"));
             assert_eq!(line_b.height(), 2.0);
             assert_eq!(line_b.x(), man_outer_b.x());
             assert_eq!(line_b.width(), man_outer_b.width());
@@ -17721,8 +17853,36 @@ mod tests {
             let divider = r_div.compute_bounds(&*imp.drawer_up_next_list).unwrap();
             group.update_drop_from_y(f64::from(divider.y())).unwrap();
             assert_eq!(group.indicator.borrow().as_ref().unwrap().line, line);
-            group.finish_drag();
+            assert_eq!(motion(&r_man).value_to(), 0.0);
+            assert_eq!(motion(&r_div).value_to(), f64::from(source_height));
+            let original = r_ap
+                .compute_bounds(&*imp.drawer_up_next_list)
+                .unwrap()
+                .center()
+                .y();
+            group.update_drop_from_y(f64::from(original)).unwrap();
+            assert_eq!(motion(&r_div).value_to(), 0.0);
+            assert!(!r_ap.has_css_class("has-drag-gap"));
+            let fade = group.indicator.borrow().as_ref().unwrap().fade.clone();
+            assert_eq!(fade.value_to(), 0.0);
+            fade.skip();
             assert!(layer.parent().is_none());
+            group.update_drop_from_y(0.0).unwrap();
+            assert!(layer.parent().is_some());
+            assert_eq!(fade.value_to(), 0.78);
+            fade.skip();
+            group.finish_drag();
+            fade.skip();
+            assert!(layer.parent().is_none());
+            assert!(group.update_drop_from_y(0.0).is_none());
+
+            group.begin_drag(&r_man);
+            group.update_drop_from_y(1000.0).unwrap();
+            assert_eq!(motion(&r_ap).value_to(), -f64::from(source_height));
+            group.clear_drop_target();
+            assert_eq!(motion(&r_ap).value_to(), 0.0);
+            assert!(group.active_drop_choice.get().is_none());
+            group.finish_drag();
 
             // Divider includes localized label and trailing hairline separator
             let div_box = r_div.child().and_downcast::<gtk::Box>().unwrap();
