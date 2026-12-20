@@ -2631,7 +2631,7 @@ impl HesperLyricsPage {
                 imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
             } else {
                 imp.last_cover_side.set(COMPACT_COVER_SIDE);
-                imp.body_box.set_spacing(8);
+                imp.body_box.set_spacing(16);
                 imp.left_column.set_hexpand(false);
                 imp.left_column.set_vexpand(false);
                 imp.left_column.set_halign(gtk::Align::Fill);
@@ -3511,7 +3511,9 @@ mod tests {
                         <= imp.fullscreen_button.compute_bounds(&page).unwrap().x()
                 );
                 let column = lyrics.compute_bounds(&page).unwrap();
-                assert!((column.y() - cover.y() - cover.height() - 8.0).abs() <= 1.0);
+                assert!((column.y() - cover.y() - cover.height() - 16.0).abs() <= 1.0);
+                assert_eq!(column.y(), 142.0);
+                assert_eq!(column.height(), 646.0);
             };
 
             allocate(500);
@@ -3921,6 +3923,13 @@ mod tests {
                 let bar = imp.controls_reveal_box.compute_bounds(&page).unwrap();
                 assert_eq!(bar.center().y(), bottom_center_y);
                 let above = transport.y() - bar.y();
+                if !wide {
+                    // The lyric viewport ends 12px above the edge with 64px clear inside.
+                    assert!(
+                        transport.y() >= height as f32 - 76.0,
+                        "{width}: {transport:?}"
+                    );
+                }
                 let below = bar.y() + bar.height() - seek_row.y() - seek_row.height();
                 assert_eq!(above, below, "controls must be centered at {width}px");
                 let under_tools = seek_row.x() + seek_row.width() > tools.x();

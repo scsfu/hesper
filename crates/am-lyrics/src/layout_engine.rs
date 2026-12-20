@@ -32,8 +32,8 @@ pub const UNSYNCED_TOP_PAD_PX: f64 = 32.0;
 pub const UNSYNCED_BOTTOM_PAD_PX: f64 = 48.0;
 
 // The stacked viewport starts below the full header, including its gap.
-pub(crate) fn narrow_top_fade_px(height: f64) -> f64 {
-    (height * 0.05).clamp(18.0, 36.0)
+pub(crate) fn narrow_edge_fade_px(height: f64) -> f64 {
+    (height * 0.08).clamp(24.0, 80.0)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -217,14 +217,11 @@ impl LayoutCalculator {
         if !self.narrow_fullscreen_layout {
             return height * ALIGN_POSITION;
         }
-        // Keep a short line close to the cover on tall screens. A wrapped
-        // group needs enough space for its first line to clear the fade.
-        // The stacked player leaves the mini-cover/header above this viewport.
-        // Keep the lead line around the upper quarter so one preceding line
-        // remains visible through the soft top feather.
-        (height * 0.24)
+        // Leave room for the previous line in the top fade. Keep even a
+        // wrapped active group below the feathered edge.
+        (height * 0.20)
             .max(52.0)
-            .max(half_line + narrow_top_fade_px(height))
+            .max(half_line + narrow_edge_fade_px(height))
     }
 
     pub fn set_heights(&mut self, heights: &[f64]) {
@@ -1344,7 +1341,7 @@ mod tests {
 
         for (narrow, focus_y, max_scroll) in [
             (false, 280.0, 505.0),
-            (true, 192.0, 417.0),
+            (true, 160.0, 385.0),
             (false, 280.0, 505.0),
         ] {
             engine.set_narrow_fullscreen_layout(narrow);
@@ -1374,9 +1371,10 @@ mod tests {
         engine.set_narrow_fullscreen_layout(true);
         let calc = &mut engine.calculator;
         for (height, expected_center, fade) in [
-            (320.0, 76.8, 18.0),
-            (654.0, 156.96, 32.7),
-            (1000.0, 240.0, 36.0),
+            (320.0, 64.0, 25.6),
+            (646.0, 129.2, 51.68),
+            (926.0, 185.2, 74.08),
+            (1286.0, 257.2, 80.0),
         ] {
             for line_h in [60.0, 150.0] {
                 calc.set_heights(&[60.0, line_h, 60.0]);
@@ -1389,6 +1387,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn narrow_focus_leaves_one_previous_line_in_view() {
+        crate::run_gtk_test(|| {
+            use gtk4::prelude::WidgetExt;
+            let context = gtk4::Label::new(None).pango_context();
+            let lyrics = Arc::new(crate::parse_ttml(
+                "<tt><body><div><p begin='0s' end='4s'>更早一句</p><p begin='4s' end='8s'>上一句</p><p begin='8s' end='12s'>正在播放</p></div></body></tt>",
+            ).unwrap());
+            let mut engine = LyricsLayoutEngine::default();
+            engine.set_narrow_fullscreen_layout(true);
+            for (width, height) in [(500, 600), (500, 800), (740, 900), (879, 1080)] {
+                let viewport = height - 154;
+                engine.set_fullscreen_height(height);
+                engine.ensure_measured(&context, width, viewport, Some(&lyrics), true, true);
+                let h = f64::from(viewport);
+                let fade = narrow_edge_fade_px(h);
+                let calc = &mut engine.calculator;
+                let (_, _, top, anchor) = calc.scroll_bounds(h, FocalTarget::Line(2), None, false);
+                let (lines, _) = calc.commit(h, 0.0, top, anchor, None, false);
+                let center = |i: usize| lines[i].y + lines[i].height * 0.5;
+                assert!(center(0) < fade * 0.5, "{width}×{height}: {lines:?}");
+                assert!(center(1) > fade * 0.5, "{width}×{height}: {lines:?}");
+                assert!((center(2) - h * 0.20).abs() < 0.001);
+            }
+        });
     }
 
     #[test]
@@ -1426,7 +1451,7 @@ mod tests {
                 (false, 1080),
             ] {
                 engine.set_narrow_fullscreen_layout(narrow);
-                let viewport = height - if narrow { 146 } else { 136 };
+                let viewport = height - if narrow { 154 } else { 136 };
                 assert!(engine.ensure_measured(&context, width, viewport, None, true, true));
                 assert_eq!(engine.main_font_px, px);
                 assert_eq!(engine.sub_font_px, (px * 0.5).max(12.0));
