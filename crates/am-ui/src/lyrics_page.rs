@@ -1157,6 +1157,13 @@ mod imp {
     impl ObjectImpl for HesperLyricsPage {
         fn constructed(&self) {
             self.parent_constructed();
+            for label in [&*self.quality_label_a, &*self.quality_label_b] {
+                if let Some(slot) = label.parent().and_downcast::<gtk::Box>() {
+                    slot.set_layout_manager(Some(glib::Object::new::<
+                        crate::player_bar::OpticalCenterLayout,
+                    >()));
+                }
+            }
             let body = self.body_box.imp();
             body.cover.set(Some(&*self.cover_frame));
             body.metadata.set(Some(&*self.meta_text_box));
@@ -1245,7 +1252,12 @@ mod imp {
             }
             let lyrics = self.lyrics_slot.first_child().and_downcast::<LyricsView>();
             if let Some(lyrics) = &lyrics {
-                lyrics.set_fullscreen_size(width, height);
+                let lyric_column_width = if self.narrow.get() {
+                    width
+                } else {
+                    width - compute_fullscreen_layout_metrics(width, height).left_column_width
+                };
+                lyrics.set_fullscreen_size(lyric_column_width.max(1), height);
             }
             self.root_overlay.allocate(width, height, baseline, None);
             // Keep the reading inset inside the scroll range. Measure after allocation
@@ -2163,6 +2175,7 @@ impl HesperLyricsPage {
             imp.quality_label_stack.set_visible_child_name("a");
             imp.quality_label_slot_a.set(true);
         }
+        imp.quality_label_stack.queue_allocate();
     }
 
     /// 配置 `⋮` 更多菜单已接通的能力集合（未接通项自动隐藏，绝不展示空壳按钮）。
@@ -2516,18 +2529,10 @@ impl HesperLyricsPage {
             .set_margin_top(if wide { 4 } else { 0 });
         imp.quality_badge_button
             .set_margin_bottom(if wide { 4 } else { 0 });
-        // leading-none + py-1.2 (4.8px a side) + 1px border
-        imp.quality_badge_button.set_height_request(if wide {
-            (em + 11.6).round() as i32
-        } else {
-            -1
-        });
         for (label, factor, leading) in [
             (&*imp.title_label, 2.0, 1.25),
             (&*imp.subtitle_label, 1.2, 1.5),
             (&*imp.album_label, 1.2, 1.5),
-            (&*imp.quality_label_a, 1.0, 1.0),
-            (&*imp.quality_label_b, 1.0, 1.0),
         ] {
             if wide {
                 let attrs = gtk::pango::AttrList::new();
@@ -3447,8 +3452,22 @@ mod tests {
                 for control in [&*imp.offset_advance_btn, &*imp.offset_delay_btn] {
                     assert_eq!((control.width(), control.height()), (30, 30));
                 }
-                assert!((number.center().y() - center.y()).abs() <= 0.5);
-                assert!((unit.center().y() - center.y()).abs() <= 0.5);
+                assert_eq!(
+                    (imp.offset_button.width(), imp.offset_button.height(),),
+                    (40, 24)
+                );
+                let baseline = |label: &gtk::Label| {
+                    let bounds = label.compute_bounds(button).unwrap();
+                    let (_, y) = label.layout_offsets();
+                    bounds.y()
+                        + y as f32
+                        + label.layout().baseline() as f32 / gtk::pango::SCALE as f32
+                };
+                assert!(
+                    (baseline(&imp.offset_value_label) - baseline(&imp.offset_unit_label)).abs()
+                        <= 0.5
+                );
+                assert!((number.union(&unit).center().y() - center.y()).abs() <= 0.5);
                 assert!((number.union(&unit).center().x() - center.x()).abs() <= 0.5);
                 assert!(!imp.offset_reset_btn.is_sensitive());
             }
@@ -3863,7 +3882,7 @@ mod tests {
                 let badge = imp.quality_badge_button.compute_bounds(&page).unwrap();
                 let album = imp.album_row.compute_bounds(&page).unwrap();
                 assert_eq!(album.x(), title.x());
-                assert_eq!(badge.height(), (em + 11.6).round());
+                assert_eq!(badge.height(), 24.0);
                 assert_eq!(album.y() - artist.y() - artist.height(), (em * 0.5).round());
                 for (label, icon) in [
                     (&*imp.subtitle_label, &*imp.artist_icon),

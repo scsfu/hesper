@@ -951,7 +951,7 @@ fn capture_single_line_group(
     cur_y += leading;
 
     // 绘制主歌词行
-    let main_ink = draw_main_line(
+    draw_main_line(
         &snapshot,
         cached,
         anim,
@@ -966,19 +966,26 @@ fn capture_single_line_group(
     );
     // Preserve the full extent of stacked groups. A short second row
     // must not disappear into the padding of a heavier first one.
-    let stacked = bg_visible
-        || (show_translations && (cached.trans_layout.is_some() || cached.roman_layout.is_some()));
-    let (top, bottom) = main_ink.bounds.unwrap_or(cached.main_ink_y);
-    let correction = if track_ink && !stacked && cached.main_layout.line_count() == 1 {
-        let center = cached.main_optical_center.get_or_init(|| {
-            let (lo, hi) = cached.main_ink_y;
-            optical_center(cached).unwrap_or((lo + hi) * 0.5)
-        });
-        center + main_ink.motion / main_ink.advance.max(1.0) - (top + bottom) * 0.5
+    // Keep the capsule anchored to the layout's first/last visual rows. Word
+    // sweep and floating emphasis change glyph opacity/position every frame,
+    // but must not make the hit target wobble with an individual word.
+    let (top, bottom) = cached.main_visual_ink_y;
+    // Use the first line's cap-height top and the last line's visual bottom as
+    // the optical span. A small, fixed descender allowance keeps `g/y/p/q/j`
+    // from making the lower pill edge look tighter than the upper edge without
+    // letting animated word motion move the entire capsule.
+    let has_descender = line.main_text.chars().any(|ch| {
+        matches!(
+            ch,
+            'g' | 'j' | 'p' | 'q' | 'y' | 'G' | 'J' | 'P' | 'Q' | 'Y'
+        )
+    });
+    let descender_allowance = if has_descender {
+        (main_font_px * 0.005).clamp(0.25, 0.5)
     } else {
         0.0
     };
-    ink.include(cur_y + correction, (top, bottom));
+    ink.include(cur_y, (top, bottom + descender_allowance));
     cur_y += cached.main_height;
 
     // 翻译与音译副行（位于同一 Screen 混合通道内，保持柔和次要层次）
@@ -1041,6 +1048,14 @@ fn capture_single_line_group(
             anchor_y,
             main_scale,
         );
+        let visual_x = scaled_ink_x(
+            (
+                cached.ink_bounds.x() + 12.0,
+                cached.ink_bounds.x() + cached.ink_bounds.width() - 12.0,
+            ),
+            anchor_x,
+            main_scale,
+        );
         let hover_rect = compute_hover_pill_rect(
             h_pad,
             content_w,
@@ -1049,6 +1064,8 @@ fn capture_single_line_group(
             main_font_px,
             ink_top,
             ink_bottom,
+            visual_x.0,
+            visual_x.1,
         );
         let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
         let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
@@ -1086,10 +1103,6 @@ fn capture_single_line_group(
 /// whitespace must not move the hover target away from the rendered letters.
 #[derive(Default)]
 struct VerticalInk {
-    // Advance-weight the word lift so a single animated descender can't
-    // drag the entire hover pill along with its lower edge.
-    motion: f32,
-    advance: f32,
     bounds: Option<(f32, f32)>,
 }
 
@@ -1114,58 +1127,44 @@ fn scaled_ink_y((top, bottom): (f32, f32), offset: f32, anchor: f32, scale: f32)
     )
 }
 
-/// Measure uniform glyph coverage once per hovered layout, before applying
-/// karaoke opacity or shadows. A short descender should carry only its share
-/// of the visual weight. No renderer round trip or per-frame pixel readback.
-fn optical_center(cached: &CachedLineVisuals) -> Option<f32> {
-    let snapshot = gtk::Snapshot::new();
-    snapshot.append_layout(&cached.main_layout, &gdk::RGBA::WHITE);
-    let node = snapshot.to_node()?;
-    let bounds = node.bounds();
-    let x = bounds.x().floor();
-    let y = bounds.y().floor();
-    let mut surface = gtk::cairo::ImageSurface::create(
-        gtk::cairo::Format::A8,
-        (bounds.x() + bounds.width() - x).ceil() as i32,
-        (bounds.y() + bounds.height() - y).ceil() as i32,
+fn scaled_ink_x((left, right): (f32, f32), anchor: f32, scale: f32) -> (f32, f32) {
+    (
+        anchor + (left - anchor) * scale,
+        anchor + (right - anchor) * scale,
     )
-    .ok()?;
-    {
-        let context = gtk::cairo::Context::new(&surface).ok()?;
-        context.translate(-f64::from(x), -f64::from(y));
-        node.draw(&context);
-    }
-    let stride = surface.stride() as usize;
-    let mut weight = 0u64;
-    let mut moment = 0u64;
-    for (i, row) in surface.data().ok()?.chunks_exact(stride).enumerate() {
-        let coverage = row.iter().map(|&a| u64::from(a)).sum::<u64>();
-        weight += coverage;
-        moment += coverage * i as u64;
-    }
-    (weight > 0).then(|| y + 0.5 + moment as f32 / weight as f32)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_hover_pill_rect(
-    h_pad: f32,
+    viewport_x: f32,
     content_w: f32,
     draw_y: f32,
     current_height: f32,
     main_font_px: f32,
     ink_top: f32,
     ink_bottom: f32,
+    ink_left: f32,
+    ink_right: f32,
 ) -> graphene::Rect {
-    // Match the symmetric 0.4em padding of AMLL's lyricLineWrapper.
+    // Match AMLL's symmetric 0.4em vertical padding. The horizontal extent is
+    // fit-content based on the widest rendered line and is capped to the lyric
+    // viewport, instead of painting a full-width capsule for short lyrics.
     let desired_v_pad = main_font_px * LINE_PAD_EM;
     let avail_top = (ink_top - draw_y).max(4.0);
     let avail_bot = (draw_y + current_height - ink_bottom).max(4.0);
     let v_pad = desired_v_pad.min(avail_top).min(avail_bot);
-    // Expand the transformed ink itself. Neither Pango's logical leading
-    // nor a fractional animated baseline should bias the two margins.
+    let pad_x = desired_v_pad.max(8.0);
+    let visual_width = (ink_right - ink_left).max(1.0);
+    let width = (visual_width + 2.0 * pad_x).min(content_w);
+    let x = if width >= content_w {
+        viewport_x
+    } else {
+        (viewport_x + ink_left - pad_x).clamp(viewport_x, viewport_x + content_w - width)
+    };
     graphene::Rect::new(
-        h_pad - 14.0,
+        x,
         ink_top - v_pad,
-        content_w + 28.0,
+        width,
         ink_bottom - ink_top + 2.0 * v_pad,
     )
 }
@@ -1373,8 +1372,6 @@ fn draw_word_units(
         let y = word.y_top + dy;
         if track_ink {
             ink.include(y, word.ink_y);
-            ink.motion += word.width * dy;
-            ink.advance += word.width;
         }
         graphene::Point::new(word.x_left, y)
     };
@@ -1435,11 +1432,6 @@ fn draw_word_units(
                     .map(|r| r.transform())
                     .unwrap_or(WordCharTransform::IDENTITY);
                 if track_ink {
-                    let center = (ch.ink_y.0 + ch.ink_y.1) * 0.5;
-                    let dy = xform.offset_y_em * font_px
-                        + (center - ch.baseline_local) * (xform.scale - 1.0);
-                    ink.motion += ch.width * dy;
-                    ink.advance += ch.width;
                     ink.include(
                         ch.y_top,
                         scaled_ink_y(
@@ -1863,6 +1855,8 @@ mod tests {
                 main_font_px,
                 ink_top,
                 ink_bot,
+                0.0,
+                120.0,
             );
             let top_pad = ink_top - rect.y();
             let bot_pad = (rect.y() + rect.height()) - ink_bot;
@@ -1890,8 +1884,17 @@ mod tests {
         ink.include(trans_y, (5.0, 20.0));
         ink.include(trans_y + trans_h + bg_gap, (7.0, 27.0));
         let (ink_top, ink_bot) = ink.bounds.unwrap();
-        let rect =
-            compute_hover_pill_rect(36.0, 500.0, draw_y, total_h, main_font_px, ink_top, ink_bot);
+        let rect = compute_hover_pill_rect(
+            36.0,
+            500.0,
+            draw_y,
+            total_h,
+            main_font_px,
+            ink_top,
+            ink_bot,
+            0.0,
+            180.0,
+        );
         let top_pad = ink_top - rect.y();
         let bot_pad = (rect.y() + rect.height()) - ink_bot;
         assert!((top_pad - bot_pad).abs() <= 0.5);
@@ -1924,7 +1927,6 @@ mod tests {
             let mut colors = build_lyrics_color_set(&DynamicPalette::default_dark(), true);
             // Ignore the diffuse halo when measuring actual glyph edges.
             colors.glow_strength = 0.0;
-            let mut worst = [0.0_f32; 4];
             for (width, narrow) in [
                 (480, false),
                 (500, true),
@@ -1992,20 +1994,15 @@ mod tests {
                         )
                         .unwrap();
                         let rect = group.hover_pill.unwrap().bounds();
-                        if !active && idx == 0 {
-                            // Check the actual group path, including the fractional row
-                            // origin and inactive scale, before raster rounding.
-                            let anchor = cached.main_center(engine.main_font_px);
-                            let center = 30.25
-                                + anchor
-                                + (cached.main_optical_center.get().unwrap()
-                                    - 0.5 * cached.main_height)
-                                    * 0.97;
-                            assert!((rect.center().y() - center).abs() < 0.001);
-                        }
                         if narrow {
-                            assert_eq!(rect.x(), 20.0);
-                            assert_eq!(rect.x() + rect.width(), width as f32 - 20.0);
+                            assert!(rect.x() >= engine.horizontal_padding - 0.01);
+                            assert!(
+                                rect.x() + rect.width()
+                                    <= width as f32 - engine.horizontal_padding + 0.01
+                            );
+                            if idx == 0 {
+                                assert!(rect.width() < engine.content_width - 1.0);
+                            }
                             if !active && idx == 0 {
                                 // Check the transform itself, independent of animated word ink.
                                 let node =
@@ -2032,37 +2029,16 @@ mod tests {
                                 });
                         let top = rows.next().unwrap() as f32;
                         let bottom = rows.next_back().unwrap() as f32 + 1.0;
-                        let delta = (top + bottom) * 0.5 - rect.center().y();
-                        let sample = [5, 6, 0, 7].iter().position(|&n| n == idx);
-                        if sample.is_some() || idx == 3 || idx == 4 && !active {
-                            assert_eq!(cached.main_layout.line_count(), 1);
-                            let mut weight = 0.0;
-                            let mut moment = 0.0;
-                            for (y, row) in pixels.chunks_exact(stride).enumerate() {
-                                let alpha = row.iter().map(|&a| f32::from(a)).sum::<f32>();
-                                weight += alpha;
-                                moment += alpha * (y as f32 + 0.5);
-                            }
-                            let offset = moment / weight - rect.center().y();
-                            assert!(
-                                offset.abs() <= 1.0,
-                                "width {width} idx {idx} active {active}, optical offset {offset}"
-                            );
-                            if let Some(sample) = sample {
-                                worst[sample] = worst[sample].max(offset.abs());
-                            }
-                        } else {
-                            assert!(
-                                delta.abs() <= 0.85,
-                                "width {width} idx {idx} active {active} hover center offset {delta}"
-                            );
-                        }
+                        // The capsule follows the first/last visual row edges,
+                        // while word sweep may move individual glyphs. Verify
+                        // the rasterized group remains inside that symmetric
+                        // geometry without reverting to a per-frame ink
+                        // centroid correction.
+                        assert!(top >= rect.y() - 1.0);
+                        assert!(bottom <= rect.y() + rect.height() + 1.0);
                     }
                 }
             }
-            eprintln!(
-                "hover centroid maximum errors (Latin, descenders, Chinese, Japanese): {worst:?}"
-            );
         });
     }
 

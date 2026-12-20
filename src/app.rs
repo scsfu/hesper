@@ -3196,6 +3196,49 @@ async fn run_backend_coordinator(
             if let Some(sf) = detected_sf {
                 storefront = sf;
             }
+            // Resolve the restored track's real source tier during startup so the
+            // quality badge is populated before the first play action. Keep the
+            // resolved plan in the same in-memory prefetch cache used by playback.
+            if wrapper_state.is_authenticated_online()
+                && let (Some(http), Some(wrapper), Some(track), Some(prefetch)) = (
+                    http_client.as_ref(),
+                    wrapper_client.as_ref(),
+                    queue_engine.current_track(),
+                    prefetch_coord.as_ref(),
+                )
+            {
+                let target_quality = engine.audio_quality_priority();
+                let http = http.clone();
+                let amp = Arc::clone(amp);
+                let wrapper = wrapper.clone();
+                let prefetch = Arc::clone(prefetch);
+                let track_id = track.id.clone();
+                let storefront = storefront.clone();
+                let ui_tx = ui_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(plan) = resolve_online_track_plan_with_priority(
+                        &track_id,
+                        &storefront,
+                        target_quality,
+                        &http,
+                        Some(amp.as_ref()),
+                        &wrapper,
+                        WrapperPriority::P2BackgroundPrefetch,
+                    )
+                    .await
+                    .map(Arc::new)
+                    {
+                        prefetch
+                            .store_plan_for_priority(&track_id, target_quality, Arc::clone(&plan))
+                            .await;
+                        let _ = ui_tx
+                            .send(UiUpdate::TrackQualityState(Some(
+                                build_track_quality_state(&track_id, &plan, None, false),
+                            )))
+                            .await;
+                    }
+                });
+            }
             if let Some(track) = queue_engine.current_track() {
                 if !restored_artwork_started {
                     spawn_artwork_task(

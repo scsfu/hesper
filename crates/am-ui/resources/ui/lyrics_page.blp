@@ -134,7 +134,7 @@ template $HesperLyricsPage: Gtk.Widget {
                       child: Gtk.Box {
                         orientation: horizontal;
                         spacing: 4;
-                        valign: center;
+                        valign: fill;
 
                         Gtk.Image quality_icon {
                           pixel-size: 18;
@@ -147,23 +147,27 @@ template $HesperLyricsPage: Gtk.Widget {
                           transition-duration: 220;
                           hhomogeneous: false;
                           vhomogeneous: true;
-                          valign: center;
+                          valign: fill;
 
                           Gtk.StackPage {
                             name: "a";
-                            child: Gtk.Label quality_label_a {
-                              label: "Idle";
-                              single-line-mode: true;
-                              styles ["hesper-quality-badge-label"]
+                            child: Gtk.Box {
+                              Gtk.Label quality_label_a {
+                                label: "Idle";
+                                single-line-mode: true;
+                                styles ["hesper-quality-badge-label"]
+                              }
                             };
                           }
 
                           Gtk.StackPage {
                             name: "b";
-                            child: Gtk.Label quality_label_b {
-                              label: "Idle";
-                              single-line-mode: true;
-                              styles ["hesper-quality-badge-label"]
+                            child: Gtk.Box {
+                              Gtk.Label quality_label_b {
+                                label: "Idle";
+                                single-line-mode: true;
+                                styles ["hesper-quality-badge-label"]
+                              }
                             };
                           }
                         }
@@ -453,7 +457,10 @@ template $HesperLyricsPage: Gtk.Widget {
       orientation: vertical;
       halign: end;
       valign: center;
-      spacing: 8;
+      // The outer corner control is 24 + 36/2 px from the edge.
+      width-request: 84;
+      // Match the 40px button + 8px gap pitch with 30px hover circles.
+      spacing: 13;
       can-target: false;
       sensitive: false;
       styles ["hesper-lyrics-controls-wrap", "is-immersive-hidden", "hesper-offset-rail"]
@@ -469,7 +476,8 @@ template $HesperLyricsPage: Gtk.Widget {
       Gtk.MenuButton offset_button {
         tooltip-text: "Lyrics Offset";
         focus-on-click: false;
-        direction: left;
+        direction: none;
+        width-request: 40;
         styles ["flat", "hesper-offset-pill"]
 
         halign: center;

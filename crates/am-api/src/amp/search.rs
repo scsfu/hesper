@@ -41,6 +41,8 @@ impl SearchSection {
     }
 }
 
+const CATALOG_SEARCH_TYPES: &str = "activities,albums,apple-curators,artists,curators,music-movies,music-videos,playlists,record-labels,songs,stations,tv-episodes,uploaded-videos";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchMedia {
     pub id: String,
@@ -109,12 +111,13 @@ fn search_url(
     };
     let mut url = url::Url::parse(&format!("{base}/v1/{path}/search"))
         .map_err(|e| AmpError::Parse(e.to_string()))?;
-    let types = match section {
-        Some(kind) => kind
+    let types = match (library, section) {
+        (false, None) => CATALOG_SEARCH_TYPES.to_owned(),
+        (_, Some(kind)) => kind
             .resource(library)
             .ok_or_else(|| AmpError::Parse("资料库不支持搜索电台".into()))?
             .to_owned(),
-        None => SearchSection::RESOURCES
+        (true, None) => SearchSection::RESOURCES
             .iter()
             .filter_map(|kind| kind.resource(library))
             .collect::<Vec<_>>()
@@ -136,7 +139,25 @@ fn search_url(
                 .append_pair(&format!("include[{resource}]"), relationships);
         }
     } else if section.is_none() {
-        url.query_pairs_mut().append_pair("with", "topResults");
+        url.query_pairs_mut().append_pair(
+            "with",
+            "serverBubbles,lyrics,lyricHighlights,subtitles,naturalLanguage",
+        );
+        url.query_pairs_mut()
+            .append_pair("include[albums]", "artists")
+            .append_pair("include[music-videos]", "artists")
+            .append_pair("relate[albums]", "artists")
+            .append_pair("relate[songs]", "albums");
+    }
+    if !library
+        && section
+            .is_none_or(|s| matches!(s, SearchSection::Stations | SearchSection::RadioEpisodes))
+    {
+        // Radio programs/episodes are exposed through the stations
+        // relationship. `radio-shows` is a response resource, not a
+        // documented catalog-search `types` value.
+        url.query_pairs_mut()
+            .append_pair("include[stations]", "radio-show");
     }
     if section.is_none_or(|s| s == SearchSection::Songs) {
         url.query_pairs_mut()
@@ -204,18 +225,27 @@ pub(super) fn parse_search_results_json(
             Stations | RadioEpisodes | MusicVideos => {
                 for raw in data.into_iter().flatten() {
                     add_media(v, raw, kind, &mut out);
+                    if kind == Stations {
+                        add_related_radio_show(v, raw, &mut out);
+                    }
                 }
             }
         }
     }
-    // Also accept an explicit episode shelf if supplied by AMP.
-    if !library
-        && let Some(episodes) = pages
-            .pointer("/radio-episodes/data")
-            .and_then(Value::as_array)
-    {
-        for episode in episodes {
-            add_media(v, episode, RadioEpisodes, &mut out);
+    // AMP has returned both `radio-episodes` and `radio-shows` shelves in
+    // catalog responses over time. They are not documented `types` values
+    // for the search endpoint, so accept either response key without adding
+    // an unsupported value to the request query.
+    if !library {
+        for (key, kind) in [("radio-episodes", RadioEpisodes), ("radio-shows", Stations)] {
+            if let Some(episodes) = pages
+                .pointer(&format!("/{key}/data"))
+                .and_then(Value::as_array)
+            {
+                for episode in episodes {
+                    add_media(v, episode, kind, &mut out);
+                }
+            }
         }
     }
     if let Some(top) = pages.pointer("/top/data").and_then(Value::as_array) {
@@ -293,6 +323,19 @@ fn add_media(root: &Value, raw: &Value, kind: SearchSection, out: &mut CatalogSe
     }
 }
 
+fn add_related_radio_show(root: &Value, raw: &Value, out: &mut CatalogSearchResults) {
+    let item = resolve_map_node(root, raw);
+    let Some(data) = item.pointer("/relationships/radio-show/data") else {
+        return;
+    };
+    let nodes = data
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(data), |v| v.as_slice());
+    for node in nodes {
+        add_media(root, node, SearchSection::Stations, out);
+    }
+}
+
 fn parse_media(root: &Value, item: &Value, station: bool) -> Option<SearchMedia> {
     let attrs = item.get("attributes")?;
     let catalog = item
@@ -341,10 +384,14 @@ mod tests {
         assert_eq!(catalog.path(), "/v1/catalog/us/search");
         let q: HashMap<_, _> = catalog.query_pairs().collect();
         assert_eq!(q["term"], "a + b & 星");
-        assert_eq!(q["with"], "topResults");
+        assert_eq!(
+            q["with"],
+            "serverBubbles,lyrics,lyricHighlights,subtitles,naturalLanguage"
+        );
+        assert_eq!(q["include[stations]"], "radio-show");
         assert_eq!(
             q["types"],
-            "songs,albums,artists,playlists,stations,music-videos"
+            "activities,albums,apple-curators,artists,curators,music-movies,music-videos,playlists,record-labels,songs,stations,tv-episodes,uploaded-videos"
         );
 
         let library = url(true, None);
@@ -356,6 +403,7 @@ mod tests {
         );
         assert_eq!(q["include[library-songs]"], "artists,catalog");
         assert!(!q.contains_key("with"));
+        assert!(!q.contains_key("include[stations]"));
 
         for (library, section, resource) in [
             (true, Albums, "library-albums"),
@@ -394,6 +442,10 @@ mod tests {
                 {"id":"ra.3","attributes":{"name":"Replay"}},
                 {"id":"ra.5","attributes":{"name":"Bonus"}}
             ]},
+            "radio-shows":{"data":[
+                {"id":"ra.6","attributes":{"name":"Show Shelf","isLive":true,
+                    "url":"https://music.apple.com/us/station/ra.6"}}
+            ]},
             "music-videos":{"data":[{"id":"5","attributes":{"name":"Video","artistName":"Band","url":"file:///tmp/foo"}}]}
         }});
         let r = parse_search_results_json(&data, false, 0, 25).unwrap();
@@ -408,7 +460,7 @@ mod tests {
         assert_eq!(r.albums[0].name, "Top-only");
         assert_eq!(r.songs.len(), 1);
         assert_eq!(r.radio_episodes.len(), 3);
-        assert_eq!(r.stations.len(), 2);
+        assert_eq!(r.stations.len(), 3);
         assert!(r.stations[0].playable);
         assert!(!r.stations[1].playable);
         assert!(r.stations[1].url.is_some());
@@ -447,5 +499,33 @@ mod tests {
         );
         assert_eq!(r.next_offsets, HashMap::from([(Songs, 7)]));
         assert!(r.top.is_empty());
+    }
+
+    #[test]
+    fn catalog_parses_radio_show_station_relationships() {
+        let data = json!({
+            "results": {"stations": {"data": [{
+                "id": "station.1",
+                "type": "stations",
+                "attributes": {"name": "Radio"},
+                "relationships": {"radio-show": {"data": [
+                    {"type": "radio-shows", "id": "show.1"}
+                ]}}
+            }]}},
+            "resources": {"radio-shows": {"show.1": {
+                "id": "show.1",
+                "type": "radio-shows",
+                "attributes": {"name": "Program"}
+            }}}
+        });
+        let parsed = parse_search_results_json(&data, false, 0, 25).unwrap();
+        assert_eq!(
+            parsed
+                .stations
+                .iter()
+                .map(|item| item.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Radio", "Program"]
+        );
     }
 }

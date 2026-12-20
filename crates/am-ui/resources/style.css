@@ -1318,7 +1318,7 @@ menubutton.hesper-lyrics-quality-badge > button {
   padding: 0px 7px;
   min-height: 22px;
   font-weight: 600;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1;
   border: 1px solid alpha(currentColor, 0.24);
   box-shadow: none;
@@ -1331,7 +1331,7 @@ menubutton.hesper-lyrics-quality-badge > button:hover {
   background-color: alpha(currentColor, 0.11);
 }
 
-.hesper-quality-button label.hesper-quality-badge-label {
+label.hesper-quality-badge-label {
   line-height: 1;
   padding: 0px;
   margin: 0px;
@@ -1466,9 +1466,9 @@ button.hesper-lyrics-top-btn.hesper-mode-btn:checked {
   opacity: 0.0;
 }
 
-/* Padding extends the rail's hover target to the right edge of the window. */
+/* The entire 84px rail remains targetable up to the window edge. */
 .hesper-offset-rail {
-  padding: 8px 12px 8px 8px;
+  padding: 8px 0;
   color: var(--hesper-lyric-active, white);
 }
 
@@ -1486,7 +1486,7 @@ button.hesper-lyrics-top-btn.hesper-mode-btn:checked {
 }
 
 menubutton.hesper-offset-pill > button {
-  min-width: 32px;
+  min-width: 0px;
   min-height: 22px;
   padding: 0 3px;
   color: var(--hesper-lyric-active, white);

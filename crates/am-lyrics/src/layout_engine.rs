@@ -117,7 +117,10 @@ pub struct CachedLineVisuals {
     pub(crate) main_ink_offset_x: f32,
     pub main_height: f32,
     pub main_ink_y: (f32, f32),
-    pub(crate) main_optical_center: std::cell::OnceCell<f32>,
+    /// Visual top of the first wrapped line and visual bottom of the last
+    /// wrapped line.  Unlike the logical layout box this excludes inter-line
+    /// leading, which is the geometry used by the hover background.
+    pub(crate) main_visual_ink_y: (f32, f32),
     pub main_words: Vec<WordUnit>,
     pub main_wave_spans: Vec<WaveWordSpan>,
     pub main_words_built: bool,
@@ -576,7 +579,14 @@ impl LyricsLayoutEngine {
         } else {
             self.main_font_px.clamp(24.0, 48.0)
         };
-        self.content_width = (w_f - self.horizontal_padding * 2.0).max(80.0);
+        self.content_width = if immersive_style && !self.calculator.narrow_fullscreen_layout {
+            // ClassicLayout gives the lyric column an 80px trailing inset.
+            // AMLL adds 1em wrapper padding plus 0.2em line padding on both
+            // sides, so the Pango wrap width includes the full 1.2em inset.
+            (w_f - 80.0 - 2.4 * self.main_font_px).max(80.0)
+        } else {
+            (w_f - self.horizontal_padding * 2.0).max(80.0)
+        };
 
         if lyrics_changed || self.processed.is_none() {
             self.processed = lyrics.map(|p| ProcessedLyrics::from_parsed(p));
@@ -663,6 +673,7 @@ impl LyricsLayoutEngine {
             main_layout.set_text(&line.main_text);
             let (mx0, mx1, main_h, main_ink_y) =
                 measure_layout_bounds(&main_layout, self.main_font_px * 1.15);
+            let main_visual_ink_y = measure_first_last_ink_y(&main_layout, main_ink_y);
             let main_ink_offset_x =
                 if self.calculator.narrow_fullscreen_layout && align == pango::Alignment::Left {
                     // Align the visible glyph edge with the cover, accounting for
@@ -751,7 +762,7 @@ impl LyricsLayoutEngine {
                 main_ink_offset_x,
                 main_height: main_h,
                 main_ink_y,
-                main_optical_center: std::cell::OnceCell::new(),
+                main_visual_ink_y,
                 main_words: Vec::new(),
                 main_wave_spans: Vec::new(),
                 main_words_built: false,
@@ -930,6 +941,29 @@ fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32, 
         (0.0, h)
     };
     (min_x, max_x, h, ink_y)
+}
+
+fn measure_first_last_ink_y(layout: &pango::Layout, fallback: (f32, f32)) -> (f32, f32) {
+    let mut iter = layout.iter();
+    let mut first_top = None;
+    let mut last_bottom = None;
+    loop {
+        let Some(_) = iter.line_readonly() else {
+            break;
+        };
+        let (ink, logical) = iter.line_extents();
+        let rect = if ink.height() > 0 { ink } else { logical };
+        let (top, bottom) = glyph_ink_y(&rect);
+        first_top.get_or_insert(top);
+        last_bottom = Some(bottom);
+        if !iter.next_line() {
+            break;
+        }
+    }
+    match (first_top, last_bottom) {
+        (Some(top), Some(bottom)) if bottom > top => (top, bottom),
+        _ => fallback,
+    }
 }
 
 fn extract_visual_lines(layout: &pango::Layout) -> Vec<VisualLineMetrics> {
