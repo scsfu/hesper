@@ -1217,11 +1217,15 @@ mod imp {
             if width <= 0 || height <= 0 {
                 return;
             }
+            let lyrics = self.lyrics_slot.first_child().and_downcast::<LyricsView>();
+            if let Some(lyrics) = &lyrics {
+                lyrics.set_fullscreen_height(height);
+            }
             self.root_overlay.allocate(width, height, baseline, None);
             // Keep the reading inset inside the scroll range. Measure after allocation
             // so the cover size, metadata height and paused scale are all accounted for.
             if self.lyrics_slot.is_visible()
-                && let Some(lyrics) = self.lyrics_slot.first_child().and_downcast::<LyricsView>()
+                && let Some(lyrics) = lyrics
             {
                 let top = if self.narrow.get() {
                     0.0
@@ -3662,14 +3666,21 @@ mod tests {
             page.set_has_lyrics(true);
             let window = gtk::Window::builder().child(&page).build();
             window.present();
-            for (width, height) in [(1280, 800), (1600, 1000), (1920, 1080)] {
+            for (width, height) in [
+                (880, 800),
+                (1280, 800),
+                (1600, 900),
+                (1600, 1080),
+                (1920, 1080),
+            ] {
                 page.prepare_for_window_size(width, height);
                 page.allocate(width, height, -1, None);
                 let snapshot = gtk::Snapshot::new();
                 lyrics.parent().unwrap().snapshot_child(&lyrics, &snapshot);
                 let ink = snapshot.to_node().unwrap().bounds();
                 let offset = lyrics.compute_bounds(&page).unwrap().y();
-                let expected = 56.0 + 0.40 * (height - 136) as f32;
+                let expected = 56.0 + 0.35 * (height - 136) as f32;
+                assert!((lyrics.main_font_px() - 48.0 * height as f32 / 1080.0).abs() < 0.001);
                 // Pango's glyph ink is not perfectly symmetric around the line box.
                 assert!(
                     (offset + ink.center().y() - expected).abs() < lyrics.main_font_px() * 0.15,
@@ -3951,6 +3962,7 @@ mod tests {
             for width in [500, 800, 879, 880, 1280, 500] {
                 page.prepare_for_window_size(width, 800);
                 page.allocate(width, 800, -1, None);
+                assert!((lyrics.main_font_px() - 0.75 * 48.0 * 800.0 / 1080.0).abs() < 0.001);
                 let picture = page.cover_frame().picture().unwrap();
                 assert!(picture.is_mapped());
                 let picture_origin = picture

@@ -280,7 +280,7 @@ pub fn prepare_blurred_line_caches(
             } else {
                 0.0
             };
-            let anchor_y = anim.current_height * 0.45;
+            let anchor_y = cached.main_center(main_font_px);
             let pad = (gtk_blur_radius * 1.8).ceil() + 20.0;
             let clip_rect = graphene::Rect::new(
                 cached.ink_bounds.x() - pad,
@@ -932,7 +932,6 @@ fn capture_single_line_group(
     } else {
         0.0
     };
-    let anchor_y = anim.current_height * 0.45;
     let line_spacing_pad = main_font_px * LINE_PAD_EM;
     let sub_gap = main_font_px * 0.16;
     let bg_gap = main_font_px * 0.22;
@@ -941,6 +940,15 @@ fn capture_single_line_group(
     let slide_y = anim.bg_slide_y.position() as f32;
     let bg_active_prog = (1.0 - slide_y.abs() / 80.0).clamp(0.0, 1.0);
     let bg_visible = cached.bg_layout.is_some() && (anim.is_active || bg_active_prog > 0.01);
+    // The group and background use the same spring. Keep the signed
+    // displacement through overshoot so a leading harmony cannot move
+    // the main line. Opacity and background scale use clamped progress.
+    let leading = if line.is_bg_first {
+        cached.bg_extra_height * (1.0 - slide_y / 80.0)
+    } else {
+        0.0
+    };
+    let anchor_y = leading + cached.main_center(main_font_px);
     let track_ink = !is_unsynced && anim.hover_alpha > 0.004;
     let mut ink = VerticalInk::default();
 
@@ -978,8 +986,8 @@ fn capture_single_line_group(
         if let Some(span) = bg_ink {
             ink.include(bg_y, span);
         }
-        cur_y += bg_total * bg_active_prog;
     }
+    cur_y += leading;
 
     // 绘制主歌词行
     let main_ink = draw_main_line(

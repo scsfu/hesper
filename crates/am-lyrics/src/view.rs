@@ -908,6 +908,13 @@ impl LyricsView {
         }
     }
 
+    /// Supply the full player height before allocating its inset lyric viewport.
+    pub fn set_fullscreen_height(&self, height: i32) {
+        if self.imp().engine.borrow_mut().set_fullscreen_height(height) {
+            self.queue_draw();
+        }
+    }
+
     /// Cap immersive lyrics at 34px when the host uses a narrow fullscreen layout.
     pub fn set_narrow_font_cap(&self, enabled: bool) {
         let imp = self.imp();
@@ -1463,9 +1470,7 @@ impl LyricsView {
 
         let mut engine = imp.engine.borrow_mut();
         let (min_s, max_s, focal_top_y, anchor_off) =
-            engine
-                .calculator
-                .scroll_bounds(container_h, focal_target, interlude_ctx, is_unsynced);
+            engine.scroll_bounds(container_h, focal_target, interlude_ctx, is_unsynced);
         imp.min_scroll.set(min_s);
         imp.max_scroll.set(max_s);
         imp.focal_top_y.set(focal_top_y);
@@ -1743,6 +1748,60 @@ mod tests {
             assert_eq!(imp.hover_intensity.get(), 0.0);
             assert_eq!(imp.last_effective_ms.get(), 2000.0);
             window.close();
+        });
+    }
+
+    #[test]
+    fn wide_focus_holds_the_main_line_with_sublines_and_either_harmony_order() {
+        crate::run_gtk_test(|| {
+            for bg_start in [None, Some(0), Some(2)] {
+                let harmony = bg_start.map_or_else(String::new, |start| {
+                    format!(
+                        "<span ttm:role='x-bg'><span begin='{start}s' end='4s'>(echo)</span></span>"
+                    )
+                });
+                let ttml = format!(
+                    "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
+                     <p begin='0s' end='4s'><span begin='1s' end='4s'>Playing</span>{harmony}\
+                     <span ttm:role='x-translation' xml:lang='zh'>中文翻译</span>\
+                     <span ttm:role='x-roman' xml:lang='en-Latn'>romanization</span></p>\
+                     <p begin='4s' end='8s'>Next</p></div></body></tt>"
+                );
+                let view = test_lyrics_view(&ttml, 2500);
+                for show in [true, false, true] {
+                    view.set_show_translations(show);
+                    view.ensure_prepared_for_size(560, 800);
+                    let engine = view.imp().engine.borrow();
+                    let line = &engine.cached_lines[0];
+                    let anim = &engine.anims[0];
+                    assert!(anim.is_active);
+                    assert_eq!(line.trans_layout.is_some(), show);
+                    assert_eq!(line.roman_layout.is_some(), show);
+                    assert_eq!(line.bg_layout.is_some(), bg_start.is_some());
+                    let first = bg_start == Some(0);
+                    assert_eq!(
+                        engine.processed.as_ref().unwrap().lines[0].is_bg_first,
+                        first
+                    );
+                    let lead = if first { line.bg_extra_height } else { 0.0 };
+                    let center = anim.pos_y.position()
+                        + f64::from(
+                            lead + engine.main_font_px * crate::layout_engine::LINE_PAD_EM
+                                + line.main_height * 0.5,
+                        );
+                    assert!(
+                        (center - 280.0).abs() < 0.001,
+                        "{bg_start:?} {show} {center}"
+                    );
+                    assert!(
+                        (engine.anims[1].pos_y.position()
+                            - anim.pos_y.position()
+                            - f64::from(anim.current_height))
+                        .abs()
+                            < 0.001
+                    );
+                }
+            }
         });
     }
 
