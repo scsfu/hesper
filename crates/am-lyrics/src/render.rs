@@ -16,7 +16,7 @@ use gtk4::{gdk, graphene, gsk, prelude::*};
 use crate::interlude::InterludeDotsSnapshot;
 use crate::layout_engine::{
     BlurCacheKey, CachedLineVisuals, CharUnit, GlyphTexture, LINE_PAD_EM, LineAnimEntry,
-    LyricsLayoutEngine, WordUnit,
+    LyricsLayoutEngine, WordUnit, narrow_top_fade_px,
 };
 use crate::timeline::ProcessedLine;
 use crate::word_anim::{DEFAULT_WORD_FADE_WIDTH, WordCharTransform, compute_line_wave_pos};
@@ -677,7 +677,7 @@ pub(crate) fn capture_lyrics_foreground(
     let vp_h = viewport_bounds.height();
     let vp_y = viewport_bounds.y();
     let fade = compute_vertical_fade_metrics(vp_h, engine.is_narrow_fullscreen());
-    let fade_top_limit = vp_y + fade.top_clear_px + fade.top_fade_px;
+    let fade_top_limit = vp_y + fade.top_fade_px;
     let fade_bot_limit = vp_y + vp_h - (fade.bot_clear_px + fade.bot_fade_px);
 
     let band_clip_for = |y0: f32, y1: f32| -> Option<graphene::Rect> {
@@ -789,7 +789,6 @@ pub(crate) fn capture_lyrics_foreground(
 /// AMLL 风格顶底渐隐遮罩几何比例（含防贴边与避让悬浮顶/底控制栏的透明安全区）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct VerticalFadeMetrics {
-    pub top_clear_px: f32,
     pub top_fade_px: f32,
     pub bot_clear_px: f32,
     pub bot_fade_px: f32,
@@ -801,30 +800,27 @@ fn compute_vertical_fade_metrics(viewport_h: f32, narrow: bool) -> VerticalFadeM
         // Classic already excludes both bars from the lyrics slot. Fade from
         // the viewport edges, retaining the longer tail below the focus.
         return VerticalFadeMetrics {
-            top_clear_px: 0.0,
             top_fade_px: h * 0.10,
             bot_clear_px: 0.0,
             bot_fade_px: h * 0.25,
         };
     }
-    let mut top_clear_px = (h * 0.072).clamp(48.0, 66.0);
-    let mut top_fade_px = (h * 0.13).clamp(48.0, 120.0);
+    // Only the lower controls overlap the stacked lyrics viewport.
+    let mut top_fade_px = narrow_top_fade_px(f64::from(h)) as f32;
     let mut bot_clear_px = (h * 0.115).clamp(80.0, 100.0);
     let mut bot_fade_px = (h * 0.18).clamp(56.0, 160.0);
 
     // 极矮视口下等比例收缩，确保中部清晰可视带始终 >= 22%
     let max_edge_sum = h * 0.78;
-    let edge_sum = top_clear_px + top_fade_px + bot_clear_px + bot_fade_px;
+    let edge_sum = top_fade_px + bot_clear_px + bot_fade_px;
     if edge_sum > max_edge_sum && edge_sum > 1e-3 {
         let scale = max_edge_sum / edge_sum;
-        top_clear_px *= scale;
         top_fade_px *= scale;
         bot_clear_px *= scale;
         bot_fade_px *= scale;
     }
 
     VerticalFadeMetrics {
-        top_clear_px,
         top_fade_px,
         bot_clear_px,
         bot_fade_px,
@@ -844,7 +840,6 @@ fn append_top_bottom_feather_mask(
         return;
     }
 
-    let t_top_clear = (fade.top_clear_px / h).clamp(0.0, 0.25);
     let t_top_fade = (fade.top_fade_px / h).clamp(0.01, 0.35);
     let t_bot_clear = (fade.bot_clear_px / h).clamp(0.0, 0.25);
     let t_bot_fade = (fade.bot_fade_px / h).clamp(0.01, 0.35);
@@ -854,15 +849,15 @@ fn append_top_bottom_feather_mask(
     // 1/2 of the top ramp and 3/5 of the bottom ramp.
     const STEPS: usize = 10;
     let stop = |offset, alpha| gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, alpha));
-    let mut stops = [stop(0.0, 1.0 - top_strength); 2 * (STEPS + 2)];
+    let mut stops = [stop(0.0, 1.0 - top_strength); 2 * (STEPS + 1) + 1];
     let last = stops.len() - 1;
     stops[last] = stop(1.0, 1.0 - bottom_strength);
     for i in 0..=STEPS {
         let u = i as f32 / STEPS as f32;
         let smooth = u * u * (3.0 - 2.0 * u);
         let bias = (u * (1.0 - u)).powi(2);
-        stops[1 + i] = stop(
-            t_top_clear + u * t_top_fade,
+        stops[i] = stop(
+            u * t_top_fade,
             lerp_f32(1.0, smooth + 1.6 * bias, top_strength),
         );
         stops[last - 1 - i] = stop(
@@ -870,14 +865,13 @@ fn append_top_bottom_feather_mask(
             lerp_f32(1.0, smooth - (5.0 / 6.0) * bias, bottom_strength),
         );
     }
-    // Only overlaid controls need extra flat, transparent safety bands.
-    let start = usize::from(t_top_clear == 0.0);
+    // Reserve a flat transparent band only under the narrow bottom controls.
     let end = last - usize::from(t_bot_clear == 0.0);
     snapshot.append_linear_gradient(
         mask_clip_bounds,
         &graphene::Point::new(0.0, viewport_bounds.y()),
         &graphene::Point::new(0.0, viewport_bounds.y() + h),
-        &stops[start..=end],
+        &stops[..=end],
     );
 }
 
@@ -1066,14 +1060,22 @@ fn capture_single_line_group(
             anchor_y,
             main_scale,
         );
+        // CSS splits leading equally around the line box. Blend 20% of
+        // that center into the drawn ink center so a lone descender cannot
+        // pull the pill down. Bound the adjustment for moving words and
+        // partially expanded background vocals.
+        let line_center = draw_y + anchor_y + (anim.current_height * 0.5 - anchor_y) * main_scale;
+        let ink_center = (ink_top + ink_bottom) * 0.5;
+        let limit = main_font_px * 0.025;
+        let correction = ((line_center - ink_center) * 0.2).clamp(-limit, limit);
         let hover_rect = compute_hover_pill_rect(
             h_pad,
             content_w,
             draw_y,
             anim.current_height,
             main_font_px,
-            ink_top,
-            ink_bottom,
+            ink_top + correction,
+            ink_bottom + correction,
         );
         let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
         let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
@@ -1145,7 +1147,8 @@ fn compute_hover_pill_rect(
     ink_top: f32,
     ink_bottom: f32,
 ) -> graphene::Rect {
-    let desired_v_pad = (main_font_px * 0.36).clamp(8.0, 14.0);
+    // Match the symmetric 0.4em padding of AMLL's lyricLineWrapper.
+    let desired_v_pad = main_font_px * 0.4;
     let avail_top = (ink_top - draw_y).max(4.0);
     let avail_bot = (draw_y + current_height - ink_bottom).max(4.0);
     let v_pad = desired_v_pad.min(avail_top).min(avail_bot);
@@ -1807,7 +1810,8 @@ mod tests {
             let mut colors = build_lyrics_color_set(&DynamicPalette::default_dark(), true);
             // Ignore the diffuse halo when measuring actual glyph edges.
             colors.glow_strength = 0.0;
-            for width in [480, 900] {
+            for (width, narrow) in [(480, false), (500, true), (740, true), (900, false)] {
+                engine.set_narrow_fullscreen_layout(narrow);
                 engine.ensure_measured(&context, width, 700, Some(&lyrics), true, true);
                 for idx in 0..engine.cached_lines.len() {
                     engine.ensure_line_words(&context, idx);
@@ -1874,6 +1878,23 @@ mod tests {
                             delta.abs() <= 1.25,
                             "width {width} idx {idx} active {active} hover center offset {delta}"
                         );
+                        // The g in “Good night” extends the bounding box
+                        // below the bulk of the other letters. Check optical
+                        // weight too, before the active sweep tints the words.
+                        if idx == 3 && !active {
+                            let mut weight = 0.0;
+                            let mut moment = 0.0;
+                            for (y, row) in pixels.chunks_exact(stride).enumerate() {
+                                let alpha = row.iter().map(|&a| f32::from(a)).sum::<f32>();
+                                weight += alpha;
+                                moment += alpha * (y as f32 + 0.5);
+                            }
+                            let offset = moment / weight - rect.center().y();
+                            assert!(
+                                offset.abs() <= 1.25,
+                                "width {width}, optical offset {offset}"
+                            );
+                        }
                     }
                 }
             }
@@ -1929,17 +1950,16 @@ mod tests {
     #[test]
     fn narrow_fade_metrics_protect_overlay_safe_zones_and_clamp() {
         let desktop = compute_vertical_fade_metrics(720.0, true);
-        assert!(desktop.top_clear_px >= 48.0 && desktop.top_clear_px <= 66.0);
         assert!(desktop.bot_clear_px >= 80.0 && desktop.bot_clear_px <= 100.0);
-        assert!(desktop.top_fade_px >= 44.0 && desktop.bot_fade_px >= 48.0);
+        assert_eq!(desktop.top_fade_px, 36.0);
+        assert!(desktop.bot_fade_px >= 48.0);
 
         let fullscreen = compute_vertical_fade_metrics(1080.0, true);
-        assert_eq!(fullscreen.top_clear_px, 66.0);
+        assert_eq!(fullscreen.top_fade_px, 36.0);
         assert_eq!(fullscreen.bot_clear_px, 100.0);
 
         let compact = compute_vertical_fade_metrics(200.0, true);
-        let total =
-            compact.top_clear_px + compact.top_fade_px + compact.bot_clear_px + compact.bot_fade_px;
+        let total = compact.top_fade_px + compact.bot_clear_px + compact.bot_fade_px;
         assert!(total <= 200.0 * 0.78 + 0.01);
     }
 

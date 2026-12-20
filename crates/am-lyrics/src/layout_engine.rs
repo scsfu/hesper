@@ -21,7 +21,6 @@ use crate::word_anim::{
 
 // One 5% step below FullPlayer Classic's default, relative to the lyrics viewport.
 pub const ALIGN_POSITION: f64 = 0.40;
-const NARROW_FULLSCREEN_ALIGN_POSITION: f64 = 0.19;
 pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 34;
 /// Window and lyric column widths at the switch to the two-column layout.
 pub const FULLSCREEN_SPLIT_WIDTH: i32 = 880;
@@ -31,6 +30,11 @@ pub(crate) const LINE_PAD_EM: f32 = 0.42;
 pub const OVERSCAN_PX: f64 = 300.0;
 pub const UNSYNCED_TOP_PAD_PX: f64 = 32.0;
 pub const UNSYNCED_BOTTOM_PAD_PX: f64 = 48.0;
+
+// The stacked viewport starts below the full header, including its gap.
+pub(crate) fn narrow_top_fade_px(height: f64) -> f64 {
+    (height * 0.05).clamp(18.0, 36.0)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct VisualLineMetrics {
@@ -203,12 +207,15 @@ impl LayoutCalculator {
         self.unsynced_top_padding.replace(padding) != Some(padding)
     }
 
-    fn align_position(&self) -> f64 {
-        if self.narrow_fullscreen_layout {
-            NARROW_FULLSCREEN_ALIGN_POSITION
-        } else {
-            ALIGN_POSITION
+    fn focus_y(&self, height: f64, half_line: f64) -> f64 {
+        if !self.narrow_fullscreen_layout {
+            return height * ALIGN_POSITION;
         }
+        // Keep a short line close to the cover on tall screens. A wrapped
+        // group needs enough space for its first line to clear the fade.
+        (height * 0.11)
+            .clamp(52.0, 80.0)
+            .max(half_line + narrow_top_fade_px(height))
     }
 
     pub fn set_heights(&mut self, heights: &[f64]) {
@@ -302,7 +309,7 @@ impl LayoutCalculator {
 
         let anchor_offset = target_h * 0.5;
         let min_offset = (-focal_top_y).min(0.0);
-        let base_pos = -focal_top_y + container_height * self.align_position() - anchor_offset;
+        let base_pos = -focal_top_y + self.focus_y(container_height, anchor_offset) - anchor_offset;
         let mut total_content = self.total_height;
         if inter_anchor.is_some() {
             total_content += inter_h;
@@ -342,8 +349,10 @@ impl LayoutCalculator {
             return (&self.instructions[..n], None);
         }
 
-        let viewport_start_y =
-            container_height * self.align_position() - anchor_offset - scroll_offset - focal_top_y;
+        let viewport_start_y = self.focus_y(container_height, anchor_offset)
+            - anchor_offset
+            - scroll_offset
+            - focal_top_y;
         let motion_buffer = container_height * 0.4;
         let top_bound = -OVERSCAN_PX - motion_buffer;
         let bot_bound = container_height + OVERSCAN_PX + motion_buffer;
@@ -1262,7 +1271,7 @@ mod tests {
 
         for (narrow, focus_y, max_scroll) in [
             (false, 320.0, 545.0),
-            (true, 152.0, 377.0),
+            (true, 80.0, 305.0),
             (false, 320.0, 545.0),
         ] {
             engine.set_narrow_fullscreen_layout(narrow);
@@ -1283,6 +1292,29 @@ mod tests {
                 calc.scroll_bounds(800.0, FocalTarget::Line(0), None, false);
             let (lines, _) = calc.commit(800.0, 0.0, top, anchor_offset, None, false);
             assert!((lines[0].y + 30.0 - focus_y).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn narrow_focus_keeps_wrapped_lines_below_the_top_fade() {
+        let mut engine = LyricsLayoutEngine::default();
+        engine.set_narrow_fullscreen_layout(true);
+        let calc = &mut engine.calculator;
+        for (height, expected_center, fade) in [
+            (320.0, 52.0, 18.0),
+            (654.0, 71.94, 32.7),
+            (1000.0, 80.0, 36.0),
+        ] {
+            for line_h in [60.0, 150.0] {
+                calc.set_heights(&[60.0, line_h, 60.0]);
+                let (_, _, top, anchor) =
+                    calc.scroll_bounds(height, FocalTarget::Line(1), None, false);
+                let (lines, _) = calc.commit(height, 0.0, top, anchor, None, false);
+                assert!(lines[1].y >= fade - 1e-6);
+                if line_h == 60.0 {
+                    assert!((lines[1].y + anchor - expected_center).abs() < 1e-6);
+                }
+            }
         }
     }
 

@@ -2535,6 +2535,7 @@ impl HesperLyricsPage {
             gtk::Align::Center
         });
         if compact_header {
+            self.add_css_class("has-compact-header");
             imp.meta_header_box
                 .set_margin_start(NARROW_FULLSCREEN_LYRICS_INSET_PX);
             // Keep a 12px gap before the three top-right controls, even while
@@ -2544,6 +2545,7 @@ impl HesperLyricsPage {
             imp.meta_header_box
                 .add_css_class("hesper-lyrics-compact-header");
         } else {
+            self.remove_css_class("has-compact-header");
             imp.meta_header_box.set_margin_start(0);
             imp.meta_header_box.set_margin_end(0);
             imp.left_clamp.set_tightening_threshold(280);
@@ -2625,7 +2627,7 @@ impl HesperLyricsPage {
                 imp.cover_frame.add_css_class("hesper-lyrics-artwork-frame");
             } else {
                 imp.last_cover_side.set(COMPACT_COVER_SIDE);
-                imp.body_box.set_spacing(12);
+                imp.body_box.set_spacing(8);
                 imp.left_column.set_hexpand(false);
                 imp.left_column.set_vexpand(false);
                 imp.left_column.set_halign(gtk::Align::Fill);
@@ -2880,6 +2882,11 @@ impl HesperLyricsPage {
             ("view-fullscreen-symbolic", "Enter Fullscreen")
         };
         let button = self.fullscreen_button();
+        if fullscreen {
+            button.add_css_class("is-restore");
+        } else {
+            button.remove_css_class("is-restore");
+        }
         button.set_icon_name(icon);
         button.set_tooltip_text(Some(am_core::tr(tooltip)));
     }
@@ -3374,6 +3381,93 @@ mod tests {
     }
 
     #[test]
+    fn compact_lyrics_header_aligns_with_corner_ink() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let settings = gtk::Settings::default().unwrap();
+            let original_theme = settings.gtk_icon_theme_name();
+            settings.set_gtk_icon_theme_name(Some("Adwaita"));
+            for (fullscreen, menus) in [
+                (false, TrackMenuCapabilities::none()),
+                (true, TrackMenuCapabilities::all()),
+            ] {
+                let page = HesperLyricsPage::new();
+                let imp = page.imp();
+                page.bind_snapshot(&playing_snapshot("corners"));
+                page.set_track_menu_capabilities(menus);
+                page.set_has_lyrics(true);
+                page.sync_fullscreen_button(fullscreen);
+                page.prepare_for_window_size(500, 800);
+                let host = gtk::Window::builder().child(&page).build();
+                host.present();
+
+                // Measure the glyph, excluding the button's circular hover surface.
+                let ink = |button: &gtk::Widget| {
+                    let mut image = button.clone();
+                    while !image.is::<gtk::Image>() {
+                        image = image.first_child().unwrap();
+                    }
+                    let parent = image.parent().unwrap();
+                    let rect = button.compute_bounds(&page).unwrap();
+                    assert_eq!((rect.width(), rect.height()), (36.0, 36.0));
+                    for x in [rect.x() + 1.0, rect.x() + 35.0] {
+                        let hit = page
+                            .pick(x.into(), rect.center().y().into(), gtk::PickFlags::DEFAULT)
+                            .unwrap();
+                        assert!(hit == *button || hit.is_ancestor(button));
+                    }
+                    let snapshot = gtk::Snapshot::new();
+                    parent.snapshot_child(&image, &snapshot);
+                    let rect = parent.compute_bounds(&page).unwrap();
+                    let mut surface =
+                        gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 36, 36)
+                            .unwrap();
+                    let cr = gtk::cairo::Context::new(&surface).unwrap();
+                    snapshot.to_node().unwrap().draw(&cr);
+                    drop(cr);
+                    let stride = surface.stride() as usize;
+                    let pixels = surface.data().unwrap();
+                    let mut edges = [f32::INFINITY; 4];
+                    for (y, row) in pixels.chunks_exact(stride).enumerate() {
+                        for (x, &rgba) in row.as_chunks::<4>().0.iter().enumerate() {
+                            if u32::from_ne_bytes(rgba) >> 24 >= 128 {
+                                let x = rect.x() + x as f32;
+                                let y = rect.y() + y as f32;
+                                edges[0] = edges[0].min(x);
+                                edges[1] = edges[1].min(y);
+                                edges[2] = edges[2].min(page.width() as f32 - x - 1.0);
+                                edges[3] = edges[3].min(page.height() as f32 - y - 1.0);
+                            }
+                        }
+                    }
+                    edges
+                };
+                for (width, height) in [(500, 800), (700, 900), (879, 1080)] {
+                    page.prepare_for_window_size(width, height);
+                    page.allocate(width, height, -1, None);
+                    let cover = page.cover_frame().compute_bounds(&page).unwrap();
+                    assert_eq!(cover, graphene::Rect::new(34.0, 34.0, 92.0, 92.0));
+                    let [left, _, _, bottom] = ink(imp.collapse_button.upcast_ref());
+                    let [_, _, right, lower] = ink(imp.drawer_toggle_button.upcast_ref());
+                    let top = ink(imp.fullscreen_button.upcast_ref())[1];
+                    let outer = if imp.track_more_button.is_visible() {
+                        imp.track_more_button.upcast_ref()
+                    } else {
+                        imp.lyrics_settings_button.upcast_ref()
+                    };
+                    let [_, upper, end, _] = ink(outer);
+                    assert_eq!(
+                        [left, bottom, right, lower, top, upper, end],
+                        [cover.x(); 7]
+                    );
+                }
+                host.close();
+            }
+            settings.set_gtk_icon_theme_name(original_theme.as_deref());
+        });
+    }
+
+    #[test]
     fn allocated_width_switches_between_stacked_lyrics_and_two_columns() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -3407,30 +3501,13 @@ mod tests {
                     .x();
                 assert_eq!(cover_page_x, cover_x);
                 let cover = page.cover_frame().compute_bounds(&page).unwrap();
-                let collapse = imp
-                    .collapse_button
-                    .first_child()
-                    .unwrap()
-                    .compute_bounds(&page)
-                    .unwrap();
-                let fullscreen = imp
-                    .fullscreen_button
-                    .first_child()
-                    .unwrap()
-                    .compute_bounds(&page)
-                    .unwrap();
-                // GtkImage centers the 16px artwork. Adwaita's chevron uses
-                // the inner 14px, whereas the fullscreen corners fill all 16px.
-                assert_eq!(cover.x(), collapse.center().x() - 7.0);
-                assert_eq!(cover.y(), fullscreen.center().y() - 8.0);
-                assert_eq!(cover.y(), cover.x());
                 let title = imp.title_label.compute_bounds(&page).unwrap();
                 assert!(
                     title.x() + title.width() + 12.0
                         <= imp.fullscreen_button.compute_bounds(&page).unwrap().x()
                 );
                 let column = lyrics.compute_bounds(&page).unwrap();
-                assert!((column.y() - cover.y() - cover.height() - 12.0).abs() <= 1.0);
+                assert!((column.y() - cover.y() - cover.height() - 8.0).abs() <= 1.0);
             };
 
             allocate(500);
