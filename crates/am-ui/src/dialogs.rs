@@ -195,6 +195,18 @@ impl Default for OffsetState {
 }
 
 impl OffsetState {
+    /// Route notifications carry only device calibration. Song edits are local to the player.
+    pub fn for_device(sink: &str, mode: OutputRouteMode, store: &LyricsOffsetStore) -> Self {
+        Self::from_store(
+            sink,
+            mode,
+            LyricsOffsetStore {
+                entries: store.entries.clone(),
+                ..Default::default()
+            },
+        )
+    }
+
     pub fn from_store(
         sink_node_name: impl Into<String>,
         route_mode: OutputRouteMode,
@@ -904,6 +916,8 @@ pub(crate) mod settings_imp {
         #[template_child]
         pub offset_plus_btn: TemplateChild<gtk::Button>,
         #[template_child]
+        pub blend_mode_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub language_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub idle_inhibit_row: TemplateChild<adw::SwitchRow>,
@@ -1230,6 +1244,15 @@ impl HesperSettingsPage {
         });
 
         let page_weak = self.downgrade();
+        imp.blend_mode_row.connect_active_notify(move |row| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetLyricsBlendPlusLighter(row.is_active()));
+            }
+        });
+
+        let page_weak = self.downgrade();
         imp.offset_spin_row.connect_value_notify(move |row| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
@@ -1525,6 +1548,13 @@ impl HesperSettingsPage {
         }
         self.set_hdmi_passthrough_supported(imp.hdmi_passthrough_supported.get());
         self.sync_atmos_customization_rows();
+    }
+
+    pub(crate) fn set_blend_plus_lighter(&self, enabled: bool) {
+        let imp = self.imp();
+        let prev = imp.suppress_signals.replace(true);
+        imp.blend_mode_row.set_active(enabled);
+        imp.suppress_signals.set(prev);
     }
 
     pub fn set_language(&self, lang: am_core::AppLanguage) {

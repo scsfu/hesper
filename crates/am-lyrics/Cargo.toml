@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 am-core.workspace = true
-gtk4.workspace = true
+gtk4 = { workspace = true, features = ["gio_v2_80"] } # GPowerProfileMonitor
 glib.workspace = true
 roxmltree.workspace = true
 thiserror.workspace = true

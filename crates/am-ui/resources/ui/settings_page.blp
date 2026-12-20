@@ -236,6 +236,12 @@ template $HesperSettingsPage: Adw.Bin {
       title: "Appearance";
       description: "Interface language and dynamic color scheme.";
 
+      Adw.SwitchRow blend_mode_row {
+        title: "Background Blend";
+        subtitle: "Blend fullscreen lyrics with the album artwork";
+        active: true;
+      }
+
       Adw.ComboRow language_row {
         title: "Language";
         subtitle: "Follow system locale (LANG / LC_ALL) or override interface language";

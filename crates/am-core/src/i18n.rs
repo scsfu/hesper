@@ -606,7 +606,14 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Exit Fullscreen Lyrics (Esc)", "退出全屏歌词（Esc）"),
     ("Enter Fullscreen", "进入全屏"),
     ("Exit Fullscreen (Esc)", "退出全屏（Esc）"),
-    ("Lyrics Settings & Offset Calibration", "歌词设置与延迟校准"),
+    (
+        "Positive values advance lyrics, in milliseconds",
+        "正值为歌词提前，单位毫秒",
+    ),
+    ("Advance lyrics by 500ms", "将歌词提前 500ms"),
+    ("Delay lyrics by 500ms", "将歌词延后 500ms"),
+    ("Advance lyrics by 100ms", "将歌词提前 100ms"),
+    ("Delay lyrics by 100ms", "将歌词延后 100ms"),
     ("Lyrics Offset", "歌词偏移"),
     ("Delay lyrics by 10ms", "将歌词延后 10ms"),
     ("Reset", "重置"),
@@ -614,8 +621,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Advance lyrics by 10ms", "将歌词提前 10ms"),
     ("Background Blend", "背景融合"),
     (
-        "Plus-Lighter style over fluid canvas",
-        "流光背景叠加 Plus-Lighter 混合效果",
+        "Blend fullscreen lyrics with the album artwork",
+        "让全屏歌词与封面流光背景融合",
     ),
     ("Show Translations", "显示翻译"),
     (

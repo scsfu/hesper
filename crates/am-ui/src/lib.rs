@@ -462,8 +462,12 @@ mod tests {
         let lyrics_ui = std::str::from_utf8(&lyrics_ui_bytes).expect("utf-8 lyrics_page.ui");
         assert!(lyrics_ui.contains("id=\"lyrics_slot\""));
         assert!(lyrics_ui.contains("id=\"fullscreen_button\""));
-        assert!(lyrics_ui.contains("id=\"lyrics_settings_button\""));
-        assert!(lyrics_ui.contains("id=\"blend_mode_switch\""));
+        assert!(lyrics_ui.contains("id=\"offset_rail\""));
+        assert!(lyrics_ui.contains("id=\"offset_popover\""));
+        assert!(lyrics_ui.contains("id=\"offset_entry\""));
+        assert!(!lyrics_ui.contains("id=\"lyrics_settings_button\""));
+        assert!(!lyrics_ui.contains("id=\"blend_mode_switch\""));
+        assert!(!lyrics_ui.contains("id=\"translations_switch\""));
         assert!(lyrics_ui.contains("id=\"title_badge_row\""));
         assert!(lyrics_ui.contains("id=\"quality_label_stack\""));
         assert!(lyrics_ui.contains("id=\"shuffle_button\""));
@@ -513,6 +517,7 @@ mod tests {
         .expect("lookup settings_page.ui");
         let settings_ui = std::str::from_utf8(&settings_ui_bytes).expect("utf-8 settings_page.ui");
         assert!(settings_ui.contains("AdwNavigationView"));
+        assert!(settings_ui.contains("id=\"blend_mode_row\""));
         assert!(win_ui.contains("HesperPlayerBar"));
         assert!(win_ui.contains("HesperLyricsPage"));
         assert!(win_ui.contains("HesperSettingsPage"));

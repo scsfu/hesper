@@ -23,8 +23,7 @@ use uuid::Uuid;
 
 use crate::artwork::HesperArtworkFrame;
 use crate::dialogs::{
-    AuthStatus, HesperSettingsPage, OFFSET_STEP_MS, OffsetState, WrapperHealth,
-    present_clock_mismatch_dialog,
+    AuthStatus, HesperSettingsPage, OffsetState, WrapperHealth, present_clock_mismatch_dialog,
 };
 use crate::lyrics_page::{HesperLyricsPage, TrackMenuCapabilities};
 use crate::palette::{
@@ -1079,6 +1078,10 @@ pub enum UiAction {
     SubmitTwoFactorCode(String),
     CancelTwoFactor,
     RefreshAccountStatus,
+    SetTrackLyricsOffset {
+        track_id: String,
+        offset_ms: i32,
+    },
     SetLyricsOffset {
         sink_node_name: String,
         mode: OutputRouteMode,
@@ -1512,6 +1515,14 @@ impl fmt::Debug for UiAction {
             Self::SubmitTwoFactorCode(_) => f.write_str("SubmitTwoFactorCode(<redacted>)"),
             Self::CancelTwoFactor => f.write_str("CancelTwoFactor"),
             Self::RefreshAccountStatus => f.write_str("RefreshAccountStatus"),
+            Self::SetTrackLyricsOffset {
+                track_id,
+                offset_ms,
+            } => f
+                .debug_struct("SetTrackLyricsOffset")
+                .field("track_id", track_id)
+                .field("offset_ms", offset_ms)
+                .finish(),
             Self::SetLyricsOffset {
                 sink_node_name,
                 mode,
@@ -2219,7 +2230,7 @@ mod imp {
         pub current_detail: Cell<Option<u64>>,
         pub last_browse_page: RefCell<SidebarPage>,
         pub playback_palette: RefCell<Option<PalettePair>>,
-        pub playback_palette_track_id: RefCell<Option<String>>,
+        pub offset_track_id: RefCell<Option<String>>,
         pub playback_tint_active: Cell<bool>,
         pub artist_artwork_url: RefCell<Option<String>>,
         pub artist_artwork_keys: RefCell<Option<(String, String)>>,
@@ -2570,7 +2581,7 @@ mod imp {
                 current_detail: Cell::new(None),
                 last_browse_page: RefCell::new(SidebarPage::New),
                 playback_palette: RefCell::default(),
-                playback_palette_track_id: RefCell::default(),
+                offset_track_id: RefCell::default(),
                 playback_tint_active: Cell::default(),
                 artist_artwork_url: RefCell::default(),
                 artist_artwork_keys: RefCell::default(),
@@ -3429,69 +3440,40 @@ impl HesperWindow {
             }
         });
 
-        // 沉浸歌词页右上角设置浮层：偏移调节 (-10ms / Reset / +10ms)
         let win_weak = self.downgrade();
-        imp.lyrics_page
-            .offset_minus_btn()
-            .connect_clicked(move |_| {
-                if let Some(win) = win_weak.upgrade() {
-                    win.adjust_lyrics_offset_by(-OFFSET_STEP_MS);
-                }
-            });
-
-        let win_weak = self.downgrade();
-        imp.lyrics_page
-            .offset_reset_btn()
-            .connect_clicked(move |_| {
-                if let Some(win) = win_weak.upgrade() {
-                    win.reset_lyrics_offset();
-                }
-            });
-
-        let win_weak = self.downgrade();
-        imp.lyrics_page.offset_plus_btn().connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                win.adjust_lyrics_offset_by(OFFSET_STEP_MS);
+        imp.lyrics_page.connect_offset_changed(move |offset_ms| {
+            if let Some(win) = win_weak.upgrade()
+                && let Some(track_id) = win.imp().lyrics_page.current_track_id()
+            {
+                win.imp()
+                    .offset_state
+                    .borrow_mut()
+                    .store
+                    .set_track_ms(&track_id, offset_ms);
+                win.sync_lyrics_offset();
+                win.emit_action(UiAction::SetTrackLyricsOffset {
+                    track_id,
+                    offset_ms,
+                });
             }
         });
     }
 
-    fn adjust_lyrics_offset_by(&self, delta_ms: i32) {
-        let (sink_node_name, mode, offset_ms) = {
-            let mut st = self.imp().offset_state.borrow_mut();
-            let next = st.adjust_active_by(delta_ms);
-            (st.sink_node_name.clone(), st.route_mode, next)
-        };
-        self.apply_offset_visuals(offset_ms);
-        self.emit_action(UiAction::SetLyricsOffset {
-            sink_node_name,
-            mode,
-            offset_ms,
-        });
-    }
-
-    fn reset_lyrics_offset(&self) {
-        let (sink_node_name, mode, offset_ms) = {
-            let mut st = self.imp().offset_state.borrow_mut();
-            let next = st.reset_active_ms();
-            (st.sink_node_name.clone(), st.route_mode, next)
-        };
-        self.apply_offset_visuals(offset_ms);
-        self.emit_action(UiAction::SetLyricsOffset {
-            sink_node_name,
-            mode,
-            offset_ms,
-        });
-    }
-
-    fn apply_offset_visuals(&self, offset_ms: i32) {
+    // The rail edits only the song. Device latency remains independent in Settings.
+    fn sync_lyrics_offset(&self) {
         let imp = self.imp();
-        imp.lyrics_page.set_offset_ms(offset_ms);
+        let state = imp.offset_state.borrow();
+        let song = imp
+            .lyrics_page
+            .current_track_id()
+            .as_deref()
+            .map_or(0, |id| state.store.track_ms(id));
+        let effective = state.offset_ms + song;
+        drop(state);
+        imp.lyrics_page.set_offset_ms(song);
         if let Some(lv) = self.lyrics_view() {
-            lv.set_offset_ms(offset_ms);
+            lv.set_offset_ms(effective);
         }
-        imp.settings_page
-            .apply_offset_state(&imp.offset_state.borrow());
     }
 
     /// 获取已挂载的 [`LyricsView`] 引用。
@@ -3522,6 +3504,12 @@ impl HesperWindow {
         let imp = self.imp();
         imp.player_bar.bind_snapshot(snapshot);
         imp.lyrics_page.bind_snapshot(snapshot);
+        self.sync_offset_track(
+            snapshot
+                .current_track
+                .as_ref()
+                .map(|track| track.track_id.as_str()),
+        );
 
         let indicator = match snapshot.state {
             PlaybackState::Playing => Some(("media-playback-pause-symbolic", true)),
@@ -3634,7 +3622,7 @@ impl HesperWindow {
     }
 
     pub fn set_lyrics_blend_plus_lighter(&self, enabled: bool) {
-        self.imp().lyrics_page.set_blend_plus_lighter(enabled);
+        self.imp().settings_page.set_blend_plus_lighter(enabled);
         if let Some(lv) = self.lyrics_view() {
             lv.set_blend_plus_lighter(enabled);
         }
@@ -3668,9 +3656,7 @@ impl HesperWindow {
         imp.lyrics_page.set_active_track_id(track_id);
         let library_id = track_id.and_then(|id| self.track_row_library_id(id));
         imp.lyrics_page.set_track_library_id(library_id.as_deref());
-        if imp.playback_palette_track_id.borrow().as_deref() != track_id {
-            *imp.playback_palette_track_id.borrow_mut() = track_id.map(str::to_owned);
-        }
+        self.sync_offset_track(track_id);
         let changed = imp
             .active_track_row
             .borrow()
@@ -3678,6 +3664,14 @@ impl HesperWindow {
             .is_some_and(|(id, _, _)| Some(id.as_str()) != track_id);
         if changed {
             self.set_track_row_indicator(None);
+        }
+    }
+
+    fn sync_offset_track(&self, track_id: Option<&str>) {
+        let last = &self.imp().offset_track_id;
+        if last.borrow().as_deref() != track_id {
+            *last.borrow_mut() = track_id.map(str::to_owned);
+            self.sync_lyrics_offset();
         }
     }
 
@@ -3693,13 +3687,19 @@ impl HesperWindow {
 
     /// 应用动态色板：同步窗口明暗类、刷新单个 `CssProvider` 并推送至 `LyricsView` 与全屏背景。
     pub fn set_palette(&self, palette: &DynamicPalette) {
-        self.apply_global_palette(palette);
+        self.apply_global_palette(palette, palette);
         self.apply_lyrics_palette(palette);
     }
 
-    fn apply_global_palette(&self, palette: &DynamicPalette) {
+    fn apply_global_palette(&self, palette: &DynamicPalette, playback: &DynamicPalette) {
         let imp = self.imp();
-        if imp.global_palette.borrow().as_ref() == Some(palette) {
+        let same_global = imp.global_palette.borrow().as_ref() == Some(palette);
+        if (!same_global || imp.lyrics_palette.borrow().as_ref() != Some(playback))
+            && let Some(css) = imp.css_manager.get()
+        {
+            css.apply_palettes(palette, playback);
+        }
+        if same_global {
             return;
         }
         *imp.global_palette.borrow_mut() = Some(palette.clone());
@@ -3710,9 +3710,6 @@ impl HesperWindow {
         imp.artist_blurred_artwork
             .set_bottom_scrim_color(Some(scrim));
         sync_window_theme_class(self, palette.is_dark);
-        if let Some(css_mgr) = imp.css_manager.get() {
-            css_mgr.apply_palette(palette);
-        }
         imp.collection_tint.queue_draw();
         self.sync_content_header_foreground();
     }
@@ -3788,7 +3785,7 @@ impl HesperWindow {
             playback.clone()
         };
 
-        self.apply_global_palette(&global);
+        self.apply_global_palette(&global, &playback);
         self.apply_lyrics_palette(&playback);
     }
 
@@ -7374,9 +7371,21 @@ impl HesperWindow {
 
     /// 绑定当前输出设备与模式的歌词延迟偏移。
     pub fn set_offset_state(&self, state: &OffsetState) {
-        let resolved = state.offset_ms;
         *self.imp().offset_state.borrow_mut() = state.clone();
-        self.apply_offset_visuals(resolved);
+        self.imp().settings_page.apply_offset_state(state);
+        self.sync_lyrics_offset();
+    }
+
+    pub fn set_device_offset_state(&self, mut state: OffsetState) {
+        // A route update can be in flight when the user edits or resets a song.
+        let imp = self.imp();
+        imp.settings_page.apply_offset_state(&state);
+        {
+            let mut current = imp.offset_state.borrow_mut();
+            state.store.tracks = std::mem::take(&mut current.store.tracks);
+            *current = state;
+        }
+        self.sync_lyrics_offset();
     }
 
     /// 设置当前展示的持久化随机 `device_id`。
@@ -11024,6 +11033,46 @@ mod tests {
     }
 
     #[test]
+    fn song_offset_roundtrips_across_tracks_without_changing_device_offset() {
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperSongOffsetTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let view = win.lyrics_view().unwrap();
+            let mut state = OffsetState::default();
+            state.set_active_ms(-45);
+            state.store.set_track_ms("i.a", 350);
+            win.set_offset_state(&state);
+            win.set_active_track_id(Some("i.a"));
+            assert_eq!(view.offset_ms(), 305);
+            let rx = win.action_receiver();
+            while rx.try_recv().is_ok() {}
+            win.lyrics_page().imp().offset_advance_btn.emit_clicked();
+            assert_eq!(view.offset_ms(), 805);
+            assert_eq!(
+                rx.try_recv(),
+                Ok(UiAction::SetTrackLyricsOffset {
+                    track_id: "i.a".into(),
+                    offset_ms: 850,
+                })
+            );
+            win.set_active_track_id(Some("42"));
+            assert_eq!(view.offset_ms(), -45);
+            win.set_active_track_id(Some("i.a"));
+            assert_eq!(view.offset_ms(), 805);
+            state.set_active_ms(20);
+            win.set_device_offset_state(state);
+            assert_eq!(view.offset_ms(), 870);
+            win.lyrics_page().imp().offset_reset_btn.emit_clicked();
+            assert_eq!(view.offset_ms(), 20);
+            win.close();
+        });
+    }
+
+    #[test]
     fn global_tint_uses_visible_detail_then_playback_then_theme() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -13064,12 +13113,12 @@ mod tests {
             );
             assert!(!win.imp().drawer_subtitle_label.label().contains("Standard"));
 
-            // 全屏歌词二级设置开关校验
+            // 应用设置中的背景融合与全屏页翻译开关
             win.set_lyrics_blend_plus_lighter(false);
-            assert!(!win.lyrics_page().blend_mode_switch().is_active());
+            assert!(!win.imp().settings_page.imp().blend_mode_row.is_active());
             assert!(!lv.blend_plus_lighter());
             win.set_lyrics_blend_plus_lighter(true);
-            assert!(win.lyrics_page().blend_mode_switch().is_active());
+            assert!(win.imp().settings_page.imp().blend_mode_row.is_active());
             assert!(lv.blend_plus_lighter());
             win.set_lyrics_show_translations(false);
             assert!(!lv.show_translations());
@@ -17254,6 +17303,16 @@ mod tests {
             win.set_default_size(1100, 720);
             win.present();
             let header = &*imp.content_header;
+            let assert_start_button = |button: &gtk::Button, left: f32| {
+                let bounds = button.compute_bounds(&*imp.content_header_overlay).unwrap();
+                assert!(
+                    (bounds.x() - left).abs() <= 0.5
+                        && (bounds.y() - 8.0).abs() <= 0.5
+                        && (bounds.width() - 32.0).abs() <= 0.5
+                        && (bounds.height() - 32.0).abs() <= 0.5,
+                    "expected 32×32 header button at ({left}, 8) within content, got {bounds:?}"
+                );
+            };
             header.set_decoration_layout(Some(":close"));
             for _ in 0..100 {
                 drain();
@@ -17347,7 +17406,8 @@ mod tests {
                     appears_on: Vec::new(),
                 });
                 assert!(imp.artist_more_btn.get_visible());
-                let btns = layout_win(0, 1 + expected_wc);
+                let btns = layout_win(1, 1 + expected_wc);
+                assert_start_button(&imp.content_back_button, 8.0);
                 let header_w = header.width() as f32;
                 let mut end_btns: Vec<_> = btns
                     .iter()
@@ -17366,6 +17426,8 @@ mod tests {
                 let btns = layout_win(2, 1 + expected_wc);
                 assert!(imp.content_menu_button.get_visible());
                 assert!(imp.content_back_button.get_visible());
+                assert_start_button(&imp.content_menu_button, 8.0);
+                assert_start_button(&imp.content_back_button, 48.0);
                 let header_w = header.width() as f32;
                 let mut start_btns: Vec<_> = btns
                     .iter()

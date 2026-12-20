@@ -40,8 +40,10 @@ const COVER_COLUMN_PADDING: i32 = 48;
 const COVER_INFO_GAP: i32 = 24;
 // At 12px: title 30, quality 24 + 8, artist and album 22 each, three 6px gaps.
 const SHORT_WINDOW_RESERVE: i32 = COVER_INFO_GAP + 124 + WIDE_BOTTOM;
-// The compact header shares its row with three 36px controls.
-const RIGHT_TOOLS_EXTENT: i32 = 24 + 3 * 36 + 2 * 8;
+// Reserve room for fullscreen and the optional track menu.
+const RIGHT_TOOLS_EXTENT: i32 = 24 + 2 * 36 + 8;
+const OFFSET_QUICK_STEP_MS: i32 = 500;
+const OFFSET_FINE_STEP_MS: i32 = 100;
 const TRANSPORT_BUTTONS_WIDTH: i32 = 32 + 36 + 44 + 36 + 32;
 
 // GTK blur radius (about twice the CSS sigma).
@@ -802,9 +804,11 @@ mod imp {
         #[template_child]
         pub fullscreen_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub lyrics_settings_button: TemplateChild<gtk::MenuButton>,
+        pub offset_rail: TemplateChild<gtk::Box>,
         #[template_child]
-        pub lyrics_settings_popover: TemplateChild<gtk::Popover>,
+        pub offset_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
+        pub offset_popover: TemplateChild<gtk::Popover>,
         #[template_child]
         pub offset_value_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -814,9 +818,12 @@ mod imp {
         #[template_child]
         pub offset_plus_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub blend_mode_switch: TemplateChild<gtk::Switch>,
+        pub offset_entry: TemplateChild<gtk::Entry>,
         #[template_child]
-        pub translations_switch: TemplateChild<gtk::Switch>,
+        pub offset_advance_btn: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub offset_delay_btn: TemplateChild<gtk::Button>,
+        pub offset: gtk::Adjustment,
         #[template_child]
         pub translations_toggle: TemplateChild<gtk::ToggleButton>,
         #[template_child]
@@ -996,14 +1003,24 @@ mod imp {
                 top_bar: Default::default(),
                 collapse_button: Default::default(),
                 fullscreen_button: Default::default(),
-                lyrics_settings_button: Default::default(),
-                lyrics_settings_popover: Default::default(),
+                offset_rail: Default::default(),
+                offset_button: Default::default(),
+                offset_popover: Default::default(),
                 offset_value_label: Default::default(),
                 offset_minus_btn: Default::default(),
                 offset_reset_btn: Default::default(),
                 offset_plus_btn: Default::default(),
-                blend_mode_switch: Default::default(),
-                translations_switch: Default::default(),
+                offset_entry: Default::default(),
+                offset_advance_btn: Default::default(),
+                offset_delay_btn: Default::default(),
+                offset: gtk::Adjustment::new(
+                    0.0,
+                    f64::from(crate::OFFSET_MIN_MS),
+                    f64::from(crate::OFFSET_MAX_MS),
+                    f64::from(OFFSET_FINE_STEP_MS),
+                    f64::from(OFFSET_QUICK_STEP_MS),
+                    0.0,
+                ),
                 translations_toggle: Default::default(),
                 lyrics_visibility_toggle: Default::default(),
                 drawer_toggle_button: Default::default(),
@@ -1207,6 +1224,7 @@ mod imp {
             self.has_valid_clock_sample.set(false);
             self.parent_unmap();
             self.last_pointer_xy.set(None);
+            page.sync_offset_rail();
             let mut state = self.reveal_state.borrow_mut();
             state.pointer_in_controls = false;
             state.dragging_seek = false;
@@ -1219,7 +1237,7 @@ mod imp {
             }
             let lyrics = self.lyrics_slot.first_child().and_downcast::<LyricsView>();
             if let Some(lyrics) = &lyrics {
-                lyrics.set_fullscreen_height(height);
+                lyrics.set_fullscreen_size(width, height);
             }
             self.root_overlay.allocate(width, height, baseline, None);
             // Keep the reading inset inside the scroll range. Measure after allocation
@@ -1275,7 +1293,7 @@ impl HesperLyricsPage {
         Self::default()
     }
 
-    /// 展开歌词页前同步预热 64×64 流体背景纹理与左栏封面尺寸，避免切页动画第 2 帧二次重排跳变。
+    /// 展开歌词页前同步预热流体背景纹理与左栏封面尺寸，避免切页动画第 2 帧二次重排跳变。
     pub fn prepare_for_window_size(&self, width: i32, height: i32) {
         let imp = self.imp();
         if let Some(bg) = imp.fluid_bg.get() {
@@ -1461,27 +1479,13 @@ impl HesperLyricsPage {
             }
         });
 
+        self.wire_offset_controls();
         let page_weak = self.downgrade();
-        imp.blend_mode_switch.connect_active_notify(move |sw| {
+        imp.translations_toggle.connect_toggled(move |button| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
             {
-                page.emit_action(UiAction::SetLyricsBlendPlusLighter(sw.is_active()));
-            }
-        });
-
-        let page_weak = self.downgrade();
-        // Both controls share one preference and emit exactly one persistence action.
-        imp.translations_switch
-            .bind_property("active", &*imp.translations_toggle, "active")
-            .bidirectional()
-            .sync_create()
-            .build();
-        imp.translations_switch.connect_active_notify(move |sw| {
-            if let Some(page) = page_weak.upgrade()
-                && !page.imp().suppress_signals.get()
-            {
-                page.emit_action(UiAction::SetLyricsShowTranslations(sw.is_active()));
+                page.emit_action(UiAction::SetLyricsShowTranslations(button.is_active()));
             }
         });
 
@@ -1716,7 +1720,7 @@ impl HesperLyricsPage {
 
         for popover in [
             &*imp.track_more_popover,
-            &*imp.lyrics_settings_popover,
+            &*imp.offset_popover,
             &*imp.volume_popover,
         ] {
             let weak = self.downgrade();
@@ -1746,6 +1750,7 @@ impl HesperLyricsPage {
             if imp.last_pointer_xy.replace(Some((x, y))) == Some((x, y)) {
                 return;
             }
+            page.sync_offset_rail();
             let in_controls = page.point_in_controls_box(x, y);
             if in_controls
                 && let Some(lv) = imp.lyrics_slot.first_child().and_downcast::<LyricsView>()
@@ -1761,6 +1766,7 @@ impl HesperLyricsPage {
         motion_ctrl.connect_leave(move |_| {
             if let Some(page) = page_weak_leave.upgrade() {
                 page.imp().last_pointer_xy.set(None);
+                page.sync_offset_rail();
                 if let Some(lv) = page
                     .imp()
                     .lyrics_slot
@@ -1776,10 +1782,31 @@ impl HesperLyricsPage {
         imp.root_overlay.add_controller(motion_ctrl);
     }
 
+    // Capture motion on the overlay so a hidden, non-targetable rail can wake up
+    // without intercepting lyric clicks. The popover owns the pointer when open.
+    fn sync_offset_rail(&self) {
+        let imp = self.imp();
+        let show = imp.offset_popover.is_visible()
+            || imp.last_pointer_xy.get().is_some_and(|(x, y)| {
+                imp.offset_rail.is_visible()
+                    && self.widget_contains_overlay_point(&*imp.offset_rail, x, y)
+            });
+        if imp.offset_rail.can_target() == show {
+            return;
+        }
+        imp.offset_rail.set_can_target(show);
+        imp.offset_rail.set_sensitive(show);
+        if show {
+            imp.offset_rail.remove_css_class("is-immersive-hidden");
+        } else {
+            imp.offset_rail.add_css_class("is-immersive-hidden");
+        }
+    }
+
     fn sync_any_popover_open(&self) {
         let imp = self.imp();
         let open = imp.track_more_popover.is_visible()
-            || imp.lyrics_settings_popover.is_visible()
+            || imp.offset_popover.is_visible()
             || imp.volume_popover.is_visible()
             || imp.quality_badge_button.is_active();
         // A popdown can cancel a drag before the scale receives its release.
@@ -1816,6 +1843,7 @@ impl HesperLyricsPage {
     fn point_in_controls_box(&self, overlay_x: f64, overlay_y: f64) -> bool {
         let imp = self.imp();
         self.widget_contains_overlay_point(&*imp.controls_reveal_box, overlay_x, overlay_y)
+            || self.widget_contains_overlay_point(&*imp.offset_rail, overlay_x, overlay_y)
             || self.widget_contains_overlay_point(&*imp.top_bar, overlay_x, overlay_y)
             || self.widget_contains_overlay_point(&*imp.quality_badge_button, overlay_x, overlay_y)
     }
@@ -2144,6 +2172,11 @@ impl HesperLyricsPage {
         if *imp.current_track_id.borrow() == track_id {
             return false;
         }
+        // Never commit a pending edit on behalf of the next track.
+        if imp.offset_popover.is_visible() {
+            self.sync_offset_display();
+            imp.offset_button.popdown();
+        }
         let was_visible = self.effective_lyrics_visible();
         let fallback_library_id = track_id
             .as_deref()
@@ -2311,7 +2344,6 @@ impl HesperLyricsPage {
                 .and_downcast::<LyricsView>()
                 .is_some_and(|view| view.has_translations());
         imp.translations_toggle.set_sensitive(enabled);
-        imp.translations_switch.set_sensitive(enabled);
     }
 
     fn sync_lyrics_visibility_toggle(&self) {
@@ -2517,6 +2549,17 @@ impl HesperLyricsPage {
         if let Some(lyrics) = imp.lyrics_slot.first_child().and_downcast::<LyricsView>() {
             lyrics.set_narrow_fullscreen_layout(narrow);
         }
+        if poster_mode && imp.offset_popover.is_visible() {
+            imp.offset_button.popdown();
+        }
+        let pointer_was_on_rail = imp.offset_rail.can_target();
+        imp.offset_rail.set_visible(!poster_mode);
+        self.sync_offset_rail();
+        // A track change may remove the controls under a stationary pointer.
+        if poster_mode && pointer_was_on_rail {
+            let action = imp.reveal_state.borrow_mut().on_pointer_leave();
+            self.apply_reveal_timer_action(action);
+        }
         imp.lyrics_slot.set_visible(!poster_mode);
         imp.lyrics_slot.set_can_target(!poster_mode);
         if poster_mode {
@@ -2542,7 +2585,7 @@ impl HesperLyricsPage {
             self.add_css_class("has-compact-header");
             imp.meta_header_box
                 .set_margin_start(NARROW_FULLSCREEN_LYRICS_INSET_PX);
-            // Keep a 12px gap before the three top-right controls, even while
+            // Keep a 12px gap before the two top-right controls, even while
             // the track menu is loading or the toolbar is fading.
             imp.meta_header_box.set_margin_end(RIGHT_TOOLS_EXTENT + 12);
             imp.left_clamp.set_tightening_threshold(NARROW_LYRICS_WIDTH);
@@ -2794,6 +2837,12 @@ impl HesperLyricsPage {
         self.imp().cover_frame.set_texture(texture);
     }
 
+    pub fn set_cover_mesh(&self, mesh: Option<am_lyrics::CoverMesh>) {
+        if let Some(bg) = self.imp().fluid_bg.get() {
+            bg.set_mesh(mesh);
+        }
+    }
+
     pub fn set_palette(&self, palette: &DynamicPalette) {
         if let Some(bg) = self.imp().fluid_bg.get() {
             bg.set_palette(palette);
@@ -2828,23 +2877,98 @@ impl HesperLyricsPage {
         imp.suppress_signals.set(prev);
     }
 
-    pub fn set_offset_ms(&self, offset_ms: i32) {
-        self.imp()
-            .offset_value_label
-            .set_label(&format!("{offset_ms:+} ms"));
+    fn wire_offset_controls(&self) {
+        let imp = self.imp();
+        for (button, delta) in [
+            (&*imp.offset_advance_btn, OFFSET_QUICK_STEP_MS),
+            (&*imp.offset_delay_btn, -OFFSET_QUICK_STEP_MS),
+            (&*imp.offset_plus_btn, OFFSET_FINE_STEP_MS),
+            (&*imp.offset_minus_btn, -OFFSET_FINE_STEP_MS),
+        ] {
+            let weak = self.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(page) = weak.upgrade() {
+                    page.commit_offset(delta);
+                }
+            });
+        }
+        let weak = self.downgrade();
+        imp.offset_reset_btn.connect_clicked(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.imp().offset.set_value(0.0);
+                page.sync_offset_display();
+            }
+        });
+        let weak = self.downgrade();
+        imp.offset_entry.connect_activate(move |entry| {
+            if let Some(page) = weak.upgrade() {
+                page.commit_offset(0);
+                entry.select_region(0, -1);
+            }
+        });
+        let weak = self.downgrade();
+        imp.offset_popover.connect_visible_notify(move |popover| {
+            if let Some(page) = weak.upgrade() {
+                if !popover.is_visible() {
+                    page.commit_offset(0);
+                }
+                page.sync_offset_rail();
+            }
+        });
     }
 
-    pub fn set_blend_plus_lighter(&self, enabled: bool) {
+    fn commit_offset(&self, delta_ms: i32) {
         let imp = self.imp();
+        let value = imp
+            .offset_entry
+            .text()
+            .trim()
+            .parse::<i32>()
+            .unwrap_or_else(|_| imp.offset.value() as i32);
+        imp.offset.set_value(f64::from(value) + f64::from(delta_ms));
+        // Also normalize rejected input or a value already at the boundary.
+        self.sync_offset_display();
+    }
+
+    fn sync_offset_display(&self) {
+        let imp = self.imp();
+        let ms = imp.offset.value() as i32;
+        let display = if ms == 0 {
+            String::from("0s")
+        } else {
+            format!("{:+}s", f64::from(ms) / 1000.0)
+        };
+        imp.offset_value_label.set_label(&display);
+        imp.offset_entry.set_text(&ms.to_string());
+    }
+
+    pub fn set_offset_ms(&self, offset_ms: i32) {
+        let imp = self.imp();
+        // An acknowledgement for a previous step can arrive during a new edit.
+        if imp.offset.value() as i32 == offset_ms {
+            return;
+        }
         let prev = imp.suppress_signals.replace(true);
-        imp.blend_mode_switch.set_active(enabled);
+        imp.offset.set_value(f64::from(offset_ms));
+        self.sync_offset_display();
         imp.suppress_signals.set(prev);
+    }
+
+    pub fn connect_offset_changed(&self, handler: impl Fn(i32) + 'static) {
+        let weak = self.downgrade();
+        self.imp().offset.connect_value_changed(move |adjustment| {
+            if let Some(page) = weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                handler(adjustment.value() as i32);
+            }
+        });
     }
 
     pub fn set_show_translations(&self, show: bool) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
-        imp.translations_switch.set_active(show);
+        imp.translations_toggle.set_active(show);
         imp.suppress_signals.set(prev);
     }
 
@@ -2990,30 +3114,6 @@ impl HesperLyricsPage {
             .property::<bool>("visible")
     }
 
-    pub fn lyrics_settings_button(&self) -> &gtk::MenuButton {
-        &self.imp().lyrics_settings_button
-    }
-
-    pub fn blend_mode_switch(&self) -> &gtk::Switch {
-        &self.imp().blend_mode_switch
-    }
-
-    pub fn translations_switch(&self) -> &gtk::Switch {
-        &self.imp().translations_switch
-    }
-
-    pub fn offset_minus_btn(&self) -> &gtk::Button {
-        &self.imp().offset_minus_btn
-    }
-
-    pub fn offset_reset_btn(&self) -> &gtk::Button {
-        &self.imp().offset_reset_btn
-    }
-
-    pub fn offset_plus_btn(&self) -> &gtk::Button {
-        &self.imp().offset_plus_btn
-    }
-
     pub fn controls_reveal_box(&self) -> &gtk::Box {
         &self.imp().controls_reveal_box
     }
@@ -3135,7 +3235,6 @@ mod tests {
                 };
                 for btn in [
                     imp.fullscreen_button.upcast_ref::<gtk::Widget>(),
-                    imp.lyrics_settings_button.upcast_ref(),
                     imp.quality_badge_button.upcast_ref(),
                     imp.collapse_button.upcast_ref(),
                     imp.shuffle_button.upcast_ref(),
@@ -3248,7 +3347,6 @@ mod tests {
                 .set_popover(Some(&gtk::Popover::new()));
             for button in [
                 &*imp.volume_menu_button,
-                &*imp.lyrics_settings_button,
                 &*imp.track_more_button,
                 &*imp.quality_badge_button,
             ] {
@@ -3280,6 +3378,83 @@ mod tests {
     }
 
     #[test]
+    fn offset_rail_reveals_at_the_edge_and_keeps_edits_on_their_track() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let page = HesperLyricsPage::new();
+            let imp = page.imp();
+            let (tx, rx) = async_channel::unbounded();
+            page.connect_offset_changed(move |ms| tx.try_send(ms).unwrap());
+            page.bind_snapshot(&playing_snapshot("first"));
+            page.set_has_lyrics(true);
+            let host = gtk::Window::builder().child(&page).build();
+            host.set_default_size(500, 800);
+            host.present();
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            let motion = imp
+                .root_overlay
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .filter_map(|ctrl| ctrl.unwrap().downcast::<gtk::EventControllerMotion>().ok())
+                .find(|ctrl| ctrl.propagation_phase() == gtk::PropagationPhase::Capture)
+                .unwrap();
+            let move_to = |x: f64| motion.emit_by_name::<()>("motion", &[&x, &400.0_f64]);
+            for width in [1280, 500] {
+                page.prepare_for_window_size(width, 800);
+                page.allocate(width, 800, -1, None);
+                move_to(200.);
+                assert!(!imp.offset_rail.can_target());
+                move_to(f64::from(width - 1));
+                assert!(imp.offset_rail.can_target());
+                assert!(!imp.offset_rail.has_css_class("is-immersive-hidden"));
+                assert!(imp.idle_hide_source.borrow().is_none());
+                assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
+            }
+
+            page.set_offset_ms(125);
+            assert_eq!(imp.offset_value_label.label(), "+0.125s");
+            assert!(rx.is_empty());
+            imp.offset_advance_btn.emit_clicked();
+            assert_eq!(rx.try_recv().unwrap(), 625);
+            imp.offset_delay_btn.emit_clicked();
+            assert_eq!(rx.try_recv().unwrap(), 125);
+            imp.offset_button.popup();
+            move_to(200.);
+            assert!(imp.offset_rail.can_target());
+            assert!(imp.idle_hide_source.borrow().is_none());
+            imp.offset_entry.set_text("-350");
+            page.set_offset_ms(125);
+            assert_eq!(imp.offset_entry.text(), "-350");
+            imp.offset_entry.emit_activate();
+            assert_eq!(rx.try_recv().unwrap(), -350);
+            imp.offset_plus_btn.emit_clicked();
+            assert_eq!(rx.try_recv().unwrap(), -250);
+            imp.offset_minus_btn.emit_clicked();
+            assert_eq!(rx.try_recv().unwrap(), -350);
+            imp.offset_entry.set_text("invalid");
+            imp.offset_entry.emit_activate();
+            assert_eq!(imp.offset_entry.text(), "-350");
+            assert!(rx.is_empty());
+            imp.offset_entry.set_text("9999");
+            imp.offset_entry.emit_activate();
+            assert_eq!(rx.try_recv().unwrap(), crate::OFFSET_MAX_MS);
+            imp.offset_reset_btn.emit_clicked();
+            assert_eq!(rx.try_recv().unwrap(), 0);
+            assert_eq!(imp.offset_value_label.label(), "0s");
+            imp.offset_entry.set_text("700");
+            page.bind_snapshot(&playing_snapshot("next"));
+            assert!(!imp.offset_popover.is_visible());
+            assert!(!imp.offset_rail.can_target());
+            assert!(imp.idle_hide_source.borrow().is_some());
+            assert!(rx.is_empty());
+            host.close();
+        });
+    }
+
+    #[test]
     fn translation_shortcut_tracks_available_lines_without_resetting_the_preference() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -3289,7 +3464,6 @@ mod tests {
             let (tx, rx) = async_channel::unbounded();
             page.set_action_sender(tx);
             let toggle = &page.imp().translations_toggle;
-            let setting = page.translations_switch();
             let load = |id: &str, extra: &str| {
                 let xml = format!("<tt><body><div><p>Song{extra}</p></div></body></tt>");
                 lyrics.set_lyrics(Some(Arc::new(am_lyrics::parse_ttml(&xml).unwrap())));
@@ -3302,7 +3476,7 @@ mod tests {
             load("first", r#"<span role="x-translation">译文</span>"#);
             assert!(toggle.is_sensitive());
             toggle.emit_clicked();
-            assert!(setting.is_active());
+            assert!(toggle.is_active());
             assert!(matches!(
                 rx.try_recv(),
                 Ok(UiAction::SetLyricsShowTranslations(true))
@@ -3314,7 +3488,7 @@ mod tests {
             assert!(!toggle.is_sensitive());
             page.bind_snapshot(&playing_snapshot("next"));
             assert!(toggle.is_sensitive() && toggle.is_active());
-            setting.set_active(false);
+            toggle.emit_clicked();
             assert!(!toggle.is_active());
             assert!(matches!(
                 rx.try_recv(),
@@ -3457,7 +3631,7 @@ mod tests {
                     let outer = if imp.track_more_button.is_visible() {
                         imp.track_more_button.upcast_ref()
                     } else {
-                        imp.lyrics_settings_button.upcast_ref()
+                        imp.fullscreen_button.upcast_ref()
                     };
                     let [_, upper, end, _] = ink(outer);
                     assert_eq!(
@@ -3674,6 +3848,7 @@ mod tests {
                 (1600, 900),
                 (1600, 1080),
                 (1920, 1080),
+                (2560, 1000),
             ] {
                 page.prepare_for_window_size(width, height);
                 page.allocate(width, height, -1, None);
@@ -3682,7 +3857,8 @@ mod tests {
                 let ink = snapshot.to_node().unwrap().bounds();
                 let offset = lyrics.compute_bounds(&page).unwrap().y();
                 let expected = 56.0 + 0.35 * (height - 136) as f32;
-                assert!((lyrics.main_font_px() - 48.0 * height as f32 / 1080.0).abs() < 0.001);
+                let expected_px = (height as f32 * 0.05).max(width as f32 * 0.025);
+                assert!((lyrics.main_font_px() - expected_px).abs() < 0.001);
                 // Pango's glyph ink is not perfectly symmetric around the line box.
                 assert!(
                     (offset + ink.center().y() - expected).abs() < lyrics.main_font_px() * 0.15,
@@ -3809,7 +3985,6 @@ mod tests {
             crate::load_base_stylesheet();
             let page = HesperLyricsPage::new();
             let imp = page.imp();
-            let settings = imp.lyrics_settings_button.first_child().unwrap();
             let volume = imp.volume_menu_button.first_child().unwrap();
             assert!(
                 imp.top_bar.center_widget().is_none(),
@@ -3839,13 +4014,7 @@ mod tests {
                         button.buildable_id()
                     );
                 };
-                check(
-                    imp.fullscreen_button.upcast_ref(),
-                    top_x - 44.0,
-                    top_y,
-                    36.0,
-                );
-                check(&settings, top_x, top_y, 36.0);
+                check(imp.fullscreen_button.upcast_ref(), top_x, top_y, 36.0);
                 check(imp.collapse_button.upcast_ref(), outer, bottom_y, 36.0);
                 check(
                     imp.drawer_toggle_button.upcast_ref(),
@@ -3971,7 +4140,12 @@ mod tests {
             for width in [500, 800, 879, 880, 1280, 500] {
                 page.prepare_for_window_size(width, 800);
                 page.allocate(width, 800, -1, None);
-                assert!((lyrics.main_font_px() - 0.75 * 48.0 * 800.0 / 1080.0).abs() < 0.001);
+                let expected_px = if width < NARROW_LYRICS_WIDTH {
+                    34.0
+                } else {
+                    40.0
+                };
+                assert!((lyrics.main_font_px() - 0.75 * expected_px).abs() < 0.001);
                 let picture = page.cover_frame().picture().unwrap();
                 assert!(picture.is_mapped());
                 let picture_origin = picture

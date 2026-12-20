@@ -31,6 +31,7 @@ const GTK_SHADOW_RADIUS_SCALE: f32 = 2.0;
 /// 活跃正在扫光 / 已唱亮词的克制环境辉光强度与 CSS 半径（em）。
 const AMBIENT_GLOW_ALPHA: f32 = 0.24;
 const AMBIENT_GLOW_RADIUS_EM: f32 = 0.28;
+const MAIN_ALPHA_INACTIVE: f32 = 0.20;
 const MAX_BLUR_BAKES_PER_FRAME: usize = 1;
 /// 逐词/逐字 GPU 白字形纹理四周扩展透明内边距（逻辑 px），防止双线性采样边缘裁切。
 const GLYPH_TEX_PAD_PX: f32 = 2.0;
@@ -310,7 +311,7 @@ pub fn prepare_blurred_line_caches(
             let sub_gap = main_font_px * 0.16;
             let mut cur_y = line_spacing_pad;
 
-            let main_color = with_alpha(colors.active, 0.20);
+            let main_color = with_alpha(colors.active, MAIN_ALPHA_INACTIVE);
             tmp.save();
             tmp.translate(&graphene::Point::new(
                 line_x_off + cached.main_ink_offset_x,
@@ -537,7 +538,6 @@ pub(crate) struct LyricsForeground {
 }
 
 struct ForegroundGroup {
-    opacity: f32,
     sharp: gsk::RenderNode,
     ink_bounds: graphene::Rect,
     depth_radius: f32,
@@ -572,8 +572,6 @@ impl LyricsForeground {
             0.0
         };
         for group in &self.groups {
-            // Apply distance after baking so cached and live rows fade alike.
-            let opacity = opacity * f64::from(group.opacity);
             if opacity < 1.0 {
                 snapshot.push_opacity(opacity);
             }
@@ -729,7 +727,6 @@ pub(crate) fn capture_lyrics_foreground(
         if let Some(sharp) = snapshot.to_node() {
             let ink_bounds = sharp.bounds();
             let mut group = ForegroundGroup {
-                opacity: 1.0,
                 sharp,
                 ink_bounds,
                 depth_radius: 0.0,
@@ -1067,22 +1064,14 @@ fn capture_single_line_group(
             anchor_y,
             main_scale,
         );
-        // CSS splits leading equally around the line box. Blend 20% of
-        // that center into the drawn ink center so a lone descender cannot
-        // pull the pill down. Bound the adjustment for moving words and
-        // partially expanded background vocals.
-        let line_center = draw_y + anchor_y + (anim.current_height * 0.5 - anchor_y) * main_scale;
-        let ink_center = (ink_top + ink_bottom) * 0.5;
-        let limit = main_font_px * 0.025;
-        let correction = ((line_center - ink_center) * 0.2).clamp(-limit, limit);
         let hover_rect = compute_hover_pill_rect(
             h_pad,
             content_w,
             draw_y,
             anim.current_height,
             main_font_px,
-            ink_top + correction,
-            ink_bottom + correction,
+            ink_top,
+            ink_bottom,
         );
         let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
         let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
@@ -1101,7 +1090,6 @@ fn capture_single_line_group(
         .intersection(&sharp.bounds())
         .unwrap_or(ink_bounds);
     Some(ForegroundGroup {
-        opacity: lerp_f32(anim.opacity, 1.0, hover_intensity),
         sharp,
         ink_bounds,
         // Reduce live playback cost under load. A paused frame may be the
@@ -1155,7 +1143,7 @@ fn compute_hover_pill_rect(
     ink_bottom: f32,
 ) -> graphene::Rect {
     // Match the symmetric 0.4em padding of AMLL's lyricLineWrapper.
-    let desired_v_pad = main_font_px * 0.4;
+    let desired_v_pad = main_font_px * LINE_PAD_EM;
     let avail_top = (ink_top - draw_y).max(4.0);
     let avail_bot = (draw_y + current_height - ink_bottom).max(4.0);
     let v_pad = desired_v_pad.min(avail_top).min(avail_bot);
@@ -1191,7 +1179,7 @@ fn draw_main_line(
     }
 
     let mix = anim.main_anim.bright_mix as f32;
-    let rest_alpha = lerp_f32(0.20, 0.50, hover_boost);
+    let rest_alpha = lerp_f32(MAIN_ALPHA_INACTIVE, 0.50, hover_boost);
 
     if is_non_dynamic || !cached.main_words_built || cached.main_words.is_empty() {
         let alpha = lerp_f32(rest_alpha, 0.85, mix);
@@ -1863,6 +1851,16 @@ mod tests {
                         )
                         .unwrap();
                         let rect = group.hover_pill.unwrap().bounds();
+                        if !active && idx == 0 {
+                            // Check the actual group path, including the fractional row
+                            // origin and inactive scale, before raster rounding.
+                            let anchor = cached.main_center(engine.main_font_px);
+                            let (top, bottom) = cached.main_ink_y;
+                            let center = 30.25
+                                + anchor
+                                + (0.5 * (top + bottom) - 0.5 * cached.main_height) * 0.97;
+                            assert!((rect.center().y() - center).abs() < 0.001);
+                        }
                         if narrow {
                             assert_eq!(rect.x(), 20.0);
                             assert_eq!(rect.x() + rect.width(), width as f32 - 20.0);
@@ -1894,7 +1892,7 @@ mod tests {
                         let bottom = rows.next_back().unwrap() as f32 + 1.0;
                         let delta = (top + bottom) * 0.5 - rect.center().y();
                         assert!(
-                            delta.abs() <= 1.25,
+                            delta.abs() <= 1.0,
                             "width {width} idx {idx} active {active} hover center offset {delta}"
                         );
                         // The g in “Good night” extends the bounding box

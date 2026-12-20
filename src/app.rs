@@ -48,7 +48,7 @@ use am_ui::{
     AlbumDetailViewModel, ArtistLatestReleaseViewModel, ArtistLink, AuthTokenState,
     BrowseCategoryViewModel, DiscoveryShelfViewModel, GenreChipViewModel, LibraryTrackRowMetadata,
     TrackRowMetadata, WrapperHealthState, decode_thumbnail_rgba_with_palette,
-    extract_palette_pair_from_image_bytes,
+    palette::extract_playback_artwork,
 };
 use am_ui::{
     ArtistDetailViewModel, AuthStatus, BrowseCategoryTargetUi, BrowseDrilldownViewModel,
@@ -552,6 +552,10 @@ enum BackendAction {
     SubmitTwoFactorCode(String),
     CancelTwoFactor,
     RefreshAccountStatus,
+    SetTrackLyricsOffset {
+        track_id: String,
+        offset_ms: i32,
+    },
     SetLyricsOffset {
         sink_node_name: String,
         mode: OutputRouteMode,
@@ -775,6 +779,7 @@ enum UiUpdate {
         track_id: String,
         bytes: Vec<u8>,
         palette_pair: PalettePair,
+        mesh: Option<am_lyrics::CoverMesh>,
     },
     ArtworkCleared {
         session_id: u64,
@@ -787,7 +792,8 @@ enum UiUpdate {
     },
     AuthStatus(AuthStatus),
     WrapperHealth(WrapperHealth),
-    OffsetState(OffsetState),
+    InitialOffsets(OffsetState),
+    DeviceOffset(OffsetState),
     DeviceId(String),
     InitialSettings {
         strict: bool,
@@ -1836,6 +1842,15 @@ fn wire_glib_event_loops(
                 UiAction::RefreshAccountStatus => {
                     let _ = backend_act.try_send(BackendAction::RefreshAccountStatus);
                 }
+                UiAction::SetTrackLyricsOffset {
+                    track_id,
+                    offset_ms,
+                } => {
+                    let _ = backend_act.try_send(BackendAction::SetTrackLyricsOffset {
+                        track_id,
+                        offset_ms,
+                    });
+                }
                 UiAction::SetLyricsOffset {
                     sink_node_name,
                     mode,
@@ -2398,6 +2413,7 @@ fn wire_glib_event_loops(
                     track_id,
                     bytes,
                     palette_pair,
+                    mesh,
                 } => {
                     let st = state_upd.borrow();
                     if st.active_session_id == session_id
@@ -2411,6 +2427,7 @@ fn wire_glib_event_loops(
                             }
                         }
                         win.set_palette_pair(Some(palette_pair));
+                        win.lyrics_page().set_cover_mesh(mesh);
                     }
                 }
                 UiUpdate::ArtworkCleared {
@@ -2423,6 +2440,7 @@ fn wire_glib_event_loops(
                     {
                         win.set_artwork_texture(None);
                         win.set_palette_pair(None);
+                        win.lyrics_page().set_cover_mesh(None);
                     }
                 }
                 UiUpdate::ThumbnailDecoded(art) => thumb_pacer.enqueue(art, &win),
@@ -2435,9 +2453,8 @@ fn wire_glib_event_loops(
                 UiUpdate::WrapperHealth(health) => {
                     win.set_wrapper_health(&health);
                 }
-                UiUpdate::OffsetState(offset) => {
-                    win.set_offset_state(&offset);
-                }
+                UiUpdate::InitialOffsets(offset) => win.set_offset_state(&offset),
+                UiUpdate::DeviceOffset(offset) => win.set_device_offset_state(offset),
                 UiUpdate::DeviceId(id) => {
                     win.set_device_id(&id);
                 }
@@ -2970,7 +2987,7 @@ async fn run_backend_coordinator(
         active_route_mode,
         config.lyrics_offsets.clone(),
     );
-    let _ = ui_tx.send(UiUpdate::OffsetState(initial_offset)).await;
+    let _ = ui_tx.send(UiUpdate::InitialOffsets(initial_offset)).await;
 
     queue_engine.restore_queue(
         saved_session
@@ -3329,12 +3346,12 @@ async fn run_backend_coordinator(
                         active_route_mode = snap.route_mode;
                     }
                     if sink_changed || mode_changed {
-                        let state = OffsetState::from_store(
-                            active_sink_name.clone(),
+                        let state = OffsetState::for_device(
+                            &active_sink_name,
                             active_route_mode,
-                            config.lyrics_offsets.clone(),
+                            &config.lyrics_offsets,
                         );
-                        let _ = ui_tx.send(UiUpdate::OffsetState(state)).await;
+                        let _ = ui_tx.send(UiUpdate::DeviceOffset(state)).await;
                     }
                 }
             }
@@ -8818,6 +8835,10 @@ async fn run_backend_coordinator(
                         #[cfg(not(feature = "online"))]
                         let _ = (url, target_px);
                     }
+                    BackendAction::SetTrackLyricsOffset { track_id, offset_ms } => {
+                        config.lyrics_offsets.set_track_ms(&track_id, offset_ms);
+                        persist_config_async(&config, &config_path);
+                    }
                     BackendAction::SetLyricsOffset {
                         sink_node_name,
                         mode,
@@ -8830,6 +8851,10 @@ async fn run_backend_coordinator(
                         };
                         config.lyrics_offsets.set_ms(target_sink, mode, offset_ms);
                         persist_config_async(&config, &config_path);
+                        let state = OffsetState::for_device(
+                            &active_sink_name, active_route_mode, &config.lyrics_offsets,
+                        );
+                        let _ = ui_tx.send(UiUpdate::DeviceOffset(state)).await;
                     }
                     BackendAction::RotateDeviceId => {
                         let next_id = config.rotate_device_id().to_string();
@@ -13689,10 +13714,8 @@ fn spawn_artwork_task(
         };
 
         let bytes_for_palette = bytes.clone();
-        let mut palette_res = tokio::task::spawn_blocking(move || {
-            extract_palette_pair_from_image_bytes(&bytes_for_palette)
-        })
-        .await;
+        let mut palette_res =
+            tokio::task::spawn_blocking(move || extract_playback_artwork(&bytes_for_palette)).await;
 
         // 若命中磁盘缓存但文件损坏无法解码，丢弃坏缓存并发起一次网络重下刷新
         if !downloaded_fresh
@@ -13715,10 +13738,8 @@ fn spawn_artwork_task(
             };
             bytes = fresh_bytes.clone();
             local_path = fresh_local;
-            palette_res = tokio::task::spawn_blocking(move || {
-                extract_palette_pair_from_image_bytes(&fresh_bytes)
-            })
-            .await;
+            palette_res =
+                tokio::task::spawn_blocking(move || extract_playback_artwork(&fresh_bytes)).await;
         }
 
         let _ = mpris_upd_tx
@@ -13729,15 +13750,15 @@ fn spawn_artwork_task(
             })
             .await;
 
-        let palette_pair = match palette_res {
-            Ok(Ok(pair)) => pair,
+        let (palette_pair, mesh) = match palette_res {
+            Ok(Ok((pair, mesh))) => (pair, Some(mesh)),
             Ok(Err(e)) => {
                 warn!(track_id = %tid_art, error = %e, "封面取色失败，回退默认色板但保留封面图渲染");
-                PalettePair::default()
+                (PalettePair::default(), None)
             }
             Err(e) => {
                 warn!(track_id = %tid_art, error = %e, "封面取色任务异常，回退默认色板");
-                PalettePair::default()
+                (PalettePair::default(), None)
             }
         };
 
@@ -13747,6 +13768,7 @@ fn spawn_artwork_task(
                 track_id: tid_art,
                 bytes,
                 palette_pair,
+                mesh,
             })
             .await;
 
@@ -15001,7 +15023,7 @@ mod live_tests {
             .expect("artwork bytes");
         assert!(!artwork_bytes.is_empty());
 
-        let pair = extract_palette_pair_from_image_bytes(&artwork_bytes)
+        let pair = am_ui::extract_palette_pair_from_image_bytes(&artwork_bytes)
             .expect("palette extraction from artwork");
         assert!(pair.dark.is_dark && !pair.light.is_dark);
         assert_ne!(pair.dark.surface_tint, pair.light.surface_tint);

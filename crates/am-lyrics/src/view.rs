@@ -817,7 +817,24 @@ impl LyricsView {
     }
 
     pub fn set_offset_ms(&self, offset_ms: i32) {
-        self.imp().offset_ms.set(offset_ms);
+        let imp = self.imp();
+        if imp.offset_ms.replace(offset_ms) == offset_ms {
+            return;
+        }
+        // A paused view may have no frame callback. Resample the frozen audio
+        // position so both the active line and its sweep update immediately.
+        if !imp.is_playing.get()
+            && imp
+                .engine
+                .borrow()
+                .processed
+                .as_ref()
+                .is_some_and(|lyrics| !lyrics.is_unsynced)
+        {
+            let now_ms = self.sample_clock_now_ms();
+            imp.timeline.borrow_mut().sync(now_ms as u64, true);
+            self.sync_timeline_and_layout(LayoutReason::ConfigChange, true, now_ms);
+        }
         self.sync_tick_state();
         self.queue_draw();
     }
@@ -854,6 +871,7 @@ impl LyricsView {
     }
 
     pub fn bind_shared_background(&self, bg: &FluidBackgroundView) {
+        bg.set_blend_target(self.upcast_ref());
         *self.imp().shared_bg.borrow_mut() = Some(bg.downgrade());
         self.imp().render_background.set(false);
         self.sync_tick_state();
@@ -908,20 +926,14 @@ impl LyricsView {
         }
     }
 
-    /// Supply the full player height before allocating its inset lyric viewport.
-    pub fn set_fullscreen_height(&self, height: i32) {
-        if self.imp().engine.borrow_mut().set_fullscreen_height(height) {
-            self.queue_draw();
-        }
-    }
-
-    /// Cap immersive lyrics at 34px when the host uses a narrow fullscreen layout.
-    pub fn set_narrow_font_cap(&self, enabled: bool) {
-        let imp = self.imp();
-        let changed = imp.engine.borrow_mut().set_narrow_font_cap(enabled);
-        if changed {
-            imp.needs_resume_snap.set(true);
-            self.queue_resize();
+    /// Supply the full player size before allocating its inset lyric viewport.
+    pub fn set_fullscreen_size(&self, width: i32, height: i32) {
+        if self
+            .imp()
+            .engine
+            .borrow_mut()
+            .set_fullscreen_size(width, height)
+        {
             self.queue_draw();
         }
     }
@@ -1069,7 +1081,10 @@ impl LyricsView {
         if let Some((_idx, target_ms)) = hit {
             imp.scroll_offset.set(0.0);
             imp.scroll_resume_us.set(None);
-            self.emit_seek_requested(target_ms);
+            // The line carries lyric time. The player expects audio time.
+            self.emit_seek_requested(
+                target_ms.saturating_add_signed(-i64::from(imp.offset_ms.get())),
+            );
             self.sync_tick_state();
             self.queue_draw();
         }
@@ -1494,7 +1509,7 @@ impl LyricsView {
         let content_w = f64::from(engine.content_width);
         let dots_w = f64::from(engine.interlude_dots_width);
         let dot_margin = f64::from(engine.interlude_margin);
-        let is_narrow_vp = !engine.is_narrow_fullscreen() && self.width() <= 1024;
+        let blur_scale = if self.width() <= 1024 { 0.8 } else { 1.0 };
 
         if let (Some(inter_y), Some(inter)) = (interlude_y_opt, snap.active_interlude)
             && can_display_interlude
@@ -1543,10 +1558,7 @@ impl LyricsView {
                 } else {
                     i.abs_diff(latest_idx)
                 };
-                // Stacked fullscreen uses the same depth profile as Classic.
-                // Keep the historical compact two-column reduction untouched.
-                let level = (1 + dist) as f32 * if is_narrow_vp { 0.8 } else { 1.0 };
-                level.min(5.5)
+                ((1 + dist) as f32 * blur_scale).min(5.0)
             };
 
             let hidden_slide = if is_bg_first { 80.0 } else { -80.0 };
@@ -1555,20 +1567,6 @@ impl LyricsView {
             let anim = &mut engine.anims[i];
             sync_line_scale(anim, !is_unsynced && imp.is_playing.get(), immediate);
             anim.blur_px = blur_px;
-            anim.opacity = if is_unsynced || is_active {
-                1.0
-            } else {
-                // Fade over six rows from the nearest voice, even when the
-                // lead and harmony overlap. In a gap, follow the scroll anchor.
-                let distance = snap
-                    .highlighted_groups
-                    .iter()
-                    .map(|&active| i.abs_diff(active))
-                    .min()
-                    .unwrap_or_else(|| i.abs_diff(snap.scroll_to_index));
-                let t = distance.min(6) as f32 / 6.0;
-                1.0 - 0.35 * t * t * (3.0 - 2.0 * t)
-            };
             anim.in_brightness_window = in_bw;
             anim.main_anim.set_active(is_active, now_ms, immediate);
             anim.bg_anim.set_active(is_active, now_ms, immediate);
@@ -1669,20 +1667,68 @@ mod tests {
     }
 
     #[test]
-    fn inactive_rows_soften_with_distance_and_recover_while_reading() {
+    fn paused_offset_changes_resync_highlights_and_clicks_seek_in_audio_time() {
         crate::run_gtk_test(|| {
-            let view = test_lyrics_view(TIMED, 2000);
-            let imp = view.imp();
-            let row_opacity = |progress: f32| {
-                imp.hover_intensity.set(progress);
-                depth(&view).opacities
+            let view = test_lyrics_view(TIMED, 3900);
+            assert!(!view.is_playing());
+            let requested = Rc::new(Cell::new(None));
+            let received = Rc::clone(&requested);
+            view.connect_seek_requested(move |ms| received.set(Some(ms)));
+            let click = |index: usize| {
+                let y = view.imp().engine.borrow().anims[index].pos_y.position() + 10.0;
+                view.handle_click(y);
+                requested.take()
             };
-            let rest = row_opacity(0.0);
-            assert_eq!(rest.len(), 2);
-            assert!(1.0 > rest[0] && rest[0] > rest[1] && rest[1] > 0.6);
-            let halfway = row_opacity(0.5);
-            assert!(halfway[1] > rest[1] && halfway[1] < 1.0);
-            assert!(row_opacity(1.0).is_empty());
+            for (offset, active, audio_ms) in [(250, 1, 3750), (350, 1, 3650), (-250, 0, 4250)] {
+                view.set_offset_ms(offset);
+                let engine = view.imp().engine.borrow();
+                assert!(engine.anims[active].is_active);
+                assert_eq!(
+                    engine.anims[active].main_anim.frozen_wave_ms,
+                    3900.0 + f64::from(offset)
+                );
+                drop(engine);
+                assert_eq!(click(1), Some(audio_ms));
+            }
+            view.set_offset_ms(250);
+            assert_eq!(click(0), Some(0));
+        });
+    }
+
+    #[test]
+    fn inactive_rows_keep_full_group_opacity_and_scale_blur_by_viewport_width() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(
+                "<tt><body><div>\
+                 <p begin='0s' end='1s'>A</p><p begin='1s' end='2s'>B</p>\
+                 <p begin='2s' end='3s'>C</p><p begin='3s' end='4s'>D</p>\
+                 <p begin='4s' end='5s'>E</p><p begin='5s' end='6s'>F</p>\
+                 <p begin='6s' end='7s'>G</p><p begin='7s' end='8s'>H</p>\
+                 <p begin='8s' end='9s'>I</p><p begin='9s' end='10s'>J</p>\
+                 </div></body></tt>",
+                3500,
+            );
+            for (width, stacked) in [(500, true), (1024, false), (1025, false)] {
+                view.set_narrow_fullscreen_layout(stacked);
+                view.allocate(width, 800, -1, None);
+                let filters = depth(&view);
+                assert!(filters.opacities.is_empty());
+                assert!(!filters.radii.is_empty());
+                let expected = if width <= 1024 {
+                    [4.0, 3.2, 2.4, 0.0, 1.6, 2.4, 3.2, 4.0, 4.8, 5.0]
+                } else {
+                    [5.0, 4.0, 3.0, 0.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0]
+                };
+                let engine = view.imp().engine.borrow();
+                assert_eq!(engine.anims.len(), expected.len());
+                for (anim, radius) in engine.anims.iter().zip(expected) {
+                    assert!(
+                        (anim.blur_px - radius).abs() < 0.001,
+                        "width {width}, expected {radius}, got {}",
+                        anim.blur_px
+                    );
+                }
+            }
         });
     }
 

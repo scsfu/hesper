@@ -205,6 +205,25 @@ pub fn extract_palette_pair_from_image_bytes(bytes: &[u8]) -> Result<PalettePair
     extract_palette_from_decoded(&decoded)
 }
 
+/// Decode once on the artwork worker. Mesh input bypasses all theme processing.
+pub fn extract_playback_artwork(
+    bytes: &[u8],
+) -> Result<(PalettePair, am_lyrics::CoverMesh), PaletteError> {
+    let image = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .decode()?;
+    let pair = extract_palette_from_decoded(&image)?;
+    let rgba = image
+        .resize_exact(32, 32, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let seed = uuid::Uuid::new_v4().as_u128() as u64;
+    let mesh = am_lyrics::CoverMesh::from_cover(
+        rgba.as_raw().as_slice().try_into().expect("32×32 RGBA"),
+        seed,
+    );
+    Ok((pair, mesh))
+}
+
 fn extract_palette_from_decoded(decoded: &DynamicImage) -> Result<PalettePair, PaletteError> {
     if decoded.width() == 0 || decoded.height() == 0 {
         return Err(PaletteError::EmptyImage);
@@ -239,7 +258,11 @@ fn extract_palette_from_decoded(decoded: &DynamicImage) -> Result<PalettePair, P
     let ranked = Score::score(&quant.color_to_count, Some(8), None, Some(true));
     let seed = pick_clean_seed_color(&ranked).unwrap_or(Rgb::new(86, 178, 255));
 
-    Ok(palette_pair_from_seed(seed, &ranked))
+    // Keep neutral and dark colors discarded by M3 scoring in the Isolation fallback.
+    let mut colors: Vec<_> = quant.color_to_count.into_iter().collect();
+    colors.sort_unstable_by_key(|(rgb, count)| (std::cmp::Reverse(*count), rgb.as_argb_u32()));
+    let stops: Vec<_> = colors.iter().cycle().take(4).map(|&(rgb, _)| rgb).collect();
+    Ok(palette_pair_from_seed(seed, &stops))
 }
 
 /// sRGB `(0..=1)` 转 HSL `(h_deg: 0..360, s: 0..=1, l: 0..=1)`。
@@ -471,8 +494,10 @@ pub fn extract_palette_from_image_bytes(
 pub fn palette_pair_from_seed(seed: Rgb, scored_accents: &[Rgb]) -> PalettePair {
     let clean_seed = sanitize_seed_rgb(seed);
     let theme = ThemeBuilder::with_source(clean_seed).build();
-    let dark = build_dynamic_palette(clean_seed, &theme.schemes.dark, true, scored_accents);
-    let light = build_dynamic_palette(clean_seed, &theme.schemes.light, false, scored_accents);
+    let stops =
+        std::array::from_fn(|i| rgb_to_rgba(scored_accents.get(i).copied().unwrap_or(seed), 1.0));
+    let dark = build_dynamic_palette(clean_seed, &theme.schemes.dark, true, stops);
+    let light = build_dynamic_palette(clean_seed, &theme.schemes.light, false, stops);
     PalettePair { dark, light }
 }
 
@@ -508,38 +533,10 @@ fn build_dynamic_palette(
     seed: Rgb,
     scheme: &Scheme,
     is_dark: bool,
-    scored_accents: &[Rgb],
+    fluid_stops: [RgbaColor; 4],
 ) -> DynamicPalette {
     let container_alpha = if is_dark { 0.94 } else { 0.95 };
     let tint_alpha = if is_dark { 0.14 } else { 0.08 };
-
-    let base_surface = rgb_to_rgba(scheme.surface_container_lowest, 1.0);
-    let primary_container = rgb_to_rgba(scheme.primary_container, 1.0);
-    let secondary_container = rgb_to_rgba(scheme.secondary_container, 1.0);
-    let tertiary_container = rgb_to_rgba(scheme.tertiary_container, 1.0);
-
-    let secondary_hint = scored_accents
-        .get(1)
-        .copied()
-        .map(|c| rgb_to_rgba(c, 1.0))
-        .unwrap_or(secondary_container);
-
-    // 暗色/浅色模式均保证歌词背景锚点对比度安全，避免高饱和纯色直接冲淡字幕可读性。
-    let fluid_stops = if is_dark {
-        [
-            blend_rgba(base_surface, primary_container, 0.72),
-            blend_rgba(base_surface, secondary_hint, 0.30),
-            blend_rgba(base_surface, tertiary_container, 0.65),
-            rgb_to_rgba(scheme.surface_dim, 1.0),
-        ]
-    } else {
-        [
-            blend_rgba(base_surface, primary_container, 0.55),
-            blend_rgba(base_surface, secondary_container, 0.50),
-            blend_rgba(base_surface, tertiary_container, 0.45),
-            rgb_to_rgba(scheme.surface_container_low, 1.0),
-        ]
-    };
 
     DynamicPalette {
         seed_argb: seed.as_argb_u32(),
@@ -657,7 +654,19 @@ impl DynamicCssManager {
 
     /// 原地刷新 CSS 变量字符串（相同内容跳过 `load_from_string`，避免全窗口多余 CSS 重计算）。
     pub fn apply_palette(&self, palette: &DynamicPalette) {
-        let css = generate_palette_css(palette);
+        self.apply_palettes(palette, palette);
+    }
+
+    pub(crate) fn apply_palettes(&self, palette: &DynamicPalette, playback: &DynamicPalette) {
+        let mut css = generate_palette_css(palette);
+        // A detail page can tint the window independently of the currently playing album.
+        if playback != palette {
+            css.push_str(&generate_palette_css(playback).replacen(
+                ".hesper-window",
+                ".hesper-window popover.hesper-offset-popover",
+                1,
+            ));
+        }
         let mut prev = self.last_css.borrow_mut();
         if *prev == css {
             return;
@@ -753,6 +762,16 @@ mod tests {
         img.write_to(&mut buf, ImageFormat::Png)
             .expect("encode synthetic png");
         buf.into_inner()
+    }
+
+    #[test]
+    fn playback_background_keeps_neutrals_independent_of_theme() {
+        let png = make_synthetic_png(32, 32, [0, 0, 0, 255], [255; 4]);
+        let (pair, _) = extract_playback_artwork(&png).unwrap();
+        let stops = pair.dark.fluid_stops;
+        assert_eq!(stops, pair.light.fluid_stops);
+        assert!(stops.contains(&RgbaColor::rgb(0.0, 0.0, 0.0)));
+        assert!(stops.contains(&RgbaColor::rgb(1.0, 1.0, 1.0)));
     }
 
     #[test]

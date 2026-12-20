@@ -291,6 +291,7 @@ preferencespage.hesper-settings-preferences-page list.boxed-list > row.expander 
 }
 
 headerbar.hesper-content-header {
+  margin-left: 0;
   color: #fff;
   --hesper-header-button-bg: rgba(18, 18, 24, 0.48);
   --hesper-header-button-hover: rgba(28, 28, 36, 0.68);
@@ -316,6 +317,10 @@ headerbar.hesper-content-header.over-artist label {
 
 headerbar.hesper-content-header.over-artist.on-light label {
   text-shadow: 0 1px 3px alpha(white, 0.64);
+}
+
+headerbar.hesper-content-header > windowhandle > box {
+  padding-left: 8px;
 }
 
 headerbar.hesper-content-header > windowhandle > box box.start,
@@ -1497,6 +1502,57 @@ button.hesper-lyrics-top-btn.hesper-mode-btn:checked {
 
 .hesper-lyrics-controls-wrap.is-immersive-hidden {
   opacity: 0.0;
+}
+
+/* Padding extends the rail's hover target to the right edge of the window. */
+.hesper-offset-rail {
+  padding: 8px 12px 8px 8px;
+}
+
+menubutton.hesper-offset-pill > button {
+  min-width: 52px;
+  min-height: 24px;
+  padding: 0 2px;
+  border: 1px solid alpha(currentColor, 0.30);
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.08);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+menubutton.hesper-offset-pill > button:hover,
+menubutton.hesper-offset-pill > button:checked {
+  background-color: alpha(currentColor, 0.16);
+}
+
+popover.hesper-offset-popover > contents {
+  padding: 16px;
+  border-radius: 18px;
+  background: var(--hesper-surface-container-high, var(--dialog-bg-color));
+  color: var(--hesper-on-surface, var(--dialog-fg-color));
+  border: 1px solid alpha(currentColor, 0.10);
+}
+
+.hesper-offset-stepper {
+  padding: 4px;
+  border-radius: 999px;
+  background-color: alpha(currentColor, 0.07);
+}
+
+.hesper-offset-stepper entry {
+  min-width: 0;
+  padding: 0 4px;
+  color: inherit;
+  background: transparent;
+  box-shadow: none;
+}
+
+popover.hesper-offset-popover button.pill {
+  background-color: alpha(var(--accent-bg-color), 0.16);
+}
+
+popover.hesper-offset-popover button.pill:hover {
+  background-color: alpha(var(--accent-bg-color), 0.26);
 }
 
 .hesper-lyrics-top-bar,

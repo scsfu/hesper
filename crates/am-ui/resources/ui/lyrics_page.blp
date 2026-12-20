@@ -218,7 +218,7 @@ template $HesperLyricsPage: Gtk.Widget {
         halign: end;
         valign: center;
 
-        // 全屏与歌词设置跟随顶栏一起淡出。
+        // 全屏与曲目菜单跟随顶栏一起淡出。
         Gtk.Button fullscreen_button {
           icon-name: "view-fullscreen-symbolic";
           tooltip-text: "Enter Fullscreen";
@@ -227,133 +227,6 @@ template $HesperLyricsPage: Gtk.Widget {
           height-request: 36;
           valign: center;
           styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn"]
-        }
-
-        Gtk.MenuButton lyrics_settings_button {
-          icon-name: "preferences-other-symbolic";
-          tooltip-text: "Lyrics Settings &amp; Offset Calibration";
-          focus-on-click: false;
-          width-request: 36;
-          height-request: 36;
-          valign: center;
-          styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn"]
-
-          popover: Gtk.Popover lyrics_settings_popover {
-            has-arrow: true;
-
-            child: Gtk.Box {
-              orientation: vertical;
-              spacing: 12;
-              width-request: 280;
-              margin-top: 12;
-              margin-bottom: 12;
-              margin-start: 14;
-              margin-end: 14;
-
-              Gtk.Box {
-                orientation: horizontal;
-                spacing: 8;
-
-                Gtk.Label {
-                  label: "Lyrics Offset";
-                  hexpand: true;
-                  xalign: 0.0;
-                  styles ["heading"]
-                }
-
-                Gtk.Label offset_value_label {
-                  label: "+0 ms";
-                  xalign: 1.0;
-                  styles ["caption-heading", "numeric", "dim-label"]
-                }
-              }
-
-              Gtk.Box {
-                orientation: horizontal;
-                spacing: 6;
-                homogeneous: true;
-
-                Gtk.Button offset_minus_btn {
-                  label: "-10ms";
-                  tooltip-text: "Delay lyrics by 10ms";
-                  styles ["pill"]
-                }
-
-                Gtk.Button offset_reset_btn {
-                  label: "Reset";
-                  tooltip-text: "Reset lyrics offset to 0ms";
-                  styles ["flat", "pill"]
-                }
-
-                Gtk.Button offset_plus_btn {
-                  label: "+10ms";
-                  tooltip-text: "Advance lyrics by 10ms";
-                  styles ["pill"]
-                }
-              }
-
-              Gtk.Box {
-                orientation: horizontal;
-                spacing: 12;
-                margin-top: 6;
-                valign: center;
-
-                Gtk.Box {
-                  orientation: vertical;
-                  spacing: 2;
-                  hexpand: true;
-
-                  Gtk.Label {
-                    label: "Background Blend";
-                    xalign: 0.0;
-                    styles ["heading"]
-                  }
-
-                  Gtk.Label {
-                    label: "Plus-Lighter style over fluid canvas";
-                    xalign: 0.0;
-                    wrap: true;
-                    styles ["caption", "dim-label"]
-                  }
-                }
-
-                Gtk.Switch blend_mode_switch {
-                  active: true;
-                  valign: center;
-                }
-              }
-
-              Gtk.Box {
-                orientation: horizontal;
-                spacing: 12;
-                valign: center;
-
-                Gtk.Box {
-                  orientation: vertical;
-                  spacing: 2;
-                  hexpand: true;
-
-                  Gtk.Label {
-                    label: "Show Translations";
-                    xalign: 0.0;
-                    styles ["heading"]
-                  }
-
-                  Gtk.Label {
-                    label: "Display translated &amp; romanized lines";
-                    xalign: 0.0;
-                    wrap: true;
-                    styles ["caption", "dim-label"]
-                  }
-                }
-
-                Gtk.Switch translations_switch {
-                  active: true;
-                  valign: center;
-                }
-              }
-            };
-          };
         }
 
         Gtk.MenuButton track_more_button {
@@ -566,6 +439,117 @@ template $HesperLyricsPage: Gtk.Widget {
       }
     }
 
+    // 右侧偏移条独立于歌词布局。隐藏时由外层捕获指针进入，空白处仍可操作歌词。
+    [overlay]
+    Gtk.Box offset_rail {
+      orientation: vertical;
+      halign: end;
+      valign: center;
+      spacing: 8;
+      can-target: false;
+      sensitive: false;
+      styles ["hesper-lyrics-controls-wrap", "is-immersive-hidden", "hesper-offset-rail"]
+
+      Gtk.Button offset_advance_btn {
+        icon-name: "list-add-symbolic";
+        tooltip-text: "Advance lyrics by 500ms";
+        halign: center;
+        focus-on-click: false;
+        width-request: 40;
+        height-request: 40;
+        styles ["flat", "circular", "hesper-lyrics-top-btn"]
+      }
+
+      Gtk.MenuButton offset_button {
+        tooltip-text: "Lyrics Offset";
+        focus-on-click: false;
+        direction: left;
+        styles ["flat", "hesper-offset-pill"]
+
+        child: Gtk.Label offset_value_label {
+          label: "0s";
+          styles ["numeric"]
+        };
+
+        popover: Gtk.Popover offset_popover {
+          has-arrow: false;
+          styles ["hesper-offset-popover"]
+
+          child: Gtk.Box {
+            orientation: vertical;
+            spacing: 10;
+            width-request: 210;
+
+            Gtk.Label {
+              label: "Lyrics Offset";
+              xalign: 0.0;
+              styles ["heading"]
+            }
+
+            Gtk.Label {
+              label: "Positive values advance lyrics, in milliseconds";
+              xalign: 0.0;
+              wrap: true;
+              max-width-chars: 32;
+              styles ["caption", "dim-label"]
+            }
+
+            Gtk.Box {
+              spacing: 6;
+              styles ["hesper-offset-stepper"]
+
+              Gtk.Button offset_minus_btn {
+                icon-name: "list-remove-symbolic";
+                tooltip-text: "Delay lyrics by 100ms";
+                focus-on-click: false;
+                styles ["flat", "circular"]
+              }
+
+              Gtk.Entry offset_entry {
+                text: "0";
+                tooltip-text: "Lyrics Offset";
+                input-purpose: number;
+                xalign: 0.5;
+                width-chars: 6;
+                max-width-chars: 7;
+                hexpand: true;
+                styles ["numeric"]
+              }
+
+              Gtk.Label {
+                label: "ms";
+                styles ["dim-label"]
+              }
+
+              Gtk.Button offset_plus_btn {
+                icon-name: "list-add-symbolic";
+                tooltip-text: "Advance lyrics by 100ms";
+                focus-on-click: false;
+                styles ["flat", "circular"]
+              }
+            }
+
+            Gtk.Button offset_reset_btn {
+              label: "Reset";
+              tooltip-text: "Reset lyrics offset to 0ms";
+              focus-on-click: false;
+              styles ["pill"]
+            }
+          };
+        };
+      }
+
+      Gtk.Button offset_delay_btn {
+        icon-name: "list-remove-symbolic";
+        tooltip-text: "Delay lyrics by 500ms";
+        halign: center;
+        focus-on-click: false;
+        width-request: 40;
+        height-request: 40;
+        styles ["flat", "circular", "hesper-lyrics-top-btn"]
+      }
+    }
+
     // 底部全宽无框透明悬浮控制栏（常态 2.5s 无交互 200ms 仅透明度淡出至 0 并关闭 hit-test，零布局抖动）
     [overlay]
     $HesperControlsBox controls_reveal_box {
@@ -734,6 +718,7 @@ template $HesperLyricsPage: Gtk.Widget {
           styles ["hesper-lyrics-bottom-side", "hesper-lyrics-tools"]
 
           Gtk.ToggleButton translations_toggle {
+            active: true;
             sensitive: false;
             tooltip-text: "Show Translations";
             focus-on-click: false;

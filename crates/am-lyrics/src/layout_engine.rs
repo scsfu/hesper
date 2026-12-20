@@ -26,7 +26,9 @@ pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 34;
 pub const FULLSCREEN_SPLIT_WIDTH: i32 = 880;
 pub const FULLSCREEN_SPLIT_LYRICS_WIDTH: i32 = 404;
 const UNSYNCED_FONT_SCALE: f32 = 0.75;
-pub(crate) const LINE_PAD_EM: f32 = 0.42;
+const NARROW_FONT_CAP_PX: f32 = 34.0;
+const MAIN_LINE_HEIGHT_EM: f32 = 1.2;
+pub(crate) const LINE_PAD_EM: f32 = 0.40;
 pub const OVERSCAN_PX: f64 = 300.0;
 pub const UNSYNCED_TOP_PAD_PX: f64 = 32.0;
 pub const UNSYNCED_BOTTOM_PAD_PX: f64 = 48.0;
@@ -155,7 +157,6 @@ pub struct LineAnimEntry {
     pub bg_anim: LinePlaybackAnim,
     pub hover_alpha: f32,
     pub is_active: bool,
-    pub opacity: f32,
     pub blur_px: f32,
     pub in_brightness_window: bool,
     pub current_height: f32,
@@ -173,7 +174,6 @@ impl LineAnimEntry {
             bg_anim: LinePlaybackAnim::default(),
             hover_alpha: 0.0,
             is_active: false,
-            opacity: 1.0,
             blur_px: 0.0,
             in_brightness_window: false,
             current_height: 0.0,
@@ -426,8 +426,7 @@ pub struct LyricsLayoutEngine {
     pub interlude_margin: f32,
     pub interlude_total_height: f32,
     pub interlude_dots_width: f32,
-    fullscreen_height: Option<i32>,
-    narrow_font_cap: bool,
+    fullscreen_size: Option<(i32, i32)>,
     last_width: i32,
     last_height: i32,
     last_immersive: bool,
@@ -454,8 +453,7 @@ impl Default for LyricsLayoutEngine {
             interlude_margin: 14.0,
             interlude_total_height: 52.0,
             interlude_dots_width: 48.0,
-            fullscreen_height: None,
-            narrow_font_cap: false,
+            fullscreen_size: None,
             last_width: 0,
             last_height: 0,
             last_immersive: true,
@@ -517,21 +515,12 @@ impl LyricsLayoutEngine {
         self.dirty = true;
     }
 
-    pub(crate) fn set_fullscreen_height(&mut self, height: i32) -> bool {
-        let height = (height > 0).then_some(height);
-        if self.fullscreen_height == height {
+    pub(crate) fn set_fullscreen_size(&mut self, width: i32, height: i32) -> bool {
+        let size = (width > 0 && height > 0).then_some((width, height));
+        if self.fullscreen_size == size {
             return false;
         }
-        self.fullscreen_height = height;
-        self.invalidate_layout();
-        true
-    }
-
-    pub(crate) fn set_narrow_font_cap(&mut self, enabled: bool) -> bool {
-        if self.narrow_font_cap == enabled {
-            return false;
-        }
-        self.narrow_font_cap = enabled;
+        self.fullscreen_size = size;
         self.invalidate_layout();
         true
     }
@@ -609,10 +598,11 @@ impl LyricsLayoutEngine {
         let h_f = (height.max(1)) as f32;
 
         self.main_font_px = if immersive_style {
-            // SPlayer-Next FullPlayer uses 100vh, including both control bars.
-            let px = 48.0 * self.fullscreen_height.unwrap_or(height.max(1)) as f32 / 1080.0;
-            if self.narrow_font_cap {
-                px.min(34.0)
+            // AMLL's viewport units refer to the full page, including the cover and bars.
+            let (vw, vh) = self.fullscreen_size.unwrap_or((width, height));
+            let px = (vh as f32 * 0.05).max(vw as f32 * 0.025).max(14.0);
+            if self.is_narrow_fullscreen() {
+                px.min(NARROW_FONT_CAP_PX)
             } else {
                 px
             }
@@ -665,6 +655,16 @@ impl LyricsLayoutEngine {
         let bg_desc = Self::font_desc(self.bg_font_px, pango::Weight::Semibold);
         let sub_desc = Self::font_desc(self.sub_font_px, pango::Weight::Medium);
         let line_spacing_pad = self.main_font_px * LINE_PAD_EM;
+        // An absolute line height also positions each wrapped baseline. Merely
+        // shrinking the group's height would leave the glyphs at Pango's spacing.
+        let main_attrs = (immersive_style && !proc_lyrics.is_unsynced).then(|| {
+            let attrs = pango::AttrList::new();
+            let height = self.main_font_px * MAIN_LINE_HEIGHT_EM * pango::SCALE as f32;
+            attrs.insert(pango::AttrInt::new_line_height_absolute(
+                height.round() as i32
+            ));
+            attrs
+        });
         let has_duet = proc_lyrics.has_duet_line;
 
         self.cached_lines.clear();
@@ -692,6 +692,7 @@ impl LyricsLayoutEngine {
 
             let main_layout = pango::Layout::new(pango_ctx);
             main_layout.set_font_description(Some(&main_desc));
+            main_layout.set_attributes(main_attrs.as_ref());
             main_layout.set_alignment(align);
             main_layout.set_wrap(pango::WrapMode::WordChar);
             main_layout.set_width((max_w * (pango::SCALE as f32)).round() as i32);
@@ -1390,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_focus_leaves_one_previous_line_in_view() {
+    fn narrow_focus_preserves_previous_line_and_capped_type_on_tall_windows() {
         crate::run_gtk_test(|| {
             use gtk4::prelude::WidgetExt;
             let context = gtk4::Label::new(None).pango_context();
@@ -1401,7 +1402,7 @@ mod tests {
             engine.set_narrow_fullscreen_layout(true);
             for (width, height) in [(500, 600), (500, 800), (740, 900), (879, 1080)] {
                 let viewport = height - 154;
-                engine.set_fullscreen_height(height);
+                engine.set_fullscreen_size(width, height);
                 engine.ensure_measured(&context, width, viewport, Some(&lyrics), true, true);
                 let h = f64::from(viewport);
                 let fade = narrow_edge_fade_px(h);
@@ -1409,7 +1410,9 @@ mod tests {
                 let (_, _, top, anchor) = calc.scroll_bounds(h, FocalTarget::Line(2), None, false);
                 let (lines, _) = calc.commit(h, 0.0, top, anchor, None, false);
                 let center = |i: usize| lines[i].y + lines[i].height * 0.5;
-                assert!(center(0) < fade * 0.5, "{width}×{height}: {lines:?}");
+                // Tall windows can now fit more than one preceding line.
+                let pitch = 2.0 * f64::from(engine.main_font_px);
+                assert!((center(1) - center(0) - pitch).abs() < 0.002);
                 assert!(center(1) > fade * 0.5, "{width}×{height}: {lines:?}");
                 assert!((center(2) - h * 0.20).abs() < 0.001);
             }
@@ -1433,40 +1436,52 @@ mod tests {
     }
 
     #[test]
-    fn immersive_type_uses_full_page_height_across_the_column_breakpoint() {
+    fn immersive_type_uses_both_full_page_dimensions_and_caps_stacked_lyrics() {
         let context = pango::Context::new();
         let mut engine = LyricsLayoutEngine::default();
-        for (height, px) in [
-            (450, 20.0),
-            (720, 32.0),
-            (900, 40.0),
-            (1080, 48.0),
-            (1440, 64.0),
+        for (width, height, column, px) in [
+            (1600, 1000, 800, 50.0),
+            (2560, 1000, 1328, 64.0),
+            (880, 800, FULLSCREEN_SPLIT_LYRICS_WIDTH, 40.0),
+            (879, 800, 879, 34.0),
+            (500, 600, 500, 30.0),
+            (500, 260, 500, 14.0),
         ] {
-            assert!(engine.set_fullscreen_height(height));
-            for (narrow, width) in [
-                (true, 500),
-                (true, 879),
-                (false, FULLSCREEN_SPLIT_LYRICS_WIDTH),
-                (false, 1080),
-            ] {
-                engine.set_narrow_fullscreen_layout(narrow);
-                let viewport = height - if narrow { 154 } else { 136 };
-                assert!(engine.ensure_measured(&context, width, viewport, None, true, true));
-                assert_eq!(engine.main_font_px, px);
-                assert_eq!(engine.sub_font_px, (px * 0.5).max(12.0));
-                assert_eq!(engine.bg_font_px, px * 0.75);
-                assert!(!engine.set_fullscreen_height(height));
-                assert!(!engine.ensure_measured(&context, width, viewport, None, true, true));
-            }
+            let narrow = width < FULLSCREEN_SPLIT_WIDTH;
+            engine.set_narrow_fullscreen_layout(narrow);
+            assert!(engine.set_fullscreen_size(width, height));
+            let viewport = height - if narrow { 154 } else { 136 };
+            assert!(engine.ensure_measured(&context, column, viewport, None, true, true));
+            assert_eq!(engine.main_font_px, px);
+            assert_eq!(engine.sub_font_px, (px * 0.5).max(12.0));
+            assert_eq!(engine.bg_font_px, px * 0.75);
+            assert!(!engine.set_fullscreen_size(width, height));
+            assert!(!engine.ensure_measured(&context, column, viewport, None, true, true));
         }
-        assert!(engine.set_narrow_font_cap(true));
-        assert!(engine.ensure_measured(&context, 1080, 900, None, true, true));
-        assert_eq!(engine.main_font_px, 34.0);
-        assert!(engine.set_narrow_font_cap(false));
-        assert!(engine.set_fullscreen_height(1080));
-        assert!(engine.ensure_measured(&context, 1080, 900, None, true, true));
-        assert_eq!(engine.main_font_px, 48.0);
+    }
+
+    #[test]
+    fn wrapped_main_lines_obey_absolute_leading_and_symmetric_group_padding() {
+        crate::run_gtk_test(|| {
+            use gtk4::prelude::WidgetExt;
+            let context = gtk4::Label::new(None).pango_context();
+            let lyrics = Arc::new(crate::parse_ttml(
+                "<tt><body><div><p begin='0s' end='4s'>中文</p><p begin='4s' end='8s'>中文歌词 Chinese 歌词换行测试</p></div></body></tt>",
+            ).unwrap());
+            let mut engine = LyricsLayoutEngine::default();
+            engine.set_fullscreen_size(1600, 1000);
+            engine.ensure_measured(&context, 240, 864, Some(&lyrics), true, true);
+            assert_eq!(engine.cached_lines[0].base_height, 100.0);
+            let wrapped = &engine.cached_lines[1];
+            let lines = extract_visual_lines(&wrapped.main_layout);
+            assert!(lines.len() > 1);
+            for (i, line) in lines.iter().enumerate() {
+                assert_eq!(line.y_top, i as f32 * 60.0);
+                assert_eq!(line.height, 60.0);
+            }
+            assert_eq!(wrapped.main_height, lines.len() as f32 * 60.0);
+            assert_eq!(wrapped.base_height, wrapped.main_height + 40.0);
+        });
     }
 
     #[test]
