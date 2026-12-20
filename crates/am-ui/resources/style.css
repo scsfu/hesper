@@ -1470,6 +1470,8 @@ button.hesper-lyrics-top-btn.hesper-mode-btn:checked {
 }
 
 .hesper-offset-rail > button.circular {
+  min-width: 30px;
+  min-height: 30px;
   color: inherit;
   border-radius: 50%;
   background: transparent;
@@ -1506,9 +1508,10 @@ menubutton.hesper-offset-pill > button:checked {
 popover.hesper-offset-popover > contents {
   padding: 12px;
   border-radius: 14px;
-  background: alpha(var(--hesper-offset-bg, #232328), 0.94);
-  color: var(--hesper-offset-fg, #f0eff4);
-  border: 1px solid alpha(var(--hesper-offset-outline, #ebeaf4), 0.26);
+  background: alpha(var(--hesper-offset-bg, #292749), 0.88);
+  color: var(--hesper-lyric-active, #eceaff);
+  border: 1px solid alpha(currentColor, 0.21);
+  box-shadow: 0 5px 20px alpha(black, 0.18);
 }
 
 .hesper-offset-title {
@@ -1518,13 +1521,14 @@ popover.hesper-offset-popover > contents {
 
 .hesper-offset-hint {
   font-size: 12px;
-  opacity: 0.64;
+  opacity: 0.60;
 }
 
 .hesper-offset-stepper {
   padding: 2px;
   border-radius: 9px;
-  background: alpha(currentColor, 0.08);
+  background: alpha(black, 0.16);
+  border: 1px solid alpha(currentColor, 0.30);
 }
 
 .hesper-offset-stepper > button {
@@ -1539,6 +1543,7 @@ popover.hesper-offset-popover > contents {
   min-height: 28px;
   padding: 0;
   border-radius: 7px;
+  border: none;
   color: inherit;
   background: transparent;
   box-shadow: none;
@@ -1551,16 +1556,20 @@ popover.hesper-offset-popover > contents {
 }
 
 popover.hesper-offset-popover button.hesper-offset-reset {
-  min-height: 28px;
+  min-height: 24px;
   padding: 0 8px;
   border-radius: 8px;
   color: inherit;
   font-size: 12px;
   font-weight: 500;
-  background: alpha(currentColor, 0.07);
+  background: alpha(currentColor, 0.08);
 }
 
-popover.hesper-offset-popover button.hesper-offset-reset:hover {
+popover.hesper-offset-popover button.hesper-offset-reset:disabled {
+  opacity: 0.46;
+}
+
+popover.hesper-offset-popover button.hesper-offset-reset:not(:disabled):hover {
   background-color: alpha(currentColor, 0.13);
 }
 
@@ -1619,6 +1628,7 @@ button.hesper-lyrics-bottom-side > image {
 
 .hesper-lyrics-meta-icon {
   color: alpha(var(--hesper-lyric-active, white), 0.40);
+  transform: translateY(1px);
 }
 
 .hesper-lyrics-track-subtitle {

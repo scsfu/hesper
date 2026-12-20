@@ -99,7 +99,6 @@ pub fn build_lyrics_color_set(palette: &DynamicPalette, use_blend: bool) -> Lyri
     // The full player supplies a light cover-derived ink in either app theme.
     // Keep its hue through the word sweep, rest state and cached blur pass.
     let ink = to_gdk_rgba(palette.lyric_active);
-    let glow_mix = if use_blend { 0.22 } else { 0.32 };
     LyricsColorSet {
         active: ink,
         inactive: with_alpha(ink, MAIN_ALPHA_INACTIVE),
@@ -107,12 +106,7 @@ pub fn build_lyrics_color_set(palette: &DynamicPalette, use_blend: bool) -> Lyri
         bg_inactive: with_alpha(ink, MAIN_ALPHA_INACTIVE),
         sub_active: with_alpha(ink, SUB_ALPHA_ACTIVE),
         sub_inactive: with_alpha(ink, SUB_ALPHA_INACTIVE),
-        glow: gdk::RGBA::new(
-            lerp_f32(ink.red(), palette.accent.r, glow_mix),
-            lerp_f32(ink.green(), palette.accent.g, glow_mix),
-            lerp_f32(ink.blue(), palette.accent.b, glow_mix),
-            1.0,
-        ),
+        glow: ink,
         glow_strength: 1.0,
         hover_pill: with_alpha(ink, if use_blend { 0.085 } else { 0.08 }),
         dot_active: with_alpha(ink, 0.95),
@@ -272,7 +266,6 @@ pub fn prepare_blurred_line_caches(
             tmp.push_blur(f64::from(gtk_blur_radius));
 
             let line_spacing_pad = main_font_px * LINE_PAD_EM;
-            let sub_gap = main_font_px * 0.16;
             let mut cur_y = line_spacing_pad;
 
             let main_color = colors.inactive;
@@ -288,7 +281,6 @@ pub fn prepare_blurred_line_caches(
             if show_translations {
                 let sub_color = colors.sub_inactive;
                 if let Some(ref tr) = cached.trans_layout {
-                    cur_y += sub_gap;
                     tmp.save();
                     tmp.translate(&graphene::Point::new(line_x_off, cur_y));
                     tmp.append_layout(tr, &sub_color);
@@ -296,7 +288,6 @@ pub fn prepare_blurred_line_caches(
                     cur_y += cached.trans_height;
                 }
                 if let Some(ref rm) = cached.roman_layout {
-                    cur_y += sub_gap * 0.8;
                     tmp.save();
                     tmp.translate(&graphene::Point::new(line_x_off, cur_y));
                     tmp.append_layout(rm, &sub_color);
@@ -904,7 +895,6 @@ fn capture_single_line_group(
         0.0
     };
     let line_spacing_pad = main_font_px * LINE_PAD_EM;
-    let sub_gap = main_font_px * 0.16;
     let bg_gap = main_font_px * 0.22;
 
     // 背景人声几何计算（bgSlideY + bgScale）
@@ -974,7 +964,21 @@ fn capture_single_line_group(
         colors,
         track_ink,
     );
-    ink.include(cur_y, main_ink);
+    // Preserve the full extent of stacked groups. A short second row
+    // must not disappear into the padding of a heavier first one.
+    let stacked = bg_visible
+        || (show_translations && (cached.trans_layout.is_some() || cached.roman_layout.is_some()));
+    let (top, bottom) = main_ink.bounds.unwrap_or(cached.main_ink_y);
+    let correction = if track_ink && !stacked && cached.main_layout.line_count() == 1 {
+        let center = cached.main_optical_center.get_or_init(|| {
+            let (lo, hi) = cached.main_ink_y;
+            optical_center(cached).unwrap_or((lo + hi) * 0.5)
+        });
+        center + main_ink.motion / main_ink.advance.max(1.0) - (top + bottom) * 0.5
+    } else {
+        0.0
+    };
+    ink.include(cur_y + correction, (top, bottom));
     cur_y += cached.main_height;
 
     // 翻译与音译副行（位于同一 Screen 混合通道内，保持柔和次要层次）
@@ -987,7 +991,6 @@ fn capture_single_line_group(
         let sub_color = with_alpha(colors.sub_active, sub_alpha_factor);
 
         if let Some(ref tr) = cached.trans_layout {
-            cur_y += sub_gap;
             snapshot.save();
             snapshot.translate(&graphene::Point::new(line_x_off, cur_y));
             snapshot.append_layout(tr, &sub_color);
@@ -998,7 +1001,6 @@ fn capture_single_line_group(
             cur_y += cached.trans_height;
         }
         if let Some(ref rm) = cached.roman_layout {
-            cur_y += sub_gap * 0.8;
             snapshot.save();
             snapshot.translate(&graphene::Point::new(line_x_off, cur_y));
             snapshot.append_layout(rm, &sub_color);
@@ -1084,6 +1086,10 @@ fn capture_single_line_group(
 /// whitespace must not move the hover target away from the rendered letters.
 #[derive(Default)]
 struct VerticalInk {
+    // Advance-weight the word lift so a single animated descender can't
+    // drag the entire hover pill along with its lower edge.
+    motion: f32,
+    advance: f32,
     bounds: Option<(f32, f32)>,
 }
 
@@ -1106,6 +1112,38 @@ fn scaled_ink_y((top, bottom): (f32, f32), offset: f32, anchor: f32, scale: f32)
         offset + anchor + (top - anchor) * scale,
         offset + anchor + (bottom - anchor) * scale,
     )
+}
+
+/// Measure uniform glyph coverage once per hovered layout, before applying
+/// karaoke opacity or shadows. A short descender should carry only its share
+/// of the visual weight. No renderer round trip or per-frame pixel readback.
+fn optical_center(cached: &CachedLineVisuals) -> Option<f32> {
+    let snapshot = gtk::Snapshot::new();
+    snapshot.append_layout(&cached.main_layout, &gdk::RGBA::WHITE);
+    let node = snapshot.to_node()?;
+    let bounds = node.bounds();
+    let x = bounds.x().floor();
+    let y = bounds.y().floor();
+    let mut surface = gtk::cairo::ImageSurface::create(
+        gtk::cairo::Format::A8,
+        (bounds.x() + bounds.width() - x).ceil() as i32,
+        (bounds.y() + bounds.height() - y).ceil() as i32,
+    )
+    .ok()?;
+    {
+        let context = gtk::cairo::Context::new(&surface).ok()?;
+        context.translate(-f64::from(x), -f64::from(y));
+        node.draw(&context);
+    }
+    let stride = surface.stride() as usize;
+    let mut weight = 0u64;
+    let mut moment = 0u64;
+    for (i, row) in surface.data().ok()?.chunks_exact(stride).enumerate() {
+        let coverage = row.iter().map(|&a| u64::from(a)).sum::<u64>();
+        weight += coverage;
+        moment += coverage * i as u64;
+    }
+    (weight > 0).then(|| y + 0.5 + moment as f32 / weight as f32)
 }
 
 fn compute_hover_pill_rect(
@@ -1145,7 +1183,7 @@ fn draw_main_line(
     is_non_dynamic: bool,
     colors: &LyricsColorSet,
     track_ink: bool,
-) -> (f32, f32) {
+) -> VerticalInk {
     let line_x_off = line_x_off + cached.main_ink_offset_x;
     if is_unsynced {
         let color = with_alpha(colors.active, 0.68);
@@ -1153,7 +1191,7 @@ fn draw_main_line(
         snapshot.translate(&graphene::Point::new(line_x_off, y_top));
         snapshot.append_layout(&cached.main_layout, &color);
         snapshot.restore();
-        return cached.main_ink_y;
+        return VerticalInk::default();
     }
 
     let mix = anim.main_anim.bright_mix as f32;
@@ -1166,7 +1204,7 @@ fn draw_main_line(
         snapshot.translate(&graphene::Point::new(line_x_off, y_top));
         snapshot.append_layout(&cached.main_layout, &color);
         snapshot.restore();
-        return cached.main_ink_y;
+        return VerticalInk::default();
     }
 
     // 纯静止且亮层完全退出：走整行 L1 零开销快路径
@@ -1176,7 +1214,7 @@ fn draw_main_line(
         snapshot.translate(&graphene::Point::new(line_x_off, y_top));
         snapshot.append_layout(&cached.main_layout, &color);
         snapshot.restore();
-        return cached.main_ink_y;
+        return VerticalInk::default();
     }
 
     let bright_alpha = lerp_f32(rest_alpha, MAIN_ALPHA_SUNG, mix);
@@ -1214,7 +1252,7 @@ fn draw_main_line(
         track_ink,
     );
     snapshot.restore();
-    ink.unwrap_or(cached.main_ink_y)
+    ink
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1298,7 +1336,8 @@ fn draw_bg_line(
         track_ink,
     );
     snapshot.restore();
-    ink.or(cached.bg_ink_y)
+    ink.bounds
+        .or(cached.bg_ink_y)
         .filter(|_| base_op > 0.0)
         .map(scaled)
 }
@@ -1318,7 +1357,7 @@ fn draw_word_units(
     glow_strength: f32,
     bright_mix: f32,
     track_ink: bool,
-) -> Option<(f32, f32)> {
+) -> VerticalInk {
     let mut ink = VerticalInk::default();
     let ambient_radius =
         (AMBIENT_GLOW_RADIUS_EM * font_px * GTK_SHADOW_RADIUS_SCALE).clamp(4.0, 26.0);
@@ -1334,6 +1373,8 @@ fn draw_word_units(
         let y = word.y_top + dy;
         if track_ink {
             ink.include(y, word.ink_y);
+            ink.motion += word.width * dy;
+            ink.advance += word.width;
         }
         graphene::Point::new(word.x_left, y)
     };
@@ -1394,6 +1435,11 @@ fn draw_word_units(
                     .map(|r| r.transform())
                     .unwrap_or(WordCharTransform::IDENTITY);
                 if track_ink {
+                    let center = (ch.ink_y.0 + ch.ink_y.1) * 0.5;
+                    let dy = xform.offset_y_em * font_px
+                        + (center - ch.baseline_local) * (xform.scale - 1.0);
+                    ink.motion += ch.width * dy;
+                    ink.advance += ch.width;
                     ink.include(
                         ch.y_top,
                         scaled_ink_y(
@@ -1450,7 +1496,7 @@ fn draw_word_units(
         }
         snapshot.restore();
     }
-    ink.bounds
+    ink
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1606,11 +1652,9 @@ fn draw_swept_layout(
         ],
     );
     snapshot.pop();
-    if let Some(gt) = glyph_tex {
-        snapshot.append_texture(&gt.texture, &gt.logical_rect);
-    } else {
-        snapshot.append_layout(layout, &gdk::RGBA::WHITE);
-    }
+    // GTK records the alpha mask first. Only the second child contributes
+    // RGB, so tint the cached white glyph (or layout) at full opacity here.
+    append_tinted_glyph(snapshot, layout, glyph_tex, &with_alpha(bright_rgba, 1.0));
     snapshot.pop();
 }
 
@@ -1683,12 +1727,85 @@ mod tests {
             for blend in [false, true] {
                 let colors = build_lyrics_color_set(&palette, blend);
                 assert_eq!(colors.active, to_gdk_rgba(ink));
+                assert_eq!(colors.glow, colors.active);
                 assert_eq!(colors.inactive, with_alpha(colors.active, 0.20));
                 assert_eq!(colors.bg_active, with_alpha(colors.active, 0.85));
                 assert_eq!(colors.sub_active, with_alpha(colors.active, 0.36));
                 assert_eq!(colors.sub_inactive, with_alpha(colors.active, 0.24));
             }
         }
+    }
+
+    #[test]
+    fn swept_glyph_uses_cover_ink_before_during_and_after_the_wave() {
+        crate::run_gtk_test(|| {
+            let view = crate::LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
+            let layout = view.create_pango_layout(Some("MMMM"));
+            layout.set_font_description(Some(&LyricsLayoutEngine::font_desc(
+                44.0,
+                gtk::pango::Weight::Bold,
+            )));
+            let (w, h) = layout.pixel_size();
+            let renderer = gsk::CairoRenderer::new();
+            renderer.realize_for_display(&view.display()).unwrap();
+            let texture =
+                bake_glyph_texture(renderer.upcast_ref(), &layout, w as f32, h as f32, 2).unwrap();
+            renderer.unrealize();
+            let ink = gdk::RGBA::new(1.0, 0.8, 0.4, 1.0);
+            for cached in [false, true] {
+                for front in [0.0, w as f32 * 0.5, w as f32 + 16.0] {
+                    let snapshot = gtk::Snapshot::new();
+                    draw_swept_layout(
+                        &snapshot,
+                        &layout,
+                        cached.then_some(&texture),
+                        w as f32,
+                        h as f32,
+                        0.0,
+                        front + 16.0,
+                        16.0,
+                        with_alpha(ink, MAIN_ALPHA_SUNG),
+                        with_alpha(ink, MAIN_ALPHA_UNSUNG),
+                    );
+                    let mut surface =
+                        gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h).unwrap();
+                    snapshot
+                        .to_node()
+                        .unwrap()
+                        .draw(&gtk::cairo::Context::new(&surface).unwrap());
+                    let pixels = surface.data().unwrap();
+                    let mut checked = 0;
+                    let mut alpha_peaks = [0u8; 2];
+                    for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                        let [a, r, g, b] = u32::from_ne_bytes(*p).to_be_bytes();
+                        let side = usize::from((i % w as usize) >= w as usize / 2);
+                        alpha_peaks[side] = alpha_peaks[side].max(a);
+                        if a < 60 {
+                            continue;
+                        }
+                        for (value, channel) in [(r, ink.red()), (g, ink.green()), (b, ink.blue())]
+                        {
+                            assert!(
+                                (f32::from(value) - channel * f32::from(a)).abs() < 4.0,
+                                "cached={cached} front={front} argb={a} {r} {g} {b}"
+                            );
+                        }
+                        checked += 1;
+                    }
+                    assert!(checked > 100);
+                    for (alpha, sung) in
+                        alpha_peaks.into_iter().zip([front > 0.0, front > w as f32])
+                    {
+                        let expected = if sung {
+                            MAIN_ALPHA_SUNG
+                        } else {
+                            MAIN_ALPHA_UNSUNG
+                        };
+                        assert!((f32::from(alpha) / 255.0 - expected).abs() < 0.01);
+                    }
+                }
+            }
+        });
     }
 
     #[test]
@@ -1764,12 +1881,11 @@ mod tests {
         // With translation + trailing background vocal visible
         let trans_h = 22.0;
         let bg_h = 30.0;
-        let sub_gap = main_font_px * 0.16;
         let bg_gap = main_font_px * 0.22;
-        let total_h = main_height + sub_gap + trans_h + line_spacing_pad * 2.0 + bg_h + bg_gap;
+        let total_h = main_height + trans_h + line_spacing_pad * 2.0 + bg_h + bg_gap;
         let mut ink = VerticalInk::default();
         let main_y = draw_y + line_spacing_pad;
-        let trans_y = main_y + main_height + sub_gap;
+        let trans_y = main_y + main_height;
         ink.include(main_y, (11.0, 45.0));
         ink.include(trans_y, (5.0, 20.0));
         ink.include(trans_y + trans_h + bg_gap, (7.0, 27.0));
@@ -1798,6 +1914,9 @@ mod tests {
                      <span ttm:role='x-roman' xml:lang='en-Latn'>zhong ying</span></p>\
                      <p begin='12s' end='16s'><span begin='12s' end='12.4s'>Good </span><span begin='12.4s' end='16s'>night</span></p>\
                      <p begin='16s' end='20s'>Test <span ttm:role='x-bg'>(echo)</span></p>\
+                     <p begin='20s' end='24s'>Moonlit seas</p>\
+                     <p begin='24s' end='28s'>Enjoy quiet spring</p>\
+                     <p begin='28s' end='32s'>君と歩く夜道</p>\
                      </div></body></tt>",
                 )
                 .unwrap(),
@@ -1805,6 +1924,7 @@ mod tests {
             let mut colors = build_lyrics_color_set(&DynamicPalette::default_dark(), true);
             // Ignore the diffuse halo when measuring actual glyph edges.
             colors.glow_strength = 0.0;
+            let mut worst = [0.0_f32; 4];
             for (width, narrow) in [
                 (480, false),
                 (500, true),
@@ -1830,6 +1950,12 @@ mod tests {
                     if idx == 2 {
                         assert!(cached.trans_layout.is_some() && cached.roman_layout.is_some());
                         assert!(!cached.main_words.is_empty());
+                        let sub_h = engine.sub_font_px * 1.5;
+                        assert!((cached.trans_height - sub_h).abs() < 0.01);
+                        assert!((cached.roman_height - sub_h).abs() < 0.01);
+                        let group_height =
+                            cached.main_height + 2.0 * (engine.main_font_px * LINE_PAD_EM + sub_h);
+                        assert!((cached.base_height - group_height).abs() < 0.01);
                     }
                     for active in [false, true] {
                         let anim = &mut engine.anims[idx];
@@ -1870,10 +1996,11 @@ mod tests {
                             // Check the actual group path, including the fractional row
                             // origin and inactive scale, before raster rounding.
                             let anchor = cached.main_center(engine.main_font_px);
-                            let (top, bottom) = cached.main_ink_y;
                             let center = 30.25
                                 + anchor
-                                + (0.5 * (top + bottom) - 0.5 * cached.main_height) * 0.97;
+                                + (cached.main_optical_center.get().unwrap()
+                                    - 0.5 * cached.main_height)
+                                    * 0.97;
                             assert!((rect.center().y() - center).abs() < 0.001);
                         }
                         if narrow {
@@ -1906,15 +2033,9 @@ mod tests {
                         let top = rows.next().unwrap() as f32;
                         let bottom = rows.next_back().unwrap() as f32 + 1.0;
                         let delta = (top + bottom) * 0.5 - rect.center().y();
-                        assert!(
-                            delta.abs() <= 0.85,
-                            "width {width} idx {idx} active {active} hover center offset {delta}"
-                        );
-                        // The g in “Good night” extends the bounding box
-                        // below the bulk of the other letters. Check optical
-                        // weight too, before the active sweep tints the words.
-                        // Unlike raster rounding, the descender grows with the em.
-                        if idx == 3 && !active {
+                        let sample = [5, 6, 0, 7].iter().position(|&n| n == idx);
+                        if sample.is_some() || idx == 3 || idx == 4 && !active {
+                            assert_eq!(cached.main_layout.line_count(), 1);
                             let mut weight = 0.0;
                             let mut moment = 0.0;
                             for (y, row) in pixels.chunks_exact(stride).enumerate() {
@@ -1924,13 +2045,24 @@ mod tests {
                             }
                             let offset = moment / weight - rect.center().y();
                             assert!(
-                                offset.abs() <= engine.main_font_px * 0.036,
-                                "width {width}, optical offset {offset}"
+                                offset.abs() <= 1.0,
+                                "width {width} idx {idx} active {active}, optical offset {offset}"
+                            );
+                            if let Some(sample) = sample {
+                                worst[sample] = worst[sample].max(offset.abs());
+                            }
+                        } else {
+                            assert!(
+                                delta.abs() <= 0.85,
+                                "width {width} idx {idx} active {active} hover center offset {delta}"
                             );
                         }
                     }
                 }
             }
+            eprintln!(
+                "hover centroid maximum errors (Latin, descenders, Chinese, Japanese): {worst:?}"
+            );
         });
     }
 

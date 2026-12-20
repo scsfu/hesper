@@ -1,6 +1,7 @@
 //! SPlayer-Next 风格全屏沉浸歌词页 (`resources/ui/lyrics_page.blp`)。
 
 mod marquee;
+mod offset_label;
 
 use marquee::HesperTitleMarquee;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -23,8 +24,8 @@ use libadwaita::prelude::AnimationExt;
 use crate::artwork::HesperArtworkFrame;
 use crate::badges::{describe_badge, describe_playback_error};
 use crate::player_bar::{
-    apply_quality_badge, decoded_tier, repeat_mode_icon_name, repeat_mode_tooltip, shuffle_tooltip,
-    volume_icon_name,
+    SourceQuality, apply_quality_badge, repeat_mode_icon_name, repeat_mode_tooltip,
+    shuffle_tooltip, volume_icon_name,
 };
 use crate::seek::{SeekScaleController, SmoothClockSampler};
 use crate::window::UiAction;
@@ -812,6 +813,8 @@ mod imp {
         #[template_child]
         pub offset_value_label: TemplateChild<gtk::Label>,
         #[template_child]
+        pub offset_unit_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub offset_minus_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub offset_reset_btn: TemplateChild<gtk::Button>,
@@ -972,6 +975,7 @@ mod imp {
         pub menu_capabilities: Cell<TrackMenuCapabilities>,
         pub quality_label_slot_a: Cell<bool>,
         pub last_quality_text: RefCell<String>,
+        pub(super) decoded_source: RefCell<Option<SourceQuality>>,
         pub last_nonzero_volume: Cell<f32>,
         pub narrow: Cell<bool>,
         pub user_wants_lyrics: Cell<bool>,
@@ -1012,6 +1016,7 @@ mod imp {
                 offset_button: Default::default(),
                 offset_popover: Default::default(),
                 offset_value_label: Default::default(),
+                offset_unit_label: Default::default(),
                 offset_minus_btn: Default::default(),
                 offset_reset_btn: Default::default(),
                 offset_plus_btn: Default::default(),
@@ -1099,6 +1104,7 @@ mod imp {
                 menu_capabilities: Cell::new(TrackMenuCapabilities::none()),
                 quality_label_slot_a: Cell::new(true),
                 last_quality_text: RefCell::new("Idle".to_string()),
+                decoded_source: RefCell::new(None),
                 last_nonzero_volume: Cell::new(1.0),
                 narrow: Cell::new(false),
                 user_wants_lyrics: Cell::new(true),
@@ -2175,6 +2181,7 @@ impl HesperLyricsPage {
         if *imp.current_track_id.borrow() == track_id {
             return false;
         }
+        imp.decoded_source.take();
         imp.title_badge_row.restart();
         // Never commit a pending edit on behalf of the next track.
         self.set_temporary_offset_ms(0);
@@ -2496,7 +2503,7 @@ impl HesperLyricsPage {
             .set_margin_bottom(if wide { WIDE_BOTTOM } else { 0 });
         imp.lyrics_slot
             .set_margin_end(if wide { WIDE_LYRICS_END } else { 0 });
-        // Keep PlayerData's vertical rhythm and align both edges with the cover.
+        // PlayerData: gap-[0.5em], my-1 on both sides of the badge row.
         let em = (f64::from(height) * 14.0 / 1080.0).clamp(12.0, 16.0);
         let gap = if wide { (em * 0.5).round() as i32 } else { 6 };
         for icon in [&*imp.artist_icon, &*imp.album_icon] {
@@ -2509,10 +2516,18 @@ impl HesperLyricsPage {
             .set_margin_top(if wide { 4 } else { 0 });
         imp.quality_badge_button
             .set_margin_bottom(if wide { 4 } else { 0 });
+        // leading-none + py-1.2 (4.8px a side) + 1px border
+        imp.quality_badge_button.set_height_request(if wide {
+            (em + 11.6).round() as i32
+        } else {
+            -1
+        });
         for (label, factor, leading) in [
             (&*imp.title_label, 2.0, 1.25),
             (&*imp.subtitle_label, 1.2, 1.5),
             (&*imp.album_label, 1.2, 1.5),
+            (&*imp.quality_label_a, 1.0, 1.0),
+            (&*imp.quality_label_b, 1.0, 1.0),
         ] {
             if wide {
                 let attrs = gtk::pango::AttrList::new();
@@ -2718,6 +2733,7 @@ impl HesperLyricsPage {
         if self.reset_for_track(snap.current_track.as_ref().map(|t| t.track_id.clone())) {
             self.trigger_track_fade_animation();
         }
+        SourceQuality::update(&imp.decoded_source, snap);
         let prev_lyrics_visible = self.effective_lyrics_visible();
         let track_inactive =
             snap.current_track.is_none() || matches!(snap.state, PlaybackState::Idle);
@@ -2793,10 +2809,11 @@ impl HesperLyricsPage {
         } else {
             describe_badge(&snap.badge)
         };
+        let decoded = imp.decoded_source.borrow();
         let label = apply_quality_badge(
             &imp.quality_badge_button,
             &imp.quality_icon,
-            decoded_tier(snap),
+            decoded.as_ref(),
             &details,
         );
         self.update_quality_badge_text_smooth(label);
@@ -2880,6 +2897,16 @@ impl HesperLyricsPage {
 
     fn wire_offset_controls(&self) {
         let imp = self.imp();
+        imp.offset_button
+            .child()
+            .unwrap()
+            .set_layout_manager(Some(glib::Object::new::<offset_label::OffsetLabelLayout>()));
+        let reset = imp.offset_reset_btn.downgrade();
+        imp.offset_entry.connect_changed(move |entry| {
+            if let Some(reset) = reset.upgrade() {
+                reset.set_sensitive(entry.text().trim().parse::<i32>() != Ok(0));
+            }
+        });
         for (button, delta) in [
             (&*imp.offset_advance_btn, OFFSET_QUICK_STEP_MS),
             (&*imp.offset_delay_btn, -OFFSET_QUICK_STEP_MS),
@@ -3401,10 +3428,34 @@ mod tests {
                 assert!(!imp.offset_rail.has_css_class("is-immersive-hidden"));
                 assert!(imp.idle_hide_source.borrow().is_none());
                 assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
+                let button = &*imp.offset_button;
+                let center = button.compute_bounds(button).unwrap().center();
+                let ink = |label: &gtk::Label| {
+                    let bounds = label.compute_bounds(button).unwrap();
+                    let (x, y) = label.layout_offsets();
+                    let (rect, _) = label.layout().extents();
+                    let unit = gtk::pango::SCALE as f32;
+                    graphene::Rect::new(
+                        bounds.x() + x as f32 + rect.x() as f32 / unit,
+                        bounds.y() + y as f32 + rect.y() as f32 / unit,
+                        rect.width() as f32 / unit,
+                        rect.height() as f32 / unit,
+                    )
+                };
+                let number = ink(&imp.offset_value_label);
+                let unit = ink(&imp.offset_unit_label);
+                for control in [&*imp.offset_advance_btn, &*imp.offset_delay_btn] {
+                    assert_eq!((control.width(), control.height()), (30, 30));
+                }
+                assert!((number.center().y() - center.y()).abs() <= 0.5);
+                assert!((unit.center().y() - center.y()).abs() <= 0.5);
+                assert!((number.union(&unit).center().x() - center.x()).abs() <= 0.5);
+                assert!(!imp.offset_reset_btn.is_sensitive());
             }
 
             page.set_temporary_offset_ms(125);
             assert_eq!(imp.offset_value_label.label(), "+0.125");
+            assert!(imp.offset_reset_btn.is_sensitive());
             assert_eq!(lyrics.offset_ms(), 125);
             imp.offset_advance_btn.emit_clicked();
             assert_eq!(lyrics.offset_ms(), 625);
@@ -3807,10 +3858,23 @@ mod tests {
                 assert_eq!(info.x(), cover.x());
                 assert_eq!(info.width(), cover.width());
                 assert_eq!(artist.x(), title.x());
-                assert_eq!(imp.album_row.compute_bounds(&page).unwrap().x(), title.x());
                 assert!(imp.artist_icon.is_visible() && imp.album_icon.is_visible());
                 let em = (height as f32 * 14.0 / 1080.0).clamp(12.0, 16.0);
                 let badge = imp.quality_badge_button.compute_bounds(&page).unwrap();
+                let album = imp.album_row.compute_bounds(&page).unwrap();
+                assert_eq!(album.x(), title.x());
+                assert_eq!(badge.height(), (em + 11.6).round());
+                assert_eq!(album.y() - artist.y() - artist.height(), (em * 0.5).round());
+                for (label, icon) in [
+                    (&*imp.subtitle_label, &*imp.artist_icon),
+                    (&*imp.album_label, &*imp.album_icon),
+                ] {
+                    let icon = icon.compute_bounds(&page).unwrap();
+                    assert_eq!(
+                        label.compute_bounds(&page).unwrap().x() - icon.x() - icon.width(),
+                        6.0
+                    );
+                }
                 assert_eq!(
                     badge.y() - title.y() - title.height(),
                     (em * 0.5).round() + 4.0

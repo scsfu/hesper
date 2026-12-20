@@ -12,9 +12,10 @@ const EDGE: f32 = 8.0;
 
 fn scroll_distance(elapsed_us: i64, text_width: i32) -> f32 {
     // SMarquee's cycle duration uses the text width, with the gap in the travel distance.
-    let elapsed = (elapsed_us - DELAY_US).max(0) as f64 / 1_000_000.0;
     let width = f64::from(text_width.max(1));
-    ((elapsed * SPEED / width).fract() * (width + GAP)) as f32
+    let travel_us = (width / SPEED * 1_000_000.0).round() as i64;
+    let phase = elapsed_us.max(0) % (DELAY_US + travel_us);
+    ((phase - DELAY_US).max(0) as f64 / travel_us as f64 * (width + GAP)) as f32
 }
 
 mod imp {
@@ -178,5 +179,8 @@ mod tests {
         assert_eq!(scroll_distance(2_000_000, 300), 0.0);
         assert_eq!(scroll_distance(7_000_000, 300), 175.0);
         assert_eq!(scroll_distance(12_000_000, 300), 0.0);
+        assert_eq!(scroll_distance(13_999_999, 300), 0.0);
+        assert_eq!(scroll_distance(19_000_000, 300), 175.0);
+        assert_eq!(scroll_distance(25_000_000, 300), 0.0);
     }
 }

@@ -117,6 +117,7 @@ pub struct CachedLineVisuals {
     pub(crate) main_ink_offset_x: f32,
     pub main_height: f32,
     pub main_ink_y: (f32, f32),
+    pub(crate) main_optical_center: std::cell::OnceCell<f32>,
     pub main_words: Vec<WordUnit>,
     pub main_wave_spans: Vec<WaveWordSpan>,
     pub main_words_built: bool,
@@ -614,14 +615,20 @@ impl LyricsLayoutEngine {
         let line_spacing_pad = self.main_font_px * LINE_PAD_EM;
         // An absolute line height also positions each wrapped baseline. Merely
         // shrinking the group's height would leave the glyphs at Pango's spacing.
-        let main_attrs = (immersive_style && !proc_lyrics.is_unsynced).then(|| {
-            let attrs = pango::AttrList::new();
-            let height = self.main_font_px * MAIN_LINE_HEIGHT_EM * pango::SCALE as f32;
-            attrs.insert(pango::AttrInt::new_line_height_absolute(
-                height.round() as i32
-            ));
-            attrs
-        });
+        let line_height = |px: f32| {
+            (immersive_style && !proc_lyrics.is_unsynced).then(|| {
+                let attrs = pango::AttrList::new();
+                let height = px * pango::SCALE as f32;
+                attrs.insert(pango::AttrInt::new_line_height_absolute(
+                    height.round() as i32
+                ));
+                attrs
+            })
+        };
+        let main_attrs = line_height(self.main_font_px * MAIN_LINE_HEIGHT_EM);
+        // AMLL's .lyricSubLine follows the main line directly. The 0.3em
+        // wrapper gap separates vocals, not translation and romanization.
+        let sub_attrs = line_height(self.sub_font_px * 1.5);
         let has_duet = proc_lyrics.has_duet_line;
 
         self.cached_lines.clear();
@@ -672,6 +679,7 @@ impl LyricsLayoutEngine {
                 if show_translations && let Some(ref tr) = line.translation {
                     let l = pango::Layout::new(pango_ctx);
                     l.set_font_description(Some(&sub_desc));
+                    l.set_attributes(sub_attrs.as_ref());
                     l.set_alignment(align);
                     l.set_wrap(pango::WrapMode::WordChar);
                     l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
@@ -688,6 +696,7 @@ impl LyricsLayoutEngine {
                 if show_translations && let Some(ref rm) = line.transliteration {
                     let l = pango::Layout::new(pango_ctx);
                     l.set_font_description(Some(&sub_desc));
+                    l.set_attributes(sub_attrs.as_ref());
                     l.set_alignment(align);
                     l.set_wrap(pango::WrapMode::WordChar);
                     l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
@@ -715,16 +724,7 @@ impl LyricsLayoutEngine {
                 (None, 0.0, None)
             };
 
-            let sub_gap = self.main_font_px * 0.16;
-            let mut base_h = main_h;
-            if trans_layout.is_some() {
-                base_h += sub_gap + trans_h;
-            }
-            if roman_layout.is_some() {
-                base_h += sub_gap * 0.8 + roman_h;
-            }
-            base_h += line_spacing_pad * 2.0;
-
+            let base_h = main_h + trans_h + roman_h + line_spacing_pad * 2.0;
             let bg_gap = self.main_font_px * 0.22;
             let bg_extra_height = if bg_layout.is_some() {
                 bg_h + bg_gap
@@ -751,6 +751,7 @@ impl LyricsLayoutEngine {
                 main_ink_offset_x,
                 main_height: main_h,
                 main_ink_y,
+                main_optical_center: std::cell::OnceCell::new(),
                 main_words: Vec::new(),
                 main_wave_spans: Vec::new(),
                 main_words_built: false,

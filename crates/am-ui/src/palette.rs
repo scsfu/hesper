@@ -414,9 +414,8 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
         ("hesper-drawer-bg", ui.surface_container_low),
         ("hesper-chrome-bg", ui.surface_container),
         ("hesper-menu-bg", ui.surface_container_high),
-        ("hesper-offset-bg", popup.surface_container_high),
-        ("hesper-offset-fg", popup.on_surface),
-        ("hesper-offset-outline", popup.outline_variant),
+        // Dark primary tone 20 pairs with the cover's primary_fixed (tone 90).
+        ("hesper-offset-bg", popup.on_primary),
     ] {
         writeln!(
             css,
@@ -640,7 +639,7 @@ mod tests {
         );
         assert_eq!(
             css_color(&css, "--hesper-offset-bg"),
-            rgb_to_rgba(expected.schemes.dark.surface_container_high, 1.0)
+            rgb_to_rgba(expected.schemes.dark.on_primary, 1.0)
         );
     }
 

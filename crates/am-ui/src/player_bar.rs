@@ -96,47 +96,73 @@ pub(crate) fn volume_icon_name(volume: f32) -> &'static str {
     }
 }
 
-/// The source tier is independent of the PipeWire output clock. A restored
-/// queue entry (zero channels) contains only estimated catalogue metadata.
-pub(crate) fn decoded_tier(snap: &PlaybackSnapshot) -> Option<AudioQualityPriority> {
-    use AudioQualityPriority::*;
-    if matches!(
-        snap.badge,
-        BitPerfectBadge::AtmosRendered { .. } | BitPerfectBadge::PassthroughIec61937 { .. }
-    ) {
-        return Some(DolbyAtmos);
-    }
-    let track = snap.current_track.as_ref().filter(|t| t.channels > 0)?;
-    match track.codec.to_ascii_lowercase().as_str() {
-        "eac3" | "ec-3" | "e-ac-3" => Some(DolbyAtmos),
-        "aac" | "aac_latm" => Some(HighQualityAac),
-        codec if matches!(codec, "alac" | "flac" | "pcm") || codec.starts_with("pcm_") => {
-            match track.sample_rate_hz {
-                0 => None,
-                1..=48_000 => Some(Lossless48k),
-                _ => Some(HiResLossless),
-            }
+/// A restored queue entry (zero channels) contains only catalogue estimates.
+/// Keep the last verified source across incomplete updates of the same track.
+pub(crate) enum SourceQuality {
+    Tier(AudioQualityPriority),
+    Codec(String),
+}
+
+impl SourceQuality {
+    pub(crate) fn update(source: &RefCell<Option<Self>>, snap: &PlaybackSnapshot) {
+        if let Some(next) = Self::decoded(snap) {
+            source.replace(Some(next));
         }
-        _ => None,
+    }
+
+    fn decoded(snap: &PlaybackSnapshot) -> Option<Self> {
+        use AudioQualityPriority::*;
+        if matches!(
+            snap.badge,
+            BitPerfectBadge::AtmosRendered { .. } | BitPerfectBadge::PassthroughIec61937 { .. }
+        ) {
+            return Some(Self::Tier(DolbyAtmos));
+        }
+        let track = snap.current_track.as_ref().filter(|t| t.channels > 0)?;
+        let codec = track.codec.trim().to_ascii_uppercase();
+        let tier = match codec.as_str() {
+            "" | "UNKNOWN" => return None,
+            "EAC3" | "EC-3" | "E-AC-3" => DolbyAtmos,
+            "AAC" | "AAC_LATM" | "AAC_FIXED" => HighQualityAac,
+            name if matches!(name, "ALAC" | "FLAC" | "PCM") || name.starts_with("PCM_") => {
+                match track.sample_rate_hz {
+                    0 => return None,
+                    1..=48_000 => Lossless48k,
+                    _ => HiResLossless,
+                }
+            }
+            "MP3FLOAT" => return Some(Self::Codec("MP3".into())),
+            _ => return Some(Self::Codec(codec)),
+        };
+        Some(Self::Tier(tier))
     }
 }
 
-pub(crate) fn apply_quality_badge(
+pub(crate) fn apply_quality_badge<'a>(
     button: &gtk::MenuButton,
     icon: &gtk::Image,
-    tier: Option<AudioQualityPriority>,
+    source: Option<&'a SourceQuality>,
     details: &BadgeDetails,
-) -> &'static str {
+) -> &'a str {
     use AudioQualityPriority::*;
-    let (label, symbol) = match tier {
-        Some(DolbyAtmos) => ("Atmos", Some("hesper-dolby-atmos-symbolic")),
-        Some(HiResLossless) => ("Hi-Res", Some("hesper-lossless-symbolic")),
-        Some(Lossless48k) => ("Lossless", Some("hesper-lossless-symbolic")),
-        Some(HighQualityAac) => ("AAC", None),
+    use SourceQuality::*;
+    let (label, symbol) = match source {
+        Some(Tier(DolbyAtmos)) => ("Atmos", Some("hesper-dolby-atmos-symbolic")),
+        Some(Tier(HiResLossless)) => ("Hi-Res", Some("hesper-lossless-symbolic")),
+        Some(Tier(Lossless48k)) => ("Lossless", Some("hesper-lossless-symbolic")),
+        Some(Tier(HighQualityAac)) => ("AAC", None),
+        Some(Codec(codec)) => (codec.as_str(), None),
         None if details.tone == BadgeTone::Error => (am_core::tr("Error"), None),
         None => (am_core::tr("Audio"), None),
     };
     icon.set_icon_name(symbol);
+    // The solid Double D mark fills 10.8/17 of its viewport, versus 10/19
+    // for the waveform. Match the cap height of the adjacent tier label.
+    icon.set_pixel_size(if matches!(source, Some(Tier(DolbyAtmos))) {
+        14
+    } else {
+        18
+    });
     icon.set_visible(symbol.is_some());
     for tone in [
         BadgeTone::Green,
@@ -408,7 +434,8 @@ mod imp {
         pub last_badge: RefCell<BitPerfectBadge>,
         pub last_error: RefCell<Option<PlaybackError>>,
         pub track_quality_state: RefCell<Option<TrackQualityState>>,
-        pub decoded_tier: Cell<Option<AudioQualityPriority>>,
+        pub(super) decoded_source: RefCell<Option<SourceQuality>>,
+        pub resolved_tier: Cell<Option<AudioQualityPriority>>,
         pub decoded_stream: RefCell<Option<String>>,
         pub active_sink_name: RefCell<String>,
     }
@@ -470,7 +497,8 @@ mod imp {
                 last_badge: RefCell::new(BitPerfectBadge::Inactive),
                 last_error: RefCell::new(None),
                 track_quality_state: RefCell::new(None),
-                decoded_tier: Cell::new(None),
+                decoded_source: RefCell::new(None),
+                resolved_tier: Cell::new(None),
                 decoded_stream: RefCell::default(),
                 active_sink_name: RefCell::default(),
             }
@@ -831,8 +859,7 @@ impl HesperPlayerBar {
         self.apply_badge_details(&details);
     }
 
-    /// 语言切换后刷新底栏动态音频状态、未播占位与悬浮提示。
-    pub fn refresh_dynamic_translations(&self) {
+    fn refresh_badge(&self) {
         let imp = self.imp();
         if let Some(err) = imp.last_error.borrow().clone() {
             let details = describe_playback_error(&err);
@@ -842,6 +869,12 @@ impl HesperPlayerBar {
             let details = describe_badge(&badge);
             self.apply_badge_details(&details);
         }
+    }
+
+    /// 语言切换后刷新底栏动态音频状态、未播占位与悬浮提示。
+    pub fn refresh_dynamic_translations(&self) {
+        let imp = self.imp();
+        self.refresh_badge();
         if imp.current_track_id.borrow().is_none() {
             imp.track_title_label.set_label(am_core::tr("Not Playing"));
             imp.track_subtitle_label
@@ -859,7 +892,22 @@ impl HesperPlayerBar {
 
     /// 更新底部音质弹窗中的「当前曲目临时音质切换」列表（传 `None` 时隐藏切换区块）。
     pub fn set_track_quality_state(&self, state: Option<&TrackQualityState>) {
-        *self.imp().track_quality_state.borrow_mut() = state.cloned();
+        let imp = self.imp();
+        let previous = imp.track_quality_state.replace(state.cloned());
+        // While switching, the active option describes the request, not the stream.
+        imp.resolved_tier.set(state.and_then(|next| {
+            if next.switching {
+                previous
+                    .filter(|old| old.track_id == next.track_id)
+                    .and(imp.resolved_tier.get())
+            } else {
+                next.options
+                    .iter()
+                    .find(|option| option.active)
+                    .map(|option| option.tier)
+            }
+        }));
+        self.refresh_badge();
         self.render_track_quality_switcher();
     }
 
@@ -977,12 +1025,17 @@ impl HesperPlayerBar {
 
     fn apply_badge_details(&self, details: &BadgeDetails) {
         let imp = self.imp();
-        let label = apply_quality_badge(
-            &imp.quality_menu_button,
-            &imp.quality_icon,
-            imp.decoded_tier.get(),
-            details,
-        );
+        let resolved = imp
+            .track_quality_state
+            .borrow()
+            .as_ref()
+            .filter(|s| imp.current_track_id.borrow().as_ref() == Some(&s.track_id))
+            .and(imp.resolved_tier.get())
+            .map(SourceQuality::Tier);
+        let decoded = imp.decoded_source.borrow();
+        let source = decoded.as_ref().or(resolved.as_ref());
+        let label =
+            apply_quality_badge(&imp.quality_menu_button, &imp.quality_icon, source, details);
         imp.badge_label.set_label(label);
         imp.badge_label_slot.queue_allocate();
         imp.quality_headline_label.set_label(&details.headline);
@@ -999,6 +1052,7 @@ impl HesperPlayerBar {
         let track_changed = *imp.current_track_id.borrow() != incoming_track_id;
         if track_changed {
             *imp.current_track_id.borrow_mut() = incoming_track_id;
+            imp.decoded_source.take();
             imp.seek_controller.reset();
             imp.clock_sampler.borrow_mut().reset();
             imp.has_valid_clock_sample.set(false);
@@ -1019,8 +1073,10 @@ impl HesperPlayerBar {
                     format!("{codec} / {rate} kHz")
                 }
             });
-        imp.decoded_tier.set(decoded_tier(snap));
-        imp.decoded_stream.replace(decoded_stream);
+        SourceQuality::update(&imp.decoded_source, snap);
+        if track_changed || decoded_stream.is_some() {
+            imp.decoded_stream.replace(decoded_stream);
+        }
         self.render_quality_route();
 
         if let Some(track) = &snap.current_track {
@@ -1065,15 +1121,7 @@ impl HesperPlayerBar {
         }
         self.sync_seek_tick_state();
 
-        imp.strict_switch.set_active(snap.strict_bit_perfect);
-        if !snap.strict_bit_perfect {
-            let clamped = snap.volume.clamp(0.0, 1.0);
-            if clamped > 0.01 {
-                imp.last_nonzero_volume.set(clamped);
-            }
-            imp.volume_adjustment.set_value(f64::from(clamped));
-        }
-        self.update_strict_visual(snap.strict_bit_perfect);
+        self.set_volume_config(snap.strict_bit_perfect, snap.volume);
 
         if let PlaybackState::Error(err) = &snap.state {
             self.set_playback_error_badge(err);
@@ -1081,6 +1129,22 @@ impl HesperPlayerBar {
             self.set_badge(&snap.badge);
         }
 
+        imp.suppress_signals.set(prev);
+    }
+
+    /// Settings refreshes must not clear the current track, clock or stream badge.
+    pub fn set_volume_config(&self, strict: bool, volume: f32) {
+        let imp = self.imp();
+        let prev = imp.suppress_signals.replace(true);
+        imp.strict_switch.set_active(strict);
+        if !strict {
+            let clamped = volume.clamp(0.0, 1.0);
+            if clamped > 0.01 {
+                imp.last_nonzero_volume.set(clamped);
+            }
+            imp.volume_adjustment.set_value(f64::from(clamped));
+        }
+        self.update_strict_visual(strict);
         imp.suppress_signals.set(prev);
     }
 
@@ -1327,6 +1391,60 @@ mod tests {
     }
 
     #[test]
+    fn quality_badge_keeps_the_playing_tier_during_settings_and_stream_updates() {
+        crate::run_gtk_test(|| {
+            let bar = HesperPlayerBar::new();
+            let mut snapshot = PlaybackSnapshot {
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: "current".into(),
+                    title: "Title".into(),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    codec: "alac".into(),
+                    sample_rate_hz: 96_000,
+                    bit_depth: 24,
+                    channels: 0, // Restored catalogue hints are not decoded metadata.
+                    duration_ms: 180_000,
+                }),
+                ..Default::default()
+            };
+            let mut state = TrackQualityState {
+                track_id: "other".into(),
+                options: vec![TrackQualityOption {
+                    tier: AudioQualityPriority::HighQualityAac,
+                    available: true,
+                    active: true,
+                    detail: None,
+                }],
+                ..Default::default()
+            };
+            bar.bind_snapshot(&snapshot);
+            bar.set_track_quality_state(Some(&state));
+            assert_eq!(bar.compact_badge_text(), am_core::tr("Audio"));
+            state.track_id = "current".into();
+            bar.set_track_quality_state(Some(&state));
+            assert_eq!(bar.compact_badge_text(), "AAC");
+            state.switching = true;
+            state.options[0].tier = AudioQualityPriority::Lossless48k;
+            bar.set_track_quality_state(Some(&state));
+            assert_eq!(bar.compact_badge_text(), "AAC");
+            snapshot.current_track.as_mut().unwrap().channels = 2;
+            bar.bind_snapshot(&snapshot);
+            assert_eq!(bar.compact_badge_text(), "Hi-Res");
+            snapshot.current_track.as_mut().unwrap().channels = 0;
+            bar.bind_snapshot(&snapshot);
+            bar.set_volume_config(true, 0.2);
+            bar.refresh_dynamic_translations();
+            assert_eq!(bar.compact_badge_text(), "Hi-Res");
+            assert!(bar.is_volume_locked());
+            assert_eq!(bar.imp().track_title_label.label(), "Title");
+            snapshot.current_track.as_mut().unwrap().track_id = "next".into();
+            bar.bind_snapshot(&snapshot);
+            assert_eq!(bar.compact_badge_text(), am_core::tr("Audio"));
+        });
+    }
+
+    #[test]
     fn quality_popover_tracks_resolved_stream_device_and_decoder_fallback() {
         crate::run_gtk_test(|| {
             let bar = HesperPlayerBar::new();
@@ -1546,7 +1664,8 @@ mod tests {
                 ("flac", 96_000, "Hi-Res", Some("hesper-lossless-symbolic")),
                 ("eac3", 48_000, "Atmos", Some("hesper-dolby-atmos-symbolic")),
                 ("aac", 44_100, "AAC", None),
-                ("mp3", 44_100, "Audio", None),
+                ("mp3", 44_100, "MP3", None),
+                ("opus", 48_000, "OPUS", None),
             ] {
                 // Never derive the source format from a resampled driver rate.
                 bar.bind_snapshot(&PlaybackSnapshot {
@@ -1574,6 +1693,7 @@ mod tests {
                 assert_eq!(bar.compact_badge_text(), tier);
                 assert_eq!(icon.get_visible(), symbol.is_some());
                 assert_eq!(icon.icon_name().as_deref(), symbol);
+                assert_eq!(icon.pixel_size(), if tier == "Atmos" { 14 } else { 18 });
                 assert!(btn.has_css_class("hesper-quality-yellow"));
                 assert!(btn.tooltip_text().unwrap().contains("192"));
                 assert_centered(tier);

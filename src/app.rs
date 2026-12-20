@@ -2476,11 +2476,7 @@ fn wire_glib_event_loops(
                     pinned_album_ids,
                     pinned_song_ids,
                 } => {
-                    win.player_bar().bind_snapshot(&PlaybackSnapshot {
-                        strict_bit_perfect: strict,
-                        volume,
-                        ..PlaybackSnapshot::default()
-                    });
+                    win.player_bar().set_volume_config(strict, volume);
                     win.set_playback_controls(controls);
                     win.set_idle_inhibit_enabled(idle_inhibit);
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);

@@ -133,7 +133,7 @@ template $HesperLyricsPage: Gtk.Widget {
 
                       child: Gtk.Box {
                         orientation: horizontal;
-                        spacing: 5;
+                        spacing: 4;
                         valign: center;
 
                         Gtk.Image quality_icon {
@@ -463,8 +463,6 @@ template $HesperLyricsPage: Gtk.Widget {
         tooltip-text: "Advance lyrics by 500ms";
         halign: center;
         focus-on-click: false;
-        width-request: 40;
-        height-request: 40;
         styles ["flat", "circular", "hesper-lyrics-top-btn"]
       }
 
@@ -477,15 +475,16 @@ template $HesperLyricsPage: Gtk.Widget {
         halign: center;
 
         child: Gtk.Box {
-          spacing: 2;
-          halign: center;
-
           Gtk.Label offset_value_label {
             label: "0";
+            xalign: 0;
+            yalign: 0;
             styles ["numeric"]
           }
-          Gtk.Label {
+          Gtk.Label offset_unit_label {
             label: "s";
+            xalign: 0;
+            yalign: 0;
             styles ["hesper-offset-unit"]
           }
         };
@@ -546,6 +545,7 @@ template $HesperLyricsPage: Gtk.Widget {
 
             Gtk.Button offset_reset_btn {
               label: "Reset";
+              sensitive: false;
               tooltip-text: "Reset lyrics offset to 0ms";
               focus-on-click: false;
               styles ["flat", "hesper-offset-reset"]
@@ -559,8 +559,6 @@ template $HesperLyricsPage: Gtk.Widget {
         tooltip-text: "Delay lyrics by 500ms";
         halign: center;
         focus-on-click: false;
-        width-request: 40;
-        height-request: 40;
         styles ["flat", "circular", "hesper-lyrics-top-btn"]
       }
     }
