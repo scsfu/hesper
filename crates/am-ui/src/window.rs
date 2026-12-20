@@ -11247,6 +11247,8 @@ mod tests {
             assert!(!imp.split_view.shows_sidebar());
             assert!(imp.nav_footer_list.selected_row().is_none());
             assert!(!imp.nav_settings_row.has_focus());
+            win.allocate(1024, 740, -1, None);
+            assert!(imp.split_view.is_collapsed());
             win.allocate(1120, 740, -1, None);
             assert!(!imp.split_view.is_collapsed());
             assert!(imp.split_view.shows_sidebar());
@@ -14854,7 +14856,7 @@ mod tests {
                     status_message: "Loaded 7".to_string(),
                 });
                 // The grid's two -8px CSS margins add 16px inside each allocation.
-                for (width, columns) in [(492, 2), (493, 3), (820, 4), (1060, 5)] {
+                for (width, columns) in [(540, 2), (541, 3), (820, 4), (1060, 5)] {
                     let (_, height, _, _) = grid.measure(gtk::Orientation::Vertical, width);
                     grid.allocate(width, height, -1, None);
                     let card = |index| grid.observe_children().item(index).and_downcast::<gtk::Button>().unwrap();
@@ -18526,7 +18528,8 @@ mod tests {
 
             // Include both sides of the fifth column threshold and ultra-wide displays.
             for content_w in [
-                500, 565, 760, 864, 1024, 1033, 1034, 1184, 1344, 1664, 2304, 3584,
+                500, 565, 612, 613, 760, 820, 844, 864, 1024, 1033, 1034, 1099, 1110, 1184, 1344,
+                1664, 2304, 3584,
             ] {
                 win.navigate_to(SidebarPage::LibraryAlbums);
                 allocate_content(content_w);

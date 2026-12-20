@@ -13,6 +13,8 @@ pub(super) const COVER_GRID_TARGET_CARD_WIDTH: i32 = COVER_CARD_PX + 16;
 pub(super) const COVER_CARD_COLUMN_SPACING: i32 = 12;
 const COVER_CARD_MIN_WIDTH: i32 = super::COVER_MIN_SIDE + 16;
 const COVER_CARD_MAX_COLUMNS: i32 = 16;
+/// Only split the artist pane once two covers of at least 128px fit.
+const TWO_ARTIST_CARDS_MIN_WIDTH: i32 = 2 * (128 + 16);
 /// The artist pane consumes one navigation column and its 1px separator.
 /// Both layouts already reserve the same two 36px gutters outside the grid.
 const ARTIST_PANE_WIDTH: i32 = SIDEBAR_WIDTH_PX + 1;
@@ -62,27 +64,34 @@ fn cover_column_geometry(width: i32, gap: i32, max_columns: i32, artist: bool) -
         };
     }
 
-    // With one album beside the artist list its width is fixed by the two
-    // edges. Switch both pages together once two such covers no longer fit.
-    let regular_count = if 2 * detail + min_gap <= full {
+    // Change columns together, including the switch from one artist album
+    // to two. Both pages can compute the same ideal side independently.
+    let regular_count = if detail < TWO_ARTIST_CARDS_MIN_WIDTH + gap {
         2
     } else {
         ((full + gap + pitch / 2) / pitch).clamp(3, max_columns)
     };
     let detail_count = regular_count - 1;
-    let card = if detail_count == 1 {
-        detail
-    } else {
-        // Solve for one common width over both rows, aiming for 12px
-        // between buttons (28px between covers). Constrain the tighter row
-        // so the buttons always retain some space between their hit areas.
-        let count = regular_count + detail_count;
-        let target = (full + detail - (count - 2) * gap + count / 2) / count;
-        target
-            .min((detail - (detail_count - 1) * min_gap) / detail_count)
-            .min((full - (regular_count - 1) * min_gap) / regular_count)
+    let total = regular_count + detail_count;
+    let target = (full + detail - (total - 2) * gap + total / 2) / total;
+
+    // Clamp that side to each row's feasible range. With 8px of padding
+    // per card edge the default 6..18px button gaps give 22..34px of visible
+    // space. A one-card row takes its full width without inventing a gap.
+    let max_gap = gap + gap / 2;
+    let fit = |width: i32, count: i32, side: i32| {
+        let smallest = (width - (count - 1) * max_gap + count - 1) / count;
+        let largest = (width - (count - 1) * min_gap) / count;
+        side.clamp(smallest.min(largest), largest)
     };
-    let count = if artist { detail_count } else { regular_count };
+    // Project onto the sibling's interval first. Overlapping intervals then
+    // yield identical sides, disjoint ones yield the closest possible pair.
+    let (count, sibling_side) = if artist {
+        (detail_count, fit(full, regular_count, target))
+    } else {
+        (regular_count, fit(detail, detail_count, target))
+    };
+    let card = fit(width, count, sibling_side);
     Columns {
         count: count as usize,
         card,
@@ -465,7 +474,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_cover_width_survives_every_desktop_and_tile_breakpoint() {
+    fn shared_cover_width_respects_bounded_gaps_at_every_breakpoint() {
         // Both pages inset the buttons by 36px less their own 8px padding.
         for content in 500..=4096 {
             let full = content - 2 * (36 - 8);
@@ -480,7 +489,16 @@ mod tests {
             };
             let albums = geometry(full, false);
             let artists = geometry(detail, true);
-            assert_eq!(albums.card, artists.card, "content width {content}");
+            // Exact parity whenever a common integer width can span both rows.
+            let fits = |side: i32, count: usize, width: i32| {
+                let n = count as i32;
+                (6 * (n - 1)..=18 * (n - 1)).contains(&(width - n * side))
+            };
+            if albums.card != artists.card {
+                assert!(!fits(albums.card, artists.count, detail));
+                assert!(!fits(artists.card, albums.count, full));
+                assert!(albums.card.abs_diff(artists.card) <= 28);
+            }
             assert_eq!(albums.count, artists.count + 1);
             assert!(albums.card >= COVER_CARD_MIN_WIDTH);
             for (row, width) in [(albums, full), (artists, detail)] {
@@ -488,7 +506,11 @@ mod tests {
                 assert_eq!(row.x(row.count - 1) + row.card, width);
                 for i in 1..row.count {
                     let gap = row.x(i) - row.x(i - 1) - row.card;
-                    assert!(gap >= COVER_CARD_COLUMN_SPACING / 2);
+                    assert!(
+                        (6..=18).contains(&gap),
+                        "content={content}, visual gap={}",
+                        gap + 16
+                    );
                     assert!((gap - (row.x(1) - row.card)).abs() <= 1);
                 }
             }

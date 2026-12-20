@@ -573,23 +573,42 @@ mod tests {
             app.register(None::<&gio::Cancellable>).unwrap();
             // Start each layout with a fresh split view to avoid measuring the
             // transition between a pinned sidebar and the collapsed drawer.
-            // Window width, full row count, artist row count, visible cover side.
+            // Window width, regular column count, regular and artist cover sides.
             let desktop = [
-                (1024, 3, 2, 208),
-                (1120, 4, 3, 163),
-                (1280, 4, 3, 215),
-                (1366, 5, 4, 178),
-                (1440, 5, 4, 197),
-                (1509, 5, 4, 212),
-                (1510, 6, 5, 167),
-                (1536, 6, 5, 172),
-                (1600, 6, 5, 185),
-                (1920, 7, 6, 201),
-                (2560, 10, 9, 196),
-                (3840, 16, 15, 192),
+                (1100, 4, 168, 157),
+                (1120, 4, 173, 163),
+                (1280, 4, 215, 215),
+                (1366, 5, 181, 178),
+                (1440, 5, 197, 197),
+                (1509, 5, 212, 212),
+                (1510, 6, 169, 167),
+                (1536, 6, 173, 172),
+                (1600, 6, 185, 185),
+                (1920, 7, 201, 201),
+                (2560, 10, 196, 196),
+                (3840, 16, 192, 192),
             ];
-            let compact = [(760, 3, 2, 204)];
-            let tiled = [(500, 2, 1, 171)];
+            let compact = [
+                (651, 3, 171, 150),
+                (720, 3, 194, 184),
+                (760, 3, 207, 204),
+                (820, 4, 162, 149),
+                (821, 4, 162, 149),
+                (864, 4, 173, 163),
+                (900, 4, 182, 175),
+                (960, 4, 197, 195),
+                (1024, 4, 215, 215),
+                (1099, 5, 179, 176),
+            ];
+            let tiled = [
+                (500, 2, 197, 171),
+                (565, 2, 235, 236),
+                (593, 2, 249, 264),
+                (594, 2, 250, 265),
+                (612, 2, 259, 283),
+                (613, 3, 158, 131),
+                (650, 3, 170, 149),
+            ];
             for widths in [&desktop[..], &compact[..], &tiled[..]] {
                 let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
                 win.restore_startup_page(SidebarPage::LibraryArtists);
@@ -636,7 +655,7 @@ mod tests {
                         .map(|cover| cover.compute_bounds(content).unwrap())
                         .collect::<Vec<_>>()
                 };
-                for &(window_width, album_cols, artist_cols, side) in widths {
+                for &(window_width, album_cols, album_side, artist_side) in widths {
                     let allocate = || {
                         win.allocate(window_width, 740, -1, None);
                         content.allocate(content.width(), content.height(), -1, None);
@@ -644,6 +663,19 @@ mod tests {
                     win.switch_library_tab_immediate(LibraryTab::Albums);
                     allocate();
                     let width = content.width();
+                    assert_eq!(
+                        imp.split_view.is_collapsed(),
+                        window_width < 1100,
+                        "{window_width}px"
+                    );
+                    assert_eq!(
+                        width,
+                        if window_width < 1100 {
+                            window_width
+                        } else {
+                            window_width - SIDEBAR_WIDTH_PX
+                        }
+                    );
                     let reference = covers_in(&imp.library_albums_grid);
                     win.switch_library_tab_immediate(LibraryTab::Artists);
                     allocate();
@@ -672,7 +704,7 @@ mod tests {
                     assert_eq!(artist.x(), covers[0].x());
                     assert_eq!(
                         action.y() >= artist.y() + artist.height(),
-                        window_width == 500
+                        window_width <= 593
                     );
                     assert!(
                         artist.width() >= 48.0,
@@ -688,7 +720,10 @@ mod tests {
                         "album gutter at {width}px"
                     );
                     assert_eq!(master.width(), SIDEBAR_WIDTH_PX);
-                    for (row, count) in [(&reference, album_cols), (&covers, artist_cols)] {
+                    for (row, count, side) in [
+                        (&reference, album_cols, album_side),
+                        (&covers, album_cols - 1, artist_side),
+                    ] {
                         assert_eq!(row[count - 1].y(), row[0].y());
                         assert!(row[count].y() > row[0].y());
                         for art in row {
@@ -699,8 +734,11 @@ mod tests {
                             .windows(2)
                             .map(|pair| pair[1].x() - pair[0].x() - pair[0].width());
                         if let Some(first) = gaps.next() {
-                            assert!(first >= 22.0);
-                            assert!(gaps.all(|gap| (gap - first).abs() <= 1.0));
+                            assert!((22.0..=34.0).contains(&first));
+                            assert!(
+                                gaps.all(|gap| (22.0..=34.0).contains(&gap)
+                                    && (gap - first).abs() <= 1.0)
+                            );
                         }
                     }
                 }

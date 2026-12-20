@@ -8,7 +8,8 @@ template $HesperWindow: Adw.ApplicationWindow {
   styles ["hesper-window"]
 
   Adw.Breakpoint narrow_breakpoint {
-    condition ("max-width: 820sp")
+    // From 1100px the two 256px panels leave room for three artist albums.
+    condition ("max-width: 1099px")
 
     setters {
       split_view.collapsed: true;
