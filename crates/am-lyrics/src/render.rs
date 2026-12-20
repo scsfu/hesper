@@ -2,10 +2,10 @@
 //!
 //! 特性：
 //! - `Screen`（暗色）/ `Multiply`（亮色）原生 `gsk::BlendMode` 混合通道；
-//! - 顶底 5 采样点 smoothstep 羽化渐隐遮罩（Unsynced 按 `scroll_y` 动态引入，纯音乐占位跳过）；
+//! - 顶底各 11 个采样点的平滑渐隐遮罩（Unsynced 按 `scroll_y` 动态引入，纯音乐占位跳过）；
 //! - 逐词/逐字素簇独立单元亚像素平移（`f32` `snapshot.translate`）、连续扫光波前（`push_mask(Alpha)`）、
 //!   `gsk::Shadow` 柔和辉光、以及确定性双层亮度交叉淡出；
-//! - 严密内扩裁剪景深 `push_blur`，独立于悬停时的文字提亮。
+//! - 严密内扩裁剪景深 `push_blur`，悬停或手动滚动时平滑消退。
 
 use std::time::Instant;
 
@@ -188,7 +188,9 @@ fn is_line_blur_cache_eligible(
     gtk_blur_radius: f32,
     hover_intensity: f32,
 ) -> bool {
-    if gtk_blur_radius <= 0.35 || anim.hover_alpha * hover_intensity > 0.001 {
+    // A texture contains the full resting radius. Never substitute it for
+    // a live reading transition, even on rows away from the pointer.
+    if gtk_blur_radius <= 0.35 || hover_intensity > 0.0 {
         return false;
     }
     let slide_y = anim.bg_slide_y.position() as f32;
@@ -216,7 +218,7 @@ pub fn prepare_blurred_line_caches(
     show_translations: bool,
     frame_start: Instant,
 ) {
-    if !blur_allowed || is_unsynced || bake_budget_exhausted(frame_start) {
+    if !blur_allowed || is_unsynced || hover_intensity > 0.0 || bake_budget_exhausted(frame_start) {
         return;
     }
     let Some(ref proc_lyrics) = engine.processed else {
@@ -535,6 +537,7 @@ pub(crate) struct LyricsForeground {
 }
 
 struct ForegroundGroup {
+    opacity: f32,
     sharp: gsk::RenderNode,
     ink_bounds: graphene::Rect,
     depth_radius: f32,
@@ -569,6 +572,8 @@ impl LyricsForeground {
             0.0
         };
         for group in &self.groups {
+            // Apply distance after baking so cached and live rows fade alike.
+            let opacity = opacity * f64::from(group.opacity);
             if opacity < 1.0 {
                 snapshot.push_opacity(opacity);
             }
@@ -724,6 +729,7 @@ pub(crate) fn capture_lyrics_foreground(
         if let Some(sharp) = snapshot.to_node() {
             let ink_bounds = sharp.bounds();
             let mut group = ForegroundGroup {
+                opacity: 1.0,
                 sharp,
                 ink_bounds,
                 depth_radius: 0.0,
@@ -793,18 +799,18 @@ fn compute_vertical_fade_metrics(viewport_h: f32, narrow: bool) -> VerticalFadeM
     let h = viewport_h.max(1.0);
     if !narrow {
         // Classic already excludes both bars from the lyrics slot. Fade from
-        // the viewport edges, retaining a slightly longer tail below the focus.
+        // the viewport edges, retaining the longer tail below the focus.
         return VerticalFadeMetrics {
             top_clear_px: 0.0,
-            top_fade_px: h * 0.08,
+            top_fade_px: h * 0.10,
             bot_clear_px: 0.0,
-            bot_fade_px: h * 0.10,
+            bot_fade_px: h * 0.25,
         };
     }
     let mut top_clear_px = (h * 0.072).clamp(48.0, 66.0);
-    let mut top_fade_px = (h * 0.115).clamp(44.0, 108.0);
+    let mut top_fade_px = (h * 0.13).clamp(48.0, 120.0);
     let mut bot_clear_px = (h * 0.115).clamp(80.0, 100.0);
-    let mut bot_fade_px = (h * 0.125).clamp(48.0, 120.0);
+    let mut bot_fade_px = (h * 0.18).clamp(56.0, 160.0);
 
     // 极矮视口下等比例收缩，确保中部清晰可视带始终 >= 22%
     let max_edge_sum = h * 0.78;
@@ -843,58 +849,35 @@ fn append_top_bottom_feather_mask(
     let t_bot_clear = (fade.bot_clear_px / h).clamp(0.0, 0.25);
     let t_bot_fade = (fade.bot_fade_px / h).clamp(0.01, 0.35);
 
-    if fade.top_clear_px == 0.0 && fade.bot_clear_px == 0.0 {
-        // PlayerLyric's two 60% opacity stops, scaled to the shorter bands.
-        let stop =
-            |offset, alpha| gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, alpha));
-        snapshot.append_linear_gradient(
-            mask_clip_bounds,
-            &graphene::Point::new(0.0, viewport_bounds.y()),
-            &graphene::Point::new(0.0, viewport_bounds.y() + h),
-            &[
-                stop(0.0, 1.0 - top_strength),
-                stop(t_top_fade * 0.5, 1.0 - 0.4 * top_strength),
-                stop(t_top_fade, 1.0),
-                stop(1.0 - t_bot_fade, 1.0),
-                stop(1.0 - t_bot_fade * 0.6, 1.0 - 0.4 * bottom_strength),
-                stop(1.0, 1.0 - bottom_strength),
-            ],
+    // Sample the curve from each outside edge inwards. The quartic term
+    // keeps both end slopes zero while matching PlayerLyric's 60% stops at
+    // 1/2 of the top ramp and 3/5 of the bottom ramp.
+    const STEPS: usize = 10;
+    let stop = |offset, alpha| gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, alpha));
+    let mut stops = [stop(0.0, 1.0 - top_strength); 2 * (STEPS + 2)];
+    let last = stops.len() - 1;
+    stops[last] = stop(1.0, 1.0 - bottom_strength);
+    for i in 0..=STEPS {
+        let u = i as f32 / STEPS as f32;
+        let smooth = u * u * (3.0 - 2.0 * u);
+        let bias = (u * (1.0 - u)).powi(2);
+        stops[1 + i] = stop(
+            t_top_clear + u * t_top_fade,
+            lerp_f32(1.0, smooth + 1.6 * bias, top_strength),
         );
-        return;
+        stops[last - 1 - i] = stop(
+            1.0 - t_bot_clear - u * t_bot_fade,
+            lerp_f32(1.0, smooth - (5.0 / 6.0) * bias, bottom_strength),
+        );
     }
-
-    // 5 点 smoothstep 曲线（3u^2 - 2u^3）消除马赫带，首尾衔接透明安全区
-    const U_SAMPLES: [(f32, f32); 5] = [
-        (0.00, 0.000),
-        (0.25, 0.15625),
-        (0.50, 0.500),
-        (0.75, 0.84375),
-        (1.00, 1.000),
-    ];
-
-    let top_zero_a = lerp_f32(1.0, 0.0, top_strength);
-    let bot_zero_a = lerp_f32(1.0, 0.0, bottom_strength);
-    let mut stops = [gsk::ColorStop::new(0.0, gdk::RGBA::WHITE); 12];
-    stops[0] = gsk::ColorStop::new(0.0, gdk::RGBA::new(1.0, 1.0, 1.0, top_zero_a));
-    for (i, &(u, s)) in U_SAMPLES.iter().enumerate() {
-        let a = lerp_f32(1.0, s, top_strength);
-        let offset = (t_top_clear + u * t_top_fade).clamp(0.0, 0.49);
-        stops[1 + i] = gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, a));
-    }
-    let bot_fade_start = (1.0 - t_bot_clear - t_bot_fade).clamp(0.51, 0.99);
-    for (i, &(u, s)) in U_SAMPLES.iter().enumerate() {
-        let rev_s = 1.0 - s;
-        let a = lerp_f32(1.0, rev_s, bottom_strength);
-        let offset = (bot_fade_start + u * t_bot_fade).clamp(0.51, 1.0);
-        stops[6 + i] = gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, a));
-    }
-    stops[11] = gsk::ColorStop::new(1.0, gdk::RGBA::new(1.0, 1.0, 1.0, bot_zero_a));
-
+    // Only overlaid controls need extra flat, transparent safety bands.
+    let start = usize::from(t_top_clear == 0.0);
+    let end = last - usize::from(t_bot_clear == 0.0);
     snapshot.append_linear_gradient(
         mask_clip_bounds,
         &graphene::Point::new(0.0, viewport_bounds.y()),
         &graphene::Point::new(0.0, viewport_bounds.y() + h),
-        &stops,
+        &stops[start..=end],
     );
 }
 
@@ -942,7 +925,7 @@ fn capture_single_line_group(
     {
         let key = compute_blur_cache_key(desired_gtk_blur, main_scale, show_translations, colors);
         if let Some((cached_key, ref tex, ref render_rect)) = cached.blurred_cache
-            && (cached_key == key || cached_key.is_compatible_stale(&key))
+            && (cached_key == key || (is_playing && cached_key.is_compatible_stale(&key)))
         {
             cached_depth =
                 Some(gsk::TextureNode::new(tex, &render_rect.offset_r(h_pad, draw_y)).upcast());
@@ -973,7 +956,7 @@ fn capture_single_line_group(
         snapshot.translate(&graphene::Point::new(-anchor_x, -anchor_y));
     }
 
-    // Pointer feedback changes this row's ink and pill, never its focal depth.
+    // Only the row under the pointer gets brighter ink and a pill.
     let hover_boost = if is_unsynced {
         0.0
     } else {
@@ -1109,15 +1092,16 @@ fn capture_single_line_group(
         .intersection(&sharp.bounds())
         .unwrap_or(ink_bounds);
     Some(ForegroundGroup {
+        opacity: lerp_f32(anim.opacity, 1.0, hover_intensity),
         sharp,
         ink_bounds,
-        // A warm texture costs no live filter pass. On a miss retain a
-        // smaller, clipped depth gradient even while over the frame budget.
-        depth_radius: if blur_allowed || cached_depth.is_some() {
+        // Reduce live playback cost under load. A paused frame may be the
+        // last snapshot, so it cannot wait for the budget tracker to recover.
+        depth_radius: if blur_allowed || !is_playing || cached_depth.is_some() {
             desired_gtk_blur
         } else {
             (desired_gtk_blur * 0.5).min(REDUCED_GTK_BLUR_RADIUS_PX)
-        },
+        } * (1.0 - hover_intensity.clamp(0.0, 1.0)),
         cached_depth,
         hover_pill,
         feather: None,
@@ -1909,18 +1893,34 @@ mod tests {
                     .downcast_ref::<gsk::LinearGradientNode>()
                     .unwrap()
                     .color_stops();
-                let expected = [
+                // Keep the PlayerLyric mask landmarks, easing into both the
+                // transparent edges and the fully visible middle.
+                assert!(stops.len() > 6);
+                for (offset, alpha) in [
                     (0.0, 0.0),
-                    (0.04, 0.6),
-                    (0.08, 1.0),
-                    (0.9, 1.0),
-                    (0.94, 0.6),
+                    (0.05, 0.6),
+                    (0.10, 1.0),
+                    (0.75, 1.0),
+                    (0.85, 0.6),
                     (1.0, 0.0),
-                ];
-                assert_eq!(stops.len(), expected.len());
-                for (stop, (offset, alpha)) in stops.iter().zip(expected) {
-                    assert!((stop.offset() - offset).abs() < 1e-6);
+                ] {
+                    let stop = stops
+                        .iter()
+                        .find(|s| (s.offset() - offset).abs() < 1e-6)
+                        .unwrap();
                     assert!((stop.color().alpha() - alpha).abs() < 1e-6);
+                }
+                for [a, b] in stops.array_windows() {
+                    assert!(a.offset() < b.offset());
+                    let delta = b.color().alpha() - a.color().alpha();
+                    if a.offset() < 0.5 {
+                        assert!(delta >= 0.0);
+                    } else {
+                        assert!(delta <= 0.0);
+                    }
+                    if a.offset() == 0.0 || b.offset() == 1.0 {
+                        assert!(delta.abs() < 0.05);
+                    }
                 }
             }
         });
@@ -1979,14 +1979,14 @@ mod tests {
                 "paused inactive line must remain eligible for pre-baked depth blur cache"
             );
             assert!(
-                is_line_blur_cache_eligible(
+                !is_line_blur_cache_eligible(
                     &engine.cached_lines[1],
                     &engine.anims[1],
                     false,
                     gtk_blur,
-                    1.0
+                    0.5
                 ),
-                "moving over a different row must not invalidate the cache"
+                "a reading transition must bypass all fully blurred rows"
             );
             engine.anims[1].hover_alpha = 1.0;
             assert!(
@@ -1997,7 +1997,7 @@ mod tests {
                     gtk_blur,
                     1.0
                 ),
-                "only the hovered row needs a live blur to reflect brighter ink"
+                "a hovered row should remain clear"
             );
         });
     }

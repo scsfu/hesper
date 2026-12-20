@@ -165,9 +165,7 @@ mod imp {
         pub(super) max_scroll: Cell<f64>,
         pub(super) focal_top_y: Cell<f64>,
         pub(super) focal_anchor_offset: Cell<f64>,
-        pub(super) auto_align_suspended: Cell<bool>,
-        pub(super) scroll_last_input_us: Cell<i64>,
-        pub(super) scroll_end_us: Cell<Option<i64>>,
+        pub(super) scroll_resume_us: Cell<Option<i64>>,
 
         pub(super) pointer_hovering: Cell<bool>,
         pub(super) hover_intensity: Cell<f32>,
@@ -212,9 +210,7 @@ mod imp {
                 max_scroll: Cell::new(0.0),
                 focal_top_y: Cell::new(0.0),
                 focal_anchor_offset: Cell::new(0.0),
-                auto_align_suspended: Cell::new(false),
-                scroll_last_input_us: Cell::new(0),
-                scroll_end_us: Cell::new(None),
+                scroll_resume_us: Cell::new(None),
 
                 pointer_hovering: Cell::new(false),
                 hover_intensity: Cell::new(0.0),
@@ -275,21 +271,18 @@ mod imp {
             let view_weak = obj.downgrade();
             motion_ctrl.connect_enter(move |_, _x, y| {
                 if let Some(view) = view_weak.upgrade() {
-                    view.imp().pointer_hovering.set(true);
                     view.handle_pointer_motion(Some(y));
                 }
             });
             let view_weak = obj.downgrade();
             motion_ctrl.connect_motion(move |_, _x, y| {
                 if let Some(view) = view_weak.upgrade() {
-                    view.imp().pointer_hovering.set(true);
                     view.handle_pointer_motion(Some(y));
                 }
             });
             let view_weak = obj.downgrade();
             motion_ctrl.connect_leave(move |_| {
                 if let Some(view) = view_weak.upgrade() {
-                    view.imp().pointer_hovering.set(false);
                     view.handle_pointer_motion(None);
                 }
             });
@@ -462,8 +455,6 @@ mod imp {
                 let engine = self.engine.borrow();
                 engine.processed.as_ref().is_some_and(|p| p.is_non_dynamic)
             };
-            // Manual scrolling only suspends auto-alignment. A synced line
-            // keeps its own focal depth while moving through the viewport.
             let depth_blur_enabled = !is_unsynced;
             let blur_allowed = !self.latency_tracker.borrow().is_blur_downgraded();
 
@@ -693,8 +684,7 @@ impl LyricsView {
         imp.interlude_dots.borrow_mut().clear_interlude(true);
         imp.clock_tracker.borrow_mut().reset();
         imp.scroll_offset.set(0.0);
-        imp.auto_align_suspended.set(false);
-        imp.scroll_end_us.set(None);
+        imp.scroll_resume_us.set(None);
         imp.hovered_line.set(None);
         imp.last_effective_ms.set(0.0);
         imp.last_tick_mono_us.set(None);
@@ -854,13 +844,7 @@ impl LyricsView {
     }
 
     pub fn clear_pointer_hover(&self) {
-        let imp = self.imp();
-        let was_hovering = imp.pointer_hovering.replace(false);
-        let had_line = imp.hovered_line.replace(None).is_some();
-        if was_hovering || had_line || imp.hover_intensity.get() > 0.002 {
-            self.sync_tick_state();
-            self.queue_draw();
-        }
+        self.handle_pointer_motion(None);
     }
 
     pub fn set_render_background(&self, enabled: bool) {
@@ -1028,29 +1012,35 @@ impl LyricsView {
         } else {
             viewport_y.and_then(|y| imp.engine.borrow().hit_test(y).map(|(idx, _)| idx))
         };
-        if imp.hovered_line.replace(hit) != hit || viewport_y.is_none() {
+        let hovering = viewport_y.is_some();
+        let entered_or_left = imp.pointer_hovering.replace(hovering) != hovering;
+        if imp.hovered_line.replace(hit) != hit || entered_or_left {
             self.sync_tick_state();
             self.queue_draw();
-        } else if imp.pointer_hovering.get() && imp.hover_intensity.get() < 0.999 {
-            self.sync_tick_state();
+        }
+    }
+
+    fn reading_target(&self) -> f32 {
+        let imp = self.imp();
+        if imp.pointer_hovering.get() || imp.scroll_resume_us.get().is_some() {
+            1.0
+        } else {
+            0.0
         }
     }
 
     fn handle_scroll_delta(&self, dy: f64) {
         let imp = self.imp();
-        if !imp
-            .engine
-            .borrow()
-            .processed
-            .as_ref()
-            .is_some_and(|p| !p.lines.is_empty())
-        {
+        let engine = imp.engine.borrow();
+        let Some(lyrics) = engine.processed.as_ref().filter(|p| !p.lines.is_empty()) else {
             return;
+        };
+        if !lyrics.is_unsynced {
+            imp.scroll_resume_us.set(Some(
+                glib::monotonic_time() + WHEEL_IDLE_TIMEOUT_US + AUTO_ALIGN_RESUME_DELAY_US,
+            ));
         }
-        let now_us = glib::monotonic_time();
-        imp.auto_align_suspended.set(true);
-        imp.scroll_last_input_us.set(now_us);
-        imp.scroll_end_us.set(Some(now_us + WHEEL_IDLE_TIMEOUT_US));
+        drop(engine);
 
         let step = if dy.abs() < 4.0 { dy * 50.0 } else { dy };
         let next =
@@ -1070,9 +1060,8 @@ impl LyricsView {
         let imp = self.imp();
         let hit = imp.engine.borrow().hit_test(viewport_y);
         if let Some((_idx, target_ms)) = hit {
-            imp.auto_align_suspended.set(false);
             imp.scroll_offset.set(0.0);
-            imp.scroll_end_us.set(None);
+            imp.scroll_resume_us.set(None);
             self.emit_seek_requested(target_ms);
             self.sync_tick_state();
             self.queue_draw();
@@ -1094,18 +1083,10 @@ impl LyricsView {
                 || a.bg_scale.is_moving()
                 || a.main_anim.is_animating()
                 || a.bg_anim.is_animating()
-                || if hovered == Some(i) {
-                    a.hover_alpha < 0.998
-                } else {
-                    a.hover_alpha > 0.002
-                }
+                || a.hover_alpha != if hovered == Some(i) { 1.0 } else { 0.0 }
         });
-        let hover_target = if imp.pointer_hovering.get() {
-            1.0f32
-        } else {
-            0.0f32
-        };
-        let hover_moving = (imp.hover_intensity.get() - hover_target).abs() > 0.002;
+        let hover_target = self.reading_target();
+        let hover_moving = imp.hover_intensity.get() != hover_target;
         let interlude_moving = imp.interlude_dots.borrow().is_animating();
         let bg_animating =
             if let Some(bg) = imp.shared_bg.borrow().as_ref().and_then(|w| w.upgrade()) {
@@ -1123,7 +1104,7 @@ impl LyricsView {
                     && (anims_moving
                         || hover_moving
                         || interlude_moving
-                        || imp.auto_align_suspended.get()
+                        || imp.scroll_resume_us.get().is_some()
                         || in_transition))
                 || bg_animating);
 
@@ -1190,12 +1171,16 @@ impl LyricsView {
             bg_changed = imp.fluid_bg.borrow_mut().step(dt_secs, now_us, is_playing);
         }
 
-        // 3. 检查自动对齐恢复（滚轮空闲 >= 150ms + 500ms）
-        let mono_us = glib::monotonic_time();
-        let can_resume_auto_align = imp
-            .scroll_end_us
+        // Manual reading expires on the frame clock, including when paused.
+        // A long frame alone is not a seek and must not cancel a fresh scroll.
+        let resume_follow = imp
+            .scroll_resume_us
             .get()
-            .is_some_and(|end| mono_us >= end + AUTO_ALIGN_RESUME_DELAY_US);
+            .is_some_and(|deadline| seek_detected || now_us >= deadline);
+        if resume_follow {
+            imp.scroll_resume_us.set(None);
+            imp.scroll_offset.set(0.0);
+        }
 
         // 4. 推进时间线并在状态变化或长间隔恢复时刷新排版目标
         let diff = imp
@@ -1211,22 +1196,9 @@ impl LyricsView {
             .as_ref()
             .is_some_and(|p| p.is_unsynced);
 
-        if diff.has_changed || long_gap {
+        if diff.has_changed || long_gap || resume_follow {
             let snap = imp.timeline.borrow().snapshot().clone();
             let snap_immediately = long_gap;
-
-            let should_resume_auto = !is_unsynced
-                && (diff.is_time_jumped
-                    || ((diff.is_scroll_to_changed || diff.is_interlude_changed)
-                        && !snap.is_focus_on_interlude
-                        && snap.playing_groups.contains(&snap.scroll_to_index)
-                        && imp.auto_align_suspended.get()
-                        && can_resume_auto_align));
-            if should_resume_auto {
-                imp.auto_align_suspended.set(false);
-                imp.scroll_offset.set(0.0);
-                imp.scroll_end_us.set(None);
-            }
 
             if diff.is_interlude_changed
                 || diff.is_scroll_to_changed
@@ -1254,15 +1226,10 @@ impl LyricsView {
         }
 
         // 5. 推进物理弹簧、逐词动效、间奏三点与悬停状态机
-        let hover_target = if imp.pointer_hovering.get() {
-            1.0f32
-        } else {
-            0.0f32
-        };
+        let hover_target = self.reading_target();
         let hover_rate = (1.0 - (-16.0 * dt_secs).exp()) as f32;
         let prev_hover = imp.hover_intensity.get();
         let next_hover = prev_hover + (hover_target - prev_hover) * hover_rate;
-        let hover_moved = (next_hover - prev_hover).abs() > 1e-4;
         imp.hover_intensity
             .set(if (hover_target - next_hover).abs() < 0.002 {
                 hover_target
@@ -1270,6 +1237,7 @@ impl LyricsView {
                 next_hover
             });
 
+        let hover_moved = imp.hover_intensity.get() != prev_hover;
         let hovered_line = if is_unsynced {
             None
         } else {
@@ -1298,7 +1266,6 @@ impl LyricsView {
                 let target_pill = if hovered_line == Some(idx) { 1.0 } else { 0.0 };
                 let prev_pill = anim.hover_alpha;
                 let next_pill = prev_pill + (target_pill - prev_pill) * pill_rate;
-                let pill_mv = (next_pill - prev_pill).abs() > 1e-4;
                 anim.hover_alpha = if (target_pill - next_pill).abs() < 0.002 {
                     target_pill
                 } else {
@@ -1315,7 +1282,8 @@ impl LyricsView {
                     || anim.bg_scale.is_moving()
                     || m_mv
                     || b_mv
-                    || pill_mv
+                    || anim.hover_alpha != prev_pill
+                    || anim.hover_alpha != target_pill
                 {
                     any_anim_moving = true;
                 }
@@ -1336,6 +1304,7 @@ impl LyricsView {
             || hover_moved
             || bg_changed
             || diff.has_changed
+            || resume_follow
         {
             self.queue_draw();
         }
@@ -1349,14 +1318,14 @@ impl LyricsView {
             || (imp.render_background.get()
                 && (active_playing || !imp.fluid_bg.borrow().is_palette_settled()));
 
-        let hover_pending = (imp.hover_intensity.get() - hover_target).abs() > 0.002;
+        let hover_pending = imp.hover_intensity.get() != hover_target;
         if active_playing
             || any_anim_moving
             || interlude_moving
             || hover_moved
             || hover_pending
             || bg_still_animating
-            || imp.auto_align_suspended.get()
+            || imp.scroll_resume_us.get().is_some()
             || glib::monotonic_time() < imp.transition_until_us.get()
         {
             glib::ControlFlow::Continue
@@ -1474,7 +1443,7 @@ impl LyricsView {
             &snap,
             line_count,
             FocusResolveFlags {
-                is_auto_align_suspended: imp.auto_align_suspended.get(),
+                is_auto_align_suspended: imp.scroll_resume_us.get().is_some(),
                 has_bottom_content: false,
                 can_display_interlude,
             },
@@ -1579,6 +1548,20 @@ impl LyricsView {
             let anim = &mut engine.anims[i];
             sync_line_scale(anim, !is_unsynced && imp.is_playing.get(), immediate);
             anim.blur_px = blur_px;
+            anim.opacity = if is_unsynced || is_active {
+                1.0
+            } else {
+                // Fade over six rows from the nearest voice, even when the
+                // lead and harmony overlap. In a gap, follow the scroll anchor.
+                let distance = snap
+                    .highlighted_groups
+                    .iter()
+                    .map(|&active| i.abs_diff(active))
+                    .min()
+                    .unwrap_or_else(|| i.abs_diff(snap.scroll_to_index));
+                let t = distance.min(6) as f32 / 6.0;
+                1.0 - 0.35 * t * t * (3.0 - 2.0 * t)
+            };
             anim.in_brightness_window = in_bw;
             anim.main_anim.set_active(is_active, now_ms, immediate);
             anim.bg_anim.set_active(is_active, now_ms, immediate);
@@ -1633,6 +1616,7 @@ mod tests {
     #[derive(Default, Debug, PartialEq)]
     struct Depth {
         radii: Vec<f32>,
+        opacities: Vec<f32>,
         textures: usize,
     }
 
@@ -1648,6 +1632,9 @@ mod tests {
                 }
             } else if let Some(mask) = node.downcast_ref::<gsk::MaskNode>() {
                 self.collect(mask.source());
+            } else if let Some(opacity) = node.downcast_ref::<gsk::OpacityNode>() {
+                self.opacities.push(opacity.opacity());
+                self.collect(opacity.child());
             } else if let Some(clip) = node.downcast_ref::<gsk::ClipNode>() {
                 self.collect(clip.child());
             } else if let Some(transform) = node.downcast_ref::<gsk::TransformNode>() {
@@ -1664,34 +1651,98 @@ mod tests {
         result
     }
 
+    fn wait_for_frame(ready: &dyn Fn() -> bool) {
+        let start = Instant::now();
+        let context = glib::MainContext::default();
+        while !ready() {
+            assert!(start.elapsed().as_secs() < 3, "no lyrics frame");
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
-    fn inactive_depth_survives_hover_on_another_line() {
+    fn inactive_rows_soften_with_distance_and_recover_while_reading() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 2000);
+            let imp = view.imp();
+            let row_opacity = |progress: f32| {
+                imp.hover_intensity.set(progress);
+                depth(&view).opacities
+            };
+            let rest = row_opacity(0.0);
+            assert_eq!(rest.len(), 2);
+            assert!(1.0 > rest[0] && rest[0] > rest[1] && rest[1] > 0.6);
+            let halfway = row_opacity(0.5);
+            assert!(halfway[1] > rest[1] && halfway[1] < 1.0);
+            assert!(row_opacity(1.0).is_empty());
+        });
+    }
+
+    #[test]
+    fn inactive_depth_fades_across_all_rows_during_hover() {
         crate::run_gtk_test(|| {
             let view = test_lyrics_view(TIMED, 2000);
             let before = depth(&view);
             assert_eq!(before.radii.len(), 2);
             let imp = view.imp();
             let y = imp.engine.borrow().anims[1].pos_y.position() + 20.0;
-            imp.pointer_hovering.set(true);
             view.handle_pointer_motion(Some(y));
             assert_eq!(imp.hovered_line.get(), Some(1));
             for progress in [0.25, 0.5, 1.0, 0.75, 0.0] {
                 imp.hover_intensity.set(progress);
                 imp.engine.borrow_mut().anims[1].hover_alpha = progress;
-                assert_eq!(depth(&view), before, "hover changed depth");
+                let expected = before
+                    .radii
+                    .iter()
+                    .map(|r| r * (1.0 - progress))
+                    .filter(|r| *r > 0.35)
+                    .collect::<Vec<_>>();
+                assert_eq!(depth(&view).radii, expected, "hover progress {progress}");
             }
         });
     }
 
     #[test]
-    fn inactive_depth_survives_manual_scroll() {
+    fn inactive_depth_settles_after_paused_scroll_and_rapid_hover_reversal() {
         crate::run_gtk_test(|| {
             let view = test_lyrics_view(TIMED, 2000);
-            let before = depth(&view);
-            assert_eq!(before.radii.len(), 2);
+            view.set_can_target(false);
+            let window = gtk::Window::builder()
+                .default_width(560)
+                .default_height(800)
+                .opacity(0.0)
+                .child(&view)
+                .build();
+            window.set_visible(true);
+            let imp = view.imp();
+            wait_for_frame(&|| view.is_mapped() && view.width() > 0);
+            let _ = depth(&view);
             view.handle_scroll_delta(1.0);
-            assert!(view.imp().scroll_offset.get() > 0.0);
-            assert_eq!(depth(&view), before, "scroll changed depth");
+            assert!(imp.scroll_offset.get() > 0.0);
+            assert!(imp.scroll_resume_us.get().is_some());
+            // Keep scrolling active even on a heavily loaded test display.
+            imp.scroll_resume_us.set(Some(i64::MAX));
+            view.handle_pointer_motion(Some(0.0));
+            view.clear_pointer_hover();
+            wait_for_frame(&|| imp.hover_intensity.get() == 1.0);
+            assert_eq!(depth(&view), Depth::default());
+            imp.scroll_resume_us.set(Some(glib::monotonic_time()));
+            wait_for_frame(&|| imp.scroll_resume_us.get().is_none());
+            assert_eq!(imp.scroll_offset.get(), 0.0);
+            wait_for_frame(&|| imp.hover_intensity.get() < 0.8);
+            view.handle_pointer_motion(Some(0.0));
+            wait_for_frame(&|| imp.hover_intensity.get() > 0.9);
+            view.clear_pointer_hover();
+            wait_for_frame(&|| imp.hover_intensity.get() < 0.6);
+            view.handle_pointer_motion(Some(0.0));
+            wait_for_frame(&|| imp.tick_id.borrow().is_none());
+            assert_eq!(imp.hover_intensity.get(), 1.0);
+            view.clear_pointer_hover();
+            wait_for_frame(&|| imp.tick_id.borrow().is_none());
+            assert_eq!(imp.hover_intensity.get(), 0.0);
+            assert_eq!(imp.last_effective_ms.get(), 2000.0);
+            window.close();
         });
     }
 
@@ -1731,6 +1782,7 @@ mod tests {
             let view = test_lyrics_view(TIMED, 2000);
             let before = depth(&view);
             assert_eq!(before.radii.len(), 2);
+            view.set_playing(true);
             for _ in 0..6 {
                 view.imp().latency_tracker.borrow_mut().record(5.0);
             }
@@ -1741,6 +1793,12 @@ mod tests {
             for (&radius, &full) in reduced.radii.iter().zip(&before.radii) {
                 assert!(radius > 0.0 && radius < full && radius <= 3.0);
             }
+            view.set_playing(false);
+            assert_eq!(
+                depth(&view),
+                before,
+                "paused lyrics should settle even with no further frames"
+            );
             for _ in 0..60 {
                 view.imp().latency_tracker.borrow_mut().record(1.0);
             }
@@ -1750,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn inactive_depth_reuses_one_cached_row_during_combined_hover_scroll_and_overrun() {
+    fn inactive_depth_bypasses_warm_cache_during_scroll_and_reuses_it_at_rest() {
         crate::run_gtk_test(|| {
             let view = test_lyrics_view(TIMED, 2000);
             let imp = view.imp();
@@ -1773,16 +1831,28 @@ mod tests {
             let warm = depth(&view);
             assert_eq!(warm.textures, 1, "one texture bake per frame");
             assert_eq!(warm.radii, &before.radii[..1]);
-            imp.hover_intensity.set(1.0);
-            imp.engine.borrow_mut().anims[1].hover_alpha = 1.0;
             view.handle_scroll_delta(1.0);
             for _ in 0..6 {
                 imp.latency_tracker.borrow_mut().record(5.0);
             }
+            imp.hover_intensity.set(0.5);
             let mixed = depth(&view);
-            assert_eq!(mixed.textures, 1);
-            assert_eq!(mixed.radii.len(), 1);
-            assert!(mixed.radii[0] > 0.0 && mixed.radii[0] < warm.radii[0]);
+            assert_eq!(mixed.textures, 0);
+            assert_eq!(
+                mixed.radii,
+                before.radii.iter().map(|r| r * 0.5).collect::<Vec<_>>()
+            );
+            imp.hover_intensity.set(1.0);
+            assert_eq!(depth(&view), Depth::default());
+            imp.hover_intensity.set(0.0);
+            assert_eq!(depth(&view), warm);
+
+            // A cached radius from a previous line switch cannot be left
+            // on screen when the clock has stopped and rebaking is suspended.
+            imp.engine.borrow_mut().anims[2].blur_px *= 0.5;
+            let refreshed = depth(&view);
+            assert_eq!(refreshed.textures, 0);
+            assert_eq!(refreshed.radii, [before.radii[0], before.radii[1] * 0.5]);
         });
     }
 
@@ -1793,6 +1863,7 @@ mod tests {
             assert_eq!(depth(&view), Depth::default());
             view.handle_pointer_motion(Some(48.0));
             view.handle_scroll_delta(1.0);
+            assert!(view.imp().scroll_resume_us.get().is_none());
             assert_eq!(depth(&view), Depth::default());
         });
     }
@@ -1816,15 +1887,6 @@ mod tests {
                 .build();
             window.set_visible(true);
             let imp = view.imp();
-            let wait_for_frame = |ready: &dyn Fn() -> bool| {
-                let start = Instant::now();
-                let context = glib::MainContext::default();
-                while !ready() {
-                    assert!(start.elapsed().as_secs() < 3, "no lyrics frame");
-                    context.iteration(false);
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            };
             wait_for_frame(&|| {
                 imp.last_tick_mono_us.get().is_some()
                     && !imp.needs_resume_snap.get()
