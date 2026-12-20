@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use am_core::{
     AudioClockReader, BitPerfectBadge, DynamicPalette, NonBitPerfectReason, PlaybackControlState,
@@ -26,7 +26,7 @@ use crate::player_bar::{
 use crate::seek::{SeekScaleController, SmoothClockSampler};
 use crate::window::UiAction;
 
-/// 播放期间鼠标未悬停控制区时保持显示后的静止自动隐藏延迟（毫秒）。
+/// 全屏页无交互时的控件隐藏延迟（毫秒）。
 pub const CONTROLS_IDLE_HIDE_DELAY_MS: u64 = 2_500;
 
 const COMPACT_COVER_SIDE: i32 = 92;
@@ -244,7 +244,7 @@ pub enum RevealTimerAction {
     Cancel,
 }
 
-/// 全屏歌词页左栏播放控制区「常态沉浸隐藏 + 鼠标交互淡入」纯状态机。
+/// 全屏页顶栏与底栏共享的交互显隐状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlsRevealState {
     is_playing: bool,
@@ -252,6 +252,7 @@ pub struct ControlsRevealState {
     dragging_seek: bool,
     dragging_volume: bool,
     popover_open: bool,
+    drawer_open: bool,
     revealed: bool,
 }
 
@@ -263,6 +264,7 @@ impl Default for ControlsRevealState {
             dragging_seek: false,
             dragging_volume: false,
             popover_open: false,
+            drawer_open: false,
             revealed: true,
         }
     }
@@ -274,11 +276,11 @@ impl ControlsRevealState {
     }
 
     pub fn should_stay_visible(&self) -> bool {
-        !self.is_playing
-            || self.pointer_in_controls
+        self.pointer_in_controls
             || self.dragging_seek
             || self.dragging_volume
             || self.popover_open
+            || self.drawer_open
     }
 
     fn refresh_for_activity(&mut self) -> RevealTimerAction {
@@ -301,11 +303,10 @@ impl ControlsRevealState {
 
     pub fn on_pointer_leave(&mut self) -> RevealTimerAction {
         self.pointer_in_controls = false;
-        if self.should_stay_visible() {
-            self.revealed = true;
-            RevealTimerAction::Cancel
+        if self.revealed {
+            self.refresh_for_activity()
         } else {
-            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+            RevealTimerAction::Keep
         }
     }
 
@@ -314,45 +315,36 @@ impl ControlsRevealState {
             return RevealTimerAction::Keep;
         }
         self.is_playing = playing;
-        if !playing || self.should_stay_visible() {
-            self.revealed = true;
-            RevealTimerAction::Cancel
-        } else {
-            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
-        }
+        self.refresh_for_activity()
     }
 
     pub fn set_dragging_seek(&mut self, dragging: bool) -> RevealTimerAction {
-        self.dragging_seek = dragging;
-        if dragging || self.should_stay_visible() {
-            self.revealed = true;
-            RevealTimerAction::Cancel
-        } else {
-            self.revealed = true;
-            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        if self.dragging_seek == dragging {
+            return RevealTimerAction::Keep;
         }
+        self.dragging_seek = dragging;
+        self.refresh_for_activity()
     }
 
     pub fn set_dragging_volume(&mut self, dragging: bool) -> RevealTimerAction {
-        self.dragging_volume = dragging;
-        if dragging || self.should_stay_visible() {
-            self.revealed = true;
-            RevealTimerAction::Cancel
-        } else {
-            self.revealed = true;
-            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        if self.dragging_volume == dragging {
+            return RevealTimerAction::Keep;
         }
+        self.dragging_volume = dragging;
+        self.refresh_for_activity()
     }
 
     pub fn set_popover_open(&mut self, open: bool) -> RevealTimerAction {
-        self.popover_open = open;
-        if open || self.should_stay_visible() {
-            self.revealed = true;
-            RevealTimerAction::Cancel
-        } else {
-            self.revealed = true;
-            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        if self.popover_open == open {
+            return RevealTimerAction::Keep;
         }
+        self.popover_open = open;
+        self.refresh_for_activity()
+    }
+
+    fn set_drawer_open(&mut self, open: bool) -> RevealTimerAction {
+        self.drawer_open = open;
+        self.refresh_for_activity()
     }
 
     pub fn on_idle_timeout(&mut self) -> bool {
@@ -986,6 +978,7 @@ mod imp {
         pub pending_layout_sync: Cell<bool>,
         pub reveal_state: RefCell<ControlsRevealState>,
         pub idle_hide_source: RefCell<Option<glib::SourceId>>,
+        pub idle_deadline: Cell<Instant>,
         pub last_pointer_xy: Cell<Option<(f64, f64)>>,
         pub clock_reader: RefCell<Option<Arc<dyn AudioClockReader>>>,
         pub clock_sampler: RefCell<SmoothClockSampler>,
@@ -1106,6 +1099,7 @@ mod imp {
                 pending_layout_sync: Cell::new(false),
                 reveal_state: RefCell::new(ControlsRevealState::default()),
                 idle_hide_source: RefCell::new(None),
+                idle_deadline: Cell::new(Instant::now()),
                 last_pointer_xy: Cell::new(None),
                 clock_reader: RefCell::new(None),
                 clock_sampler: RefCell::new(SmoothClockSampler::new()),
@@ -1211,8 +1205,12 @@ mod imp {
             page.set_cursor(None::<&gdk::Cursor>);
             self.clock_sampler.borrow_mut().reset();
             self.has_valid_clock_sample.set(false);
-            self.last_pointer_xy.set(None);
             self.parent_unmap();
+            self.last_pointer_xy.set(None);
+            let mut state = self.reveal_state.borrow_mut();
+            state.pointer_in_controls = false;
+            state.dragging_seek = false;
+            state.dragging_volume = false;
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
@@ -1446,10 +1444,16 @@ impl HesperLyricsPage {
 
         let page_weak = self.downgrade();
         imp.drawer_toggle_button.connect_toggled(move |btn| {
-            if let Some(page) = page_weak.upgrade()
-                && !page.imp().suppress_signals.get()
-            {
-                page.emit_action(UiAction::ToggleQueueDrawer(btn.is_active()));
+            if let Some(page) = page_weak.upgrade() {
+                let action = page
+                    .imp()
+                    .reveal_state
+                    .borrow_mut()
+                    .set_drawer_open(btn.is_active());
+                page.apply_reveal_timer_action(action);
+                if !page.imp().suppress_signals.get() {
+                    page.emit_action(UiAction::ToggleQueueDrawer(btn.is_active()));
+                }
             }
         });
 
@@ -1706,21 +1710,19 @@ impl HesperLyricsPage {
         });
         imp.volume_scale.add_controller(vol_legacy);
 
-        let page_weak_pop = self.downgrade();
-        imp.track_more_popover.connect_visible_notify(move |_| {
-            if let Some(page) = page_weak_pop.upgrade() {
-                page.sync_any_popover_open();
-            }
-        });
-
-        let page_weak_settings_pop = self.downgrade();
-        imp.lyrics_settings_popover
-            .connect_visible_notify(move |_| {
-                if let Some(page) = page_weak_settings_pop.upgrade() {
+        for popover in [
+            &*imp.track_more_popover,
+            &*imp.lyrics_settings_popover,
+            &*imp.volume_popover,
+        ] {
+            let weak = self.downgrade();
+            popover.connect_visible_notify(move |_| {
+                if let Some(page) = weak.upgrade() {
                     page.sync_any_popover_open();
                 }
             });
-
+        }
+        // The quality popover moves between the player bar and this page.
         let page_weak_quality = self.downgrade();
         imp.quality_badge_button.connect_active_notify(move |_| {
             if let Some(page) = page_weak_quality.upgrade() {
@@ -1728,66 +1730,29 @@ impl HesperLyricsPage {
             }
         });
 
-        let page_weak_vol_pop = self.downgrade();
-        imp.volume_popover.connect_visible_notify(move |_| {
-            if let Some(page) = page_weak_vol_pop.upgrade() {
-                page.sync_any_popover_open();
-            }
-        });
-
         let motion_ctrl = gtk::EventControllerMotion::new();
         motion_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let page_weak_enter = self.downgrade();
-        motion_ctrl.connect_enter(move |_, x, y| {
-            if let Some(page) = page_weak_enter.upgrade() {
-                page.imp().last_pointer_xy.set(Some((x, y)));
-                let in_controls = page.point_in_controls_box(x, y);
-                if in_controls
-                    && let Some(lv) = page
-                        .imp()
-                        .lyrics_slot
-                        .first_child()
-                        .and_downcast::<LyricsView>()
-                {
-                    lv.clear_pointer_hover();
-                }
-                let action = page
-                    .imp()
-                    .reveal_state
-                    .borrow_mut()
-                    .on_pointer_motion(in_controls);
-                page.apply_reveal_timer_action(action);
+        let page_weak = self.downgrade();
+        let on_motion = move |_: &gtk::EventControllerMotion, x, y| {
+            let Some(page) = page_weak.upgrade() else {
+                return;
+            };
+            let imp = page.imp();
+            // GTK can re-pick the same point when a widget changes under the pointer.
+            if imp.last_pointer_xy.replace(Some((x, y))) == Some((x, y)) {
+                return;
             }
-        });
-        let page_weak_motion = self.downgrade();
-        motion_ctrl.connect_motion(move |_, x, y| {
-            if let Some(page) = page_weak_motion.upgrade() {
-                let moved = page
-                    .imp()
-                    .last_pointer_xy
-                    .get()
-                    .is_none_or(|(px, py)| (x - px).abs() >= 1.0 || (y - py).abs() >= 1.0);
-                if moved {
-                    page.imp().last_pointer_xy.set(Some((x, y)));
-                    let in_controls = page.point_in_controls_box(x, y);
-                    if in_controls
-                        && let Some(lv) = page
-                            .imp()
-                            .lyrics_slot
-                            .first_child()
-                            .and_downcast::<LyricsView>()
-                    {
-                        lv.clear_pointer_hover();
-                    }
-                    let action = page
-                        .imp()
-                        .reveal_state
-                        .borrow_mut()
-                        .on_pointer_motion(in_controls);
-                    page.apply_reveal_timer_action(action);
-                }
+            let in_controls = page.point_in_controls_box(x, y);
+            if in_controls
+                && let Some(lv) = imp.lyrics_slot.first_child().and_downcast::<LyricsView>()
+            {
+                lv.clear_pointer_hover();
             }
-        });
+            let action = imp.reveal_state.borrow_mut().on_pointer_motion(in_controls);
+            page.apply_reveal_timer_action(action);
+        };
+        motion_ctrl.connect_enter(on_motion.clone());
+        motion_ctrl.connect_motion(on_motion);
         let page_weak_leave = self.downgrade();
         motion_ctrl.connect_leave(move |_| {
             if let Some(page) = page_weak_leave.upgrade() {
@@ -1813,6 +1778,10 @@ impl HesperLyricsPage {
             || imp.lyrics_settings_popover.is_visible()
             || imp.volume_popover.is_visible()
             || imp.quality_badge_button.is_active();
+        // A popdown can cancel a drag before the scale receives its release.
+        if !imp.volume_popover.is_visible() {
+            imp.reveal_state.borrow_mut().dragging_volume = false;
+        }
         let action = imp.reveal_state.borrow_mut().set_popover_open(open);
         self.apply_reveal_timer_action(action);
     }
@@ -1844,6 +1813,7 @@ impl HesperLyricsPage {
         let imp = self.imp();
         self.widget_contains_overlay_point(&*imp.controls_reveal_box, overlay_x, overlay_y)
             || self.widget_contains_overlay_point(&*imp.top_bar, overlay_x, overlay_y)
+            || self.widget_contains_overlay_point(&*imp.quality_badge_button, overlay_x, overlay_y)
     }
 
     pub(crate) fn apply_controls_reveal_visuals(&self) {
@@ -1876,33 +1846,47 @@ impl HesperLyricsPage {
     }
 
     fn apply_reveal_timer_action(&self, action: RevealTimerAction) {
-        let imp = self.imp();
-        self.apply_controls_reveal_visuals();
-        match action {
-            RevealTimerAction::Keep => {}
-            RevealTimerAction::Cancel => {
-                if let Some(src) = imp.idle_hide_source.borrow_mut().take() {
-                    src.remove();
-                }
-            }
-            RevealTimerAction::Arm(delay_ms) => {
-                if let Some(src) = imp.idle_hide_source.borrow_mut().take() {
-                    src.remove();
-                }
-                let page_weak = self.downgrade();
-                let source_id =
-                    glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
-                        if let Some(page) = page_weak.upgrade() {
-                            *page.imp().idle_hide_source.borrow_mut() = None;
-                            let changed = page.imp().reveal_state.borrow_mut().on_idle_timeout();
-                            if changed {
-                                page.apply_controls_reveal_visuals();
-                            }
-                        }
-                    });
-                *imp.idle_hide_source.borrow_mut() = Some(source_id);
-            }
+        if action == RevealTimerAction::Keep {
+            return;
         }
+        let imp = self.imp();
+        if !imp.top_bar.can_target() {
+            self.apply_controls_reveal_visuals();
+        }
+        if let RevealTimerAction::Arm(delay_ms) = action
+            && self.is_mapped()
+        {
+            // Rapid motion only extends the deadline. Keep a single wake-up source.
+            let delay = Duration::from_millis(delay_ms);
+            imp.idle_deadline.set(Instant::now() + delay);
+            if imp.idle_hide_source.borrow().is_none() {
+                self.schedule_idle_check(delay);
+            }
+        } else if let Some(src) = imp.idle_hide_source.borrow_mut().take() {
+            src.remove();
+        }
+    }
+
+    fn schedule_idle_check(&self, delay: Duration) {
+        let page_weak = self.downgrade();
+        let source = glib::timeout_add_local_once(delay, move || {
+            let Some(page) = page_weak.upgrade() else {
+                return;
+            };
+            let imp = page.imp();
+            imp.idle_hide_source.borrow_mut().take();
+            if let Some(remaining) = imp
+                .idle_deadline
+                .get()
+                .checked_duration_since(Instant::now())
+            {
+                // GLib timeouts have millisecond resolution.
+                page.schedule_idle_check(remaining.max(Duration::from_millis(1)));
+            } else if imp.reveal_state.borrow_mut().on_idle_timeout() {
+                page.apply_controls_reveal_visuals();
+            }
+        });
+        *self.imp().idle_hide_source.borrow_mut() = Some(source);
     }
 
     fn sync_seek_tick_state(&self) {
@@ -3194,6 +3178,97 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_idle_timer_ignores_refreshes_and_holds_for_controls_and_drawer() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let page = HesperLyricsPage::new();
+            let imp = page.imp();
+            let snap = playing_snapshot("idle");
+            page.set_track_menu_capabilities(TrackMenuCapabilities::all());
+            page.bind_snapshot(&snap);
+            let host = gtk::Window::builder().child(&page).build();
+            host.present();
+            page.prepare_for_window_size(1280, 800);
+            page.allocate(1280, 800, -1, None);
+            let motion = imp
+                .root_overlay
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .filter_map(|ctrl| ctrl.unwrap().downcast::<gtk::EventControllerMotion>().ok())
+                .find(|ctrl| ctrl.propagation_phase() == gtk::PropagationPhase::Capture)
+                .unwrap();
+            let move_to = |x: f64, y: f64| motion.emit_by_name::<()>("motion", &[&x, &y]);
+            let timer = || {
+                imp.idle_hide_source
+                    .borrow()
+                    .as_ref()
+                    .map(glib::SourceId::as_raw)
+            };
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            move_to(640., 400.);
+            let idle = timer().expect("motion over the content must arm idle hiding");
+            let deadline = imp.idle_deadline.get();
+            page.bind_snapshot(&snap);
+            motion.emit_by_name::<()>("enter", &[&640., &400.]);
+            move_to(640., 400.);
+            assert_eq!(imp.idle_deadline.get(), deadline);
+            move_to(641., 400.);
+            assert_eq!(timer(), Some(idle));
+
+            // Drive the actual GLib timeout without waiting for the full idle delay.
+            page.apply_reveal_timer_action(RevealTimerAction::Cancel);
+            page.apply_reveal_timer_action(RevealTimerAction::Arm(0));
+            for _ in 0..8 {
+                ctx.iteration(false);
+                if timer().is_none() {
+                    break;
+                }
+            }
+            assert!(!page.is_controls_revealed());
+            assert!(!imp.top_bar.can_target() && !imp.controls_reveal_box.can_target());
+            move_to(620., 400.);
+            assert!(page.is_controls_revealed());
+            assert!(imp.top_bar.can_target() && imp.controls_reveal_box.can_target());
+
+            imp.quality_badge_button
+                .set_popover(Some(&gtk::Popover::new()));
+            for button in [
+                &*imp.volume_menu_button,
+                &*imp.lyrics_settings_button,
+                &*imp.track_more_button,
+                &*imp.quality_badge_button,
+            ] {
+                button.popup();
+                assert!(timer().is_none(), "menu must hold controls visible");
+                page.set_queue_drawer_open(true);
+                if button == &*imp.volume_menu_button {
+                    imp.reveal_state.borrow_mut().set_dragging_volume(true);
+                }
+                button.popdown();
+                assert!(timer().is_none(), "drawer must still hold controls visible");
+                page.set_queue_drawer_open(false);
+                assert!(timer().is_some());
+            }
+            for button in [
+                imp.play_pause_button.upcast_ref::<gtk::Widget>(),
+                imp.fullscreen_button.upcast_ref(),
+                imp.quality_badge_button.upcast_ref(),
+            ] {
+                let center = button.compute_bounds(&page).unwrap().center();
+                move_to(center.x().into(), center.y().into());
+                assert!(timer().is_none(), "button hover must hold controls visible");
+                move_to(640., 400.);
+                assert!(timer().is_some());
+            }
+            host.close();
+            assert!(timer().is_none());
+        });
+    }
+
+    #[test]
     fn translation_shortcut_tracks_available_lines_without_resetting_the_preference() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -4263,10 +4338,13 @@ mod tests {
         let mut st = ControlsRevealState::default();
         assert!(st.is_revealed());
 
-        // 暂停态始终常亮不隐藏
-        assert_eq!(st.on_pointer_leave(), RevealTimerAction::Cancel);
-        assert!(!st.on_idle_timeout());
-        assert!(st.is_revealed());
+        // 暂停时静止也可进入沉浸模式。
+        assert_eq!(
+            st.on_pointer_leave(),
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        );
+        assert!(st.on_idle_timeout());
+        assert!(!st.is_revealed());
 
         // 开始播放且鼠标不在控制区 -> 预约 2.5s 自动隐藏
         assert_eq!(
@@ -4300,7 +4378,10 @@ mod tests {
         assert!(!st.is_revealed());
 
         // 暂停恢复显示
-        assert_eq!(st.on_playing_changed(false), RevealTimerAction::Cancel);
+        assert_eq!(
+            st.on_playing_changed(false),
+            RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
+        );
         assert!(st.is_revealed());
     }
 }
