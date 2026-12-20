@@ -17035,6 +17035,8 @@ mod tests {
                 test_frame.set_bottom_scrim_color(Some(scrim));
                 test_frame.set_texture(Some(tex.upcast_ref()));
                 test_frame.set_hexpand(true);
+                test_frame.set_halign(gtk::Align::Fill);
+                test_frame.set_valign(gtk::Align::Fill);
                 test_frame.set_vexpand(true);
                 let host = gtk::Window::new();
                 host.add_css_class("hesper-window");
@@ -17042,21 +17044,15 @@ mod tests {
                 host.set_child(Some(&test_frame));
                 host.set_default_size(517, 497);
                 host.present();
-                let dl = std::time::Instant::now() + Duration::from_millis(200);
-                while std::time::Instant::now() < dl {
-                    if ctx.pending() {
-                        ctx.iteration(false);
-                    } else {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
+                // Snapshot the exact allocation directly. A WidgetPaintable can
+                // still hold an empty or differently sized compositor frame.
                 test_frame.allocate(517, 497, -1, None);
+                assert_eq!((test_frame.width(), test_frame.height()), (517, 497));
                 let snap_odd = gtk::Snapshot::new();
                 snap_odd.scale(1.5, 1.5);
                 snap_odd.append_color(&scrim, &gtk::graphene::Rect::new(0.0, 0.0, 560.0, 540.0));
                 snap_odd.translate(&gtk::graphene::Point::new(20.0, 0.0));
-                let paint = gtk::WidgetPaintable::new(Some(&test_frame));
-                paint.snapshot(&snap_odd, 517.0, 497.0);
+                host.snapshot_child(&test_frame, &snap_odd);
                 if let Some(odd_root) = snap_odd.to_node() {
                     let rendered = renderer.render_texture(
                         &odd_root,
