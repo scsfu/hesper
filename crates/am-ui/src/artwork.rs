@@ -410,7 +410,7 @@ impl HesperArtworkFrame {
         self.queue_resize();
     }
 
-    /// 设定可随容器均匀伸展且保持指定宽高比（如 `1.75:1`）的弹性矩形尺寸（用于搜索页分类浏览网格）。
+    /// 设定可随容器均匀伸展且保持指定宽高比（如 `1.5:1`）的弹性矩形尺寸（用于搜索页分类浏览网格）。
     pub fn set_responsive_dimensions(
         &self,
         min_w: i32,

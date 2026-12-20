@@ -529,6 +529,22 @@ template $HesperWindow: Adw.ApplicationWindow {
                             }
                           }
 
+                          Gtk.Box {
+                            margin-start: 36;
+                            margin-end: 36;
+                            halign: start;
+                            styles ["linked"]
+
+                            Gtk.ToggleButton search_catalog {
+                              label: "Apple Music";
+                              active: true;
+                            }
+                            Gtk.ToggleButton search_library {
+                              label: "Your Library";
+                              group: search_catalog;
+                            }
+                          }
+
                           Gtk.Box search_bar_box {
                             orientation: horizontal;
                             spacing: 0;
@@ -615,35 +631,66 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 hscrollbar-policy: never;
                                 styles ["hesper-main-scroll"]
 
+                                Gtk.Box search_results_cards_box {
+                                  orientation: vertical;
+                                  spacing: 24;
+                                  margin-top: 6;
+                                  margin-bottom: 24;
+                                  margin-start: 36;
+                                  margin-end: 36;
+                                }
+                              };
+                            }
+
+                            Gtk.StackPage {
+                              name: "sign-in";
+                              child: Adw.StatusPage {
+                                title: "Sign In to Browse Your Library";
+                                icon-name: "avatar-default-symbolic";
+                              };
+                            }
+                            Gtk.StackPage {
+                              name: "error";
+                              child: Adw.StatusPage {
+                                title: "Search failed";
+                                description: "Press Enter to try again.";
+                                icon-name: "dialog-warning-symbolic";
+                              };
+                            }
+                            Gtk.StackPage {
+                              name: "loading";
+                              child: Gtk.Spinner {
+                                spinning: true;
+                                halign: center;
+                                valign: center;
+                              };
+                            }
+
+                            Gtk.StackPage {
+                              name: "section";
+                              child: Gtk.ScrolledWindow search_section_scroll {
+                                vexpand: true;
+                                hscrollbar-policy: never;
+                                styles ["hesper-main-scroll"]
+
                                 Gtk.Box {
                                   orientation: vertical;
-                                  spacing: 20;
+                                  spacing: 12;
                                   margin-top: 6;
                                   margin-bottom: 24;
                                   margin-start: 36;
                                   margin-end: 36;
 
-                                  Gtk.Box search_results_songs_section {
-                                    orientation: vertical;
-                                    spacing: 10;
-                                    visible: false;
-
-                                    Gtk.Label {
-                                      label: "Songs";
-                                      xalign: 0.0;
-                                      styles ["hesper-shelf-title"]
-                                    }
-
-                                    Gtk.ListBox search_results_list {
-                                      selection-mode: none;
-                                      styles ["hesper-search-results"]
-                                    }
+                                  Gtk.Label search_section_title {
+                                    xalign: 0;
+                                    styles ["hesper-shelf-title"]
                                   }
-
-                                  Gtk.Box search_results_cards_box {
+                                  Gtk.Box search_section_body {
                                     orientation: vertical;
-                                    spacing: 20;
-                                    visible: false;
+                                  }
+                                  Gtk.Button search_more {
+                                    halign: center;
+                                    label: "Show More Results";
                                   }
                                 }
                               };

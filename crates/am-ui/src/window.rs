@@ -42,7 +42,9 @@ pub use credits::{TrackCreditGroup, TrackCredits, TrackCreditsUpdate};
 mod library_artists;
 mod library_pagination;
 mod queue_row;
+mod search;
 use queue_row::QueueRow;
+pub use search::{SearchMedia, SearchPage, SearchRequest, SearchSection};
 mod track_table;
 use context_menu::{EntityContextMenuState, EntityContextTarget};
 use cover_grid::{CoverGrid, CoverRail};
@@ -970,10 +972,8 @@ pub enum UiAction {
         id: String,
     },
     ClearQueue,
-    SearchSubmitted {
-        query: String,
-        request_id: Uuid,
-    },
+    SearchSubmitted(SearchRequest),
+    OpenAppleMusic(String),
     OpenSearchResult(SearchResultItem),
     RestoreDetail {
         history_id: u64,
@@ -1399,11 +1399,10 @@ impl fmt::Debug for UiAction {
                 .field("history_id", history_id)
                 .field("request", request)
                 .finish(),
-            Self::SearchSubmitted { query, request_id } => f
-                .debug_struct("SearchSubmitted")
-                .field("query", query)
-                .field("request_id", request_id)
-                .finish(),
+            Self::SearchSubmitted(request) => {
+                f.debug_tuple("SearchSubmitted").field(request).finish()
+            }
+            Self::OpenAppleMusic(_) => f.write_str("OpenAppleMusic"),
             Self::LoadHome { force } => f.debug_struct("LoadHome").field("force", force).finish(),
             Self::LoadNew { force, genre_id } => f
                 .debug_struct("LoadNew")
@@ -1783,9 +1782,15 @@ mod imp {
         #[template_child]
         pub search_categories_grid: TemplateChild<CoverGrid>,
         #[template_child]
-        pub search_results_songs_section: TemplateChild<gtk::Box>,
+        pub search_library: TemplateChild<gtk::ToggleButton>,
         #[template_child]
-        pub search_results_list: TemplateChild<gtk::ListBox>,
+        pub search_section_scroll: TemplateChild<gtk::ScrolledWindow>,
+        #[template_child]
+        pub search_section_title: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub search_section_body: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub search_more: TemplateChild<gtk::Button>,
         #[template_child]
         pub search_results_cards_box: TemplateChild<gtk::Box>,
         #[template_child]
@@ -2206,7 +2211,7 @@ mod imp {
         pub collection_complete_album: RefCell<Option<String>>,
         pub collection_artwork_color: Cell<Option<(f64, f64, f64)>>,
         pub current_collection_meta_items: RefCell<(Vec<String>, Vec<String>)>,
-        pub last_submitted_search_query: RefCell<String>,
+        pub(super) search: search::SearchState,
         pub active_library_tab: Cell<LibraryTab>,
         pub signed_in: Cell<bool>,
         pub home_loaded_once: Cell<bool>,
@@ -2321,8 +2326,11 @@ mod imp {
                 search_categories_section: Default::default(),
                 search_categories_heading: Default::default(),
                 search_categories_grid: Default::default(),
-                search_results_songs_section: Default::default(),
-                search_results_list: Default::default(),
+                search_library: Default::default(),
+                search_section_scroll: Default::default(),
+                search_section_title: Default::default(),
+                search_section_body: Default::default(),
+                search_more: Default::default(),
                 search_results_cards_box: Default::default(),
                 home_stack: Default::default(),
                 home_scroll: Default::default(),
@@ -2555,7 +2563,7 @@ mod imp {
                 collection_complete_album: RefCell::new(None),
                 collection_artwork_color: Cell::new(None),
                 current_collection_meta_items: RefCell::new((Vec::new(), Vec::new())),
-                last_submitted_search_query: RefCell::new(String::new()),
+                search: Default::default(),
                 active_library_tab: Cell::new(LibraryTab::Songs),
                 signed_in: Cell::new(false),
                 home_loaded_once: Cell::new(false),
@@ -2907,6 +2915,7 @@ impl HesperWindow {
         for scroller in [
             &imp.search_landing_scroll,
             &imp.search_results_scroll,
+            &imp.search_section_scroll,
             &imp.home_scroll,
             &imp.new_scroll,
             &imp.radio_scroll,
@@ -3208,73 +3217,7 @@ impl HesperWindow {
         wire_jump_btn(&imp.collection_jump_new_btn, SidebarPage::New);
         wire_jump_btn(&imp.collection_jump_search_btn, SidebarPage::Search);
 
-        // 搜索防抖输入、回车即时提交与清空回切「探索发现空态」
-        let win_weak = self.downgrade();
-        imp.search_entry.connect_search_changed(move |entry| {
-            let Some(win) = win_weak.upgrade() else {
-                return;
-            };
-            let imp = win.imp();
-            let query = entry.text().trim().to_string();
-            if query.is_empty() {
-                imp.last_submitted_search_query.borrow_mut().clear();
-                clear_list_box(&imp.search_results_list);
-                clear_box_children(&imp.search_results_cards_box);
-                imp.search_results_songs_section.set_visible(false);
-                imp.search_results_cards_box.set_visible(false);
-                imp.search_results_stack.set_visible_child_name("landing");
-            } else if *imp.last_submitted_search_query.borrow() != query {
-                *imp.last_submitted_search_query.borrow_mut() = query.clone();
-                win.emit_action(UiAction::SearchSubmitted {
-                    query,
-                    request_id: Uuid::new_v4(),
-                });
-            }
-        });
-
-        let win_weak = self.downgrade();
-        imp.search_entry.connect_activate(move |entry| {
-            if let Some(win) = win_weak.upgrade() {
-                let imp = win.imp();
-                let query = entry.text().trim().to_string();
-                if query.is_empty() {
-                    imp.last_submitted_search_query.borrow_mut().clear();
-                    clear_list_box(&imp.search_results_list);
-                    clear_box_children(&imp.search_results_cards_box);
-                    imp.search_results_songs_section.set_visible(false);
-                    imp.search_results_cards_box.set_visible(false);
-                    imp.search_results_stack.set_visible_child_name("landing");
-                } else {
-                    *imp.last_submitted_search_query.borrow_mut() = query.clone();
-                    win.emit_action(UiAction::SearchSubmitted {
-                        query,
-                        request_id: Uuid::new_v4(),
-                    });
-                }
-            }
-        });
-
-        let win_weak = self.downgrade();
-        imp.search_submit_button.connect_clicked(move |_| {
-            if let Some(win) = win_weak.upgrade() {
-                let imp = win.imp();
-                let query = imp.search_entry.text().trim().to_string();
-                if query.is_empty() {
-                    imp.last_submitted_search_query.borrow_mut().clear();
-                    clear_list_box(&imp.search_results_list);
-                    clear_box_children(&imp.search_results_cards_box);
-                    imp.search_results_songs_section.set_visible(false);
-                    imp.search_results_cards_box.set_visible(false);
-                    imp.search_results_stack.set_visible_child_name("landing");
-                } else {
-                    *imp.last_submitted_search_query.borrow_mut() = query.clone();
-                    win.emit_action(UiAction::SearchSubmitted {
-                        query,
-                        request_id: Uuid::new_v4(),
-                    });
-                }
-            }
-        });
+        self.wire_search();
 
         self.wire_detail_headers();
 
@@ -3739,68 +3682,6 @@ impl HesperWindow {
         imp.lyrics_page.set_artwork_texture(texture);
     }
 
-    /// 更新搜索结果列表（歌曲沿用曲目行，专辑/歌单/艺人接入全站 CoverGrid 统一卡片尺寸）。
-    pub fn set_search_results(&self, items: &[SearchResultItem]) {
-        let imp = self.imp();
-        clear_list_box(&imp.search_results_list);
-        clear_box_children(&imp.search_results_cards_box);
-        self.prune_dead_thumb_slots();
-        if items.is_empty() {
-            imp.search_results_songs_section.set_visible(false);
-            imp.search_results_cards_box.set_visible(false);
-            imp.search_results_stack.set_visible_child_name("empty");
-            return;
-        }
-
-        let mut songs = Vec::new();
-        let mut artists = Vec::new();
-        let mut albums = Vec::new();
-        let mut playlists = Vec::new();
-        for item in items {
-            match item.kind {
-                SearchResultKind::Song => songs.push(item.clone()),
-                SearchResultKind::Artist => artists.push(item.clone()),
-                SearchResultKind::Album => albums.push(item.clone()),
-                SearchResultKind::Playlist => playlists.push(item.clone()),
-            }
-        }
-
-        imp.search_results_songs_section
-            .set_visible(!songs.is_empty());
-        if !songs.is_empty() {
-            self.append_catalog_result_rows(
-                &imp.search_results_list,
-                &songs,
-                UiAction::OpenSearchResult,
-            );
-        }
-
-        let mut has_cards = false;
-        for (heading, group) in [
-            ("Artists", artists),
-            ("Albums", albums),
-            ("Playlists", playlists),
-        ] {
-            if group.is_empty() {
-                continue;
-            }
-            has_cards = true;
-            let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
-            let title = gtk::Label::builder()
-                .label(am_core::tr(heading))
-                .xalign(0.0)
-                .build();
-            title.add_css_class("hesper-shelf-title");
-            let grid: CoverGrid = glib::Object::new();
-            self.append_square_cover_cards(&grid, &group, UiAction::OpenSearchResult);
-            section.append(&title);
-            section.append(&grid);
-            imp.search_results_cards_box.append(&section);
-        }
-        imp.search_results_cards_box.set_visible(has_cards);
-        imp.search_results_stack.set_visible_child_name("list");
-    }
-
     fn library_tab_widgets(
         &self,
         tab: LibraryTab,
@@ -4044,6 +3925,9 @@ impl HesperWindow {
         let was_signed_in = imp.signed_in.replace(signed_in);
         if was_signed_in != signed_in {
             self.clear_artist_menu_state();
+            if imp.search_library.is_active() {
+                self.submit_search(true);
+            }
         }
         if signed_in {
             if imp.home_shelves_box.first_child().is_some() || !imp.home_loaded_once.get() {
@@ -4201,7 +4085,7 @@ impl HesperWindow {
             .set_visible_child_name(if is_empty { "empty" } else { "content" });
     }
 
-    /// 搜索分类与搜索结果共用列宽，分类封面保留 1.75:1 的比例。
+    /// 搜索分类与搜索结果共用列宽，分类封面保留 1.5:1 的比例。
     pub fn set_search_landing(&self, vm: &SearchLandingViewModel) {
         let imp = self.imp();
         self.prune_dead_thumb_slots();
@@ -6941,7 +6825,8 @@ impl HesperWindow {
 
     fn can_navigate_back(&self) -> bool {
         let imp = self.imp();
-        !imp.nav_history.borrow().is_empty()
+        self.in_search_section()
+            || !imp.nav_history.borrow().is_empty()
             || matches!(
                 &*imp.current_page.borrow(),
                 SidebarPage::Artist
@@ -7592,7 +7477,7 @@ impl HesperWindow {
             SidebarPage::Search => {
                 imp.content_stack.set_visible_child_name("search");
                 imp.content_nav_page.set_title("Search");
-                imp.header_title.set_subtitle("Search Catalog");
+                imp.header_title.set_subtitle(am_core::tr("Search"));
                 if !preserve_history {
                     self.emit_action(UiAction::LoadSearchLanding { force: false });
                 }
@@ -7883,6 +7768,10 @@ impl HesperWindow {
     /// 返回上一浏览页面（支持多级 `LibraryArtists -> Artist -> Collection` 返回栈）。
     pub fn navigate_back(&self) {
         let imp = self.imp();
+        if self.in_search_section() {
+            self.close_search_section();
+            return;
+        }
         let popped = imp.nav_history.borrow_mut().pop();
         if let Some((target, request)) = popped {
             let top_songs = target == SidebarPage::ArtistTopSongs;
@@ -8653,6 +8542,7 @@ impl HesperWindow {
 
             if item.kind == SearchResultKind::Song {
                 row.add_css_class("hesper-song-action-row");
+                self.register_track_row_widget(&item.id, row.upcast_ref());
                 let thumb = self.create_track_row_thumb(&item.id, item.artwork_url.as_deref());
                 row.add_prefix(&self.build_track_star_lead(&item.id, &thumb));
             } else if item.artwork_url.is_some() {
@@ -8887,7 +8777,7 @@ impl HesperWindow {
 
     fn build_category_card_button(&self, cat: &BrowseCategoryViewModel) -> gtk::Button {
         let frame = HesperArtworkFrame::new();
-        frame.set_responsive_dimensions(COVER_MIN_SIDE, 216, 1, 124, Some(1.75));
+        frame.set_responsive_dimensions(COVER_MIN_SIDE, 216, 1, 144, Some(1.5));
         frame.add_css_class("hesper-category-card-frame");
         frame.set_hexpand(true);
         frame.set_halign(gtk::Align::Fill);
@@ -9155,6 +9045,15 @@ impl HesperWindow {
         make_action: fn(SearchResultItem) -> UiAction,
     ) {
         grid.add_css_class("hesper-cover-grid");
+        self.append_cover_buttons(grid.upcast_ref(), items, make_action);
+    }
+
+    fn append_cover_buttons(
+        &self,
+        grid: &gtk::Box,
+        items: &[SearchResultItem],
+        make_action: fn(SearchResultItem) -> UiAction,
+    ) {
         for item in items {
             let item_clone = item.clone();
             let (btn, thumb) = self.build_cover_card_button_with_frame(
@@ -9164,6 +9063,9 @@ impl HesperWindow {
                 CardGeometry::GridSquare,
                 move || make_action(item_clone.clone()),
             );
+            if item.kind == SearchResultKind::Artist {
+                thumb.add_css_class("hesper-search-avatar");
+            }
             if matches!(
                 item.kind,
                 SearchResultKind::Album | SearchResultKind::Playlist
@@ -10845,6 +10747,15 @@ impl HesperWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_search_widget<T: IsA<gtk::Widget>>(widget: &impl IsA<gtk::Widget>) -> Option<T> {
+        let widget = widget.as_ref();
+        if let Ok(child) = widget.clone().downcast::<T>() {
+            return Some(child);
+        }
+        std::iter::successors(widget.first_child(), WidgetExt::next_sibling)
+            .find_map(|child| find_search_widget::<T>(&child))
+    }
     use am_core::AtomicClockStore;
 
     #[test]
@@ -13227,10 +13138,8 @@ mod tests {
                     track_row: None,
                 },
             ]);
-            let search_row = win
-                .imp()
-                .search_results_list
-                .row_at_index(0)
+            let search_row = find_search_widget::<gtk::ListBox>(&*win.imp().search_results_cards_box)
+                .unwrap().row_at_index(0)
                 .expect("first search row")
                 .downcast::<adw::ActionRow>()
                 .expect("ActionRow");
@@ -15009,7 +14918,7 @@ mod tests {
             });
             assert!(win.imp().radio_guest_banner.property::<bool>("visible"));
 
-            // Search 空态（动态列宽的类别浏览网格 1.75:1 HeightForWidth，无 Trending Songs） -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
+            // Search 空态（动态列宽的类别浏览网格 1.5:1 HeightForWidth，无 Trending Songs） -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
             win.imp().search_entry.set_text("");
             win.set_search_landing(&SearchLandingViewModel {
                 categories: vec![BrowseCategoryViewModel {
@@ -15039,7 +14948,7 @@ mod tests {
                 .and_downcast::<HesperArtworkFrame>()
                 .expect("category artwork frame");
             assert_eq!(cat_frame.request_mode(), gtk::SizeRequestMode::HeightForWidth);
-            assert_eq!(cat_frame.measure(gtk::Orientation::Vertical, 210).0, 120);
+            assert_eq!(cat_frame.measure(gtk::Orientation::Vertical, 210).0, 140);
             assert_eq!(
                 win.imp().search_results_stack.visible_child_name().as_deref(),
                 Some("landing")
@@ -18557,7 +18466,7 @@ mod tests {
                 );
                 assert_eq!(category.0, albums_metrics.0);
                 assert_eq!(category.3, albums_metrics.3);
-                assert!((category.0 / 1.75 - category.1).abs() <= 0.5);
+                assert!((category.0 / 1.5 - category.1).abs() <= 0.5);
                 assert!(
                     (albums_metrics.0 - albums_metrics.1).abs() <= 0.5,
                     "albums artwork must remain square at {content_w}px: {albums_metrics:?}"
@@ -18734,14 +18643,12 @@ mod tests {
             imp.content_stack.allocate(1120, 760, -1, None);
             drain();
 
-            let songs = imp
-                .search_results_list
-                .compute_bounds(&*imp.content_stack)
-                .unwrap();
+            let list = find_search_widget::<gtk::ListBox>(&*imp.search_results_cards_box).unwrap();
+            let songs = list.compute_bounds(&*imp.content_stack).unwrap();
             assert_eq!(songs.x(), TRACK_TABLE_CONTENT_MARGIN as f32);
             assert_eq!(1120.0 - songs.x() - songs.width(), songs.x());
-            assert!(!imp.search_results_list.has_css_class("boxed-list"));
-            let row = imp.search_results_list.row_at_index(0).unwrap();
+            assert!(!list.has_css_class("boxed-list"));
+            let row = list.row_at_index(0).unwrap();
             let header = row.first_child().unwrap();
             let bounds = header.compute_bounds(&row).unwrap();
             assert_eq!(bounds.x(), 0.0);
@@ -18759,15 +18666,8 @@ mod tests {
                     assert_eq!(part.center().y(), entry_b.height() / 2.0);
                 }
             }
-            let cards_section = imp
-                .search_results_cards_box
-                .first_child()
-                .and_downcast::<gtk::Box>()
-                .expect("Albums section in search_results_cards_box");
-            let search_grid = cards_section
-                .last_child()
-                .and_downcast::<CoverGrid>()
-                .expect("Search results CoverGrid");
+            let search_grid = find_search_widget::<CoverRail>(&*imp.search_results_cards_box)
+                .expect("album rail");
             let search_card = search_grid
                 .first_child()
                 .and_downcast::<gtk::Button>()

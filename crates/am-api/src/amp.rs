@@ -19,7 +19,9 @@ use crate::auth::{
 mod credits;
 #[path = "amp/performance.rs"]
 mod performance;
+mod search;
 pub use credits::{CreditArtist, CreditGroup, SongCredits};
+pub use search::{CatalogSearchResults, SearchMedia, SearchSection};
 
 pub type HttpClient = Client;
 
@@ -184,15 +186,6 @@ pub struct CatalogCollection {
     pub can_delete: Option<bool>,
     pub catalog_id: Option<String>,
     pub is_favorite_songs: bool,
-}
-
-/// Apple Music 目录多类型搜索结果（曲目 / 专辑 / 歌单 / 艺人）。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CatalogSearchResults {
-    pub songs: Vec<CatalogSong>,
-    pub albums: Vec<CatalogCollectionSummary>,
-    pub playlists: Vec<CatalogCollectionSummary>,
-    pub artists: Vec<LibraryArtistSummary>,
 }
 
 /// 搜索空态分类卡片的跳转目标。
@@ -723,7 +716,7 @@ impl<S: SecretStorage> AmpClient<S> {
             .append_pair("extend", "extendedAssetUrls");
 
         let json = self.get_json_with_auth(url.as_str(), false).await?;
-        parse_search_results_json(&json)
+        search::parse_search_results_json(&json, false, 0, limit)
     }
 
     /// 拉取搜索空态「类别浏览」彩色分类卡片（跳过外部外链与 `grouping/170872` 音乐视频分组）。
@@ -3460,34 +3453,6 @@ fn parse_song_primary_artist_id(v: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn parse_search_results_json(v: &Value) -> Result<CatalogSearchResults, AmpError> {
-    let songs = parse_search_songs_json(v)?;
-    let albums = parse_collection_array_json(
-        v.pointer("/results/albums/data").and_then(Value::as_array),
-        CatalogCollectionKind::Album,
-    );
-    let playlists = parse_collection_array_json(
-        v.pointer("/results/playlists/data")
-            .and_then(Value::as_array),
-        CatalogCollectionKind::Playlist,
-    );
-    let artists = v
-        .pointer("/results/artists/data")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(parse_catalog_artist_summary)
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(CatalogSearchResults {
-        songs,
-        albums,
-        playlists,
-        artists,
-    })
-}
-
 fn parse_collection_array_json(
     arr: Option<&Vec<Value>>,
     kind: CatalogCollectionKind,
@@ -4133,7 +4098,7 @@ fn parse_library_song_node(root: &Value, item: &Value) -> Result<CatalogSong, Am
     })
 }
 
-fn library_page<T>(v: &Value, items: Vec<T>, offset: u32, limit: u32) -> LibraryPage<T> {
+fn page_next_offset(v: &Value, offset: u32) -> Option<u32> {
     let total = v.pointer("/meta/total").and_then(Value::as_u64);
     let next = non_empty_str(v.get("next"));
     let server_offset = next
@@ -4146,13 +4111,18 @@ fn library_page<T>(v: &Value, items: Vec<T>, offset: u32, limit: u32) -> Library
     // Filtered resources still occupy a slot in the server's original page.
     let raw_count = v.get("data").and_then(Value::as_array).map_or(0, Vec::len);
     let next_by_count = offset.saturating_add(raw_count as u32);
-    let next_offset = if let Some(server_offset) = server_offset {
+    if let Some(server_offset) = server_offset {
         (server_offset > offset).then_some(server_offset)
     } else {
         (next_by_count > offset
             && (next.is_some() || total.is_some_and(|total| u64::from(next_by_count) < total)))
         .then_some(next_by_count)
-    };
+    }
+}
+
+fn library_page<T>(v: &Value, items: Vec<T>, offset: u32, limit: u32) -> LibraryPage<T> {
+    let total = v.pointer("/meta/total").and_then(Value::as_u64);
+    let next_offset = page_next_offset(v, offset);
     LibraryPage {
         items,
         offset,
@@ -6649,7 +6619,8 @@ track_gr128.m3u8
             }"#,
         )
         .unwrap();
-        let search = parse_search_results_json(&search_json).expect("search results");
+        let search =
+            search::parse_search_results_json(&search_json, false, 0, 25).expect("search results");
         assert_eq!(search.songs.len(), 1);
         assert_eq!(
             search.songs[0].artwork_url.as_deref(),

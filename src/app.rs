@@ -15,7 +15,7 @@ use am_api::amp::{
     AmpClient, AmpError, ArtistDetail, BrowseCategory, BrowseCategoryTarget, CatalogCollectionKind,
     CatalogCollectionSummary, CatalogSearchResults, CatalogSong, DiscoveryItem, DiscoveryItemKind,
     DiscoveryShelf, HomePageData, HttpClient, NewPageData, RadioPageData, RatingResourceKind,
-    SearchLandingData, SongRating, default_http_client,
+    SearchLandingData, SearchSection as ApiSection, SongRating, default_http_client,
 };
 #[cfg(feature = "online")]
 use am_api::auth::{
@@ -47,16 +47,17 @@ use am_ui::window::TrackCreditsUpdate;
 use am_ui::{
     AlbumDetailViewModel, ArtistLatestReleaseViewModel, ArtistLink, AuthTokenState,
     BrowseCategoryViewModel, DiscoveryShelfViewModel, GenreChipViewModel, LibraryTrackRowMetadata,
-    TrackRowMetadata, WrapperHealthState, decode_thumbnail_rgba_with_palette,
-    palette::extract_playback_artwork,
+    SearchMedia, SearchSection, TrackRowMetadata, WrapperHealthState,
+    decode_thumbnail_rgba_with_palette, palette::extract_playback_artwork,
 };
 use am_ui::{
     ArtistDetailViewModel, AuthStatus, BrowseCategoryTargetUi, BrowseDrilldownViewModel,
     CollectionViewModel, DiscoveryCardItem, DiscoveryCardKind, EntityRatingKind, HesperWindow,
     HomePageViewModel, LibraryTab, LibraryViewModel, NewPageViewModel, OffsetState, PalettePair,
-    RadioPageViewModel, SearchLandingViewModel, SearchResultItem, SearchResultKind, SidebarPage,
-    SidebarPlaylistItem, TrackCredits, TrackListItem, TrackMenuCapabilities, TrackQualityState,
-    UiAction, WrapperHealth, present_hires_guide_dialog, validate_wrapper_loopback_url,
+    RadioPageViewModel, SearchLandingViewModel, SearchPage, SearchRequest, SearchResultItem,
+    SearchResultKind, SidebarPage, SidebarPlaylistItem, TrackCredits, TrackListItem,
+    TrackMenuCapabilities, TrackQualityState, UiAction, WrapperHealth, present_hires_guide_dialog,
+    validate_wrapper_loopback_url,
 };
 use gtk4 as gtk;
 use gtk4::{gdk, glib, prelude::*};
@@ -195,10 +196,7 @@ enum SleepTimerMode {
 /// GLib UI 主线程发往 Tokio 后台协调器的业务消息。
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
 enum BackendAction {
-    SearchSubmitted {
-        query: String,
-        request_id: [u8; 16],
-    },
+    SearchSubmitted(SearchRequest),
     OpenSearchResult(SearchResultItem),
     LoadLibrary {
         tab: LibraryTab,
@@ -699,8 +697,7 @@ enum UiUpdate {
     },
     SearchResults {
         request_id: [u8; 16],
-        items: Vec<SearchResultItem>,
-        status: String,
+        result: Result<Box<SearchPage>, String>,
     },
     LibraryLoaded(LibraryViewModel),
     LibraryArtistLoaded {
@@ -928,7 +925,6 @@ struct UiBridgeState {
     artist_favorite_changes: HashMap<String, bool>,
     detail_history: HashMap<u64, (DetailTarget, SearchResultItem, SidebarPage)>,
     last_error_key: Option<String>,
-    last_search_req: Option<[u8; 16]>,
     current_lyrics_generation: u64,
     sleep_timer_label: Option<String>,
 }
@@ -1294,14 +1290,31 @@ fn wire_glib_event_loops(
                 UiAction::SetStrictBitPerfect(strict) => {
                     let _ = ctrl_act.try_send(PlaybackCommand::SetStrictBitPerfect(strict));
                 }
-                UiAction::SearchSubmitted { query, request_id } => {
-                    let req_bytes = request_id.into_bytes();
-                    state_act.borrow_mut().last_search_req = Some(req_bytes);
-                    win.set_status_text(&format!("Searching \"{query}\"…"));
-                    let _ = backend_act.try_send(BackendAction::SearchSubmitted {
-                        query,
-                        request_id: req_bytes,
-                    });
+                UiAction::SearchSubmitted(request) => {
+                    win.set_status_text(am_core::tr("Searching…"));
+                    let id = request.request_id.into_bytes();
+                    if backend_act
+                        .try_send(BackendAction::SearchSubmitted(request))
+                        .is_err()
+                    {
+                        win.complete_search(id, Err(am_core::tr("Search failed").to_owned()));
+                    }
+                }
+                UiAction::OpenAppleMusic(url) => {
+                    if url.starts_with("https://music.apple.com/") {
+                        let weak = win.downgrade();
+                        gtk::UriLauncher::new(&url).launch(
+                            Some(&win),
+                            gtk::gio::Cancellable::NONE,
+                            move |result| {
+                                if let Err(e) = result
+                                    && let Some(win) = weak.upgrade()
+                                {
+                                    win.show_toast(e.message());
+                                }
+                            },
+                        );
+                    }
                 }
                 UiAction::RestoreDetail {
                     history_id,
@@ -2211,15 +2224,17 @@ fn wire_glib_event_loops(
                     }
                     win.set_playback_position_ms(seek_ms, duration_ms);
                 }
-                UiUpdate::SearchResults {
-                    request_id,
-                    items,
-                    status,
-                } => {
-                    let expected = state_upd.borrow().last_search_req;
-                    if expected.is_none() || expected == Some(request_id) {
-                        win.set_search_results(&items);
-                        win.set_status_text(&status);
+                UiUpdate::SearchResults { request_id, result } => {
+                    let ids = result.as_ref().map(|page| page.items.iter()
+                        .filter(|item| item.kind == SearchResultKind::Song)
+                        .map(|item| item.id.clone()).collect::<Vec<_>>()).unwrap_or_default();
+                    let status = match &result {
+                        Ok(_) => am_core::tr("Search"),
+                        Err(_) => am_core::tr("Search failed"),
+                    };
+                    if win.complete_search(request_id, result.map(|page| *page)) {
+                        win.set_status_text(status);
+                        state_upd.borrow().request_track_row_sync(&backend_for_updates, ids.into_iter(), true);
                     }
                 }
                 UiUpdate::LibraryLoaded(vm) => {
@@ -2999,6 +3014,10 @@ async fn run_backend_coordinator(
     );
     #[cfg_attr(not(feature = "online"), allow(unused_mut))]
     let mut search_song_cache: HashMap<String, QueueTrack> = HashMap::new();
+    // A new search drops the previous HTTP future. Poll it alongside playback,
+    // so a slow storefront never blocks the coordinator's transport commands.
+    let mut search_job: std::pin::Pin<Box<dyn Future<Output = SearchOutcome> + Send>> =
+        Box::pin(std::future::pending());
     #[cfg_attr(not(feature = "online"), allow(unused_mut))]
     #[cfg(feature = "online")]
     let mut search_kind_cache: HashMap<String, SearchResultKind> = HashMap::new();
@@ -4437,6 +4456,22 @@ async fn run_backend_coordinator(
                 let _ = radio_outcome;
             }
 
+            outcome = &mut search_job => {
+                search_job = Box::pin(std::future::pending());
+                #[cfg(feature = "online")]
+                {
+                    let result = outcome.result.map(|data| {
+                        Box::new(search_results_to_ui(
+                            data, !wrapper_state.is_authenticated_online(),
+                            &mut search_song_cache, &mut search_kind_cache,
+                        ))
+                    }).map_err(|err| format!("{}: {err}", am_core::tr("Search failed")));
+                    let _ = ui_tx.send(UiUpdate::SearchResults { request_id: outcome.request_id, result }).await;
+                }
+                #[cfg(not(feature = "online"))]
+                let _ = outcome;
+            }
+
             Some(sl_outcome) = search_landing_rx.recv() => {
                 #[cfg(feature = "online")]
                 {
@@ -4993,43 +5028,22 @@ async fn run_backend_coordinator(
                         let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
                         break;
                     }
-                    BackendAction::SearchSubmitted { query, request_id } => {
+                    BackendAction::SearchSubmitted(request) => {
+                        let request_id = request.request_id.into_bytes();
                         #[cfg(feature = "online")]
-                        if let Some(amp) = amp_client.as_ref() {
-                            match amp.search_catalog(&storefront, &query, 20).await {
-                                Ok(res) => {
-                                    let preview_mode = !wrapper_state.is_authenticated_online();
-                                    let items = search_results_to_ui(
-                                        &res,
-                                        preview_mode,
-                                        &mut search_song_cache,
-                                        &mut search_kind_cache,
-                                    );
-                                    let count = items.len();
-                                    let _ = ui_tx.send(UiUpdate::SearchResults {
-                                        request_id,
-                                        items,
-                                        status: format!("Found {count} results for \"{query}\""),
-                                    }).await;
-                                }
-                                Err(e) => {
-                                    let _ = ui_tx.send(UiUpdate::Toast(format!("Search failed: {e}"))).await;
-                                    let _ = ui_tx.send(UiUpdate::SearchResults {
-                                        request_id,
-                                        items: Vec::new(),
-                                        status: format!("Search failed: {e}"),
-                                    }).await;
-                                }
-                            }
+                        if let Some(amp) = amp_client.clone() {
+                            let sf = storefront.clone();
+                            search_job = Box::pin(async move {
+                                let section = request.section.and_then(api_search_section);
+                                let result = amp.search_page(&sf, &request.query, request.library,
+                                    section, request.offset, 20).await;
+                                SearchOutcome { request_id, result }
+                            });
+                            continue;
                         }
-                        #[cfg(not(feature = "online"))]
-                        {
-                            let _ = ui_tx.send(UiUpdate::SearchResults {
-                                request_id,
-                                items: Vec::new(),
-                                status: format!("Online search unavailable (built without online feature) for \"{query}\""),
-                            }).await;
-                        }
+                        let _ = ui_tx.send(UiUpdate::SearchResults {
+                            request_id, result: Err("Online search unavailable".to_owned()),
+                        }).await;
                     }
                     BackendAction::OpenSearchResult(item) => {
                         if let Some(track) = search_song_cache.get(&item.id).cloned() {
@@ -10178,6 +10192,14 @@ struct RadioFetchOutcome {
 }
 
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
+struct SearchOutcome {
+    #[cfg(feature = "online")]
+    request_id: [u8; 16],
+    #[cfg(feature = "online")]
+    result: Result<CatalogSearchResults, AmpError>,
+}
+
+#[cfg_attr(not(feature = "online"), allow(dead_code))]
 struct SearchLandingOutcome {
     request_seq: u64,
     #[cfg(feature = "online")]
@@ -13826,12 +13848,31 @@ async fn resolve_track_related(
 }
 
 #[cfg(feature = "online")]
+const SEARCH_SECTIONS: [(SearchSection, ApiSection); 7] = [
+    (SearchSection::Songs, ApiSection::Songs),
+    (SearchSection::Albums, ApiSection::Albums),
+    (SearchSection::Artists, ApiSection::Artists),
+    (SearchSection::Playlists, ApiSection::Playlists),
+    (SearchSection::Stations, ApiSection::Stations),
+    (SearchSection::RadioEpisodes, ApiSection::RadioEpisodes),
+    (SearchSection::MusicVideos, ApiSection::MusicVideos),
+];
+
+#[cfg(feature = "online")]
+fn api_search_section(section: SearchSection) -> Option<ApiSection> {
+    SEARCH_SECTIONS
+        .iter()
+        .find(|(ui, _)| *ui == section)
+        .map(|(_, api)| *api)
+}
+
+#[cfg(feature = "online")]
 fn search_results_to_ui(
-    results: &CatalogSearchResults,
+    results: CatalogSearchResults,
     preview_mode: bool,
     song_cache: &mut HashMap<String, QueueTrack>,
     kind_cache: &mut HashMap<String, SearchResultKind>,
-) -> Vec<SearchResultItem> {
+) -> SearchPage {
     let mut out = Vec::new();
     for song in &results.songs {
         let q = QueueTrack::from_catalog_song(song);
@@ -13846,7 +13887,10 @@ fn search_results_to_ui(
             audio_traits: song.audio_traits.clone(),
             duration_ms: Some(song.duration_ms),
             preview_only: preview_mode,
-            track_row: None,
+            track_row: Some(LibraryTrackRowMetadata {
+                album: song.album_name.clone(),
+                row_metadata: catalog_track_row_metadata(song),
+            }),
         });
     }
     for artist in &results.artists {
@@ -13896,7 +13940,53 @@ fn search_results_to_ui(
             track_row: None,
         });
     }
-    out
+    let top = results
+        .top
+        .into_iter()
+        .filter_map(|(section, id)| {
+            let kind = match section {
+                ApiSection::Artists => SearchResultKind::Artist,
+                ApiSection::Albums => SearchResultKind::Album,
+                ApiSection::Songs => SearchResultKind::Song,
+                _ => return None,
+            };
+            Some((kind, id))
+        })
+        .collect();
+    let media = [
+        (SearchSection::RadioEpisodes, results.radio_episodes),
+        (SearchSection::Stations, results.stations),
+        (SearchSection::MusicVideos, results.music_videos),
+    ]
+    .into_iter()
+    .filter(|(_, items)| !items.is_empty())
+    .map(|(section, items)| {
+        (
+            section,
+            items
+                .into_iter()
+                .map(|m| SearchMedia {
+                    id: m.id,
+                    title: m.title,
+                    subtitle: m.subtitle,
+                    artwork_url: m.artwork_url,
+                    url: m.url,
+                    playable: m.playable,
+                })
+                .collect(),
+        )
+    })
+    .collect();
+    let next = SEARCH_SECTIONS
+        .iter()
+        .filter_map(|(ui, api)| results.next_offsets.get(api).map(|offset| (*ui, *offset)))
+        .collect();
+    SearchPage {
+        items: out,
+        top,
+        media,
+        next,
+    }
 }
 
 #[cfg(feature = "online")]

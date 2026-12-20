@@ -60,9 +60,9 @@ pub use window::{
     BrowseCategoryViewModel, BrowseDrilldownViewModel, CollectionViewModel, DiscoveryCardItem,
     DiscoveryCardKind, DiscoveryShelfViewModel, EntityRatingKind, GenreChipViewModel, HesperWindow,
     HomePageViewModel, LibraryTab, LibraryTrackRowMetadata, LibraryViewModel, NewPageViewModel,
-    RadioPageViewModel, SearchLandingViewModel, SearchResultItem, SearchResultKind, SidebarPage,
-    SidebarPlaylistItem, TrackCreditGroup, TrackCredits, TrackListItem, TrackRowMetadata, UiAction,
-    build_plain_toast,
+    RadioPageViewModel, SearchLandingViewModel, SearchMedia, SearchPage, SearchRequest,
+    SearchResultItem, SearchResultKind, SearchSection, SidebarPage, SidebarPlaylistItem,
+    TrackCreditGroup, TrackCredits, TrackListItem, TrackRowMetadata, UiAction, build_plain_toast,
 };
 
 pub const RESOURCE_PREFIX: &str = "/io/github/scsfu/Hesper";

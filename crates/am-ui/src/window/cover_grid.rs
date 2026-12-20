@@ -110,6 +110,8 @@ mod imp {
         #[property(get, set = Self::set_max_columns, minimum = 1, default = COVER_CARD_MAX_COLUMNS)]
         max_columns: Cell<i32>,
         #[property(get, construct_only)]
+        min_column_width: Cell<i32>,
+        #[property(get, construct_only)]
         artist_pane: Cell<bool>,
     }
 
@@ -118,6 +120,7 @@ mod imp {
             Self {
                 column_spacing: Cell::new(COVER_CARD_COLUMN_SPACING),
                 max_columns: Cell::new(COVER_CARD_MAX_COLUMNS),
+                min_column_width: Cell::new(0),
                 artist_pane: Cell::new(false),
             }
         }
@@ -363,6 +366,19 @@ impl CoverGrid {
     }
 
     fn column_geometry(&self, width: i32) -> Columns {
+        if self.min_column_width() > 0 {
+            // Horizontal search cards and grouped song lists use the same
+            // height-for-width layout with wider, bounded column counts.
+            let gap = self.column_spacing();
+            let count =
+                ((width + gap) / (self.min_column_width() + gap)).clamp(1, self.max_columns());
+            let card = ((width - (count - 1) * gap) / count).max(1);
+            return Columns {
+                count: count as usize,
+                card,
+                gap_space: width - count * card,
+            };
+        }
         cover_column_geometry(
             width,
             self.column_spacing(),
