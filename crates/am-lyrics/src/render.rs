@@ -226,6 +226,7 @@ pub fn prepare_blurred_line_caches(
     };
     let content_w = engine.content_width;
     let main_font_px = engine.main_font_px;
+    let narrow_fullscreen = engine.is_narrow_fullscreen();
     let has_duet = proc_lyrics.has_duet_line;
     let mut bakes = 0usize;
 
@@ -281,6 +282,7 @@ pub fn prepare_blurred_line_caches(
                 0.0
             };
             let anchor_y = cached.main_center(main_font_px);
+            let scale_x = if narrow_fullscreen { 1.0 } else { main_scale };
             let pad = (gtk_blur_radius * 1.8).ceil() + 20.0;
             let clip_rect = graphene::Rect::new(
                 cached.ink_bounds.x() - pad,
@@ -288,19 +290,19 @@ pub fn prepare_blurred_line_caches(
                 cached.ink_bounds.width() + pad * 2.0,
                 cached.ink_bounds.height() + pad * 2.0,
             );
-            let sx0 = anchor_x + (clip_rect.x() - anchor_x) * main_scale;
+            let sx0 = anchor_x + (clip_rect.x() - anchor_x) * scale_x;
             let sy0 = anchor_y + (clip_rect.y() - anchor_y) * main_scale;
             let render_rect = graphene::Rect::new(
                 sx0.floor(),
                 sy0.floor(),
-                (clip_rect.width() * main_scale).ceil() + 2.0,
+                (clip_rect.width() * scale_x).ceil() + 2.0,
                 (clip_rect.height() * main_scale).ceil() + 2.0,
             );
 
             let tmp = gtk::Snapshot::new();
             if (main_scale - 1.0).abs() > 1e-5 {
                 tmp.translate(&graphene::Point::new(anchor_x, anchor_y));
-                tmp.scale(main_scale, main_scale);
+                tmp.scale(scale_x, main_scale);
                 tmp.translate(&graphene::Point::new(-anchor_x, -anchor_y));
             }
             tmp.push_clip(&clip_rect);
@@ -766,6 +768,7 @@ pub(crate) fn capture_lyrics_foreground(
                 content_w,
                 engine.main_font_px,
                 has_duet,
+                engine.is_narrow_fullscreen(),
                 hover_intensity,
                 depth_blur_enabled,
                 blur_allowed,
@@ -884,6 +887,7 @@ fn capture_single_line_group(
     content_w: f32,
     main_font_px: f32,
     has_duet: bool,
+    narrow_fullscreen: bool,
     hover_intensity: f32,
     depth_blur_enabled: bool,
     blur_allowed: bool,
@@ -954,7 +958,7 @@ fn capture_single_line_group(
 
     if (main_scale - 1.0).abs() > 1e-5 {
         snapshot.translate(&graphene::Point::new(anchor_x, anchor_y));
-        snapshot.scale(main_scale, main_scale);
+        snapshot.scale(if narrow_fullscreen { 1.0 } else { main_scale }, main_scale);
         snapshot.translate(&graphene::Point::new(-anchor_x, -anchor_y));
     }
 
@@ -1084,6 +1088,7 @@ fn capture_single_line_group(
             main_font_px,
             ink_top + correction,
             ink_bottom + correction,
+            narrow_fullscreen,
         );
         let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
         let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
@@ -1094,10 +1099,18 @@ fn capture_single_line_group(
     };
 
     let sharp = snapshot.to_node()?;
-    let ink_bounds = cached.ink_bounds.scale(main_scale, main_scale).offset_r(
-        h_pad + anchor_x * (1.0 - main_scale),
-        draw_y + anchor_y * (1.0 - main_scale),
-    );
+    let ink_bounds = cached
+        .ink_bounds
+        .scale(if narrow_fullscreen { 1.0 } else { main_scale }, main_scale)
+        .offset_r(
+            h_pad
+                + if narrow_fullscreen {
+                    0.0
+                } else {
+                    anchor_x * (1.0 - main_scale)
+                },
+            draw_y + anchor_y * (1.0 - main_scale),
+        );
     let ink_bounds = ink_bounds
         .intersection(&sharp.bounds())
         .unwrap_or(ink_bounds);
@@ -1146,6 +1159,7 @@ fn scaled_ink_y((top, bottom): (f32, f32), offset: f32, anchor: f32, scale: f32)
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_hover_pill_rect(
     h_pad: f32,
     content_w: f32,
@@ -1154,6 +1168,7 @@ fn compute_hover_pill_rect(
     main_font_px: f32,
     ink_top: f32,
     ink_bottom: f32,
+    narrow_fullscreen: bool,
 ) -> graphene::Rect {
     // Match the symmetric 0.4em padding of AMLL's lyricLineWrapper.
     let desired_v_pad = main_font_px * 0.4;
@@ -1164,7 +1179,14 @@ fn compute_hover_pill_rect(
     let hover_h = ink_h + v_pad * 2.0;
     let ink_center = (ink_top + ink_bottom) * 0.5;
     let hover_y = ink_center - hover_h * 0.5;
-    graphene::Rect::new(h_pad - 14.0, hover_y, content_w + 28.0, hover_h)
+    let (x, width) = if narrow_fullscreen {
+        // The stacked player has a strict 34px artwork/text inset. Keep the
+        // hover target inside that same envelope, including during scaling.
+        (h_pad, content_w)
+    } else {
+        (h_pad - 14.0, content_w + 28.0)
+    };
+    graphene::Rect::new(x, hover_y, width, hover_h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1759,6 +1781,7 @@ mod tests {
                 main_font_px,
                 ink_top,
                 ink_bot,
+                false,
             );
             let top_pad = ink_top - rect.y();
             let bot_pad = (rect.y() + rect.height()) - ink_bot;
@@ -1787,8 +1810,16 @@ mod tests {
         ink.include(trans_y, (5.0, 20.0));
         ink.include(trans_y + trans_h + bg_gap, (7.0, 27.0));
         let (ink_top, ink_bot) = ink.bounds.unwrap();
-        let rect =
-            compute_hover_pill_rect(36.0, 500.0, draw_y, total_h, main_font_px, ink_top, ink_bot);
+        let rect = compute_hover_pill_rect(
+            36.0,
+            500.0,
+            draw_y,
+            total_h,
+            main_font_px,
+            ink_top,
+            ink_bot,
+            false,
+        );
         let top_pad = ink_top - rect.y();
         let bot_pad = (rect.y() + rect.height()) - ink_bot;
         assert!((top_pad - bot_pad).abs() <= 0.5);
@@ -1853,6 +1884,7 @@ mod tests {
                             engine.content_width,
                             engine.main_font_px,
                             false,
+                            narrow,
                             1.0,
                             true,
                             true,
@@ -1864,6 +1896,10 @@ mod tests {
                         )
                         .unwrap();
                         let rect = group.hover_pill.unwrap().bounds();
+                        if narrow {
+                            assert!((rect.x() - engine.horizontal_padding).abs() < 0.01);
+                            assert!((rect.width() - engine.content_width).abs() < 0.01);
+                        }
                         let mut surface =
                             gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, width, 500)
                                 .unwrap();

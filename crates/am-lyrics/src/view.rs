@@ -1494,7 +1494,7 @@ impl LyricsView {
         let content_w = f64::from(engine.content_width);
         let dots_w = f64::from(engine.interlude_dots_width);
         let dot_margin = f64::from(engine.interlude_margin);
-        let is_narrow_vp = self.width() <= 1024;
+        let is_narrow_vp = !engine.is_narrow_fullscreen() && self.width() <= 1024;
 
         if let (Some(inter_y), Some(inter)) = (interlude_y_opt, snap.active_interlude)
             && can_display_interlude
@@ -1543,6 +1543,8 @@ impl LyricsView {
                 } else {
                     i.abs_diff(latest_idx)
                 };
+                // Stacked fullscreen uses the same depth profile as Classic.
+                // Keep the historical compact two-column reduction untouched.
                 let level = (1 + dist) as f32 * if is_narrow_vp { 0.8 } else { 1.0 };
                 level.min(5.5)
             };

@@ -219,8 +219,11 @@ impl LayoutCalculator {
         }
         // Keep a short line close to the cover on tall screens. A wrapped
         // group needs enough space for its first line to clear the fade.
-        (height * 0.11)
-            .clamp(52.0, 80.0)
+        // The stacked player leaves the mini-cover/header above this viewport.
+        // Keep the lead line around the upper quarter so one preceding line
+        // remains visible through the soft top feather.
+        (height * 0.24)
+            .max(52.0)
             .max(half_line + narrow_top_fade_px(height))
     }
 
@@ -1341,7 +1344,7 @@ mod tests {
 
         for (narrow, focus_y, max_scroll) in [
             (false, 280.0, 505.0),
-            (true, 80.0, 305.0),
+            (true, 192.0, 417.0),
             (false, 280.0, 505.0),
         ] {
             engine.set_narrow_fullscreen_layout(narrow);
@@ -1371,9 +1374,9 @@ mod tests {
         engine.set_narrow_fullscreen_layout(true);
         let calc = &mut engine.calculator;
         for (height, expected_center, fade) in [
-            (320.0, 52.0, 18.0),
-            (654.0, 71.94, 32.7),
-            (1000.0, 80.0, 36.0),
+            (320.0, 76.8, 18.0),
+            (654.0, 156.96, 32.7),
+            (1000.0, 240.0, 36.0),
         ] {
             for line_h in [60.0, 150.0] {
                 calc.set_heights(&[60.0, line_h, 60.0]);
