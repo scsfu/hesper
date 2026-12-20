@@ -69,8 +69,8 @@ const ARTIST_HERO_MAX_HEIGHT: i32 = 702;
 const ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX: f64 = 262.0;
 /// Navigation (docked or overlaid) and the library artist list use the same logical width.
 const SIDEBAR_WIDTH_PX: i32 = 256;
-/// Target a 252px pitch, close to the space taken by the library artist pane.
-const COVER_CARD_PX: i32 = 224;
+/// A 220px pitch gives six regular or five artist covers at 1600px.
+const COVER_CARD_PX: i32 = 192;
 const COVER_MIN_SIDE: i32 = 100;
 const COVER_CARD_SPACING: i32 = 16;
 const COLLECTION_INITIAL_BATCH: usize = 36;
@@ -14854,7 +14854,7 @@ mod tests {
                     status_message: "Loaded 7".to_string(),
                 });
                 // The grid's two -8px CSS margins add 16px inside each allocation.
-                for (width, columns) in [(492, 2), (493, 3), (820, 3), (1060, 4)] {
+                for (width, columns) in [(492, 2), (493, 3), (820, 4), (1060, 5)] {
                     let (_, height, _, _) = grid.measure(gtk::Orientation::Vertical, width);
                     grid.allocate(width, height, -1, None);
                     let card = |index| grid.observe_children().item(index).and_downcast::<gtk::Button>().unwrap();
@@ -18308,6 +18308,96 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_cover_pager_reaches_last_card_and_pages_back() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let rail = CoverRail::new();
+            for _ in 0..20 {
+                rail.append(&gtk::Button::with_label("Card"));
+            }
+            let scroll = gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::External)
+                .vscrollbar_policy(gtk::PolicyType::Never)
+                .child(&rail)
+                .build();
+            rail.bind_scrolled_window(&scroll);
+            let overlay = build_horizontal_edge_pager_overlay(&scroll, false);
+            let prev = scroll.next_sibling().and_downcast::<gtk::Button>().unwrap();
+            let next = overlay.last_child().and_downcast::<gtk::Button>().unwrap();
+            let host = gtk::Window::builder()
+                .resizable(false)
+                .default_width(740)
+                .default_height(160)
+                .child(&overlay)
+                .build();
+            host.present();
+
+            let adj = scroll.hadjustment();
+            let ctx = glib::MainContext::default();
+            let wait_for = |ready: &dyn Fn() -> bool| {
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                while !ready() {
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "pager did not settle, value={} upper={} page={}",
+                        adj.value(),
+                        adj.upper(),
+                        adj.page_size()
+                    );
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            };
+            wait_for(&|| {
+                scroll.is_mapped()
+                    && adj.page_size() > 0.0
+                    && adj.upper() > adj.page_size()
+                    && rail
+                        .last_child()
+                        .unwrap()
+                        .compute_bounds(&rail)
+                        .is_some_and(|r| f64::from(r.x() + r.width()) == adj.upper())
+            });
+
+            // Drive the real capture controllers, including edge hit-testing.
+            let motion = overlay
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .flatten()
+                .find_map(|c| c.downcast::<gtk::EventControllerMotion>().ok())
+                .unwrap();
+            let click = |btn: &gtk::Button| {
+                let center = btn.compute_bounds(&overlay).unwrap().center();
+                let (x, y) = (f64::from(center.x()), f64::from(center.y()));
+                motion.emit_by_name::<()>("motion", &[&x, &y]);
+                assert!(btn.can_target());
+                let hit = overlay.pick(x, y, gtk::PickFlags::DEFAULT).unwrap();
+                assert!(hit == *btn || hit.is_ancestor(btn));
+                let gesture = btn
+                    .observe_controllers()
+                    .iter::<glib::Object>()
+                    .flatten()
+                    .filter_map(|c| c.downcast::<gtk::GestureClick>().ok())
+                    .find(|c| c.propagation_phase() == gtk::PropagationPhase::Capture)
+                    .unwrap();
+                gesture.emit_by_name::<()>("pressed", &[&1, &2.0f64, &2.0f64]);
+                gesture.emit_by_name::<()>("released", &[&1, &2.0f64, &2.0f64]);
+            };
+            let end = adj.upper() - adj.page_size();
+            adj.set_value(end - 80.0);
+            click(&next);
+            wait_for(&|| adj.value() == end);
+            assert!(!next.can_target());
+            click(&prev);
+            let target = end - shelf_click_step_px(adj.page_size());
+            wait_for(&|| (adj.value() - target).abs() < 0.001);
+            adj.set_value(0.0);
+            assert!(!prev.can_target());
+            host.close();
+        });
+    }
+
+    #[test]
     fn square_cards_match_size_and_pitch_across_home_new_radio_and_albums() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -18440,7 +18530,7 @@ mod tests {
 
             // Include both sides of the fifth column threshold and ultra-wide displays.
             for content_w in [
-                500, 565, 760, 864, 1024, 1177, 1178, 1184, 1344, 1664, 2304, 3584,
+                500, 565, 760, 864, 1024, 1033, 1034, 1184, 1344, 1664, 2304, 3584,
             ] {
                 win.navigate_to(SidebarPage::LibraryAlbums);
                 allocate_content(content_w);
@@ -18448,7 +18538,7 @@ mod tests {
                     imp.library_albums_grid.upcast_ref(),
                     imp.library_albums_scroll.upcast_ref(),
                 );
-                if matches!(content_w, 1177 | 1178) {
+                if matches!(content_w, 1033 | 1034) {
                     let grid = &*imp.library_albums_grid;
                     let fifth = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
                         .nth(4)
@@ -18456,7 +18546,7 @@ mod tests {
                     let first = grid.first_child().unwrap().compute_bounds(grid).unwrap();
                     assert_eq!(
                         fifth.compute_bounds(grid).unwrap().y() == first.y(),
-                        content_w == 1178
+                        content_w == 1034
                     );
                 }
                 win.navigate_to(SidebarPage::LibraryRecentlyAdded);
@@ -18515,6 +18605,10 @@ mod tests {
                         .child()
                         .and_then(|vp| vp.first_child())
                         .expect("cover rail");
+                    let adj = scroll.hadjustment();
+                    let last = rail.last_child().unwrap().compute_bounds(&rail).unwrap();
+                    assert!(adj.upper() > adj.page_size(), "{name} at {content_w}px");
+                    assert_eq!(adj.upper(), f64::from(last.x() + last.width()));
                     let rail_metrics = measure_first_two(&rail, scroll_ref);
                     assert!(
                         (rail_metrics.0 - albums_metrics.0).abs() <= 1.0

@@ -369,6 +369,11 @@ impl CoverRail {
     }
 
     pub fn bind_scrolled_window(&self, scroll: &gtk::ScrolledWindow) {
+        // A rail's minimum only fits one card. Scroll the full natural row,
+        // while keeping the containing page free to shrink to a narrow tile.
+        if let Some(viewport) = scroll.child().and_downcast::<gtk::Viewport>() {
+            viewport.set_hscroll_policy(gtk::ScrollablePolicy::Natural);
+        }
         let hadj = scroll.hadjustment();
         let sync = {
             let rail_weak = self.downgrade();
