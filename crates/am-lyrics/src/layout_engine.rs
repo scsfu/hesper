@@ -19,7 +19,8 @@ use crate::word_anim::{
     split_syllables_for_line,
 };
 
-pub const ALIGN_POSITION: f64 = 0.35;
+// One 5% step below FullPlayer Classic's default, relative to the lyrics viewport.
+pub const ALIGN_POSITION: f64 = 0.40;
 const NARROW_FULLSCREEN_ALIGN_POSITION: f64 = 0.19;
 pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 34;
 /// Window and lyric column widths at the switch to the two-column layout.
@@ -432,6 +433,10 @@ impl Default for LyricsLayoutEngine {
 }
 
 impl LyricsLayoutEngine {
+    pub(crate) fn is_narrow_fullscreen(&self) -> bool {
+        self.calculator.narrow_fullscreen_layout
+    }
+
     pub fn invalidate_lyrics(&mut self) {
         self.processed = None;
         self.cached_lines.clear();
@@ -1256,9 +1261,9 @@ mod tests {
         engine.calculator.set_heights(&[60.0; 10]);
 
         for (narrow, focus_y, max_scroll) in [
-            (false, 280.0, 505.0),
+            (false, 320.0, 545.0),
             (true, 152.0, 377.0),
-            (false, 280.0, 505.0),
+            (false, 320.0, 545.0),
         ] {
             engine.set_narrow_fullscreen_layout(narrow);
             let calc = &mut engine.calculator;

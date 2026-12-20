@@ -671,7 +671,7 @@ pub(crate) fn capture_lyrics_foreground(
         Vec::with_capacity(visible_indices.len() + usize::from(interlude_draw.is_some()));
     let vp_h = viewport_bounds.height();
     let vp_y = viewport_bounds.y();
-    let fade = compute_vertical_fade_metrics(vp_h);
+    let fade = compute_vertical_fade_metrics(vp_h, engine.is_narrow_fullscreen());
     let fade_top_limit = vp_y + fade.top_clear_px + fade.top_fade_px;
     let fade_bot_limit = vp_y + vp_h - (fade.bot_clear_px + fade.bot_fade_px);
 
@@ -703,6 +703,7 @@ pub(crate) fn capture_lyrics_foreground(
             &mask,
             viewport_bounds,
             &clip,
+            fade,
             top_fade_strength,
             bottom_fade_strength,
         );
@@ -788,8 +789,18 @@ pub(crate) struct VerticalFadeMetrics {
     pub bot_fade_px: f32,
 }
 
-pub(crate) fn compute_vertical_fade_metrics(viewport_h: f32) -> VerticalFadeMetrics {
+fn compute_vertical_fade_metrics(viewport_h: f32, narrow: bool) -> VerticalFadeMetrics {
     let h = viewport_h.max(1.0);
+    if !narrow {
+        // Classic already excludes both bars from the lyrics slot. Fade from
+        // the viewport edges, retaining a slightly longer tail below the focus.
+        return VerticalFadeMetrics {
+            top_clear_px: 0.0,
+            top_fade_px: h * 0.08,
+            bot_clear_px: 0.0,
+            bot_fade_px: h * 0.10,
+        };
+    }
     let mut top_clear_px = (h * 0.072).clamp(48.0, 66.0);
     let mut top_fade_px = (h * 0.115).clamp(44.0, 108.0);
     let mut bot_clear_px = (h * 0.115).clamp(80.0, 100.0);
@@ -818,6 +829,7 @@ fn append_top_bottom_feather_mask(
     snapshot: &gtk::Snapshot,
     viewport_bounds: &graphene::Rect,
     mask_clip_bounds: &graphene::Rect,
+    fade: VerticalFadeMetrics,
     top_strength: f32,
     bottom_strength: f32,
 ) {
@@ -826,11 +838,30 @@ fn append_top_bottom_feather_mask(
         return;
     }
 
-    let fade = compute_vertical_fade_metrics(h);
     let t_top_clear = (fade.top_clear_px / h).clamp(0.0, 0.25);
     let t_top_fade = (fade.top_fade_px / h).clamp(0.01, 0.35);
     let t_bot_clear = (fade.bot_clear_px / h).clamp(0.0, 0.25);
     let t_bot_fade = (fade.bot_fade_px / h).clamp(0.01, 0.35);
+
+    if fade.top_clear_px == 0.0 && fade.bot_clear_px == 0.0 {
+        // PlayerLyric's two 60% opacity stops, scaled to the shorter bands.
+        let stop =
+            |offset, alpha| gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, alpha));
+        snapshot.append_linear_gradient(
+            mask_clip_bounds,
+            &graphene::Point::new(0.0, viewport_bounds.y()),
+            &graphene::Point::new(0.0, viewport_bounds.y() + h),
+            &[
+                stop(0.0, 1.0 - top_strength),
+                stop(t_top_fade * 0.5, 1.0 - 0.4 * top_strength),
+                stop(t_top_fade, 1.0),
+                stop(1.0 - t_bot_fade, 1.0),
+                stop(1.0 - t_bot_fade * 0.6, 1.0 - 0.4 * bottom_strength),
+                stop(1.0, 1.0 - bottom_strength),
+            ],
+        );
+        return;
+    }
 
     // 5 点 smoothstep 曲线（3u^2 - 2u^3）消除马赫带，首尾衔接透明安全区
     const U_SAMPLES: [(f32, f32); 5] = [
@@ -1866,17 +1897,47 @@ mod tests {
     }
 
     #[test]
-    fn vertical_fade_metrics_protect_overlay_safe_zones_and_clamp() {
-        let desktop = compute_vertical_fade_metrics(720.0);
+    fn wide_lyrics_fade_only_at_the_edges_of_the_inset_viewport() {
+        crate::run_gtk_test(|| {
+            for h in [364.0, 664.0, 864.0, 944.0, 1304.0] {
+                let bounds = graphene::Rect::new(0.0, 0.0, 500.0, h);
+                let fade = compute_vertical_fade_metrics(h, false);
+                let snapshot = gtk::Snapshot::new();
+                append_top_bottom_feather_mask(&snapshot, &bounds, &bounds, fade, 1.0, 1.0);
+                let node = snapshot.to_node().unwrap();
+                let stops = node
+                    .downcast_ref::<gsk::LinearGradientNode>()
+                    .unwrap()
+                    .color_stops();
+                let expected = [
+                    (0.0, 0.0),
+                    (0.04, 0.6),
+                    (0.08, 1.0),
+                    (0.9, 1.0),
+                    (0.94, 0.6),
+                    (1.0, 0.0),
+                ];
+                assert_eq!(stops.len(), expected.len());
+                for (stop, (offset, alpha)) in stops.iter().zip(expected) {
+                    assert!((stop.offset() - offset).abs() < 1e-6);
+                    assert!((stop.color().alpha() - alpha).abs() < 1e-6);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn narrow_fade_metrics_protect_overlay_safe_zones_and_clamp() {
+        let desktop = compute_vertical_fade_metrics(720.0, true);
         assert!(desktop.top_clear_px >= 48.0 && desktop.top_clear_px <= 66.0);
         assert!(desktop.bot_clear_px >= 80.0 && desktop.bot_clear_px <= 100.0);
         assert!(desktop.top_fade_px >= 44.0 && desktop.bot_fade_px >= 48.0);
 
-        let fullscreen = compute_vertical_fade_metrics(1080.0);
+        let fullscreen = compute_vertical_fade_metrics(1080.0, true);
         assert_eq!(fullscreen.top_clear_px, 66.0);
         assert_eq!(fullscreen.bot_clear_px, 100.0);
 
-        let compact = compute_vertical_fade_metrics(200.0);
+        let compact = compute_vertical_fade_metrics(200.0, true);
         let total =
             compact.top_clear_px + compact.top_fade_px + compact.bot_clear_px + compact.bot_fade_px;
         assert!(total <= 200.0 * 0.78 + 0.01);

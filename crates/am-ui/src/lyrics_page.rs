@@ -191,7 +191,10 @@ impl TrackMenuCapabilities {
 /// 宽屏歌词页的封面和下方曲目信息共用此宽度。
 pub fn compute_lyrics_cover_side(width: i32, height: i32) -> i32 {
     let inset_width = f64::from(width) * COVER_COLUMN_RATIO - f64::from(2 * COVER_COLUMN_PADDING);
-    let side = (inset_width * 0.85).min(f64::from(height) * 0.5).max(200.0);
+    // Keep Classic's width and height limits in proportion on both sides
+    // of the crossover. Leave 8% more room for Hesper's artwork surround.
+    let classic = (inset_width * 0.85).min(f64::from(height) * 0.5);
+    let side = (classic * 0.92).max(200.0);
     // At very short heights leave enough room for four metadata rows and controls.
     (side.round() as i32).min((height - SHORT_WINDOW_RESERVE).max(120))
 }
@@ -1350,6 +1353,14 @@ impl HesperLyricsPage {
         let width = (viewport_width / 4 * 2 - 80).clamp(170, 360);
         imp.last_seek_bar_w.set(width);
         imp.seek_scale.set_width_request(width);
+        // If the time labels reach under the tools, drop the seek row 2px
+        // to keep its hit area clear of the 36px buttons.
+        let (_, seek_width, _, _) = imp
+            .seek_section_box
+            .measure(gtk::Orientation::Horizontal, -1);
+        let under_tools = seek_width > viewport_width - 2 * tools;
+        imp.center_controls
+            .set_spacing(if under_tools { 8 } else { 4 });
     }
 
     fn apply_wide_metrics_with_cover(&self, metrics: FullscreenLayoutMetrics, cover_side: i32) {
@@ -1371,6 +1382,7 @@ impl HesperLyricsPage {
         imp.left_inner_box.set_size_request(cover_side, -1);
         self.set_tool_side(36);
         imp.bottom_tools.set_spacing(8);
+        imp.center_controls.set_spacing(4);
         imp.transport_row.set_spacing(14);
         imp.seek_scale.set_width_request(metrics.seek_bar_width);
     }
@@ -2494,8 +2506,9 @@ impl HesperLyricsPage {
         let top = cover.map_or(0, |side| {
             // Position the square alone. Text, translations and album availability
             // must never move the artwork or the focus of the opposite column.
-            let middle = f64::from(height + WIDE_TOP - WIDE_BOTTOM) * 0.5;
-            let y = middle - 0.11 * f64::from(height) - f64::from(side) * 0.5;
+            // Apply the 11% lift inside the same inset viewport as the lyric focus.
+            let body_height = f64::from(height - WIDE_TOP - WIDE_BOTTOM);
+            let y = f64::from(WIDE_TOP) + body_height * (0.5 - 0.11) - f64::from(side) * 0.5;
             // Some fonts exceed the nominal line height. Reserve the measured
             // text and controls when a short window cannot fit the 11vh lift.
             let (_, info, _, _) = imp.meta_text_box.measure(gtk::Orientation::Vertical, side);
@@ -3407,17 +3420,18 @@ mod tests {
                 lyrics.width(),
                 am_lyrics::layout_engine::FULLSCREEN_SPLIT_LYRICS_WIDTH
             );
-            // Reference geometry from FullPlayer Classic, including a height-only
-            // resize at fixed width where the left column limits the cover.
+            // Calibrated Classic geometry, including a height-only resize
+            // at fixed width where the left column limits the cover.
             for (width, height, side, center_y) in [
-                (880, 500, 250, 183.0_f32),
-                (880, 800, 255, 300.0),
-                (1120, 740, 347, 276.6),
-                (1120, 900, 347, 339.0),
-                (1280, 800, 400, 300.0),
-                (1440, 900, 450, 339.0),
-                (1920, 1080, 540, 409.2),
-                (2560, 1440, 720, 549.6),
+                (880, 500, 230, 197.96_f32),
+                (880, 800, 235, 314.96),
+                (1120, 740, 319, 291.56),
+                (1120, 900, 319, 353.96),
+                (1280, 800, 368, 314.96),
+                (1440, 900, 414, 353.96),
+                (1600, 1000, 460, 392.96),
+                (1920, 1080, 497, 424.16),
+                (2560, 1440, 662, 564.56),
             ] {
                 page.prepare_for_window_size(width, height);
                 page.allocate(width, height, -1, None);
@@ -3496,14 +3510,14 @@ mod tests {
             page.set_has_lyrics(true);
             let window = gtk::Window::builder().child(&page).build();
             window.present();
-            for (width, height) in [(1280, 800), (1920, 1080)] {
+            for (width, height) in [(1280, 800), (1600, 1000), (1920, 1080)] {
                 page.prepare_for_window_size(width, height);
                 page.allocate(width, height, -1, None);
                 let snapshot = gtk::Snapshot::new();
                 lyrics.parent().unwrap().snapshot_child(&lyrics, &snapshot);
                 let ink = snapshot.to_node().unwrap().bounds();
                 let offset = lyrics.compute_bounds(&page).unwrap().y();
-                let expected = 56.0 + 0.35 * (height - 136) as f32;
+                let expected = 56.0 + 0.40 * (height - 136) as f32;
                 // Pango's glyph ink is not perfectly symmetric around the line box.
                 assert!(
                     (offset + ink.center().y() - expected).abs() < lyrics.main_font_px() * 0.15,
@@ -3549,7 +3563,7 @@ mod tests {
             );
             let paused = imp.cover_frame.compute_bounds(&page).unwrap();
             assert_eq!(playing.center(), paused.center());
-            assert!((paused.width() - playing.width() * 0.92).abs() < 0.5);
+            assert!((paused.width() - playing.width() * 0.90).abs() < 0.5);
             assert_eq!(imp.meta_text_box.compute_bounds(&page).unwrap(), meta);
             snap.state = PlaybackState::Playing;
             page.bind_snapshot(&snap);
@@ -3605,13 +3619,13 @@ mod tests {
                     && (scale() - 1.0).abs() < 0.001
             });
             let meta = imp.meta_text_box.compute_bounds(&page).unwrap();
-            for (state, end) in [(PlaybackState::Paused, 0.92), (PlaybackState::Playing, 1.0)] {
+            for (state, end) in [(PlaybackState::Paused, 0.90), (PlaybackState::Playing, 1.0)] {
                 snap.state = state;
                 page.bind_snapshot(&snap);
                 let intermediate = Cell::new(false);
                 wait_for(&|| {
                     let s = scale();
-                    if (0.921..0.999).contains(&s) {
+                    if (0.901..0.999).contains(&s) {
                         intermediate.set(true);
                     }
                     (s - end).abs() < 0.0001
@@ -3638,7 +3652,9 @@ mod tests {
             );
             page.set_position_ms(3_723_000, 7_200_000);
             let height = 800;
-            for width in [500, 530, 579, 580, 620, 879, 880, 1280, 1920, 500] {
+            for width in [
+                500, 530, 579, 580, 620, 700, 800, 879, 880, 1280, 1600, 1920, 500,
+            ] {
                 page.prepare_for_window_size(width, height);
                 page.allocate(width, height, -1, None);
                 let wide = width >= NARROW_LYRICS_WIDTH;
@@ -3739,12 +3755,15 @@ mod tests {
                 assert_eq!(seek.height(), 16.0);
                 assert_eq!(seek_track_center_y, seek.center().y(), "seek at {width}px");
                 let seek_row = imp.seek_section_box.compute_bounds(&page).unwrap();
-                assert_eq!(seek_row.y() - play.y() - play.height(), 8.0);
-                assert!(
-                    seek_row.y() >= tools.y() + tools.height()
-                        || seek_row.x() + seek_row.width() <= tools.x()
-                );
-                assert_eq!(height as f32 - seek_row.y() - seek_row.height(), 8.0);
+                let bar = imp.controls_reveal_box.compute_bounds(&page).unwrap();
+                assert_eq!(bar.center().y(), bottom_center_y);
+                let above = transport.y() - bar.y();
+                let below = bar.y() + bar.height() - seek_row.y() - seek_row.height();
+                assert_eq!(above, below, "controls must be centered at {width}px");
+                let under_tools = seek_row.x() + seek_row.width() > tools.x();
+                let row_gap = seek_row.y() - play.y() - play.height();
+                assert_eq!(row_gap, if under_tools { 8.0 } else { 4.0 }, "{width}px");
+                assert!(!under_tools || seek_row.y() >= tools.y() + tools.height());
                 assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
             }
         });
@@ -4220,18 +4239,18 @@ mod tests {
         );
 
         assert!((280..=480).contains(&compute_lyrics_cover_side(1280, 800)));
-        assert_eq!(compute_lyrics_cover_side(880, 500), 250);
-        assert_eq!(compute_lyrics_cover_side(2560, 1440), 720);
+        assert_eq!(compute_lyrics_cover_side(880, 500), 230);
+        assert_eq!(compute_lyrics_cover_side(2560, 1440), 662);
 
         assert!(compute_poster_cover_side(960, 1040) > compute_lyrics_cover_side(960, 1040));
-        assert!(compute_poster_cover_side(1280, 800) >= 400);
-        assert_eq!(compute_poster_cover_side(2560, 1440), 720);
+        assert!(compute_poster_cover_side(1280, 800) >= 368);
+        assert_eq!(compute_poster_cover_side(2560, 1440), 662);
         assert!((180..=340).contains(&compute_poster_cover_side(640, 900)));
 
         let m = compute_fullscreen_layout_metrics(1280, 800);
         assert_eq!(m.left_column_width, 576);
         assert_eq!(m.column_gap, 0);
-        assert_eq!(m.cover_side, 400);
+        assert_eq!(m.cover_side, 368);
         assert_eq!(m.seek_bar_width, 400);
         assert_eq!(
             compute_fullscreen_layout_metrics(800, 600).seek_bar_width,

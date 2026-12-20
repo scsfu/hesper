@@ -576,6 +576,8 @@ template $HesperLyricsPage: Gtk.Widget {
       styles ["hesper-lyrics-controls-wrap", "hesper-lyrics-floating-bar"]
 
       $HesperControlsBox bottom_controls_row {
+        // Center on the 36px corner buttons with 24px of space to each edge.
+        height-request: 84;
         margin-start: 24;
         margin-end: 24;
         layout-manager: Gtk.BinLayout {};
@@ -585,7 +587,7 @@ template $HesperLyricsPage: Gtk.Widget {
 
         $HesperControlsBox center_controls {
           orientation: vertical;
-          spacing: 8;
+          spacing: 4;
           halign: center;
           valign: center;
 

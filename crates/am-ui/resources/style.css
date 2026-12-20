@@ -1508,10 +1508,6 @@ button.hesper-lyrics-top-btn.hesper-mode-btn:checked {
   padding: 0;
 }
 
-.hesper-lyrics-floating-bar {
-  padding-bottom: 8px;
-}
-
 button.hesper-lyrics-play-button image.hesper-triangle {
   margin-left: 2px;
 }
@@ -1567,7 +1563,7 @@ button.hesper-lyrics-bottom-side > image {
 }
 
 .hesper-lyrics-artwork-frame.is-paused {
-  transform: scale(0.92);
+  transform: scale(0.90);
 }
 
 .hesper-lyrics-artwork-compact {
