@@ -842,6 +842,8 @@ pub enum UiAction {
     Previous,
     Stop,
     SeekMs(u64),
+    /// Clicking a timed line also resumes a paused track. Slider seeks preserve pause.
+    SeekLyric(u64),
     SetVolume(f32),
     SetStrictBitPerfect(bool),
     PlayTrack {
@@ -1078,10 +1080,6 @@ pub enum UiAction {
     SubmitTwoFactorCode(String),
     CancelTwoFactor,
     RefreshAccountStatus,
-    SetTrackLyricsOffset {
-        track_id: String,
-        offset_ms: i32,
-    },
     SetLyricsOffset {
         sink_node_name: String,
         mode: OutputRouteMode,
@@ -1133,6 +1131,7 @@ pub enum UiAction {
     },
     PersistLastPage(String),
     SetLyricsBlendPlusLighter(bool),
+    SetFluidSettings(am_core::FluidSettings),
     SetLyricsShowTranslations(bool),
     RequestArtworkThumbnail {
         url: String,
@@ -1187,6 +1186,7 @@ impl fmt::Debug for UiAction {
             Self::Previous => f.write_str("Previous"),
             Self::Stop => f.write_str("Stop"),
             Self::SeekMs(ms) => f.debug_tuple("SeekMs").field(ms).finish(),
+            Self::SeekLyric(ms) => f.debug_tuple("SeekLyric").field(ms).finish(),
             Self::SetVolume(vol) => f.debug_tuple("SetVolume").field(vol).finish(),
             Self::SetStrictBitPerfect(b) => f.debug_tuple("SetStrictBitPerfect").field(b).finish(),
             Self::PlayTrack { track_id } => f
@@ -1515,14 +1515,6 @@ impl fmt::Debug for UiAction {
             Self::SubmitTwoFactorCode(_) => f.write_str("SubmitTwoFactorCode(<redacted>)"),
             Self::CancelTwoFactor => f.write_str("CancelTwoFactor"),
             Self::RefreshAccountStatus => f.write_str("RefreshAccountStatus"),
-            Self::SetTrackLyricsOffset {
-                track_id,
-                offset_ms,
-            } => f
-                .debug_struct("SetTrackLyricsOffset")
-                .field("track_id", track_id)
-                .field("offset_ms", offset_ms)
-                .finish(),
             Self::SetLyricsOffset {
                 sink_node_name,
                 mode,
@@ -1598,6 +1590,7 @@ impl fmt::Debug for UiAction {
                 f.debug_struct("LoadLibraryMore").field("tab", tab).finish()
             }
             Self::PersistLastPage(page) => f.debug_tuple("PersistLastPage").field(page).finish(),
+            Self::SetFluidSettings(v) => f.debug_tuple("SetFluidSettings").field(v).finish(),
             Self::SetLyricsBlendPlusLighter(v) => {
                 f.debug_tuple("SetLyricsBlendPlusLighter").field(v).finish()
             }
@@ -2182,7 +2175,6 @@ mod imp {
         pub action_rx: async_channel::Receiver<UiAction>,
         pub auth_status: RefCell<AuthStatus>,
         pub wrapper_health: RefCell<WrapperHealth>,
-        pub offset_state: RefCell<OffsetState>,
         pub current_collection_id: RefCell<Option<String>>,
         pub current_collection_is_playlist: Cell<bool>,
         pub current_collection_in_library: Cell<bool>,
@@ -2230,7 +2222,6 @@ mod imp {
         pub current_detail: Cell<Option<u64>>,
         pub last_browse_page: RefCell<SidebarPage>,
         pub playback_palette: RefCell<Option<PalettePair>>,
-        pub offset_track_id: RefCell<Option<String>>,
         pub playback_tint_active: Cell<bool>,
         pub artist_artwork_url: RefCell<Option<String>>,
         pub artist_artwork_keys: RefCell<Option<(String, String)>>,
@@ -2533,7 +2524,6 @@ mod imp {
                 action_rx,
                 auth_status: RefCell::new(AuthStatus::default()),
                 wrapper_health: RefCell::new(WrapperHealth::default()),
-                offset_state: RefCell::new(OffsetState::default()),
                 current_collection_id: RefCell::new(None),
                 current_collection_is_playlist: Cell::new(false),
                 current_collection_in_library: Cell::new(false),
@@ -2581,7 +2571,6 @@ mod imp {
                 current_detail: Cell::new(None),
                 last_browse_page: RefCell::new(SidebarPage::New),
                 playback_palette: RefCell::default(),
-                offset_track_id: RefCell::default(),
                 playback_tint_active: Cell::default(),
                 artist_artwork_url: RefCell::default(),
                 artist_artwork_keys: RefCell::default(),
@@ -3045,11 +3034,10 @@ impl HesperWindow {
         });
         self.add_controller(key_ctrl);
 
-        // LyricsView 点击行触发 Seek -> UiAction::SeekMs
         let win_weak = self.downgrade();
         lyrics_view.connect_seek_requested(move |ms| {
             if let Some(win) = win_weak.upgrade() {
-                win.emit_action(UiAction::SeekMs(ms));
+                win.emit_action(UiAction::SeekLyric(ms));
             }
         });
 
@@ -3439,41 +3427,6 @@ impl HesperWindow {
                 win.emit_action(UiAction::SetAutoplay(btn.is_active()));
             }
         });
-
-        let win_weak = self.downgrade();
-        imp.lyrics_page.connect_offset_changed(move |offset_ms| {
-            if let Some(win) = win_weak.upgrade()
-                && let Some(track_id) = win.imp().lyrics_page.current_track_id()
-            {
-                win.imp()
-                    .offset_state
-                    .borrow_mut()
-                    .store
-                    .set_track_ms(&track_id, offset_ms);
-                win.sync_lyrics_offset();
-                win.emit_action(UiAction::SetTrackLyricsOffset {
-                    track_id,
-                    offset_ms,
-                });
-            }
-        });
-    }
-
-    // The rail edits only the song. Device latency remains independent in Settings.
-    fn sync_lyrics_offset(&self) {
-        let imp = self.imp();
-        let state = imp.offset_state.borrow();
-        let song = imp
-            .lyrics_page
-            .current_track_id()
-            .as_deref()
-            .map_or(0, |id| state.store.track_ms(id));
-        let effective = state.offset_ms + song;
-        drop(state);
-        imp.lyrics_page.set_offset_ms(song);
-        if let Some(lv) = self.lyrics_view() {
-            lv.set_offset_ms(effective);
-        }
     }
 
     /// 获取已挂载的 [`LyricsView`] 引用。
@@ -3504,12 +3457,6 @@ impl HesperWindow {
         let imp = self.imp();
         imp.player_bar.bind_snapshot(snapshot);
         imp.lyrics_page.bind_snapshot(snapshot);
-        self.sync_offset_track(
-            snapshot
-                .current_track
-                .as_ref()
-                .map(|track| track.track_id.as_str()),
-        );
 
         let indicator = match snapshot.state {
             PlaybackState::Playing => Some(("media-playback-pause-symbolic", true)),
@@ -3621,6 +3568,11 @@ impl HesperWindow {
         self.sync_drawer_subtitle();
     }
 
+    pub fn set_fluid_settings(&self, settings: am_core::FluidSettings) {
+        self.imp().settings_page.set_fluid_settings(settings);
+        self.imp().lyrics_page.set_fluid_settings(settings);
+    }
+
     pub fn set_lyrics_blend_plus_lighter(&self, enabled: bool) {
         self.imp().settings_page.set_blend_plus_lighter(enabled);
         if let Some(lv) = self.lyrics_view() {
@@ -3656,7 +3608,6 @@ impl HesperWindow {
         imp.lyrics_page.set_active_track_id(track_id);
         let library_id = track_id.and_then(|id| self.track_row_library_id(id));
         imp.lyrics_page.set_track_library_id(library_id.as_deref());
-        self.sync_offset_track(track_id);
         let changed = imp
             .active_track_row
             .borrow()
@@ -3664,14 +3615,6 @@ impl HesperWindow {
             .is_some_and(|(id, _, _)| Some(id.as_str()) != track_id);
         if changed {
             self.set_track_row_indicator(None);
-        }
-    }
-
-    fn sync_offset_track(&self, track_id: Option<&str>) {
-        let last = &self.imp().offset_track_id;
-        if last.borrow().as_deref() != track_id {
-            *last.borrow_mut() = track_id.map(str::to_owned);
-            self.sync_lyrics_offset();
         }
     }
 
@@ -7371,21 +7314,8 @@ impl HesperWindow {
 
     /// 绑定当前输出设备与模式的歌词延迟偏移。
     pub fn set_offset_state(&self, state: &OffsetState) {
-        *self.imp().offset_state.borrow_mut() = state.clone();
         self.imp().settings_page.apply_offset_state(state);
-        self.sync_lyrics_offset();
-    }
-
-    pub fn set_device_offset_state(&self, mut state: OffsetState) {
-        // A route update can be in flight when the user edits or resets a song.
-        let imp = self.imp();
-        imp.settings_page.apply_offset_state(&state);
-        {
-            let mut current = imp.offset_state.borrow_mut();
-            state.store.tracks = std::mem::take(&mut current.store.tracks);
-            *current = state;
-        }
-        self.sync_lyrics_offset();
+        self.imp().lyrics_page.set_device_offset_ms(state.offset_ms);
     }
 
     /// 设置当前展示的持久化随机 `device_id`。
@@ -11033,7 +10963,7 @@ mod tests {
     }
 
     #[test]
-    fn song_offset_roundtrips_across_tracks_without_changing_device_offset() {
+    fn temporary_offset_resets_on_track_change_and_survives_device_updates() {
         crate::run_gtk_test(|| {
             let app = adw::Application::builder()
                 .application_id("io.github.scsfu.HesperSongOffsetTest")
@@ -11044,28 +10974,27 @@ mod tests {
             let view = win.lyrics_view().unwrap();
             let mut state = OffsetState::default();
             state.set_active_ms(-45);
-            state.store.set_track_ms("i.a", 350);
             win.set_offset_state(&state);
             win.set_active_track_id(Some("i.a"));
-            assert_eq!(view.offset_ms(), 305);
+            assert_eq!(view.offset_ms(), -45);
             let rx = win.action_receiver();
             while rx.try_recv().is_ok() {}
             win.lyrics_page().imp().offset_advance_btn.emit_clicked();
-            assert_eq!(view.offset_ms(), 805);
-            assert_eq!(
-                rx.try_recv(),
-                Ok(UiAction::SetTrackLyricsOffset {
-                    track_id: "i.a".into(),
-                    offset_ms: 850,
-                })
-            );
-            win.set_active_track_id(Some("42"));
-            assert_eq!(view.offset_ms(), -45);
+            assert_eq!(view.offset_ms(), 455);
+            assert!(rx.is_empty());
+            view.emit_seek_requested(3_545);
+            assert!(matches!(rx.try_recv(), Ok(UiAction::SeekLyric(3_545))));
             win.set_active_track_id(Some("i.a"));
-            assert_eq!(view.offset_ms(), 805);
+            assert_eq!(view.offset_ms(), 455);
             state.set_active_ms(20);
-            win.set_device_offset_state(state);
-            assert_eq!(view.offset_ms(), 870);
+            win.set_offset_state(&state);
+            assert_eq!(view.offset_ms(), 520);
+            win.set_active_track_id(Some("42"));
+            assert_eq!(view.offset_ms(), 20);
+            win.set_active_track_id(Some("i.a"));
+            assert_eq!(view.offset_ms(), 20);
+            win.lyrics_page().imp().offset_delay_btn.emit_clicked();
+            assert_eq!(view.offset_ms(), -480);
             win.lyrics_page().imp().offset_reset_btn.emit_clicked();
             assert_eq!(view.offset_ms(), 20);
             win.close();
@@ -12418,7 +12347,7 @@ mod tests {
             assert!(lv.vexpands());
             assert_eq!(lv.overflow(), gtk::Overflow::Hidden);
 
-            // 2. Strict Bit-Perfect 锁音量 100%、收拢开关状态并设置紧凑绿标 (`24/96`)
+            // 2. Strict Bit-Perfect 锁音量 100%、收拢开关状态并设置绿标，尚无解码元数据时不猜测档位
             let snap = PlaybackSnapshot {
                 strict_bit_perfect: true,
                 volume: 0.42,
@@ -12432,7 +12361,7 @@ mod tests {
             assert!(win.player_bar().is_volume_locked());
             assert!((win.player_bar().volume_value() - 1.0).abs() < f64::EPSILON);
             assert!(win.player_bar().strict_switch().is_active());
-            assert_eq!(win.player_bar().compact_badge_text(), "24/96");
+            assert_eq!(win.player_bar().compact_badge_text(), am_core::tr("Audio"));
             assert!(win.player_bar().seek_scale().hexpands());
             assert!((64..=120).contains(&win.player_bar().seek_scale().width_request()));
             assert!(
@@ -12597,12 +12526,15 @@ mod tests {
             assert!(win.lyrics_page().title_label().hexpands());
             assert_eq!(
                 win.lyrics_page().title_label().ellipsize(),
-                gtk::pango::EllipsizeMode::End
+                gtk::pango::EllipsizeMode::None
             );
             assert!(!win.lyrics_page().quality_badge_button().hexpands());
-            assert_eq!(
-                win.lyrics_page().quality_badge_text(),
-                "Bit-Perfect · 24/96"
+            assert_eq!(win.lyrics_page().quality_badge_text(), "Hi-Res");
+            assert_eq!(win.player_bar().compact_badge_text(), "Hi-Res");
+            assert!(
+                win.player_bar()
+                    .quality_menu_button()
+                    .has_css_class("hesper-quality-green")
             );
             assert_eq!(
                 win.lyrics_page().subtitle_label().label(),
@@ -18774,6 +18706,7 @@ mod tests {
             );
 
             // Search results split Albums/Playlists/Artists into CoverGrid matching Library Albums card size.
+            imp.search_entry.set_text("Result");
             win.set_search_results(&[
                 SearchResultItem {
                     id: "101".into(),
@@ -18807,6 +18740,25 @@ mod tests {
                 .unwrap();
             assert_eq!(songs.x(), TRACK_TABLE_CONTENT_MARGIN as f32);
             assert_eq!(1120.0 - songs.x() - songs.width(), songs.x());
+            assert!(!imp.search_results_list.has_css_class("boxed-list"));
+            let row = imp.search_results_list.row_at_index(0).unwrap();
+            let header = row.first_child().unwrap();
+            let bounds = header.compute_bounds(&row).unwrap();
+            assert_eq!(bounds.x(), 0.0);
+            assert_eq!(bounds.width(), songs.width());
+            let lead = header.first_child().unwrap().first_child().unwrap();
+            let lead_bounds = lead.compute_bounds(&row).unwrap();
+            assert_eq!(lead_bounds.x() - bounds.x(), 6.0);
+            assert_eq!(lead_bounds.y() - bounds.y(), 6.0);
+            assert_eq!(bounds.height() - lead_bounds.height(), 12.0);
+            let mut child = imp.search_entry.first_child();
+            while let Some(part) = child {
+                child = part.next_sibling();
+                if part.should_layout() {
+                    let part = part.compute_bounds(&*imp.search_entry).unwrap();
+                    assert_eq!(part.center().y(), entry_b.height() / 2.0);
+                }
+            }
             let cards_section = imp
                 .search_results_cards_box
                 .first_child()

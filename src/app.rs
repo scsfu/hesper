@@ -483,6 +483,7 @@ enum BackendAction {
     },
     PersistLastPage(String),
     SetLyricsBlendPlusLighter(bool),
+    SetFluidSettings(am_core::FluidSettings),
     SetLyricsShowTranslations(bool),
     RequestArtworkThumbnail {
         url: String,
@@ -552,10 +553,6 @@ enum BackendAction {
     SubmitTwoFactorCode(String),
     CancelTwoFactor,
     RefreshAccountStatus,
-    SetTrackLyricsOffset {
-        track_id: String,
-        offset_ms: i32,
-    },
     SetLyricsOffset {
         sink_node_name: String,
         mode: OutputRouteMode,
@@ -792,7 +789,6 @@ enum UiUpdate {
     },
     AuthStatus(AuthStatus),
     WrapperHealth(WrapperHealth),
-    InitialOffsets(OffsetState),
     DeviceOffset(OffsetState),
     DeviceId(String),
     InitialSettings {
@@ -803,6 +799,7 @@ enum UiUpdate {
         signed_in: bool,
         controls: PlaybackControlState,
         lyrics_blend_plus_lighter: bool,
+        fluid: am_core::FluidSettings,
         lyrics_show_translations: bool,
         audio_quality_priority: am_core::AudioQualityPriority,
         atmos_output_mode: am_core::AtmosOutputMode,
@@ -1284,8 +1281,12 @@ fn wire_glib_event_loops(
                 UiAction::Stop => {
                     let _ = ctrl_act.try_send(PlaybackCommand::Stop);
                 }
-                UiAction::SeekMs(ms) => {
-                    let _ = ctrl_act.try_send(PlaybackCommand::SeekMs(ms));
+                UiAction::SeekMs(ms) | UiAction::SeekLyric(ms) => {
+                    let resume = matches!(action, UiAction::SeekLyric(_))
+                        && matches!(ctrl_act.snapshot().state, PlaybackState::Paused);
+                    if ctrl_act.try_send(PlaybackCommand::SeekMs(ms)).is_ok() && resume {
+                        let _ = ctrl_act.try_send(PlaybackCommand::Resume);
+                    }
                 }
                 UiAction::SetVolume(vol) => {
                     let _ = ctrl_act.try_send(PlaybackCommand::SetVolume(vol));
@@ -1842,15 +1843,6 @@ fn wire_glib_event_loops(
                 UiAction::RefreshAccountStatus => {
                     let _ = backend_act.try_send(BackendAction::RefreshAccountStatus);
                 }
-                UiAction::SetTrackLyricsOffset {
-                    track_id,
-                    offset_ms,
-                } => {
-                    let _ = backend_act.try_send(BackendAction::SetTrackLyricsOffset {
-                        track_id,
-                        offset_ms,
-                    });
-                }
                 UiAction::SetLyricsOffset {
                     sink_node_name,
                     mode,
@@ -1977,6 +1969,10 @@ fn wire_glib_event_loops(
                 }
                 UiAction::PersistLastPage(page) => {
                     let _ = backend_act.try_send(BackendAction::PersistLastPage(page));
+                }
+                UiAction::SetFluidSettings(settings) => {
+                    win.set_fluid_settings(settings);
+                    let _ = backend_act.try_send(BackendAction::SetFluidSettings(settings));
                 }
                 UiAction::SetLyricsBlendPlusLighter(enabled) => {
                     win.set_lyrics_blend_plus_lighter(enabled);
@@ -2453,8 +2449,7 @@ fn wire_glib_event_loops(
                 UiUpdate::WrapperHealth(health) => {
                     win.set_wrapper_health(&health);
                 }
-                UiUpdate::InitialOffsets(offset) => win.set_offset_state(&offset),
-                UiUpdate::DeviceOffset(offset) => win.set_device_offset_state(offset),
+                UiUpdate::DeviceOffset(offset) => win.set_offset_state(&offset),
                 UiUpdate::DeviceId(id) => {
                     win.set_device_id(&id);
                 }
@@ -2466,6 +2461,7 @@ fn wire_glib_event_loops(
                     signed_in,
                     controls,
                     lyrics_blend_plus_lighter,
+                    fluid,
                     lyrics_show_translations,
                     audio_quality_priority,
                     atmos_output_mode,
@@ -2489,6 +2485,7 @@ fn wire_glib_event_loops(
                     win.set_idle_inhibit_enabled(idle_inhibit);
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);
                     win.set_lyrics_blend_plus_lighter(lyrics_blend_plus_lighter);
+                    win.set_fluid_settings(fluid);
                     win.set_lyrics_show_translations(lyrics_show_translations);
                     win.set_atmos_renderer_hint(orender_ready);
                     win.set_audio_quality_priority(audio_quality_priority);
@@ -2960,6 +2957,7 @@ async fn run_backend_coordinator(
             signed_in: initial_signed_in,
             controls,
             lyrics_blend_plus_lighter: config.lyrics_blend_plus_lighter,
+            fluid: config.fluid,
             lyrics_show_translations: config.lyrics_show_translations,
             audio_quality_priority: config.audio_quality_priority,
             atmos_output_mode: config.atmos_output_mode,
@@ -2987,7 +2985,7 @@ async fn run_backend_coordinator(
         active_route_mode,
         config.lyrics_offsets.clone(),
     );
-    let _ = ui_tx.send(UiUpdate::InitialOffsets(initial_offset)).await;
+    let _ = ui_tx.send(UiUpdate::DeviceOffset(initial_offset)).await;
 
     queue_engine.restore_queue(
         saved_session
@@ -8807,6 +8805,10 @@ async fn run_backend_coordinator(
                             persist_config_async(&config, &config_path);
                         }
                     }
+                    BackendAction::SetFluidSettings(settings) => {
+                        config.fluid = settings;
+                        persist_config_async(&config, &config_path);
+                    }
                     BackendAction::SetLyricsBlendPlusLighter(enabled) => {
                         config.lyrics_blend_plus_lighter = enabled;
                         persist_config_async(&config, &config_path);
@@ -8834,10 +8836,6 @@ async fn run_backend_coordinator(
                         }
                         #[cfg(not(feature = "online"))]
                         let _ = (url, target_px);
-                    }
-                    BackendAction::SetTrackLyricsOffset { track_id, offset_ms } => {
-                        config.lyrics_offsets.set_track_ms(&track_id, offset_ms);
-                        persist_config_async(&config, &config_path);
                     }
                     BackendAction::SetLyricsOffset {
                         sink_node_name,

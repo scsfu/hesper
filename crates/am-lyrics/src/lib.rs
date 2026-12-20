@@ -13,7 +13,7 @@ pub mod ttml;
 pub mod view;
 pub mod word_anim;
 
-pub use fluid::{FLUID_REGEN_INTERVAL_US, FLUID_TEXTURE_SIZE, FluidBackground};
+pub use fluid::{FLUID_TEXTURE_SIZE, FluidBackground};
 pub use fluid_view::FluidBackgroundView;
 pub use interlude::{InterludeDotsSnapshot, InterludeDotsState};
 pub use layout_engine::NARROW_FULLSCREEN_LYRICS_INSET_PX;

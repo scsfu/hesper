@@ -32,6 +32,8 @@ const GTK_SHADOW_RADIUS_SCALE: f32 = 2.0;
 const AMBIENT_GLOW_ALPHA: f32 = 0.24;
 const AMBIENT_GLOW_RADIUS_EM: f32 = 0.28;
 const MAIN_ALPHA_INACTIVE: f32 = 0.20;
+const MAIN_ALPHA_SUNG: f32 = 0.85;
+const MAIN_ALPHA_UNSUNG: f32 = 0.34;
 const MAX_BLUR_BAKES_PER_FRAME: usize = 1;
 /// 逐词/逐字 GPU 白字形纹理四周扩展透明内边距（逻辑 px），防止双线性采样边缘裁切。
 const GLYPH_TEX_PAD_PX: f32 = 2.0;
@@ -94,64 +96,26 @@ fn glow_shadow(color: gdk::RGBA, radius: f32) -> gsk::Shadow {
 
 #[must_use]
 pub fn build_lyrics_color_set(palette: &DynamicPalette, use_blend: bool) -> LyricsColorSet {
-    if use_blend {
-        if palette.is_dark {
-            LyricsColorSet {
-                active: gdk::RGBA::new(0.96, 0.98, 1.0, 0.96),
-                inactive: gdk::RGBA::new(0.84, 0.88, 0.96, 0.44),
-                bg_active: gdk::RGBA::new(0.90, 0.93, 1.0, 0.84),
-                bg_inactive: gdk::RGBA::new(0.78, 0.83, 0.92, 0.34),
-                sub_active: gdk::RGBA::new(0.90, 0.93, 0.98, 0.84),
-                sub_inactive: gdk::RGBA::new(0.82, 0.86, 0.94, 0.38),
-                glow: gdk::RGBA::new(
-                    lerp_f32(1.0, palette.accent.r, 0.22),
-                    lerp_f32(1.0, palette.accent.g, 0.22),
-                    lerp_f32(1.0, palette.accent.b, 0.22),
-                    1.0,
-                ),
-                glow_strength: 1.0,
-                hover_pill: gdk::RGBA::new(1.0, 1.0, 1.0, 0.085),
-                dot_active: gdk::RGBA::new(0.96, 0.98, 1.0, 0.95),
-            }
-        } else {
-            LyricsColorSet {
-                active: gdk::RGBA::new(0.08, 0.09, 0.14, 0.95),
-                inactive: gdk::RGBA::new(0.24, 0.26, 0.34, 0.48),
-                bg_active: gdk::RGBA::new(0.14, 0.16, 0.24, 0.82),
-                bg_inactive: gdk::RGBA::new(0.28, 0.30, 0.38, 0.36),
-                sub_active: gdk::RGBA::new(0.16, 0.18, 0.26, 0.80),
-                sub_inactive: gdk::RGBA::new(0.26, 0.28, 0.36, 0.40),
-                glow: gdk::RGBA::new(palette.accent.r, palette.accent.g, palette.accent.b, 1.0),
-                glow_strength: 0.45,
-                hover_pill: gdk::RGBA::new(0.0, 0.0, 0.0, 0.055),
-                dot_active: gdk::RGBA::new(0.10, 0.12, 0.18, 0.90),
-            }
-        }
-    } else {
-        let active = to_gdk_rgba(palette.lyric_active);
-        let inactive = to_gdk_rgba(palette.lyric_inactive);
-        let bg_inactive = to_gdk_rgba(palette.lyric_bg_vocal);
-        LyricsColorSet {
-            active,
-            inactive,
-            bg_active: scale_alpha(active, 0.90),
-            bg_inactive: scale_alpha(bg_inactive, 0.65),
-            sub_active: scale_alpha(active, 0.78),
-            sub_inactive: scale_alpha(inactive, 0.88),
-            glow: gdk::RGBA::new(
-                lerp_f32(active.red(), palette.accent.r, 0.32),
-                lerp_f32(active.green(), palette.accent.g, 0.32),
-                lerp_f32(active.blue(), palette.accent.b, 0.32),
-                1.0,
-            ),
-            glow_strength: if palette.is_dark { 1.0 } else { 0.45 },
-            hover_pill: if palette.is_dark {
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.08)
-            } else {
-                gdk::RGBA::new(0.0, 0.0, 0.0, 0.05)
-            },
-            dot_active: scale_alpha(active, 0.92),
-        }
+    // The full player supplies a light cover-derived ink in either app theme.
+    // Keep its hue through the word sweep, rest state and cached blur pass.
+    let ink = to_gdk_rgba(palette.lyric_active);
+    let glow_mix = if use_blend { 0.22 } else { 0.32 };
+    LyricsColorSet {
+        active: ink,
+        inactive: with_alpha(ink, MAIN_ALPHA_INACTIVE),
+        bg_active: with_alpha(ink, MAIN_ALPHA_SUNG),
+        bg_inactive: with_alpha(ink, MAIN_ALPHA_INACTIVE),
+        sub_active: with_alpha(ink, SUB_ALPHA_ACTIVE),
+        sub_inactive: with_alpha(ink, SUB_ALPHA_INACTIVE),
+        glow: gdk::RGBA::new(
+            lerp_f32(ink.red(), palette.accent.r, glow_mix),
+            lerp_f32(ink.green(), palette.accent.g, glow_mix),
+            lerp_f32(ink.blue(), palette.accent.b, glow_mix),
+            1.0,
+        ),
+        glow_strength: 1.0,
+        hover_pill: with_alpha(ink, if use_blend { 0.085 } else { 0.08 }),
+        dot_active: with_alpha(ink, 0.95),
     }
 }
 
@@ -311,7 +275,7 @@ pub fn prepare_blurred_line_caches(
             let sub_gap = main_font_px * 0.16;
             let mut cur_y = line_spacing_pad;
 
-            let main_color = with_alpha(colors.active, MAIN_ALPHA_INACTIVE);
+            let main_color = colors.inactive;
             tmp.save();
             tmp.translate(&graphene::Point::new(
                 line_x_off + cached.main_ink_offset_x,
@@ -322,7 +286,7 @@ pub fn prepare_blurred_line_caches(
             cur_y += cached.main_height;
 
             if show_translations {
-                let sub_color = with_alpha(colors.sub_active, SUB_ALPHA_INACTIVE);
+                let sub_color = colors.sub_inactive;
                 if let Some(ref tr) = cached.trans_layout {
                     cur_y += sub_gap;
                     tmp.save();
@@ -840,11 +804,29 @@ fn append_top_bottom_feather_mask(
     let t_bot_clear = (fade.bot_clear_px / h).clamp(0.0, 0.25);
     let t_bot_fade = (fade.bot_fade_px / h).clamp(0.01, 0.35);
 
-    // Sample the curve from each outside edge inwards. The quartic term
-    // keeps both end slopes zero while matching PlayerLyric's 60% stops at
-    // 1/2 of the top ramp and 3/5 of the bottom ramp.
-    const STEPS: usize = 10;
     let stop = |offset, alpha| gsk::ColorStop::new(offset, gdk::RGBA::new(1.0, 1.0, 1.0, alpha));
+    let start = graphene::Point::new(0.0, viewport_bounds.y());
+    let end = graphene::Point::new(0.0, viewport_bounds.y() + h);
+    if fade.bot_clear_px == 0.0 {
+        // Classic uses six piecewise-linear PlayerLyric stops.
+        snapshot.append_linear_gradient(
+            mask_clip_bounds,
+            &start,
+            &end,
+            &[
+                stop(0.0, 1.0 - top_strength),
+                stop(t_top_fade * 0.5, lerp_f32(1.0, 0.6, top_strength)),
+                stop(t_top_fade, 1.0),
+                stop(1.0 - t_bot_fade, 1.0),
+                stop(1.0 - t_bot_fade * 0.6, lerp_f32(1.0, 0.6, bottom_strength)),
+                stop(1.0, 1.0 - bottom_strength),
+            ],
+        );
+        return;
+    }
+
+    // Stacked lyrics retain eased ramps and a transparent band under the controls.
+    const STEPS: usize = 10;
     let mut stops = [stop(0.0, 1.0 - top_strength); 2 * (STEPS + 1) + 1];
     let last = stops.len() - 1;
     stops[last] = stop(1.0, 1.0 - bottom_strength);
@@ -861,14 +843,7 @@ fn append_top_bottom_feather_mask(
             lerp_f32(1.0, smooth - (5.0 / 6.0) * bias, bottom_strength),
         );
     }
-    // Reserve a flat transparent band only under the narrow bottom controls.
-    let end = last - usize::from(t_bot_clear == 0.0);
-    snapshot.append_linear_gradient(
-        mask_clip_bounds,
-        &graphene::Point::new(0.0, viewport_bounds.y()),
-        &graphene::Point::new(0.0, viewport_bounds.y() + h),
-        &stops[..=end],
-    );
+    snapshot.append_linear_gradient(mask_clip_bounds, &start, &end, &stops);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1002,7 +977,7 @@ fn capture_single_line_group(
     ink.include(cur_y, main_ink);
     cur_y += cached.main_height;
 
-    // 翻译与音译副行（位于同一 Screen/Multiply 混合通道内，保持柔和次要层次）
+    // 翻译与音译副行（位于同一 Screen 混合通道内，保持柔和次要层次）
     if show_translations {
         let sub_alpha_factor = compute_secondary_line_alpha(
             anim.main_anim.bright_mix as f32,
@@ -1147,11 +1122,14 @@ fn compute_hover_pill_rect(
     let avail_top = (ink_top - draw_y).max(4.0);
     let avail_bot = (draw_y + current_height - ink_bottom).max(4.0);
     let v_pad = desired_v_pad.min(avail_top).min(avail_bot);
-    let ink_h = (ink_bottom - ink_top).max(1.0);
-    let hover_h = ink_h + v_pad * 2.0;
-    let ink_center = (ink_top + ink_bottom) * 0.5;
-    let hover_y = ink_center - hover_h * 0.5;
-    graphene::Rect::new(h_pad - 14.0, hover_y, content_w + 28.0, hover_h)
+    // Expand the transformed ink itself. Neither Pango's logical leading
+    // nor a fractional animated baseline should bias the two margins.
+    graphene::Rect::new(
+        h_pad - 14.0,
+        ink_top - v_pad,
+        content_w + 28.0,
+        ink_bottom - ink_top + 2.0 * v_pad,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1182,7 +1160,7 @@ fn draw_main_line(
     let rest_alpha = lerp_f32(MAIN_ALPHA_INACTIVE, 0.50, hover_boost);
 
     if is_non_dynamic || !cached.main_words_built || cached.main_words.is_empty() {
-        let alpha = lerp_f32(rest_alpha, 0.85, mix);
+        let alpha = lerp_f32(rest_alpha, MAIN_ALPHA_SUNG, mix);
         let color = with_alpha(colors.active, alpha);
         snapshot.save();
         snapshot.translate(&graphene::Point::new(line_x_off, y_top));
@@ -1201,8 +1179,8 @@ fn draw_main_line(
         return cached.main_ink_y;
     }
 
-    let bright_alpha = lerp_f32(rest_alpha, 0.85, mix);
-    let dark_alpha = lerp_f32(rest_alpha, 0.85 * 0.40, mix);
+    let bright_alpha = lerp_f32(rest_alpha, MAIN_ALPHA_SUNG, mix);
+    let dark_alpha = lerp_f32(rest_alpha, MAIN_ALPHA_UNSUNG, mix);
     let bright_rgba = with_alpha(colors.active, bright_alpha);
     let dark_rgba = with_alpha(colors.active, dark_alpha);
 
@@ -1259,7 +1237,7 @@ fn draw_bg_line(
     let bg_scale = bg_spring_scale * (0.8 + 0.2 * bg_active_prog);
     let mix = anim.bg_anim.bright_mix as f32;
     let base_op = (0.4 * bg_active_prog).clamp(0.0, 1.0);
-    let rest_alpha = lerp_f32(0.20, 0.45, hover_boost) * base_op;
+    let rest_alpha = lerp_f32(MAIN_ALPHA_INACTIVE, 0.45, hover_boost) * base_op;
 
     snapshot.save();
     snapshot.translate(&graphene::Point::new(line_x_off, y_top));
@@ -1277,17 +1255,20 @@ fn draw_bg_line(
         || cached.bg_words.is_empty()
         || (mix <= 0.002 && !anim.bg_anim.settling_words)
     {
-        let alpha = lerp_f32(rest_alpha, 0.85 * base_op, mix);
+        let alpha = lerp_f32(rest_alpha, MAIN_ALPHA_SUNG * base_op, mix);
         let color = with_alpha(colors.bg_active, alpha);
         snapshot.append_layout(bg_layout, &color);
         snapshot.restore();
         return cached.bg_ink_y.filter(|_| base_op > 0.0).map(scaled);
     }
 
-    let bright_rgba = with_alpha(colors.bg_active, lerp_f32(rest_alpha, 0.85 * base_op, mix));
+    let bright_rgba = with_alpha(
+        colors.bg_active,
+        lerp_f32(rest_alpha, MAIN_ALPHA_SUNG * base_op, mix),
+    );
     let dark_rgba = with_alpha(
         colors.bg_active,
-        lerp_f32(rest_alpha, 0.85 * 0.40 * base_op, mix),
+        lerp_f32(rest_alpha, MAIN_ALPHA_UNSUNG * base_op, mix),
     );
     let ref_h = cached
         .bg_words
@@ -1692,6 +1673,25 @@ mod tests {
     }
 
     #[test]
+    fn cover_ink_keeps_its_hue_in_both_window_themes_and_blend_modes() {
+        let ink = RgbaColor::new(0.98, 0.92, 0.84, 0.96);
+        for mut palette in [
+            DynamicPalette::default_dark(),
+            DynamicPalette::default_light(),
+        ] {
+            palette.lyric_active = ink;
+            for blend in [false, true] {
+                let colors = build_lyrics_color_set(&palette, blend);
+                assert_eq!(colors.active, to_gdk_rgba(ink));
+                assert_eq!(colors.inactive, with_alpha(colors.active, 0.20));
+                assert_eq!(colors.bg_active, with_alpha(colors.active, 0.85));
+                assert_eq!(colors.sub_active, with_alpha(colors.active, 0.36));
+                assert_eq!(colors.sub_inactive, with_alpha(colors.active, 0.24));
+            }
+        }
+    }
+
+    #[test]
     fn secondary_line_alpha_is_softened_at_rest_active_and_hover() {
         let inactive = compute_secondary_line_alpha(0.0, 0.0, false);
         let active = compute_secondary_line_alpha(1.0, 0.0, false);
@@ -1805,9 +1805,24 @@ mod tests {
             let mut colors = build_lyrics_color_set(&DynamicPalette::default_dark(), true);
             // Ignore the diffuse halo when measuring actual glyph edges.
             colors.glow_strength = 0.0;
-            for (width, narrow) in [(480, false), (500, true), (740, true), (900, false)] {
+            for (width, narrow) in [
+                (480, false),
+                (500, true),
+                (740, true),
+                (800, false),
+                (900, false),
+            ] {
                 engine.set_narrow_fullscreen_layout(narrow);
-                engine.ensure_measured(&context, width, 700, Some(&lyrics), true, true);
+                let height = if width == 800 { 1000 } else { 800 };
+                engine.set_fullscreen_size(if narrow { width } else { 1600 }, height);
+                engine.ensure_measured(
+                    &context,
+                    width,
+                    height - if narrow { 154 } else { 136 },
+                    Some(&lyrics),
+                    true,
+                    true,
+                );
                 for idx in 0..engine.cached_lines.len() {
                     engine.ensure_line_words(&context, idx);
                     let line = &engine.processed.as_ref().unwrap().lines[idx];
@@ -1892,12 +1907,13 @@ mod tests {
                         let bottom = rows.next_back().unwrap() as f32 + 1.0;
                         let delta = (top + bottom) * 0.5 - rect.center().y();
                         assert!(
-                            delta.abs() <= 1.0,
+                            delta.abs() <= 0.85,
                             "width {width} idx {idx} active {active} hover center offset {delta}"
                         );
                         // The g in “Good night” extends the bounding box
                         // below the bulk of the other letters. Check optical
                         // weight too, before the active sweep tints the words.
+                        // Unlike raster rounding, the descender grows with the em.
                         if idx == 3 && !active {
                             let mut weight = 0.0;
                             let mut moment = 0.0;
@@ -1908,7 +1924,7 @@ mod tests {
                             }
                             let offset = moment / weight - rect.center().y();
                             assert!(
-                                offset.abs() <= 1.25,
+                                offset.abs() <= engine.main_font_px * 0.036,
                                 "width {width}, optical offset {offset}"
                             );
                         }
@@ -1931,9 +1947,7 @@ mod tests {
                     .downcast_ref::<gsk::LinearGradientNode>()
                     .unwrap()
                     .color_stops();
-                // Keep the PlayerLyric mask landmarks, easing into both the
-                // transparent edges and the fully visible middle.
-                assert!(stops.len() > 6);
+                assert_eq!(stops.len(), 6);
                 for (offset, alpha) in [
                     (0.0, 0.0),
                     (0.05, 0.6),
@@ -1947,18 +1961,6 @@ mod tests {
                         .find(|s| (s.offset() - offset).abs() < 1e-6)
                         .unwrap();
                     assert!((stop.color().alpha() - alpha).abs() < 1e-6);
-                }
-                for [a, b] in stops.array_windows() {
-                    assert!(a.offset() < b.offset());
-                    let delta = b.color().alpha() - a.color().alpha();
-                    if a.offset() < 0.5 {
-                        assert!(delta >= 0.0);
-                    } else {
-                        assert!(delta <= 0.0);
-                    }
-                    if a.offset() == 0.0 || b.offset() == 1.0 {
-                        assert!(delta.abs() < 0.05);
-                    }
                 }
             }
         });

@@ -1,4 +1,4 @@
-//! 独立记忆输出设备校准与逐曲歌词偏移。
+//! 按输出设备与路由模式记忆歌词延迟校准。
 
 use std::collections::BTreeMap;
 
@@ -53,32 +53,9 @@ pub struct LyricsOffsetStore {
     /// 精确键 `<sink_node_name>::<mode>` -> 偏移毫秒（正数提前歌词，负数延后歌词）。
     #[serde(default)]
     pub entries: BTreeMap<String, i32>,
-    /// 播放曲目 ID -> 毫秒，叠加到设备校准。旧版本只有 entries。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub tracks: BTreeMap<String, i32>,
 }
 
 impl LyricsOffsetStore {
-    pub fn track_ms(&self, track_id: &str) -> i32 {
-        self.tracks
-            .get(track_id)
-            .copied()
-            .unwrap_or_default()
-            .clamp(-2000, 2000)
-    }
-
-    pub fn set_track_ms(&mut self, track_id: &str, ms: i32) {
-        if track_id.is_empty() {
-            return;
-        }
-        if ms == 0 {
-            self.tracks.remove(track_id);
-        } else {
-            self.tracks
-                .insert(track_id.to_owned(), ms.clamp(-2000, 2000));
-        }
-    }
-
     /// 按精确 `(sink, mode)` -> 同 `sink` 下的 `PcmStandard` -> `0 ms` 顺序回退查询。
     pub fn resolve_ms(&self, sink_node_name: &str, mode: OutputRouteMode) -> i32 {
         let exact = DeviceOffsetKey::new(sink_node_name, mode).format_key();
@@ -111,19 +88,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn per_track_offsets_survive_toml_roundtrip_and_reset_independently() {
-        let mut store: LyricsOffsetStore = toml::from_str("[entries]\n").unwrap();
-        store.set_ms("dac", OutputRouteMode::PcmStandard, -45);
-        store.set_track_ms("i.a", 350);
-        store.set_track_ms("42", -8000);
-        let mut saved: LyricsOffsetStore =
-            toml::from_str(&toml::to_string(&store).unwrap()).unwrap();
-        assert_eq!(saved.track_ms("i.a"), 350);
-        assert_eq!(saved.track_ms("42"), -2000);
-        assert_eq!(saved.track_ms("43"), 0);
-        saved.set_track_ms("i.a", 0);
-        assert!(!saved.tracks.contains_key("i.a"));
-        assert_eq!(saved.resolve_ms("dac", OutputRouteMode::PcmStandard), -45);
+    fn legacy_song_offsets_are_ignored_and_device_calibration_survives() {
+        let store: LyricsOffsetStore =
+            toml::from_str("[entries]\n'dac::pcm_standard' = -45\n[tracks]\n'i.a' = 350").unwrap();
+        assert_eq!(store.resolve_ms("dac", OutputRouteMode::PcmStandard), -45);
+        assert!(!toml::to_string(&store).unwrap().contains("tracks"));
     }
 
     #[test]

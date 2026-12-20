@@ -236,6 +236,25 @@ template $HesperSettingsPage: Adw.Bin {
       title: "Appearance";
       description: "Interface language and dynamic color scheme.";
 
+      Adw.ComboRow fluid_engine_row {
+        title: "Flow Background Engine";
+        model: Gtk.StringList {
+          strings ["Mesh (Gradient Mesh)", "Isolation (Four Colors)"]
+        };
+      }
+
+      Adw.ComboRow fluid_rate_row {
+        title: "Flow Background Frame Rate";
+        model: Gtk.StringList {
+          strings ["30 fps", "60 fps"]
+        };
+        selected: 1;
+      }
+
+      Adw.SwitchRow freeze_fluid_row {
+        title: "Freeze Background When Paused";
+      }
+
       Adw.SwitchRow blend_mode_row {
         title: "Background Blend";
         subtitle: "Blend fullscreen lyrics with the album artwork";

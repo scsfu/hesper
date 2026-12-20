@@ -141,6 +141,11 @@ fn translate_single_widget(widget: &gtk::Widget, lang: ResolvedLanguage) {
     }
 
     if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        // Compact source format names stay consistent with the badge icons.
+        // Quality picker options still use the localized names.
+        if label.has_css_class("hesper-quality-badge-label") && label.label() == "Lossless" {
+            return;
+        }
         let col_name = label.widget_name();
         let col_text = crate::window::track_table_header_text(col_name.as_str(), lang);
         if !col_text.is_empty() {

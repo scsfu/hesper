@@ -15,6 +15,32 @@ use crate::i18n::AppLanguage;
 use crate::offset::{LyricsOffsetStore, OutputRouteMode};
 use crate::queue::{PlaybackControlState, RepeatMode};
 
+/// 用户手动选择的全屏背景渲染器，独立于系统电源策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FluidEngine {
+    #[default]
+    Mesh,
+    Isolation,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FluidFrameRate {
+    #[serde(rename = "30")]
+    Fps30,
+    #[default]
+    #[serde(rename = "60")]
+    Fps60,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FluidSettings {
+    pub engine: FluidEngine,
+    pub frame_rate: FluidFrameRate,
+    pub freeze_on_pause: bool,
+}
+
 /// 环境变量覆盖 `developer-token` 的逃生口名称。
 pub const ENV_HESPER_DEV_TOKEN: &str = "HESPER_DEV_TOKEN";
 
@@ -283,6 +309,7 @@ pub struct HesperConfig {
     pub last_page: Option<String>,
     /// 歌词背景融合（SPlayer-Next `Plus-Lighter` 风格 `Screen` 混合）开关（默认开启）。
     pub lyrics_blend_plus_lighter: bool,
+    pub fluid: FluidSettings,
     /// 全屏歌词页是否显示翻译/音译行（默认开启）。
     pub lyrics_show_translations: bool,
     /// 在线流媒体音质优先级（默认 Hi-Res Lossless，选 `DolbyAtmos` 时启用 E-AC-3 JOC）。
@@ -326,6 +353,7 @@ impl std::fmt::Debug for HesperConfig {
             .field("repeat", &self.repeat)
             .field("autoplay", &self.autoplay)
             .field("last_page", &self.last_page)
+            .field("fluid", &self.fluid)
             .field("lyrics_blend_plus_lighter", &self.lyrics_blend_plus_lighter)
             .field("lyrics_show_translations", &self.lyrics_show_translations)
             .field("audio_quality_priority", &self.audio_quality_priority)
@@ -365,6 +393,7 @@ impl Default for HesperConfig {
             autoplay: false,
             last_page: None,
             lyrics_blend_plus_lighter: default_true(),
+            fluid: FluidSettings::default(),
             lyrics_show_translations: default_true(),
             audio_quality_priority: AudioQualityPriority::HiResLossless,
             hdmi_passthrough_enabled: false,
@@ -705,6 +734,7 @@ mod tests {
         assert_eq!(legacy.resolve_startup_page_key(true), "home");
         assert_eq!(legacy.resolve_startup_page_key(false), "new");
         assert!(legacy.lyrics_blend_plus_lighter);
+        assert_eq!(legacy.fluid, FluidSettings::default());
         assert!(legacy.lyrics_show_translations);
 
         // 兼容历史 `last_page = "library"` 配置（自动映射至 `library_songs`）
@@ -725,6 +755,11 @@ mod tests {
         });
         cfg.last_page = Some("radio".to_string());
         cfg.lyrics_blend_plus_lighter = false;
+        cfg.fluid = FluidSettings {
+            engine: FluidEngine::Isolation,
+            frame_rate: FluidFrameRate::Fps30,
+            freeze_on_pause: true,
+        };
         cfg.lyrics_show_translations = false;
         cfg.save_at(&path).expect("save b2 fields");
         let reloaded_mode = HesperConfig::load_or_init_at(&path).expect("reload b2 fields");
@@ -740,6 +775,7 @@ mod tests {
         assert_eq!(reloaded_mode.resolve_startup_page_key(true), "radio");
         assert_eq!(reloaded_mode.resolve_startup_page_key(false), "radio");
         assert!(!reloaded_mode.lyrics_blend_plus_lighter);
+        assert_eq!(reloaded_mode.fluid, cfg.fluid);
         assert!(!reloaded_mode.lyrics_show_translations);
 
         let _ = fs::remove_dir_all(&dir);

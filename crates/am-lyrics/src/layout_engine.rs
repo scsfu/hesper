@@ -19,7 +19,7 @@ use crate::word_anim::{
     split_syllables_for_line,
 };
 
-// FullPlayer Classic Physics aligns the lead line within the lyrics viewport.
+// FullPlayer Classic aligns the top of the active group inside the wide viewport.
 pub const ALIGN_POSITION: f64 = 0.35;
 pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 34;
 /// Window and lyric column widths at the switch to the two-column layout.
@@ -270,17 +270,6 @@ impl LayoutCalculator {
         interlude: Option<(isize, f64)>,
         is_unsynced: bool,
     ) -> (f64, f64, f64, f64) {
-        self.scroll_bounds_with_main_center(container_height, target, interlude, is_unsynced, None)
-    }
-
-    fn scroll_bounds_with_main_center(
-        &mut self,
-        container_height: f64,
-        target: FocalTarget,
-        interlude: Option<(isize, f64)>,
-        is_unsynced: bool,
-        main_center: Option<f64>,
-    ) -> (f64, f64, f64, f64) {
         self.ensure_prefix_sums();
         let n = self.heights.len();
         if n == 0 || container_height <= 0.0 {
@@ -307,15 +296,12 @@ impl LayoutCalculator {
                 {
                     top += inter_h;
                 }
-                // Keep the whole group in prefix sums and hit bounds. Only
-                // wide lyrics exclude sublines from the focus calculation.
-                let half_group = self.heights[idx] * 0.5;
-                let center = if self.narrow_fullscreen_layout {
-                    half_group
+                let anchor = if self.narrow_fullscreen_layout {
+                    self.heights[idx] * 0.5
                 } else {
-                    main_center.unwrap_or(half_group)
+                    0.0
                 };
-                (top, center)
+                (top, anchor)
             }
             FocalTarget::Interlude { anchor_index } => {
                 let next_idx = ((anchor_index + 1).max(0) as usize).min(n);
@@ -469,38 +455,6 @@ impl LyricsLayoutEngine {
         self.calculator.narrow_fullscreen_layout
     }
 
-    pub(crate) fn scroll_bounds(
-        &mut self,
-        height: f64,
-        target: FocalTarget,
-        interlude: Option<(isize, f64)>,
-        is_unsynced: bool,
-    ) -> (f64, f64, f64, f64) {
-        let main_center = if let FocalTarget::Line(idx) = target
-            && let Some(line) = self.cached_lines.get(idx)
-        {
-            let above = self
-                .processed
-                .as_ref()
-                .is_some_and(|p| p.lines[idx].is_bg_first);
-            let leading = if above && self.anims[idx].is_active {
-                line.bg_extra_height
-            } else {
-                0.0
-            };
-            Some(f64::from(leading + line.main_center(self.main_font_px)))
-        } else {
-            None
-        };
-        self.calculator.scroll_bounds_with_main_center(
-            height,
-            target,
-            interlude,
-            is_unsynced,
-            main_center,
-        )
-    }
-
     pub fn invalidate_lyrics(&mut self) {
         self.processed = None;
         self.cached_lines.clear();
@@ -598,13 +552,16 @@ impl LyricsLayoutEngine {
         let h_f = (height.max(1)) as f32;
 
         self.main_font_px = if immersive_style {
-            // AMLL's viewport units refer to the full page, including the cover and bars.
-            let (vw, vh) = self.fullscreen_size.unwrap_or((width, height));
-            let px = (vh as f32 * 0.05).max(vw as f32 * 0.025).max(14.0);
+            // FullPlayer uses the entire page height, including both control bars.
+            let (vw, vh) = self
+                .fullscreen_size
+                .unwrap_or((width.max(1), height.max(1)));
             if self.is_narrow_fullscreen() {
-                px.min(NARROW_FONT_CAP_PX)
+                (vh as f32 * 0.05)
+                    .max(vw as f32 * 0.025)
+                    .clamp(14.0, NARROW_FONT_CAP_PX)
             } else {
-                px
+                48.0 * vh as f32 / 1080.0
             }
         } else {
             (h_f * 0.036).clamp(18.0, 28.0)
@@ -1362,7 +1319,8 @@ mod tests {
             let (_, _, top, anchor_offset) =
                 calc.scroll_bounds(800.0, FocalTarget::Line(0), None, false);
             let (lines, _) = calc.commit(800.0, 0.0, top, anchor_offset, None, false);
-            assert!((lines[0].y + 30.0 - focus_y).abs() < 1e-6);
+            let expected_top = if narrow { focus_y - 30.0 } else { focus_y };
+            assert!((lines[0].y - expected_top).abs() < 1e-6);
         }
     }
 
@@ -1436,13 +1394,14 @@ mod tests {
     }
 
     #[test]
-    fn immersive_type_uses_both_full_page_dimensions_and_caps_stacked_lyrics() {
+    fn classic_type_follows_full_page_height_and_preserves_stacked_limits() {
         let context = pango::Context::new();
         let mut engine = LyricsLayoutEngine::default();
         for (width, height, column, px) in [
-            (1600, 1000, 800, 50.0),
-            (2560, 1000, 1328, 64.0),
-            (880, 800, FULLSCREEN_SPLIT_LYRICS_WIDTH, 40.0),
+            (1600, 1000, 800, 44.444_443),
+            (2560, 1000, 1328, 44.444_443),
+            (1920, 1080, 976, 48.0),
+            (880, 800, FULLSCREEN_SPLIT_LYRICS_WIDTH, 35.555_557),
             (879, 800, 879, 34.0),
             (500, 600, 500, 30.0),
             (500, 260, 500, 14.0),
@@ -1469,18 +1428,18 @@ mod tests {
                 "<tt><body><div><p begin='0s' end='4s'>中文</p><p begin='4s' end='8s'>中文歌词 Chinese 歌词换行测试</p></div></body></tt>",
             ).unwrap());
             let mut engine = LyricsLayoutEngine::default();
-            engine.set_fullscreen_size(1600, 1000);
-            engine.ensure_measured(&context, 240, 864, Some(&lyrics), true, true);
-            assert_eq!(engine.cached_lines[0].base_height, 100.0);
+            engine.set_fullscreen_size(1600, 900);
+            engine.ensure_measured(&context, 240, 764, Some(&lyrics), true, true);
+            assert_eq!(engine.cached_lines[0].base_height, 80.0);
             let wrapped = &engine.cached_lines[1];
             let lines = extract_visual_lines(&wrapped.main_layout);
             assert!(lines.len() > 1);
             for (i, line) in lines.iter().enumerate() {
-                assert_eq!(line.y_top, i as f32 * 60.0);
-                assert_eq!(line.height, 60.0);
+                assert_eq!(line.y_top, i as f32 * 48.0);
+                assert_eq!(line.height, 48.0);
             }
-            assert_eq!(wrapped.main_height, lines.len() as f32 * 60.0);
-            assert_eq!(wrapped.base_height, wrapped.main_height + 40.0);
+            assert_eq!(wrapped.main_height, lines.len() as f32 * 48.0);
+            assert_eq!(wrapped.base_height, wrapped.main_height + 32.0);
         });
     }
 

@@ -619,6 +619,11 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Reset", "重置"),
     ("Reset lyrics offset to 0ms", "将歌词偏移重置为 0ms"),
     ("Advance lyrics by 10ms", "将歌词提前 10ms"),
+    ("Flow Background Engine", "流光背景引擎"),
+    ("Mesh (Gradient Mesh)", "Mesh（网格流光）"),
+    ("Isolation (Four Colors)", "Isolation（四色流动）"),
+    ("Flow Background Frame Rate", "流光背景帧率"),
+    ("Freeze Background When Paused", "暂停时冻结流光背景"),
     ("Background Blend", "背景融合"),
     (
         "Blend fullscreen lyrics with the album artwork",

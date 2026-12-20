@@ -18,8 +18,8 @@ pub use clock::{
     compute_extrapolated_position,
 };
 pub use config::{
-    AtmosOutputMode, AudioQualityPriority, HesperConfig, HiresPipewireConfigGuide,
-    normalize_last_page_key, normalize_persisted_page_key,
+    AtmosOutputMode, AudioQualityPriority, FluidEngine, FluidFrameRate, FluidSettings,
+    HesperConfig, HiresPipewireConfigGuide, normalize_last_page_key, normalize_persisted_page_key,
 };
 pub use fallback::{AudioFallbackEvent, AudioFallbackState, AudioRouteTarget, StreamMediaKind};
 pub use i18n::{

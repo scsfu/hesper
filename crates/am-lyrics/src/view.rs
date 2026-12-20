@@ -37,9 +37,29 @@ use crate::timeline::{
 };
 use crate::ttml::ParsedLyrics;
 
-const WHEEL_IDLE_TIMEOUT_US: i64 = 150_000;
-const AUTO_ALIGN_RESUME_DELAY_US: i64 = 500_000;
+const AUTO_ALIGN_RESUME_DELAY_US: i64 = 1_500_000;
 const BRIGHTNESS_WINDOW_LINES: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LyricFollow {
+    Playback,
+    Browsing,
+    ReturningAt(i64),
+}
+
+impl LyricFollow {
+    fn manual(pointer_inside: bool, now_us: i64) -> Self {
+        if pointer_inside {
+            Self::Browsing
+        } else {
+            Self::ReturningAt(now_us + AUTO_ALIGN_RESUME_DELAY_US)
+        }
+    }
+
+    fn awaiting_return(self) -> bool {
+        matches!(self, Self::ReturningAt(_))
+    }
+}
 
 fn sync_line_scale(anim: &mut LineAnimEntry, dynamic_playback: bool, immediate: bool) {
     let (main, bg) = if dynamic_playback && !anim.is_active {
@@ -165,9 +185,9 @@ mod imp {
         pub(super) max_scroll: Cell<f64>,
         pub(super) focal_top_y: Cell<f64>,
         pub(super) focal_anchor_offset: Cell<f64>,
-        pub(super) scroll_resume_us: Cell<Option<i64>>,
+        pub(super) follow: Cell<LyricFollow>,
 
-        pub(super) pointer_hovering: Cell<bool>,
+        pub(super) pointer_y: Cell<Option<f64>>,
         pub(super) hover_intensity: Cell<f32>,
         pub(super) hovered_line: Cell<Option<usize>>,
         pub(super) transition_until_us: Cell<i64>,
@@ -175,7 +195,8 @@ mod imp {
         pub(super) needs_resume_snap: Cell<bool>,
         pub(super) last_effective_ms: Cell<f64>,
         pub(super) last_tick_mono_us: Cell<Option<i64>>,
-        pub(super) last_shared_bg_gen: Cell<u64>,
+        pub(super) foreground_dirty: Cell<bool>,
+        pub(super) static_foreground: RefCell<Option<gsk::RenderNode>>,
 
         pub(super) tick_id: RefCell<Option<gtk::TickCallbackId>>,
         pub(super) seek_callbacks: RefCell<Vec<SeekCallback>>,
@@ -210,9 +231,9 @@ mod imp {
                 max_scroll: Cell::new(0.0),
                 focal_top_y: Cell::new(0.0),
                 focal_anchor_offset: Cell::new(0.0),
-                scroll_resume_us: Cell::new(None),
+                follow: Cell::new(LyricFollow::Playback),
 
-                pointer_hovering: Cell::new(false),
+                pointer_y: Cell::new(None),
                 hover_intensity: Cell::new(0.0),
                 hovered_line: Cell::new(None),
                 transition_until_us: Cell::new(0),
@@ -220,7 +241,8 @@ mod imp {
                 needs_resume_snap: Cell::new(true),
                 last_effective_ms: Cell::new(0.0),
                 last_tick_mono_us: Cell::new(None),
-                last_shared_bg_gen: Cell::new(0),
+                foreground_dirty: Cell::new(true),
+                static_foreground: RefCell::new(None),
 
                 tick_id: RefCell::new(None),
                 seek_callbacks: RefCell::new(Vec::new()),
@@ -307,6 +329,7 @@ mod imp {
 
     impl WidgetImpl for LyricsView {
         fn map(&self) {
+            self.foreground_dirty.set(true);
             self.parent_map();
             self.needs_resume_snap.set(true);
             self.last_tick_mono_us.set(None);
@@ -320,7 +343,10 @@ mod imp {
             }
             // Hiding the slot can remove it from hit testing without a leave
             // event. Clear pointer feedback before the next map.
-            self.pointer_hovering.set(false);
+            self.pointer_y.set(None);
+            if self.follow.replace(LyricFollow::Playback) != LyricFollow::Playback {
+                self.scroll_offset.set(0.0);
+            }
             self.hover_intensity.set(0.0);
             self.hovered_line.set(None);
             self.needs_resume_snap.set(true);
@@ -329,6 +355,7 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.foreground_dirty.set(true);
             self.parent_size_allocate(width, height, baseline);
             self.obj().ensure_prepared_for_size(width, height);
         }
@@ -349,7 +376,7 @@ mod imp {
             let shared_bg = self.shared_bg.borrow().as_ref().and_then(|w| w.upgrade());
             let viewport_bounds = graphene::Rect::new(0.0, 0.0, width, height);
 
-            let shared_tex_and_rect = if let Some(ref bg_widget) = shared_bg {
+            let shared_tex_and_rect = if blend_plus_lighter && let Some(ref bg_widget) = shared_bg {
                 let tex = bg_widget.ensure_texture_clone();
                 let bg_w = bg_widget.width() as f32;
                 let bg_h = bg_widget.height() as f32;
@@ -363,6 +390,32 @@ mod imp {
             } else {
                 None
             };
+
+            // A background-only invalidation reuses the complete foreground
+            // node (glyphs, depth textures and masks). No Pango, timeline scan
+            // or texture baking, even when motion continues during pause.
+            if !self.foreground_dirty.replace(false)
+                && let Some((texture, bounds)) = &shared_tex_and_rect
+                && let Some(layer) = self.render_layer.borrow().as_ref()
+            {
+                let mut retained = self.static_foreground.borrow_mut();
+                if retained.is_none() {
+                    let foreground = gtk::Snapshot::new();
+                    layer.foreground.snapshot(&foreground, 1.0, 0.0);
+                    *retained = foreground.to_node();
+                }
+                if let Some(node) = retained.as_ref() {
+                    snapshot.push_clip(&viewport_bounds);
+                    snapshot.push_blend(gsk::BlendMode::Screen);
+                    snapshot.append_texture(texture, bounds);
+                    snapshot.pop();
+                    snapshot.append_node(node);
+                    snapshot.pop();
+                    snapshot.pop();
+                    return;
+                }
+            }
+            self.static_foreground.take();
 
             let use_screen_blend = blend_plus_lighter
                 && (shared_tex_and_rect.is_some() || self.render_background.get());
@@ -389,12 +442,7 @@ mod imp {
 
                 if use_screen_blend {
                     snapshot.push_clip(&viewport_bounds);
-                    let mode = if palette.is_dark {
-                        gsk::BlendMode::Screen
-                    } else {
-                        gsk::BlendMode::Multiply
-                    };
-                    snapshot.push_blend(mode);
+                    snapshot.push_blend(gsk::BlendMode::Screen);
                     self.append_blend_backdrop(snapshot, &shared_tex_and_rect, &viewport_bounds);
                     snapshot.pop();
                 }
@@ -554,11 +602,7 @@ mod imp {
             };
 
             let backdrop = if use_screen_blend {
-                let mode = if palette.is_dark {
-                    gsk::BlendMode::Screen
-                } else {
-                    gsk::BlendMode::Multiply
-                };
+                let mode = gsk::BlendMode::Screen;
                 let (texture, bounds) = shared_tex_and_rect.unwrap_or_else(|| {
                     (
                         self.fluid_bg.borrow_mut().ensure_texture().clone(),
@@ -663,13 +707,18 @@ impl LyricsView {
         view
     }
 
+    fn queue_foreground(&self) {
+        self.imp().foreground_dirty.set(true);
+        self.queue_draw();
+    }
+
     pub fn render_layer(&self) -> Option<LyricsRenderLayer> {
         self.imp().render_layer.borrow().clone()
     }
 
     pub fn set_visibility_transition(&self, active: bool) {
         if self.imp().visibility_transition.replace(active) != active {
-            self.queue_draw();
+            self.queue_foreground();
         }
     }
 
@@ -684,7 +733,7 @@ impl LyricsView {
         imp.interlude_dots.borrow_mut().clear_interlude(true);
         imp.clock_tracker.borrow_mut().reset();
         imp.scroll_offset.set(0.0);
-        imp.scroll_resume_us.set(None);
+        imp.follow.set(LyricFollow::Playback);
         imp.hovered_line.set(None);
         imp.last_effective_ms.set(0.0);
         imp.last_tick_mono_us.set(None);
@@ -693,7 +742,7 @@ impl LyricsView {
             self.ensure_prepared_for_size(self.width(), self.height());
         }
         self.sync_tick_state();
-        self.queue_draw();
+        self.queue_foreground();
     }
 
     fn ensure_prepared_for_size(&self, width: i32, height: i32) {
@@ -796,7 +845,9 @@ impl LyricsView {
             // frame its active line, surrounding blur, and intro dots.
             timeline.sync(now_ms.max(0.0) as u64, true);
         }
-        imp.focus_ctrl.borrow_mut().reset();
+        if imp.follow.get() == LyricFollow::Playback {
+            imp.focus_ctrl.borrow_mut().reset();
+        }
         imp.interlude_dots.borrow_mut().clear_interlude(true);
         self.sync_timeline_and_layout(LayoutReason::RebuildView, true, now_ms);
     }
@@ -806,14 +857,14 @@ impl LyricsView {
             .saturating_add((duration_ms.min(600) as i64).saturating_mul(1_000));
         self.imp().transition_until_us.set(until);
         self.sync_tick_state();
-        self.queue_draw();
+        self.queue_foreground();
     }
 
     pub fn set_palette(&self, palette: &DynamicPalette) {
         *self.imp().palette.borrow_mut() = palette.clone();
         self.imp().fluid_bg.borrow_mut().set_palette(palette);
         self.sync_tick_state();
-        self.queue_draw();
+        self.queue_foreground();
     }
 
     pub fn set_offset_ms(&self, offset_ms: i32) {
@@ -836,12 +887,15 @@ impl LyricsView {
             self.sync_timeline_and_layout(LayoutReason::ConfigChange, true, now_ms);
         }
         self.sync_tick_state();
-        self.queue_draw();
+        self.queue_foreground();
     }
 
     pub fn set_playing(&self, playing: bool) {
         let imp = self.imp();
-        if imp.is_playing.replace(playing) != playing {
+        if imp.is_playing.replace(playing) == playing {
+            return;
+        }
+        {
             // Only retarget the scale springs. Rebuilding the layout here would
             // also retarget the scroll position, background vocals and clock.
             let mut engine = imp.engine.borrow_mut();
@@ -857,7 +911,7 @@ impl LyricsView {
             imp.interlude_dots.borrow_mut().pause();
         }
         self.sync_tick_state();
-        self.queue_draw();
+        self.queue_foreground();
     }
 
     pub fn clear_pointer_hover(&self) {
@@ -867,20 +921,20 @@ impl LyricsView {
     pub fn set_render_background(&self, enabled: bool) {
         self.imp().render_background.set(enabled);
         self.sync_tick_state();
-        self.queue_draw();
+        self.queue_foreground();
     }
 
     pub fn bind_shared_background(&self, bg: &FluidBackgroundView) {
-        bg.set_blend_target(self.upcast_ref());
+        bg.set_blend_target(self);
         *self.imp().shared_bg.borrow_mut() = Some(bg.downgrade());
         self.imp().render_background.set(false);
         self.sync_tick_state();
-        self.queue_draw();
+        self.queue_foreground();
     }
 
     pub fn set_blend_plus_lighter(&self, enabled: bool) {
         if self.imp().blend_plus_lighter.replace(enabled) != enabled {
-            self.queue_draw();
+            self.queue_foreground();
         }
     }
 
@@ -897,7 +951,7 @@ impl LyricsView {
             && engine.processed.as_ref().is_some_and(|p| p.is_unsynced)
         {
             imp.needs_resume_snap.set(true);
-            self.queue_draw();
+            self.queue_foreground();
         }
     }
 
@@ -907,7 +961,7 @@ impl LyricsView {
             imp.engine.borrow_mut().invalidate_layout();
             imp.needs_resume_snap.set(true);
             self.queue_resize();
-            self.queue_draw();
+            self.queue_foreground();
         }
     }
 
@@ -922,7 +976,7 @@ impl LyricsView {
             imp.engine.borrow_mut().invalidate_layout();
             imp.needs_resume_snap.set(true);
             self.queue_resize();
-            self.queue_draw();
+            self.queue_foreground();
         }
     }
 
@@ -934,7 +988,7 @@ impl LyricsView {
             .borrow_mut()
             .set_fullscreen_size(width, height)
         {
-            self.queue_draw();
+            self.queue_foreground();
         }
     }
 
@@ -948,7 +1002,7 @@ impl LyricsView {
         if changed {
             imp.needs_resume_snap.set(true);
             self.queue_resize();
-            self.queue_draw();
+            self.queue_foreground();
         }
     }
 
@@ -1020,28 +1074,22 @@ impl LyricsView {
 
     fn handle_pointer_motion(&self, viewport_y: Option<f64>) {
         let imp = self.imp();
-        let is_unsynced = imp
-            .engine
-            .borrow()
-            .processed
-            .as_ref()
-            .is_some_and(|p| p.is_unsynced);
-        let hit = if is_unsynced {
-            None
-        } else {
-            viewport_y.and_then(|y| imp.engine.borrow().hit_test(y).map(|(idx, _)| idx))
-        };
+        let hit = viewport_y.and_then(|y| imp.engine.borrow().hit_test(y).map(|(idx, _)| idx));
         let hovering = viewport_y.is_some();
-        let entered_or_left = imp.pointer_hovering.replace(hovering) != hovering;
+        let entered_or_left = imp.pointer_y.replace(viewport_y).is_some() != hovering;
+        if entered_or_left && imp.follow.get() != LyricFollow::Playback {
+            imp.follow
+                .set(LyricFollow::manual(hovering, glib::monotonic_time()));
+        }
         if imp.hovered_line.replace(hit) != hit || entered_or_left {
             self.sync_tick_state();
-            self.queue_draw();
+            self.queue_foreground();
         }
     }
 
     fn reading_target(&self) -> f32 {
         let imp = self.imp();
-        if imp.pointer_hovering.get() || imp.scroll_resume_us.get().is_some() {
+        if imp.pointer_y.get().is_some() || imp.follow.get() != LyricFollow::Playback {
             1.0
         } else {
             0.0
@@ -1055,8 +1103,9 @@ impl LyricsView {
             return;
         };
         if !lyrics.is_unsynced {
-            imp.scroll_resume_us.set(Some(
-                glib::monotonic_time() + WHEEL_IDLE_TIMEOUT_US + AUTO_ALIGN_RESUME_DELAY_US,
+            imp.follow.set(LyricFollow::manual(
+                imp.pointer_y.get().is_some(),
+                glib::monotonic_time(),
             ));
         }
         drop(engine);
@@ -1072,7 +1121,7 @@ impl LyricsView {
             imp.last_effective_ms.get(),
         );
         self.sync_tick_state();
-        self.queue_draw();
+        self.queue_foreground();
     }
 
     fn handle_click(&self, viewport_y: f64) {
@@ -1080,13 +1129,13 @@ impl LyricsView {
         let hit = imp.engine.borrow().hit_test(viewport_y);
         if let Some((_idx, target_ms)) = hit {
             imp.scroll_offset.set(0.0);
-            imp.scroll_resume_us.set(None);
+            imp.follow.set(LyricFollow::Playback);
             // The line carries lyric time. The player expects audio time.
             self.emit_seek_requested(
                 target_ms.saturating_add_signed(-i64::from(imp.offset_ms.get())),
             );
             self.sync_tick_state();
-            self.queue_draw();
+            self.queue_foreground();
         }
     }
 
@@ -1110,14 +1159,8 @@ impl LyricsView {
         let hover_target = self.reading_target();
         let hover_moving = imp.hover_intensity.get() != hover_target;
         let interlude_moving = imp.interlude_dots.borrow().is_animating();
-        let bg_animating =
-            if let Some(bg) = imp.shared_bg.borrow().as_ref().and_then(|w| w.upgrade()) {
-                imp.is_playing.get() || !bg.is_palette_settled()
-            } else if imp.render_background.get() {
-                !imp.fluid_bg.borrow().is_palette_settled() || imp.is_playing.get()
-            } else {
-                false
-            };
+        let bg_animating = imp.render_background.get()
+            && (!imp.fluid_bg.borrow().is_palette_settled() || imp.is_playing.get());
         let in_transition = glib::monotonic_time() < imp.transition_until_us.get();
 
         let needs_tick = self.is_mapped()
@@ -1126,7 +1169,7 @@ impl LyricsView {
                     && (anims_moving
                         || hover_moving
                         || interlude_moving
-                        || imp.scroll_resume_us.get().is_some()
+                        || imp.follow.get().awaiting_return()
                         || in_transition))
                 || bg_animating);
 
@@ -1182,25 +1225,16 @@ impl LyricsView {
         imp.last_effective_ms.set(effective_ms_f64);
         let effective_ms = effective_ms_f64.floor().max(0.0) as u64;
 
-        // 2. 独立/共享背景更新
-        let mut bg_changed = false;
-        if let Some(bg_view) = imp.shared_bg.borrow().as_ref().and_then(|w| w.upgrade()) {
-            let cur_gen = bg_view.texture_generation();
-            if imp.last_shared_bg_gen.replace(cur_gen) != cur_gen {
-                bg_changed = true;
-            }
-        } else if imp.render_background.get() {
-            bg_changed = imp.fluid_bg.borrow_mut().step(dt_secs, now_us, is_playing);
-        }
+        // The shared background owns its frame callback and invalidation.
+        let bg_changed = imp.render_background.get()
+            && imp.fluid_bg.borrow_mut().step(dt_secs, now_us, is_playing);
 
-        // Manual reading expires on the frame clock, including when paused.
-        // A long frame alone is not a seek and must not cancel a fresh scroll.
-        let resume_follow = imp
-            .scroll_resume_us
-            .get()
-            .is_some_and(|deadline| seek_detected || now_us >= deadline);
+        // Only a pointer exit starts the countdown. An audio clock re-anchor
+        // (including pause/resume) must not interrupt manual browsing.
+        let resume_follow =
+            matches!(imp.follow.get(), LyricFollow::ReturningAt(deadline) if now_us >= deadline);
         if resume_follow {
-            imp.scroll_resume_us.set(None);
+            imp.follow.set(LyricFollow::Playback);
             imp.scroll_offset.set(0.0);
         }
 
@@ -1237,12 +1271,15 @@ impl LyricsView {
             }
 
             self.sync_timeline_and_layout(
-                if diff.is_time_jumped {
+                if resume_follow {
+                    // Retarget the existing springs together, without line stagger.
+                    LayoutReason::ConfigChange
+                } else if diff.is_time_jumped {
                     LayoutReason::Seek
                 } else {
                     LayoutReason::PlaybackTick
                 },
-                snap_immediately,
+                snap_immediately && !resume_follow,
                 effective_ms_f64,
             );
         }
@@ -1260,11 +1297,12 @@ impl LyricsView {
             });
 
         let hover_moved = imp.hover_intensity.get() != prev_hover;
-        let hovered_line = if is_unsynced {
-            None
-        } else {
-            imp.hovered_line.get()
-        };
+        // Rows move under a stationary pointer during scrolling and follow.
+        if !is_unsynced && let Some(y) = imp.pointer_y.get() {
+            let hit = imp.engine.borrow().hit_test(y).map(|(idx, _)| idx);
+            imp.hovered_line.set(hit);
+        }
+        let hovered_line = imp.hovered_line.get();
         let mut any_anim_moving = false;
         {
             let mut engine = self.imp().engine.borrow_mut();
@@ -1320,7 +1358,7 @@ impl LyricsView {
         };
 
         let active_playing = is_playing || imp.is_playing.get();
-        if active_playing
+        if (active_playing && !is_unsynced)
             || any_anim_moving
             || interlude_moving
             || hover_moved
@@ -1328,17 +1366,11 @@ impl LyricsView {
             || diff.has_changed
             || resume_follow
         {
-            self.queue_draw();
+            self.queue_foreground();
         }
 
-        let bg_still_animating = imp
-            .shared_bg
-            .borrow()
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .is_some_and(|bg| active_playing || !bg.is_palette_settled())
-            || (imp.render_background.get()
-                && (active_playing || !imp.fluid_bg.borrow().is_palette_settled()));
+        let bg_still_animating = imp.render_background.get()
+            && (active_playing || !imp.fluid_bg.borrow().is_palette_settled());
 
         let hover_pending = imp.hover_intensity.get() != hover_target;
         if active_playing
@@ -1347,7 +1379,7 @@ impl LyricsView {
             || hover_moved
             || hover_pending
             || bg_still_animating
-            || imp.scroll_resume_us.get().is_some()
+            || imp.follow.get().awaiting_return()
             || glib::monotonic_time() < imp.transition_until_us.get()
         {
             glib::ControlFlow::Continue
@@ -1465,7 +1497,7 @@ impl LyricsView {
             &snap,
             line_count,
             FocusResolveFlags {
-                is_auto_align_suspended: imp.scroll_resume_us.get().is_some(),
+                is_auto_align_suspended: imp.follow.get() != LyricFollow::Playback,
                 has_bottom_content: false,
                 can_display_interlude,
             },
@@ -1485,7 +1517,9 @@ impl LyricsView {
 
         let mut engine = imp.engine.borrow_mut();
         let (min_s, max_s, focal_top_y, anchor_off) =
-            engine.scroll_bounds(container_h, focal_target, interlude_ctx, is_unsynced);
+            engine
+                .calculator
+                .scroll_bounds(container_h, focal_target, interlude_ctx, is_unsynced);
         imp.min_scroll.set(min_s);
         imp.max_scroll.set(max_s);
         imp.focal_top_y.set(focal_top_y);
@@ -1757,6 +1791,36 @@ mod tests {
     }
 
     #[test]
+    fn browsing_preserves_the_anchor_until_a_line_click_resumes_follow() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 2000);
+            let imp = view.imp();
+            let requested = Rc::new(Cell::new(None));
+            let received = Rc::clone(&requested);
+            view.connect_seek_requested(move |ms| received.set(Some(ms)));
+            view.handle_pointer_motion(Some(320.0));
+            assert_eq!(imp.follow.get(), LyricFollow::Playback);
+            view.handle_scroll_delta(1.0);
+            let scroll = imp.scroll_offset.get();
+            assert!(scroll > 0.0);
+            imp.timeline.borrow_mut().sync(5000, true);
+            view.sync_timeline_and_layout(LayoutReason::Seek, true, 5000.0);
+            let engine = imp.engine.borrow();
+            assert!(engine.anims[1].is_active);
+            assert_eq!(engine.anims[0].pos_y.position(), 280.0 - scroll);
+            let click_y = engine.anims[2].pos_y.position() + 10.0;
+            drop(engine);
+            view.handle_click(click_y);
+            assert_eq!(requested.get(), Some(8000));
+            assert_eq!(imp.follow.get(), LyricFollow::Playback);
+            assert_eq!(imp.scroll_offset.get(), 0.0);
+            imp.timeline.borrow_mut().sync(8000, true);
+            view.sync_timeline_and_layout(LayoutReason::Seek, true, 8000.0);
+            assert_eq!(imp.engine.borrow().anims[2].pos_y.position(), 280.0);
+        });
+    }
+
+    #[test]
     fn inactive_depth_settles_after_paused_scroll_and_rapid_hover_reversal() {
         crate::run_gtk_test(|| {
             let view = test_lyrics_view(TIMED, 2000);
@@ -1771,17 +1835,31 @@ mod tests {
             let imp = view.imp();
             wait_for_frame(&|| view.is_mapped() && view.width() > 0);
             let _ = depth(&view);
+            view.handle_pointer_motion(Some(0.0));
             view.handle_scroll_delta(1.0);
             assert!(imp.scroll_offset.get() > 0.0);
-            assert!(imp.scroll_resume_us.get().is_some());
-            // Keep scrolling active even on a heavily loaded test display.
-            imp.scroll_resume_us.set(Some(i64::MAX));
-            view.handle_pointer_motion(Some(0.0));
-            view.clear_pointer_hover();
-            wait_for_frame(&|| imp.hover_intensity.get() == 1.0);
+            assert_eq!(imp.follow.get(), LyricFollow::Browsing);
+            // A held pointer does not require permanent ticks while paused.
+            wait_for_frame(&|| imp.tick_id.borrow().is_none());
+            assert_eq!(imp.hover_intensity.get(), 1.0);
             assert_eq!(depth(&view), Depth::default());
-            imp.scroll_resume_us.set(Some(glib::monotonic_time()));
-            wait_for_frame(&|| imp.scroll_resume_us.get().is_none());
+            let before_leave = glib::monotonic_time();
+            view.clear_pointer_hover();
+            let LyricFollow::ReturningAt(deadline) = imp.follow.get() else {
+                panic!("missing return delay")
+            };
+            assert!(deadline >= before_leave + 1_500_000);
+            view.handle_pointer_motion(Some(0.0));
+            assert_eq!(imp.follow.get(), LyricFollow::Browsing);
+            view.clear_pointer_hover();
+            let previous = imp.engine.borrow().anims[0].pos_y.position();
+            imp.follow
+                .set(LyricFollow::ReturningAt(glib::monotonic_time()));
+            wait_for_frame(&|| imp.follow.get() == LyricFollow::Playback);
+            let engine = imp.engine.borrow();
+            assert!(engine.anims[0].pos_y.is_moving());
+            assert!(engine.anims[0].pos_y.target() > previous);
+            drop(engine);
             assert_eq!(imp.scroll_offset.get(), 0.0);
             wait_for_frame(&|| imp.hover_intensity.get() < 0.8);
             view.handle_pointer_motion(Some(0.0));
@@ -1800,7 +1878,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_focus_holds_the_main_line_with_sublines_and_either_harmony_order() {
+    fn wide_focus_holds_the_group_top_with_sublines_and_either_harmony_order() {
         crate::run_gtk_test(|| {
             for bg_start in [None, Some(0), Some(2)] {
                 let harmony = bg_start.map_or_else(String::new, |start| {
@@ -1831,15 +1909,10 @@ mod tests {
                         engine.processed.as_ref().unwrap().lines[0].is_bg_first,
                         first
                     );
-                    let lead = if first { line.bg_extra_height } else { 0.0 };
-                    let center = anim.pos_y.position()
-                        + f64::from(
-                            lead + engine.main_font_px * crate::layout_engine::LINE_PAD_EM
-                                + line.main_height * 0.5,
-                        );
                     assert!(
-                        (center - 280.0).abs() < 0.001,
-                        "{bg_start:?} {show} {center}"
+                        (anim.pos_y.position() - 280.0).abs() < 0.001,
+                        "{bg_start:?} {show} {:?}",
+                        anim.pos_y
                     );
                     assert!(
                         (engine.anims[1].pos_y.position()
@@ -1880,6 +1953,31 @@ mod tests {
             assert!(engine.cached_lines[1].bg_extra_height > 0.0);
             assert_eq!(inactive.current_height, engine.cached_lines[1].base_height);
             assert!(engine.anims[0].is_active && engine.anims[2].is_active);
+        });
+    }
+
+    #[test]
+    fn shared_motion_reuses_the_paused_foreground_until_a_lyrics_change() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 2000);
+            let bg = FluidBackgroundView::new();
+            view.bind_shared_background(&bg);
+            depth(&view);
+            let initial = view.render_layer().unwrap();
+            bg.set_mesh(Some(crate::CoverMesh::from_cover(&[255; 4096], 1)));
+            depth(&view);
+            assert!(Rc::ptr_eq(
+                &initial.foreground,
+                &view.render_layer().unwrap().foreground
+            ));
+            assert!(view.imp().static_foreground.borrow().is_some());
+            view.set_offset_ms(500);
+            depth(&view);
+            assert!(!Rc::ptr_eq(
+                &initial.foreground,
+                &view.render_layer().unwrap().foreground
+            ));
+            assert!(view.imp().static_foreground.borrow().is_none());
         });
     }
 
@@ -1970,7 +2068,7 @@ mod tests {
             assert_eq!(depth(&view), Depth::default());
             view.handle_pointer_motion(Some(48.0));
             view.handle_scroll_delta(1.0);
-            assert!(view.imp().scroll_resume_us.get().is_none());
+            assert_eq!(view.imp().follow.get(), LyricFollow::Playback);
             assert_eq!(depth(&view), Depth::default());
         });
     }

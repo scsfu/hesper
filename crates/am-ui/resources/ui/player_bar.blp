@@ -188,12 +188,10 @@ template $HesperPlayerBar: Gtk.Box {
             spacing: 5;
             valign: fill;
 
-            Gtk.Box quality_dot {
-              width-request: 6;
-              height-request: 6;
+            Gtk.Image quality_icon {
+              pixel-size: 18;
               valign: center;
-              halign: center;
-              styles ["hesper-quality-dot", "hesper-dot-neutral"]
+              visible: false;
             }
 
             Gtk.Box badge_label_slot {
@@ -202,7 +200,7 @@ template $HesperPlayerBar: Gtk.Box {
               Gtk.Label badge_label {
                 label: "Audio";
                 valign: fill;
-                styles ["caption-heading", "numeric", "hesper-quality-badge-label"]
+                styles ["hesper-quality-badge-label"]
               }
             }
           };

@@ -1,6 +1,7 @@
 //! `am-ui`: Blueprint 视图、动态主题与 Hesper 原生 GTK4/libadwaita 界面层。
 
 pub mod artwork;
+mod auto_palette;
 pub mod badges;
 pub mod dialogs;
 pub mod eq_indicator;
@@ -272,9 +273,12 @@ mod tests {
         assert!(css.contains("button.hesper-quality-option-btn"));
         assert!(css.contains(".hesper-floating-bar"));
         assert!(css.contains("backdrop-filter: none"));
-        assert!(css.contains("entry.hesper-search-entry"));
-        assert!(css.contains("border-radius: 0px;"));
-        assert!(css.contains("padding: 1px 2px 0px 2px;"));
+        let search_text = rule("entry.hesper-search-entry > text {");
+        assert!(search_text.contains("border-radius: 0px;"));
+        assert!(search_text.contains("padding: 0px 2px;"));
+        let combo_value = rule("row.combo listview.inline > row {");
+        assert!(combo_value.contains("background: transparent;"));
+        assert!(combo_value.contains("margin: 0;"));
         assert!(css.contains(".hesper-nav-icon"));
         assert!(css.contains(".hesper-nav-section-header"));
         assert!(rule(".hesper-nav-footer {").contains("border: none;"));

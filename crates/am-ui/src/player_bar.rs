@@ -12,9 +12,7 @@ use gtk4::subclass::prelude::*;
 use gtk4::{CompositeTemplate, gdk, glib, prelude::*};
 
 use crate::artwork::HesperArtworkFrame;
-use crate::badges::{
-    BadgeDetails, BadgeTone, describe_badge, describe_playback_error, format_compact_badge_label,
-};
+use crate::badges::{BadgeDetails, BadgeTone, describe_badge, describe_playback_error};
 use crate::seek::{SeekScaleController, SmoothClockSampler};
 use crate::window::UiAction;
 
@@ -98,16 +96,66 @@ pub(crate) fn volume_icon_name(volume: f32) -> &'static str {
     }
 }
 
-pub(crate) fn dot_css_class(tone: BadgeTone) -> &'static str {
-    match tone {
-        BadgeTone::Green => "hesper-dot-green",
-        BadgeTone::Yellow => "hesper-dot-yellow",
-        BadgeTone::Error => "hesper-dot-error",
-        BadgeTone::Neutral => "hesper-dot-neutral",
+/// The source tier is independent of the PipeWire output clock. A restored
+/// queue entry (zero channels) contains only estimated catalogue metadata.
+pub(crate) fn decoded_tier(snap: &PlaybackSnapshot) -> Option<AudioQualityPriority> {
+    use AudioQualityPriority::*;
+    if matches!(
+        snap.badge,
+        BitPerfectBadge::AtmosRendered { .. } | BitPerfectBadge::PassthroughIec61937 { .. }
+    ) {
+        return Some(DolbyAtmos);
+    }
+    let track = snap.current_track.as_ref().filter(|t| t.channels > 0)?;
+    match track.codec.to_ascii_lowercase().as_str() {
+        "eac3" | "ec-3" | "e-ac-3" => Some(DolbyAtmos),
+        "aac" | "aac_latm" => Some(HighQualityAac),
+        codec if matches!(codec, "alac" | "flac" | "pcm") || codec.starts_with("pcm_") => {
+            match track.sample_rate_hz {
+                0 => None,
+                1..=48_000 => Some(Lossless48k),
+                _ => Some(HiResLossless),
+            }
+        }
+        _ => None,
     }
 }
 
-pub(crate) fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
+pub(crate) fn apply_quality_badge(
+    button: &gtk::MenuButton,
+    icon: &gtk::Image,
+    tier: Option<AudioQualityPriority>,
+    details: &BadgeDetails,
+) -> &'static str {
+    use AudioQualityPriority::*;
+    let (label, symbol) = match tier {
+        Some(DolbyAtmos) => ("Atmos", Some("hesper-dolby-atmos-symbolic")),
+        Some(HiResLossless) => ("Hi-Res", Some("hesper-lossless-symbolic")),
+        Some(Lossless48k) => ("Lossless", Some("hesper-lossless-symbolic")),
+        Some(HighQualityAac) => ("AAC", None),
+        None if details.tone == BadgeTone::Error => (am_core::tr("Error"), None),
+        None => (am_core::tr("Audio"), None),
+    };
+    icon.set_icon_name(symbol);
+    icon.set_visible(symbol.is_some());
+    for tone in [
+        BadgeTone::Green,
+        BadgeTone::Yellow,
+        BadgeTone::Error,
+        BadgeTone::Neutral,
+    ] {
+        if tone == details.tone {
+            button.add_css_class(quality_btn_css_class(tone));
+        } else {
+            button.remove_css_class(quality_btn_css_class(tone));
+        }
+    }
+    button.set_tooltip_text(Some(&details.headline));
+    button.update_property(&[gtk::accessible::Property::Description(&details.headline)]);
+    label
+}
+
+fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
     match tone {
         BadgeTone::Green => "hesper-quality-green",
         BadgeTone::Yellow => "hesper-quality-yellow",
@@ -311,7 +359,7 @@ mod imp {
         #[template_child]
         pub quality_popover: TemplateChild<gtk::Popover>,
         #[template_child]
-        pub quality_dot: TemplateChild<gtk::Box>,
+        pub quality_icon: TemplateChild<gtk::Image>,
         #[template_child]
         pub badge_label_slot: TemplateChild<gtk::Box>,
         #[template_child]
@@ -360,6 +408,7 @@ mod imp {
         pub last_badge: RefCell<BitPerfectBadge>,
         pub last_error: RefCell<Option<PlaybackError>>,
         pub track_quality_state: RefCell<Option<TrackQualityState>>,
+        pub decoded_tier: Cell<Option<AudioQualityPriority>>,
         pub decoded_stream: RefCell<Option<String>>,
         pub active_sink_name: RefCell<String>,
     }
@@ -389,7 +438,7 @@ mod imp {
                 duration_label: Default::default(),
                 quality_menu_button: Default::default(),
                 quality_popover: Default::default(),
-                quality_dot: Default::default(),
+                quality_icon: Default::default(),
                 badge_label_slot: Default::default(),
                 badge_label: Default::default(),
                 quality_headline_label: Default::default(),
@@ -421,6 +470,7 @@ mod imp {
                 last_badge: RefCell::new(BitPerfectBadge::Inactive),
                 last_error: RefCell::new(None),
                 track_quality_state: RefCell::new(None),
+                decoded_tier: Cell::new(None),
                 decoded_stream: RefCell::default(),
                 active_sink_name: RefCell::default(),
             }
@@ -771,16 +821,14 @@ impl HesperPlayerBar {
         *self.imp().last_badge.borrow_mut() = badge.clone();
         *self.imp().last_error.borrow_mut() = None;
         let details = describe_badge(badge);
-        let compact = format_compact_badge_label(badge, None);
-        self.apply_badge_details(&details, &compact);
+        self.apply_badge_details(&details);
     }
 
     /// 在 `PlaybackState::Error` 时展示红色错误徽章（包括 `ClockMismatch`）。
     pub fn set_playback_error_badge(&self, err: &PlaybackError) {
         *self.imp().last_error.borrow_mut() = Some(err.clone());
         let details = describe_playback_error(err);
-        let compact = format_compact_badge_label(&BitPerfectBadge::Inactive, Some(err));
-        self.apply_badge_details(&details, &compact);
+        self.apply_badge_details(&details);
     }
 
     /// 语言切换后刷新底栏动态音频状态、未播占位与悬浮提示。
@@ -788,13 +836,11 @@ impl HesperPlayerBar {
         let imp = self.imp();
         if let Some(err) = imp.last_error.borrow().clone() {
             let details = describe_playback_error(&err);
-            let compact = format_compact_badge_label(&BitPerfectBadge::Inactive, Some(&err));
-            self.apply_badge_details(&details, &compact);
+            self.apply_badge_details(&details);
         } else {
             let badge = imp.last_badge.borrow().clone();
             let details = describe_badge(&badge);
-            let compact = format_compact_badge_label(&badge, None);
-            self.apply_badge_details(&details, &compact);
+            self.apply_badge_details(&details);
         }
         if imp.current_track_id.borrow().is_none() {
             imp.track_title_label.set_label(am_core::tr("Not Playing"));
@@ -929,31 +975,19 @@ impl HesperPlayerBar {
         }
     }
 
-    fn apply_badge_details(&self, details: &BadgeDetails, compact_label: &str) {
+    fn apply_badge_details(&self, details: &BadgeDetails) {
         let imp = self.imp();
-
-        for tone in [
-            BadgeTone::Green,
-            BadgeTone::Yellow,
-            BadgeTone::Error,
-            BadgeTone::Neutral,
-        ] {
-            imp.quality_dot.remove_css_class(dot_css_class(tone));
-            imp.quality_menu_button
-                .remove_css_class(quality_btn_css_class(tone));
-        }
-
-        imp.quality_dot.add_css_class(dot_css_class(details.tone));
-        imp.quality_menu_button
-            .add_css_class(quality_btn_css_class(details.tone));
-
-        imp.badge_label.set_label(compact_label);
+        let label = apply_quality_badge(
+            &imp.quality_menu_button,
+            &imp.quality_icon,
+            imp.decoded_tier.get(),
+            details,
+        );
+        imp.badge_label.set_label(label);
         imp.badge_label_slot.queue_allocate();
         imp.quality_headline_label.set_label(&details.headline);
         imp.quality_explanation_label
             .set_label(&details.explanation);
-        imp.quality_menu_button
-            .set_tooltip_text(Some(&details.headline));
     }
 
     /// 将 `PlaybackSnapshot` 绑定到播放栏控件（Strict 模式自动锁音量至 100%）。
@@ -985,6 +1019,7 @@ impl HesperPlayerBar {
                     format!("{codec} / {rate} kHz")
                 }
             });
+        imp.decoded_tier.set(decoded_tier(snap));
         imp.decoded_stream.replace(decoded_stream);
         self.render_quality_route();
 
@@ -1419,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_badge_optically_centers_ink_rect_and_keeps_24px_capsule_height() {
+    fn quality_badge_tracks_stream_tier_and_centers_ink_and_symbol() {
         use am_core::NonBitPerfectReason;
 
         crate::run_gtk_test(|| {
@@ -1440,7 +1475,7 @@ mod tests {
             let prev_lang = am_core::active_language();
             let btn = bar.quality_menu_button();
             assert_eq!(bar.track_meta_box().margin_top(), 0);
-            let dot = &*bar.imp().quality_dot;
+            let icon = &*bar.imp().quality_icon;
             let label = &*bar.imp().badge_label;
             let slot = &*bar.imp().badge_label_slot;
 
@@ -1465,7 +1500,6 @@ mod tests {
                     btn_b.height()
                 );
 
-                let dot_b = dot.compute_bounds(btn).unwrap();
                 let lbl_b = label.compute_bounds(btn).unwrap();
                 let (ink, logical) = label.layout().extents();
                 let scale = gtk::pango::SCALE as f32;
@@ -1486,12 +1520,11 @@ mod tests {
                 let ink_center_in_btn = lbl_b.y()
                     + layout_off_y as f32
                     + (ink.y() as f32 + ink.height() as f32 * 0.5) / scale;
-                let dot_center_in_btn = dot_b.y() + dot_b.height() * 0.5;
                 let capsule_center = btn_b.height() * 0.5;
-                assert!(
-                    (ink_center_in_btn - dot_center_in_btn).abs() <= 0.5,
-                    "{case}: ink center ({ink_center_in_btn}) must match dot center ({dot_center_in_btn})"
-                );
+                if icon.get_visible() {
+                    let icon_center = icon.compute_bounds(btn).unwrap().center().y();
+                    assert!((ink_center_in_btn - icon_center).abs() <= 0.5, "{case}");
+                }
                 assert!(
                     (ink_center_in_btn - capsule_center).abs() <= 0.5,
                     "{case}: ink center ({ink_center_in_btn}) must match 24px capsule center ({capsule_center})"
@@ -1508,26 +1541,43 @@ mod tests {
             assert_eq!(bar.compact_badge_text(), "Audio");
             assert_centered("Audio");
 
-            bar.set_badge(&BitPerfectBadge::BitPerfect {
-                bit_depth: 24,
-                rate_hz: 48_000,
-            });
-            assert_eq!(bar.compact_badge_text(), "24/48");
-            assert_centered("24/48");
-
-            bar.set_badge(&BitPerfectBadge::NonBitPerfect {
-                track_hz: 44_100,
-                output_hz: 48_000,
-                reason: NonBitPerfectReason::AllowedRatesNotConfigured,
-            });
-            assert_eq!(bar.compact_badge_text(), "44.1→48");
-            assert_centered("44.1→48");
-
-            bar.set_badge(&BitPerfectBadge::AtmosRendered {
-                renderer: "orender".to_string(),
-            });
-            assert_eq!(bar.compact_badge_text(), "Atmos");
-            assert_centered("Atmos");
+            for (codec, hz, tier, symbol) in [
+                ("ALAC", 48_000, "Lossless", Some("hesper-lossless-symbolic")),
+                ("flac", 96_000, "Hi-Res", Some("hesper-lossless-symbolic")),
+                ("eac3", 48_000, "Atmos", Some("hesper-dolby-atmos-symbolic")),
+                ("aac", 44_100, "AAC", None),
+                ("mp3", 44_100, "Audio", None),
+            ] {
+                // Never derive the source format from a resampled driver rate.
+                bar.bind_snapshot(&PlaybackSnapshot {
+                    current_track: Some(am_core::TrackMetadata {
+                        track_id: "playing".into(),
+                        title: "Track".into(),
+                        artist: String::new(),
+                        album: String::new(),
+                        codec: codec.into(),
+                        sample_rate_hz: hz,
+                        bit_depth: 24,
+                        channels: 2,
+                        duration_ms: 180_000,
+                    }),
+                    badge: BitPerfectBadge::NonBitPerfect {
+                        track_hz: hz,
+                        output_hz: 192_000,
+                        reason: NonBitPerfectReason::AllowedRatesNotConfigured,
+                    },
+                    ..Default::default()
+                });
+                if tier == "Lossless" {
+                    crate::apply_widget_tree_translations(label, am_core::ResolvedLanguage::ZhCn);
+                }
+                assert_eq!(bar.compact_badge_text(), tier);
+                assert_eq!(icon.get_visible(), symbol.is_some());
+                assert_eq!(icon.icon_name().as_deref(), symbol);
+                assert!(btn.has_css_class("hesper-quality-yellow"));
+                assert!(btn.tooltip_text().unwrap().contains("192"));
+                assert_centered(tier);
+            }
 
             am_core::set_active_language(match prev_lang {
                 am_core::ResolvedLanguage::ZhCn => am_core::AppLanguage::ZhCn,

@@ -197,14 +197,7 @@ impl Default for OffsetState {
 impl OffsetState {
     /// Route notifications carry only device calibration. Song edits are local to the player.
     pub fn for_device(sink: &str, mode: OutputRouteMode, store: &LyricsOffsetStore) -> Self {
-        Self::from_store(
-            sink,
-            mode,
-            LyricsOffsetStore {
-                entries: store.entries.clone(),
-                ..Default::default()
-            },
-        )
+        Self::from_store(sink, mode, store.clone())
     }
 
     pub fn from_store(
@@ -916,6 +909,12 @@ pub(crate) mod settings_imp {
         #[template_child]
         pub offset_plus_btn: TemplateChild<gtk::Button>,
         #[template_child]
+        pub fluid_engine_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub fluid_rate_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub freeze_fluid_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub blend_mode_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub language_row: TemplateChild<adw::ComboRow>,
@@ -1244,6 +1243,21 @@ impl HesperSettingsPage {
         });
 
         let page_weak = self.downgrade();
+        for row in [&imp.fluid_engine_row, &imp.fluid_rate_row] {
+            let weak = self.downgrade();
+            row.connect_selected_notify(move |_| {
+                if let Some(page) = weak.upgrade() {
+                    page.emit_fluid_settings();
+                }
+            });
+        }
+        imp.freeze_fluid_row.connect_active_notify(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                page.emit_fluid_settings();
+            }
+        });
+
+        let page_weak = self.downgrade();
         imp.blend_mode_row.connect_active_notify(move |row| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
@@ -1550,6 +1564,40 @@ impl HesperSettingsPage {
         self.sync_atmos_customization_rows();
     }
 
+    fn emit_fluid_settings(&self) {
+        use am_core::{FluidEngine, FluidFrameRate, FluidSettings};
+        let imp = self.imp();
+        if imp.suppress_signals.get() {
+            return;
+        }
+        self.emit_action(UiAction::SetFluidSettings(FluidSettings {
+            engine: if imp.fluid_engine_row.selected() == 1 {
+                FluidEngine::Isolation
+            } else {
+                FluidEngine::Mesh
+            },
+            frame_rate: if imp.fluid_rate_row.selected() == 0 {
+                FluidFrameRate::Fps30
+            } else {
+                FluidFrameRate::Fps60
+            },
+            freeze_on_pause: imp.freeze_fluid_row.is_active(),
+        }));
+    }
+
+    pub(crate) fn set_fluid_settings(&self, settings: am_core::FluidSettings) {
+        let imp = self.imp();
+        let prev = imp.suppress_signals.replace(true);
+        imp.fluid_engine_row.set_selected(u32::from(
+            settings.engine == am_core::FluidEngine::Isolation,
+        ));
+        imp.fluid_rate_row.set_selected(u32::from(
+            settings.frame_rate == am_core::FluidFrameRate::Fps60,
+        ));
+        imp.freeze_fluid_row.set_active(settings.freeze_on_pause);
+        imp.suppress_signals.set(prev);
+    }
+
     pub(crate) fn set_blend_plus_lighter(&self, enabled: bool) {
         let imp = self.imp();
         let prev = imp.suppress_signals.replace(true);
@@ -1741,6 +1789,49 @@ fn find_descendant_clamp(widget: &gtk::Widget) -> Option<adw::Clamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fluid_rows_default_to_mesh_60_and_restore_without_emitting_changes() {
+        use am_core::{FluidEngine, FluidFrameRate, FluidSettings};
+        crate::run_gtk_test(|| {
+            let (tx, rx) = async_channel::unbounded();
+            let page = HesperSettingsPage::new(tx);
+            let imp = page.imp();
+            assert_eq!(imp.fluid_engine_row.selected(), 0);
+            assert_eq!(imp.fluid_rate_row.selected(), 1);
+            assert!(!imp.freeze_fluid_row.is_active());
+            let settings = FluidSettings {
+                engine: FluidEngine::Isolation,
+                frame_rate: FluidFrameRate::Fps30,
+                freeze_on_pause: true,
+            };
+            page.set_fluid_settings(settings);
+            assert!(rx.is_empty());
+            imp.freeze_fluid_row.set_active(false);
+            let UiAction::SetFluidSettings(actual) = rx.try_recv().unwrap() else {
+                panic!("unexpected action")
+            };
+            assert_eq!(
+                actual,
+                FluidSettings {
+                    freeze_on_pause: false,
+                    ..settings
+                }
+            );
+            imp.fluid_rate_row.set_selected(1);
+            imp.fluid_engine_row.set_selected(0);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::SetFluidSettings(FluidSettings {
+                    frame_rate: FluidFrameRate::Fps60,
+                    ..
+                }))
+            ));
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::SetFluidSettings(s)) if s == FluidSettings::default())
+            );
+        });
+    }
 
     #[test]
     fn settings_and_account_share_centered_form_edges_at_tile_and_desktop_widths() {

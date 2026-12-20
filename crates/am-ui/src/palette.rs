@@ -9,6 +9,7 @@ use gtk4 as gtk;
 use gtk4::{gdk, prelude::*};
 use image::{DynamicImage, ImageReader};
 use material_colors::color::Rgb;
+use material_colors::dynamic_color::Variant;
 use material_colors::quantize::{Quantizer, QuantizerCelebi};
 use material_colors::scheme::Scheme;
 use material_colors::score::Score;
@@ -148,7 +149,7 @@ pub fn decode_thumbnail_rgba_with_palette(
         return None;
     }
     let palette = extract_palette
-        .then(|| extract_palette_from_decoded(&decoded).ok())
+        .then(|| extract_theme(&decoded).ok())
         .flatten();
     let resized = if decoded.width() <= size && decoded.height() <= size {
         decoded
@@ -182,20 +183,19 @@ impl PalettePair {
 
 impl Default for PalettePair {
     fn default() -> Self {
-        Self {
-            dark: DynamicPalette::default_dark(),
-            light: DynamicPalette::default_light(),
-        }
+        static PAIR: std::sync::LazyLock<PalettePair> = std::sync::LazyLock::new(|| {
+            let mut pair = palette_pair_from_seed(Rgb::new(66, 133, 244), &[]);
+            let stops = DynamicPalette::default_dark().fluid_stops;
+            pair.dark.fluid_stops = stops;
+            pair.light.fluid_stops = stops;
+            pair
+        });
+        PAIR.clone()
     }
 }
 
-/// 按明暗主题返回默认 M3 基线 [`DynamicPalette`]。
 pub fn default_palette_for_scheme(is_dark: bool) -> DynamicPalette {
-    if is_dark {
-        DynamicPalette::default_dark()
-    } else {
-        DynamicPalette::default_light()
-    }
+    PalettePair::default().for_scheme(is_dark).clone()
 }
 
 /// 在后台线程执行的纯 `Send` 封面取色函数：解码 + 缩略下采样 + Celebi 量化 + HCT 评分 + M3 Scheme 生成。
@@ -225,6 +225,15 @@ pub fn extract_playback_artwork(
 }
 
 fn extract_palette_from_decoded(decoded: &DynamicImage) -> Result<PalettePair, PaletteError> {
+    let mut pair = extract_theme(decoded)?;
+    let stops = crate::auto_palette::dominant(decoded);
+    pair.dark.fluid_stops = stops;
+    pair.light.fluid_stops = stops;
+    Ok(pair)
+}
+
+// Detail thumbnails need only the theme. Avoid clustering them for Isolation.
+fn extract_theme(decoded: &DynamicImage) -> Result<PalettePair, PaletteError> {
     if decoded.width() == 0 || decoded.height() == 0 {
         return Err(PaletteError::EmptyImage);
     }
@@ -255,168 +264,12 @@ fn extract_palette_from_decoded(decoded: &DynamicImage) -> Result<PalettePair, P
     }
 
     let quant = QuantizerCelebi::quantize(pixels, 128);
-    let ranked = Score::score(&quant.color_to_count, Some(8), None, Some(true));
-    let seed = pick_clean_seed_color(&ranked).unwrap_or(Rgb::new(86, 178, 255));
-
-    // Keep neutral and dark colors discarded by M3 scoring in the Isolation fallback.
-    let mut colors: Vec<_> = quant.color_to_count.into_iter().collect();
-    colors.sort_unstable_by_key(|(rgb, count)| (std::cmp::Reverse(*count), rgb.as_argb_u32()));
-    let stops: Vec<_> = colors.iter().cycle().take(4).map(|&(rgb, _)| rgb).collect();
-    Ok(palette_pair_from_seed(seed, &stops))
+    // Score supplies its own fallback when all colors fail the chroma filter.
+    let seed = Score::score(&quant.color_to_count, None, None, None)[0];
+    Ok(palette_pair_from_seed(seed, &[]))
 }
 
-/// sRGB `(0..=1)` 转 HSL `(h_deg: 0..360, s: 0..=1, l: 0..=1)`。
-fn srgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let l = (max + min) * 0.5;
-    let delta = max - min;
-    if delta <= 1e-6 {
-        return (0.0, 0.0, l);
-    }
-    let s = delta / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6);
-    let mut h = if (max - r).abs() <= 1e-6 {
-        ((g - b) / delta).rem_euclid(6.0)
-    } else if (max - g).abs() <= 1e-6 {
-        (b - r) / delta + 2.0
-    } else {
-        (r - g) / delta + 4.0
-    };
-    h *= 60.0;
-    if h < 0.0 {
-        h += 360.0;
-    }
-    (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
-}
-
-/// HSL `(h_deg, s, l)` 转 sRGB `(0..=1)`。
-fn hsl_to_srgb(h_deg: f32, s: f32, l: f32) -> (f32, f32, f32) {
-    let h = h_deg.rem_euclid(360.0);
-    let s = s.clamp(0.0, 1.0);
-    let l = l.clamp(0.0, 1.0);
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
-    let m = l - c * 0.5;
-    let (r1, g1, b1) = match h {
-        h if h < 60.0 => (c, x, 0.0),
-        h if h < 120.0 => (x, c, 0.0),
-        h if h < 180.0 => (0.0, c, x),
-        h if h < 240.0 => (0.0, x, c),
-        h if h < 300.0 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    (
-        (r1 + m).clamp(0.0, 1.0),
-        (g1 + m).clamp(0.0, 1.0),
-        (b1 + m).clamp(0.0, 1.0),
-    )
-}
-
-fn rgb_to_hsl(rgb: Rgb) -> (f32, f32, f32) {
-    srgb_to_hsl(
-        f32::from(rgb.red) / 255.0,
-        f32::from(rgb.green) / 255.0,
-        f32::from(rgb.blue) / 255.0,
-    )
-}
-
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Rgb {
-    let (r, g, b) = hsl_to_srgb(h, s, l);
-    Rgb::new(
-        (r * 255.0).round() as u8,
-        (g * 255.0).round() as u8,
-        (b * 255.0).round() as u8,
-    )
-}
-
-fn hsl_to_rgba(h: f32, s: f32, l: f32, a: f32) -> RgbaColor {
-    let (r, g, b) = hsl_to_srgb(h, s, l);
-    RgbaColor::new(r, g, b, a)
-}
-
-/// 判定颜色是否落入易发脏的泥黄 / 暗棕 / 浑浊橄榄色区间。
-fn is_muddy_yellow_olive(h: f32, s: f32, l: f32) -> bool {
-    let in_yellow_olive_band = (22.0..=94.0).contains(&h);
-    let low_clarity_mud = in_yellow_olive_band && (l < 0.52 || s < 0.50);
-    let dark_dirty_olive = (40.0..=100.0).contains(&h) && l < 0.44;
-    let dull_brown = (15.0..=45.0).contains(&h) && l < 0.36 && s < 0.58;
-    low_clarity_mud || dark_dirty_olive || dull_brown
-}
-
-/// 对易发脏的种子色在 HSL 空间进行净化：
-/// - 优先选用候选列表中的干净色相；
-/// - 若封面整体处于泥黄/暗棕/浑浊橄榄区间，则微调色相并适度提亮/控饱和，避免界面浑浊发脏。
-fn sanitize_seed_rgb(rgb: Rgb) -> Rgb {
-    let (mut h, mut s, mut l) = rgb_to_hsl(rgb);
-    if s < 0.14 {
-        // 近无彩色封面回退清爽靛青倾向，避免死板灰泥
-        return hsl_to_rgb(214.0, 0.36, 0.54);
-    }
-    if is_muddy_yellow_olive(h, s, l) {
-        if h >= 58.0 {
-            // 浑浊橄榄绿 -> 轻度向清透青松/海蓝绿微调并压低浑浊度
-            h = (h + (152.0 - h) * 0.42).rem_euclid(360.0);
-            s = s.clamp(0.28, 0.56);
-            l = l.clamp(0.44, 0.58);
-        } else {
-            // 暗泥黄/暗棕 -> 向干净暖琥珀微调并提升明度，去除浑浊感
-            h = h.min(34.0);
-            s = s.clamp(0.32, 0.62);
-            l = l.clamp(0.48, 0.62);
-        }
-    } else {
-        s = s.clamp(0.24, 0.80);
-        l = l.clamp(0.34, 0.66);
-    }
-    hsl_to_rgb(h, s, l)
-}
-
-fn pick_clean_seed_color(ranked: &[Rgb]) -> Option<Rgb> {
-    let first = *ranked.first()?;
-    let (h0, s0, l0) = rgb_to_hsl(first);
-    if !is_muddy_yellow_olive(h0, s0, l0) && s0 >= 0.18 {
-        return Some(sanitize_seed_rgb(first));
-    }
-    // 首选色偏泥黄/暗棕时，优先从靠前的候选色中挑选干净、有表现力的色相
-    if let Some(&clean) = ranked.iter().skip(1).take(5).find(|&&c| {
-        let (h, s, l) = rgb_to_hsl(c);
-        s >= 0.24 && l >= 0.24 && !is_muddy_yellow_olive(h, s, l)
-    }) {
-        return Some(sanitize_seed_rgb(clean));
-    }
-    Some(sanitize_seed_rgb(first))
-}
-
-/// 根据种子色与明暗模式生成净化的背景色相与饱和度（严格压制泥黄/暗棕底色发脏）。
-fn sanitize_surface_hsl(seed_argb: u32, is_dark: bool) -> (f32, f32) {
-    let r = ((seed_argb >> 16) & 0xFF) as u8;
-    let g = ((seed_argb >> 8) & 0xFF) as u8;
-    let b = (seed_argb & 0xFF) as u8;
-    let (mut h, s, _l) = rgb_to_hsl(Rgb::new(r, g, b));
-    if s < 0.12 {
-        return (216.0, if is_dark { 0.24 } else { 0.18 });
-    }
-    let in_mud_band = (22.0..=96.0).contains(&h);
-    let max_sat = if in_mud_band {
-        if is_dark { 0.16 } else { 0.18 }
-    } else if is_dark {
-        0.32
-    } else {
-        0.26
-    };
-    if in_mud_band {
-        // 避免低亮度泥黄/橄榄在深色大背景中显脏
-        if h >= 54.0 {
-            h = (h + (176.0 - h) * 0.45).rem_euclid(360.0);
-        } else {
-            h = h.min(28.0);
-        }
-    }
-    let clamped_sat = (s * 0.48).clamp(0.10, max_sat);
-    (h, clamped_sat)
-}
-
-/// 共享整窗底色、侧边栏与底栏半透明叠层，以及柔和的顶部微光。
+/// 应用窗口直接映射 TonalSpot 表面角色。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceTierColors {
     pub sidebar_bg: RgbaColor,
@@ -427,57 +280,34 @@ pub struct SurfaceTierColors {
     pub playerbar_border: RgbaColor,
 }
 
-/// 保留动态专辑底色，通过黑白叠层形成侧边栏与底栏的明度层次。
+fn tonal_spot(seed: Rgb) -> material_colors::theme::Schemes {
+    ThemeBuilder::with_source(seed)
+        .variant(Variant::TonalSpot)
+        .build()
+        .schemes
+}
+
+fn scheme_for(palette: &DynamicPalette) -> Scheme {
+    let pair = tonal_spot(Rgb::from_u32(palette.seed_argb));
+    if palette.is_dark {
+        pair.dark
+    } else {
+        pair.light
+    }
+}
+
 pub fn compute_surface_tiers(palette: &DynamicPalette) -> SurfaceTierColors {
-    let is_default = *palette == default_palette_for_scheme(palette.is_dark);
-    let (page_bg, page_glow) = if is_default {
-        if palette.is_dark {
-            (
-                RgbaColor::rgb(0.055, 0.090, 0.157),
-                RgbaColor::new(0.25, 0.61, 1.0, 0.08),
-            )
-        } else {
-            (
-                RgbaColor::rgb(0.953, 0.969, 0.992),
-                RgbaColor::new(0.15, 0.46, 0.88, 0.07),
-            )
-        }
-    } else {
-        let (h, s) = sanitize_surface_hsl(palette.seed_argb, palette.is_dark);
-        if palette.is_dark {
-            (
-                hsl_to_rgba(h, s, 0.098, 1.0),
-                hsl_to_rgba(h, (s * 1.65).clamp(0.24, 0.56), 0.44, 0.08),
-            )
-        } else {
-            (
-                hsl_to_rgba(h, (s * 0.85).min(0.22), 0.956, 1.0),
-                hsl_to_rgba(h, (s * 1.40).clamp(0.18, 0.44), 0.56, 0.07),
-            )
-        }
-    };
-    let (sidebar_bg, sidebar_border, playerbar_bg, playerbar_border) = if palette.is_dark {
-        (
-            RgbaColor::new(0.0, 0.0, 0.0, 0.24),
-            RgbaColor::new(1.0, 1.0, 1.0, 0.06),
-            RgbaColor::new(1.0, 1.0, 1.0, 0.04),
-            RgbaColor::new(1.0, 1.0, 1.0, 0.08),
-        )
-    } else {
-        (
-            RgbaColor::new(0.0, 0.0, 0.0, 0.045),
-            RgbaColor::new(0.0, 0.0, 0.0, 0.07),
-            RgbaColor::new(1.0, 1.0, 1.0, 0.56),
-            RgbaColor::new(0.0, 0.0, 0.0, 0.09),
-        )
-    };
+    surface_tiers(&scheme_for(palette))
+}
+
+fn surface_tiers(scheme: &Scheme) -> SurfaceTierColors {
     SurfaceTierColors {
-        sidebar_bg,
-        sidebar_border,
-        page_bg,
-        page_glow,
-        playerbar_bg,
-        playerbar_border,
+        sidebar_bg: rgb_to_rgba(scheme.surface_container_low, 1.0),
+        sidebar_border: rgb_to_rgba(scheme.outline_variant, 1.0),
+        page_bg: rgb_to_rgba(scheme.surface, 1.0),
+        page_glow: rgb_to_rgba(scheme.surface, 0.0),
+        playerbar_bg: rgb_to_rgba(scheme.surface_container, 1.0),
+        playerbar_border: rgb_to_rgba(scheme.outline_variant, 1.0),
     }
 }
 
@@ -492,12 +322,11 @@ pub fn extract_palette_from_image_bytes(
 
 /// 基于 M3 种子色与 HCT 评分候选色构建暗/亮双色板。
 pub fn palette_pair_from_seed(seed: Rgb, scored_accents: &[Rgb]) -> PalettePair {
-    let clean_seed = sanitize_seed_rgb(seed);
-    let theme = ThemeBuilder::with_source(clean_seed).build();
+    let schemes = tonal_spot(seed);
     let stops =
         std::array::from_fn(|i| rgb_to_rgba(scored_accents.get(i).copied().unwrap_or(seed), 1.0));
-    let dark = build_dynamic_palette(clean_seed, &theme.schemes.dark, true, stops);
-    let light = build_dynamic_palette(clean_seed, &theme.schemes.light, false, stops);
+    let dark = build_dynamic_palette(seed, &schemes.dark, true, stops);
+    let light = build_dynamic_palette(seed, &schemes.light, false, stops);
     PalettePair { dark, light }
 }
 
@@ -510,44 +339,22 @@ fn rgb_to_rgba(rgb: Rgb, alpha: f32) -> RgbaColor {
     )
 }
 
-fn blend_rgba(a: RgbaColor, b: RgbaColor, t: f32) -> RgbaColor {
-    let t = t.clamp(0.0, 1.0);
-    RgbaColor::new(
-        a.r + (b.r - a.r) * t,
-        a.g + (b.g - a.g) * t,
-        a.b + (b.b - a.b) * t,
-        a.a + (b.a - a.a) * t,
-    )
-}
-
-fn composite_over_opaque(foreground: RgbaColor, background: RgbaColor) -> RgbaColor {
-    let alpha = foreground.a.clamp(0.0, 1.0);
-    RgbaColor::rgb(
-        background.r + (foreground.r - background.r) * alpha,
-        background.g + (foreground.g - background.g) * alpha,
-        background.b + (foreground.b - background.b) * alpha,
-    )
-}
-
 fn build_dynamic_palette(
     seed: Rgb,
     scheme: &Scheme,
     is_dark: bool,
     fluid_stops: [RgbaColor; 4],
 ) -> DynamicPalette {
-    let container_alpha = if is_dark { 0.94 } else { 0.95 };
-    let tint_alpha = if is_dark { 0.14 } else { 0.08 };
-
     DynamicPalette {
         seed_argb: seed.as_argb_u32(),
         is_dark,
         accent: rgb_to_rgba(scheme.primary, 1.0),
         on_accent: rgb_to_rgba(scheme.on_primary, 1.0),
-        surface_tint: rgb_to_rgba(scheme.surface_tint, tint_alpha),
-        surface_container: rgb_to_rgba(scheme.surface_container, container_alpha),
-        lyric_active: rgb_to_rgba(scheme.on_surface, 0.96),
-        lyric_inactive: rgb_to_rgba(scheme.on_surface, 0.42),
-        lyric_bg_vocal: rgb_to_rgba(scheme.on_surface_variant, 0.62),
+        surface_tint: rgb_to_rgba(scheme.surface_tint, 1.0),
+        surface_container: rgb_to_rgba(scheme.surface_container, 1.0),
+        lyric_active: rgb_to_rgba(scheme.primary_fixed, 1.0),
+        lyric_inactive: rgb_to_rgba(scheme.primary_fixed, 0.20),
+        lyric_bg_vocal: rgb_to_rgba(scheme.primary_fixed, 0.34),
         fluid_stops,
     }
 }
@@ -562,60 +369,75 @@ fn format_css_rgba(c: RgbaColor) -> String {
 
 /// 生成整窗共享不透明底色、表面分层与实色控件及菜单的动态 CSS 变量。
 pub fn generate_palette_css(palette: &DynamicPalette) -> String {
-    let tiers = compute_surface_tiers(palette);
-    let sidebar_surface = composite_over_opaque(tiers.sidebar_bg, tiers.page_bg);
-    let playerbar_surface = composite_over_opaque(tiers.playerbar_bg, tiers.page_bg);
-    let container_high = composite_over_opaque(
-        if palette.is_dark {
-            RgbaColor::new(1.0, 1.0, 1.0, 0.035)
-        } else {
-            RgbaColor::new(0.0, 0.0, 0.0, 0.04)
-        },
-        playerbar_surface,
-    );
-    let secondary_base = if *palette == default_palette_for_scheme(palette.is_dark) {
-        if palette.is_dark {
-            blend_rgba(playerbar_surface, palette.accent, 0.24)
-        } else {
-            blend_rgba(sidebar_surface, palette.accent, 0.16)
-        }
-    } else if palette.is_dark {
-        blend_rgba(playerbar_surface, palette.accent, 0.28)
+    palette_css(palette, palette)
+}
+
+fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
+    use std::fmt::Write;
+    let schemes = tonal_spot(Rgb::from_u32(palette.seed_argb));
+    let ui = if palette.is_dark {
+        &schemes.dark
     } else {
-        blend_rgba(sidebar_surface, palette.accent, 0.18)
+        &schemes.light
     };
-    let secondary_container = RgbaColor::rgb(secondary_base.r, secondary_base.g, secondary_base.b);
-    let (menu_hue, menu_saturation) = sanitize_surface_hsl(palette.seed_argb, palette.is_dark);
-    let drawer_bg = RgbaColor::rgb(sidebar_surface.r, sidebar_surface.g, sidebar_surface.b);
-    let menu_bg = hsl_to_rgba(
-        menu_hue,
-        (menu_saturation * 0.65).clamp(0.06, 0.16),
-        0.105,
-        1.0,
-    );
-    format!(
-        ".hesper-window {{\n  --accent-bg-color: {};\n  --accent-fg-color: {};\n  --dialog-bg-color: {};\n  --dialog-fg-color: {};\n  --hesper-surface-tint: {};\n  --hesper-surface-container: {};\n  --hesper-surface-container-high: {};\n  --hesper-secondary-container: {};\n  --hesper-on-secondary-container: {};\n  --hesper-on-surface: {};\n  --hesper-on-surface-muted: {};\n  --hesper-page-bg: {};\n  --hesper-page-glow: {};\n  --hesper-sidebar-bg: {};\n  --hesper-sidebar-border: {};\n  --hesper-drawer-bg: {};\n  --hesper-playerbar-bg: {};\n  --hesper-playerbar-border: {};\n  --hesper-chrome-bg: {};\n  --hesper-menu-bg: {};\n}}\n",
-        format_css_rgba(palette.accent),
-        format_css_rgba(palette.on_accent),
-        format_css_rgba(container_high),
-        format_css_rgba(palette.lyric_active),
-        format_css_rgba(palette.surface_tint),
-        format_css_rgba(playerbar_surface),
-        format_css_rgba(container_high),
-        format_css_rgba(secondary_container),
-        format_css_rgba(palette.lyric_active),
-        format_css_rgba(palette.lyric_active),
-        format_css_rgba(palette.lyric_bg_vocal),
-        format_css_rgba(tiers.page_bg),
-        format_css_rgba(tiers.page_glow),
-        format_css_rgba(tiers.sidebar_bg),
-        format_css_rgba(tiers.sidebar_border),
-        format_css_rgba(drawer_bg),
-        format_css_rgba(tiers.playerbar_bg),
-        format_css_rgba(tiers.playerbar_border),
-        format_css_rgba(playerbar_surface),
-        format_css_rgba(menu_bg),
-    )
+    let popup = if palette.seed_argb == playback.seed_argb {
+        schemes.dark
+    } else {
+        tonal_spot(Rgb::from_u32(playback.seed_argb)).dark
+    };
+    let tiers = surface_tiers(ui);
+    let mut css = String::from(".hesper-window {\n");
+    for (name, color) in [
+        ("accent-bg-color", ui.primary),
+        ("accent-fg-color", ui.on_primary),
+        ("dialog-bg-color", ui.surface_container_high),
+        ("dialog-fg-color", ui.on_surface),
+        ("hesper-surface-tint", ui.surface_tint),
+        ("hesper-surface", ui.surface),
+        (
+            "hesper-surface-container-lowest",
+            ui.surface_container_lowest,
+        ),
+        ("hesper-surface-container-low", ui.surface_container_low),
+        ("hesper-surface-container", ui.surface_container),
+        ("hesper-surface-container-high", ui.surface_container_high),
+        (
+            "hesper-surface-container-highest",
+            ui.surface_container_highest,
+        ),
+        ("hesper-secondary-container", ui.secondary_container),
+        ("hesper-on-secondary-container", ui.on_secondary_container),
+        ("hesper-on-surface", ui.on_surface),
+        ("hesper-on-surface-muted", ui.on_surface_variant),
+        ("hesper-outline", ui.outline),
+        ("hesper-outline-variant", ui.outline_variant),
+        ("hesper-drawer-bg", ui.surface_container_low),
+        ("hesper-chrome-bg", ui.surface_container),
+        ("hesper-menu-bg", ui.surface_container_high),
+        ("hesper-offset-bg", popup.surface_container_high),
+        ("hesper-offset-fg", popup.on_surface),
+        ("hesper-offset-outline", popup.outline_variant),
+    ] {
+        writeln!(
+            css,
+            "  --{name}: {};",
+            format_css_rgba(rgb_to_rgba(color, 1.0))
+        )
+        .unwrap();
+    }
+    for (name, color) in [
+        ("page-bg", tiers.page_bg),
+        ("page-glow", tiers.page_glow),
+        ("sidebar-bg", tiers.sidebar_bg),
+        ("sidebar-border", tiers.sidebar_border),
+        ("playerbar-bg", tiers.playerbar_bg),
+        ("playerbar-border", tiers.playerbar_border),
+        ("lyric-active", playback.lyric_active),
+    ] {
+        writeln!(css, "  --hesper-{name}: {};", format_css_rgba(color)).unwrap();
+    }
+    css.push_str("}\n");
+    css
 }
 
 pub(crate) fn page_background(palette: &DynamicPalette) -> RgbaColor {
@@ -658,15 +480,7 @@ impl DynamicCssManager {
     }
 
     pub(crate) fn apply_palettes(&self, palette: &DynamicPalette, playback: &DynamicPalette) {
-        let mut css = generate_palette_css(palette);
-        // A detail page can tint the window independently of the currently playing album.
-        if playback != palette {
-            css.push_str(&generate_palette_css(playback).replacen(
-                ".hesper-window",
-                ".hesper-window popover.hesper-offset-popover",
-                1,
-            ));
-        }
+        let css = palette_css(palette, playback);
         let mut prev = self.last_css.borrow_mut();
         if *prev == css {
             return;
@@ -795,109 +609,62 @@ mod tests {
         assert!(css.contains("--hesper-page-glow:"));
         assert!(css.contains("--hesper-menu-bg:"));
 
-        // 默认暗色保留深海蓝/午夜靛青基调，叠层与底色合成后维持明度层次。
-        let dark_tiers = compute_surface_tiers(&dark);
-        assert!(
-            dark_tiers.page_bg.b > dark_tiers.page_bg.r + 0.05,
-            "default dark page_bg must be ocean indigo, got {:?}",
-            dark_tiers.page_bg
-        );
-        let dark_sidebar = composite_over_opaque(dark_tiers.sidebar_bg, dark_tiers.page_bg);
-        let dark_playerbar = composite_over_opaque(dark_tiers.playerbar_bg, dark_tiers.page_bg);
-        let l_side = luminance(dark_sidebar.r, dark_sidebar.g, dark_sidebar.b);
-        let l_page = luminance(
-            dark_tiers.page_bg.r,
-            dark_tiers.page_bg.g,
-            dark_tiers.page_bg.b,
-        );
-        let l_bar = luminance(dark_playerbar.r, dark_playerbar.g, dark_playerbar.b);
-        assert!(
-            l_side < l_page && l_page < l_bar,
-            "3-tier surfaces must separate strictly: sidebar({l_side}) < page({l_page}) < playerbar({l_bar})"
-        );
-
-        let light_tiers = compute_surface_tiers(&light);
-        let light_sidebar = composite_over_opaque(light_tiers.sidebar_bg, light_tiers.page_bg);
-        let light_playerbar = composite_over_opaque(light_tiers.playerbar_bg, light_tiers.page_bg);
-        let ll_side = luminance(light_sidebar.r, light_sidebar.g, light_sidebar.b);
-        let ll_page = luminance(
-            light_tiers.page_bg.r,
-            light_tiers.page_bg.g,
-            light_tiers.page_bg.b,
-        );
-        let ll_bar = luminance(light_playerbar.r, light_playerbar.g, light_playerbar.b);
-        assert!(
-            ll_side < ll_page && ll_page < ll_bar,
-            "light 3-tier surfaces must separate strictly: sidebar({ll_side}) < page({ll_page}) < playerbar({ll_bar})"
-        );
-
-        let tinted = palette_pair_from_seed(Rgb::new(190, 48, 94), &[]);
-        for palette in [&dark, &light, &tinted.dark, &tinted.light] {
-            let tiers = compute_surface_tiers(palette);
+        let seed = Rgb::new(118, 108, 42);
+        let pair = palette_pair_from_seed(seed, &[]);
+        let expected = ThemeBuilder::with_source(seed)
+            .variant(Variant::TonalSpot)
+            .build();
+        for (palette, scheme) in [
+            (&pair.dark, expected.schemes.dark),
+            (&pair.light, expected.schemes.light),
+        ] {
             let css = generate_palette_css(palette);
-            if palette.is_dark {
-                assert_eq!(tiers.sidebar_bg, RgbaColor::new(0.0, 0.0, 0.0, 0.24));
-                assert_eq!(tiers.playerbar_bg, RgbaColor::new(1.0, 1.0, 1.0, 0.04));
-                assert_eq!(tiers.sidebar_border, RgbaColor::new(1.0, 1.0, 1.0, 0.06));
-                assert_eq!(tiers.playerbar_border, RgbaColor::new(1.0, 1.0, 1.0, 0.08));
-            } else {
-                assert_eq!(tiers.sidebar_bg, RgbaColor::new(0.0, 0.0, 0.0, 0.045));
-                assert_eq!(tiers.playerbar_bg, RgbaColor::new(1.0, 1.0, 1.0, 0.56));
-                assert_eq!(tiers.sidebar_border, RgbaColor::new(0.0, 0.0, 0.0, 0.07));
-                assert_eq!(tiers.playerbar_border, RgbaColor::new(0.0, 0.0, 0.0, 0.09));
-            }
-            assert!((0.06..=0.09).contains(&tiers.page_glow.a));
-
-            let page = css_color(&css, "--hesper-page-bg");
-            assert_eq!(page.a, 1.0);
-            assert!(!css.contains("--hesper-page-alpha"));
-
-            let container = composite_over_opaque(tiers.playerbar_bg, tiers.page_bg);
-            assert!(css.contains(&format!(
-                "--hesper-surface-container: {};",
-                format_css_rgba(container)
-            )));
-            for variable in [
-                "--hesper-surface-container",
-                "--hesper-surface-container-high",
-                "--hesper-secondary-container",
-                "--hesper-chrome-bg",
+            assert_eq!(palette.seed_argb, seed.as_argb_u32());
+            assert_eq!(palette.lyric_active, rgb_to_rgba(scheme.primary_fixed, 1.0));
+            for (variable, color) in [
+                ("--hesper-page-bg", scheme.surface),
+                ("--hesper-sidebar-bg", scheme.surface_container_low),
+                ("--hesper-playerbar-bg", scheme.surface_container),
+                ("--hesper-outline", scheme.outline),
+                ("--hesper-on-surface", scheme.on_surface),
+                ("--accent-bg-color", scheme.primary),
+                ("--accent-fg-color", scheme.on_primary),
             ] {
-                assert_eq!(css_color(&css, variable).a, 1.0, "{variable}");
+                assert_eq!(css_color(&css, variable), rgb_to_rgba(color, 1.0));
             }
-            let drawer = css_color(&css, "--hesper-drawer-bg");
-            assert_eq!(drawer.a, 1.0);
-            let menu = css_color(&css, "--hesper-menu-bg");
-            assert_eq!(menu.a, 1.0);
-            assert!(luminance(menu.r, menu.g, menu.b) < 0.14);
-            assert!(menu.r.max(menu.g).max(menu.b) - menu.r.min(menu.g).min(menu.b) < 0.04);
         }
-        assert_ne!(
-            css_color(&generate_palette_css(&dark), "--hesper-menu-bg"),
-            css_color(&generate_palette_css(&tinted.dark), "--hesper-menu-bg")
+        let css = palette_css(&light, &pair.light);
+        assert_eq!(
+            css_color(&css, "--hesper-lyric-active"),
+            pair.dark.lyric_active
+        );
+        assert_eq!(
+            css_color(&css, "--hesper-offset-bg"),
+            rgb_to_rgba(expected.schemes.dark.surface_container_high, 1.0)
         );
     }
 
     #[test]
-    fn muddy_yellow_olive_cover_is_sanitized_and_keeps_three_clean_tiers() {
-        // 纯浑浊暗黄/橄榄绿封面
-        let png = make_synthetic_png(128, 128, [118, 108, 42, 255], [78, 72, 32, 255]);
-        let pair = extract_palette_pair_from_image_bytes(&png).expect("extract muddy cover");
-        let tiers = compute_surface_tiers(&pair.dark);
-        let (_, s_page, l_page) = srgb_to_hsl(tiers.page_bg.r, tiers.page_bg.g, tiers.page_bg.b);
-        assert!(
-            s_page <= 0.34 && l_page <= 0.14,
-            "dynamic dark page_bg must cap saturation & lightness: s={s_page}, l={l_page}"
-        );
-        let sidebar = composite_over_opaque(tiers.sidebar_bg, tiers.page_bg);
-        let playerbar = composite_over_opaque(tiers.playerbar_bg, tiers.page_bg);
-        assert_ne!(sidebar, tiers.page_bg);
-        assert_ne!(tiers.page_bg, playerbar);
-        assert!(
-            luminance(sidebar.r, sidebar.g, sidebar.b)
-                < luminance(tiers.page_bg.r, tiers.page_bg.g, tiers.page_bg.b)
-                && luminance(tiers.page_bg.r, tiers.page_bg.g, tiers.page_bg.b)
-                    < luminance(playerbar.r, playerbar.g, playerbar.b)
+    fn score_selects_unmodified_seed_or_its_own_fallback() {
+        for gray in [0, 64, 128, 255] {
+            let pixel = [gray, gray, gray, 255];
+            let png = make_synthetic_png(32, 32, pixel, pixel);
+            assert_eq!(
+                extract_palette_pair_from_image_bytes(&png)
+                    .unwrap()
+                    .dark
+                    .seed_argb,
+                0xff4285f4
+            );
+        }
+        let olive = [118, 108, 42, 255];
+        let png = make_synthetic_png(32, 32, olive, olive);
+        assert_eq!(
+            extract_palette_pair_from_image_bytes(&png)
+                .unwrap()
+                .dark
+                .seed_argb,
+            0xff766c2a
         );
     }
 

@@ -1,28 +1,24 @@
 //! 全屏沉浸歌词页底层共享的 Mesh / Isolation 流体背景控件。
 //!
-//! - 仅在 `mapped` 且处于播放或色板缓动阶段时挂载 `GdkFrameClock` Tick 回调；
-//! - 切出工作区或隐藏时自动卸载 Tick 并重置时间戳，恢复时严密钳位 `dt <= 33ms`。
+//! 使用显示器帧时钟，隐藏时卸载回调。暂停冻结仅在速度和封面过渡均收敛后停表。
 
 use std::cell::{Cell, RefCell};
 
 use am_core::DynamicPalette;
 use gtk4 as gtk;
 use gtk4::gdk;
+use gtk4::glib;
 use gtk4::graphene;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use gtk4::{gio, glib};
 
 use crate::fluid::FluidBackground;
-use crate::metrics::MAX_FRAME_DT_SECS;
 
 mod imp {
     use super::*;
 
     pub struct FluidBackgroundView {
-        pub(super) blend_target: glib::WeakRef<gtk::Widget>,
-        power_handler: Cell<Option<glib::SignalHandlerId>>,
-        pub(super) power_profile: gio::PowerProfileMonitor,
+        pub(super) blend_target: glib::WeakRef<crate::LyricsView>,
         pub(super) fluid_bg: RefCell<FluidBackground>,
         pub(super) is_playing: Cell<bool>,
         pub(super) tick_id: RefCell<Option<gtk::TickCallbackId>>,
@@ -33,8 +29,6 @@ mod imp {
         fn default() -> Self {
             Self {
                 blend_target: glib::WeakRef::new(),
-                power_handler: Cell::default(),
-                power_profile: gio::PowerProfileMonitor::get_default(),
                 fluid_bg: RefCell::new(FluidBackground::default()),
                 is_playing: Cell::new(false),
                 tick_id: RefCell::new(None),
@@ -58,22 +52,9 @@ mod imp {
             obj.set_vexpand(true);
             obj.set_overflow(gtk::Overflow::Hidden);
             obj.set_can_target(false);
-            obj.sync_power_profile();
-            let weak = obj.downgrade();
-            let handler = self
-                .power_profile
-                .connect_power_saver_enabled_notify(move |_| {
-                    if let Some(obj) = weak.upgrade() {
-                        obj.sync_power_profile();
-                    }
-                });
-            self.power_handler.set(Some(handler));
         }
 
         fn dispose(&self) {
-            if let Some(id) = self.power_handler.take() {
-                self.power_profile.disconnect(id);
-            }
             if let Some(id) = self.tick_id.borrow_mut().take() {
                 id.remove();
             }
@@ -129,25 +110,24 @@ impl FluidBackgroundView {
         glib::Object::new()
     }
 
-    pub(crate) fn set_blend_target(&self, target: &gtk::Widget) {
+    pub(crate) fn set_blend_target(&self, target: &crate::LyricsView) {
         self.imp().blend_target.set(Some(target));
     }
 
     fn redraw_background(&self) {
         self.queue_draw();
-        // Paused lyrics can retain a blend node without a running frame callback.
-        if !self.imp().is_playing.get()
-            && let Some(target) = self.imp().blend_target.upgrade()
+        // With blend disabled the sibling's cached GTK subtree is independent.
+        if let Some(target) = self.imp().blend_target.upgrade()
+            && target.is_mapped()
+            && target.blend_plus_lighter()
         {
             target.queue_draw();
         }
     }
 
-    fn sync_power_profile(&self) {
-        let imp = self.imp();
-        imp.fluid_bg
-            .borrow_mut()
-            .set_low_power(imp.power_profile.is_power_saver_enabled());
+    pub fn set_settings(&self, settings: am_core::FluidSettings) {
+        self.imp().fluid_bg.borrow_mut().set_settings(settings);
+        self.sync_tick_state();
         self.redraw_background();
     }
 
@@ -161,17 +141,17 @@ impl FluidBackgroundView {
     pub fn set_palette(&self, palette: &DynamicPalette) {
         self.imp().fluid_bg.borrow_mut().set_palette(palette);
         self.sync_tick_state();
-        self.queue_draw();
+        self.redraw_background();
     }
 
-    /// 更新播放状态以驱动或暂停流体相位漂移。
+    /// 根据手动冻结偏好与播放状态调整目标流速。
     pub fn set_playing(&self, playing: bool) {
         self.imp().is_playing.set(playing);
         self.sync_tick_state();
         self.queue_draw();
     }
 
-    /// 零拷贝克隆当前 `GdkMemoryTexture` 引用（供内层 `LyricsView` 在 Vulkan `Screen`/`Multiply` 混合通道对齐叠加）。
+    /// 零拷贝克隆当前 `GdkMemoryTexture` 引用（供内层 `LyricsView` 在 GSK `Screen` 混合通道对齐叠加）。
     #[must_use]
     pub fn ensure_texture_clone(&self) -> gdk::MemoryTexture {
         self.imp().fluid_bg.borrow_mut().ensure_texture().clone()
@@ -191,8 +171,7 @@ impl FluidBackgroundView {
 
     fn sync_tick_state(&self) {
         let imp = self.imp();
-        let palette_animating = !imp.fluid_bg.borrow().is_palette_settled();
-        let needs_tick = self.is_mapped() && (imp.is_playing.get() || palette_animating);
+        let needs_tick = self.is_mapped() && imp.fluid_bg.borrow().needs_tick(imp.is_playing.get());
 
         if needs_tick && imp.tick_id.borrow().is_none() {
             imp.last_frame_time_us.set(None);
@@ -214,23 +193,22 @@ impl FluidBackgroundView {
 
         let imp = self.imp();
         let frame_time_us = frame_clock.frame_time();
-        let raw_dt = match imp.last_frame_time_us.replace(Some(frame_time_us)) {
+        let dt_secs = match imp.last_frame_time_us.replace(Some(frame_time_us)) {
             Some(prev) => ((frame_time_us - prev).max(0) as f64) / 1_000_000.0,
-            None => 1.0 / 240.0,
+            None => 0.0,
         };
-        let dt_secs = raw_dt.clamp(0.0, MAX_FRAME_DT_SECS);
 
         let updated = imp
             .fluid_bg
             .borrow_mut()
             .step(dt_secs, frame_time_us, imp.is_playing.get());
-        let settled = imp.fluid_bg.borrow().is_palette_settled();
+        let needs_tick = imp.fluid_bg.borrow().needs_tick(imp.is_playing.get());
 
         if updated {
             self.redraw_background();
         }
 
-        if imp.is_playing.get() || !settled {
+        if needs_tick {
             glib::ControlFlow::Continue
         } else {
             *imp.tick_id.borrow_mut() = None;

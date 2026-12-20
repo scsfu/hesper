@@ -78,10 +78,9 @@ template $HesperLyricsPage: Gtk.Widget {
                   halign: fill;
                   valign: center;
 
-                  // 歌名单行省略。
-                  Gtk.Box title_badge_row {
-                    orientation: horizontal;
-                    spacing: 10;
+                  // 超宽歌名循环横向滚动。
+                  $HesperTitleMarquee title_badge_row {
+                    overflow: hidden;
                     hexpand: true;
                     halign: fill;
                     valign: center;
@@ -90,8 +89,6 @@ template $HesperLyricsPage: Gtk.Widget {
                       label: "Not Playing";
                       hexpand: true;
                       xalign: 0.0;
-                      width-chars: 6;
-                      ellipsize: end;
                       single-line-mode: true;
                       styles ["hesper-lyrics-track-title"]
                     }
@@ -108,6 +105,12 @@ template $HesperLyricsPage: Gtk.Widget {
                       hexpand: true;
                       valign: center;
 
+                      Gtk.Image artist_icon {
+                        icon-name: "audio-input-microphone-symbolic";
+                        visible: false;
+                        styles ["hesper-lyrics-meta-icon"]
+                      }
+
                       Gtk.Label subtitle_label {
                         label: "Select a track to play";
                         hexpand: true;
@@ -119,7 +122,7 @@ template $HesperLyricsPage: Gtk.Widget {
                       }
                     }
 
-                    // 音质胶囊，点击展开详情。
+                    // 音质档位徽章，点击展开详情。
                     Gtk.MenuButton quality_badge_button {
                       hexpand: false;
                       halign: start;
@@ -133,12 +136,10 @@ template $HesperLyricsPage: Gtk.Widget {
                         spacing: 5;
                         valign: center;
 
-                        Gtk.Box quality_dot {
-                          width-request: 5;
-                          height-request: 5;
+                        Gtk.Image quality_icon {
+                          pixel-size: 18;
                           valign: center;
-                          halign: center;
-                          styles ["hesper-quality-dot", "hesper-dot-neutral"]
+                          visible: false;
                         }
 
                         Gtk.Stack quality_label_stack {
@@ -153,7 +154,7 @@ template $HesperLyricsPage: Gtk.Widget {
                             child: Gtk.Label quality_label_a {
                               label: "Idle";
                               single-line-mode: true;
-                              styles ["numeric"]
+                              styles ["hesper-quality-badge-label"]
                             };
                           }
 
@@ -162,7 +163,7 @@ template $HesperLyricsPage: Gtk.Widget {
                             child: Gtk.Label quality_label_b {
                               label: "Idle";
                               single-line-mode: true;
-                              styles ["numeric"]
+                              styles ["hesper-quality-badge-label"]
                             };
                           }
                         }
@@ -173,9 +174,16 @@ template $HesperLyricsPage: Gtk.Widget {
                   // 专辑
                   Gtk.Box album_row {
                     orientation: horizontal;
+                    spacing: 6;
                     hexpand: true;
                     valign: center;
                     visible: false;
+
+                    Gtk.Image album_icon {
+                      icon-name: "media-optical-symbolic";
+                      visible: false;
+                      styles ["hesper-lyrics-meta-icon"]
+                    }
 
                     Gtk.Label album_label {
                       label: "";
@@ -466,9 +474,20 @@ template $HesperLyricsPage: Gtk.Widget {
         direction: left;
         styles ["flat", "hesper-offset-pill"]
 
-        child: Gtk.Label offset_value_label {
-          label: "0s";
-          styles ["numeric"]
+        halign: center;
+
+        child: Gtk.Box {
+          spacing: 2;
+          halign: center;
+
+          Gtk.Label offset_value_label {
+            label: "0";
+            styles ["numeric"]
+          }
+          Gtk.Label {
+            label: "s";
+            styles ["hesper-offset-unit"]
+          }
         };
 
         popover: Gtk.Popover offset_popover {
@@ -477,13 +496,13 @@ template $HesperLyricsPage: Gtk.Widget {
 
           child: Gtk.Box {
             orientation: vertical;
-            spacing: 10;
-            width-request: 210;
+            spacing: 6;
+            width-request: 186;
 
             Gtk.Label {
               label: "Lyrics Offset";
               xalign: 0.0;
-              styles ["heading"]
+              styles ["hesper-offset-title"]
             }
 
             Gtk.Label {
@@ -491,11 +510,12 @@ template $HesperLyricsPage: Gtk.Widget {
               xalign: 0.0;
               wrap: true;
               max-width-chars: 32;
-              styles ["caption", "dim-label"]
+              styles ["hesper-offset-hint"]
             }
 
             Gtk.Box {
-              spacing: 6;
+              margin-top: 2;
+              spacing: 2;
               styles ["hesper-offset-stepper"]
 
               Gtk.Button offset_minus_btn {
@@ -516,11 +536,6 @@ template $HesperLyricsPage: Gtk.Widget {
                 styles ["numeric"]
               }
 
-              Gtk.Label {
-                label: "ms";
-                styles ["dim-label"]
-              }
-
               Gtk.Button offset_plus_btn {
                 icon-name: "list-add-symbolic";
                 tooltip-text: "Advance lyrics by 100ms";
@@ -533,7 +548,7 @@ template $HesperLyricsPage: Gtk.Widget {
               label: "Reset";
               tooltip-text: "Reset lyrics offset to 0ms";
               focus-on-click: false;
-              styles ["pill"]
+              styles ["flat", "hesper-offset-reset"]
             }
           };
         };
