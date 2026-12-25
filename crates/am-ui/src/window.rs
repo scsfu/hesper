@@ -12172,7 +12172,7 @@ mod tests {
             for width in [500, 639, 640, 799, 800, 899, 900, 1200] {
                 let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
                 let player_bar = win.player_bar();
-                let track_button = player_bar.open_lyrics_button();
+                let track_info = &*player_bar.imp().track_info_box;
                 player_bar.set_position_ms(3_681_000, 7_323_000);
                 player_bar.imp().badge_label.set_label("Lossless");
                 player_bar.imp().quality_icon.set_visible(true);
@@ -12188,12 +12188,11 @@ mod tests {
                 // The breakpoint bin defers allocating its updated child until the next frame.
                 player_bar.allocate(width, height, -1, None);
 
-                let short_width = track_button.width();
-                let short_bounds = track_button.compute_bounds(player_bar).unwrap();
-                let (_, short_natural, _, _) =
-                    track_button.measure(gtk::Orientation::Horizontal, -1);
+                let short_width = track_info.width();
+                let short_bounds = track_info.compute_bounds(player_bar).unwrap();
+                let (_, short_natural, _, _) = track_info.measure(gtk::Orientation::Horizontal, -1);
                 assert_eq!(short_bounds.width(), short_natural as f32);
-                assert!(short_width < track_button.parent().unwrap().width());
+                assert!(short_width < track_info.parent().unwrap().width());
 
                 player_bar
                     .track_title_label()
@@ -12201,10 +12200,9 @@ mod tests {
 
                 player_bar.allocate(width, height, -1, None);
 
-                let (_, long_natural, _, _) =
-                    track_button.measure(gtk::Orientation::Horizontal, -1);
-                let long_bounds = track_button.compute_bounds(player_bar).unwrap();
-                assert!(track_button.width() > short_width);
+                let (_, long_natural, _, _) = track_info.measure(gtk::Orientation::Horizontal, -1);
+                let long_bounds = track_info.compute_bounds(player_bar).unwrap();
+                assert!(track_info.width() > short_width);
                 assert!(long_bounds.width() < long_natural as f32);
                 assert_eq!(
                     player_bar.position_label().parent().unwrap().get_visible(),
@@ -12230,6 +12228,19 @@ mod tests {
                     .track_meta_box()
                     .compute_bounds(player_bar)
                     .unwrap();
+                let cover_button = player_bar.open_lyrics_button();
+                assert_eq!(
+                    cover_button.compute_bounds(player_bar).unwrap(),
+                    artwork_bounds
+                );
+                assert_eq!(
+                    meta_bounds.x() - artwork_bounds.bottom_right().x(),
+                    if width < 640 { 8.0 } else { 12.0 }
+                );
+                assert_eq!(
+                    player_bar.track_meta_box().spacing(),
+                    if width < 640 { 2 } else { 4 }
+                );
                 let card_center_y = short_bounds.y() + short_bounds.height() / 2.0;
                 let artwork_center_y = artwork_bounds.y() + artwork_bounds.height() / 2.0;
                 let meta_center_y = meta_bounds.y() + meta_bounds.height() / 2.0;

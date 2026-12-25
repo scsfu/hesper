@@ -4003,7 +4003,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_lyrics_header_aligns_with_corner_ink() {
+    fn lyrics_collapse_ink_is_centered_and_compact_corners_align_with_artwork() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let settings = gtk::Settings::default().unwrap();
@@ -4064,12 +4064,18 @@ mod tests {
                     }
                     edges
                 };
-                for (width, height) in [(500, 800), (700, 900), (879, 1080)] {
+                for (width, height) in [(500, 800), (700, 900), (879, 1080), (1280, 800)] {
                     page.prepare_for_window_size(width, height);
                     page.allocate(width, height, -1, None);
+                    let [left, up, end, bottom] = ink(imp.collapse_button.upcast_ref());
+                    let center = imp.collapse_button.compute_bounds(&page).unwrap().center();
+                    assert_eq!((left + width as f32 - end) / 2.0, center.x());
+                    assert_eq!((up + height as f32 - bottom) / 2.0, center.y());
+                    if !page.is_narrow() {
+                        continue;
+                    }
                     let cover = page.cover_frame().compute_bounds(&page).unwrap();
                     assert_eq!(cover, graphene::Rect::new(34.0, 34.0, 92.0, 92.0));
-                    let [left, _, _, bottom] = ink(imp.collapse_button.upcast_ref());
                     let [_, _, right, lower] = ink(imp.drawer_toggle_button.upcast_ref());
                     let top = ink(imp.fullscreen_button.upcast_ref())[1];
                     let outer = if imp.track_more_button.is_visible() {

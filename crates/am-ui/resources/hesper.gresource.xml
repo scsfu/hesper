@@ -9,6 +9,7 @@
     <file>icons/scalable/apps/io.github.scsfu.Hesper.svg</file>
     <file>icons/scalable/actions/hesper-lyrics-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-translate-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-collapse-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-autoplay-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-star-outline-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-star-filled-badge-symbolic.svg</file>
@@ -23,6 +24,7 @@
     <file>icons/scalable/actions/hesper-credits-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-dolby-atmos-symbolic.svg</file>
     <file>icons/scalable/actions/hesper-lossless-symbolic.svg</file>
+    <file>icons/scalable/actions/hesper-chevron-up-symbolic.svg</file>
     <file>style.css</file>
   </gresource>
 </gresources>

@@ -218,7 +218,7 @@ mod track_trigger_layout_imp {
             let (minimum, natural, _, _) = child.measure(orientation, for_size);
             // Keep the start slot's natural width at the ellipsized minimum
             // so long track names cannot displace the center. The slot expands
-            // up to the transport controls and its button takes the width it needs.
+            // up to the transport controls while the cover stays fixed at 56px.
             let natural = if orientation == gtk::Orientation::Horizontal {
                 minimum
             } else {
@@ -1232,7 +1232,13 @@ impl HesperPlayerBar {
         imp.shuffle_button.set_visible(!compact);
         imp.repeat_button.set_visible(!compact);
 
+        if compact {
+            self.add_css_class("is-compact");
+        } else {
+            self.remove_css_class("is-compact");
+        }
         imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
+        imp.track_meta_box.set_spacing(if compact { 2 } else { 4 });
     }
 
     pub fn quality_options_box(&self) -> &gtk::Box {
@@ -1650,7 +1656,7 @@ mod tests {
             let prev_lang = am_core::active_language();
             let btn = bar.quality_menu_button();
             assert_eq!(bar.track_meta_box().margin_top(), 0);
-            assert_eq!(bar.track_meta_box().spacing(), 3);
+            assert_eq!(bar.track_meta_box().spacing(), 4);
             let icon = &*bar.imp().quality_icon;
             let label = &*bar.imp().badge_label;
             let slot = &*bar.imp().badge_label_slot;
@@ -1969,8 +1975,24 @@ mod tests {
                 .unwrap();
             assert_eq!(overlay.compute_bounds(&bar).unwrap(), art);
             assert!(!overlay.can_target());
-            assert_eq!(overlay.pixel_size(), 22);
-            assert_eq!(overlay.icon_name().as_deref(), Some("go-up-symbolic"));
+            assert_eq!(overlay.pixel_size(), 24);
+            assert_eq!(
+                overlay.icon_name().as_deref(),
+                Some("hesper-chevron-up-symbolic")
+            );
+            let button: &gtk::Widget = imp.open_lyrics_button.upcast_ref();
+            let hits_cover = |x: f32, y: f32| {
+                let hit = bar
+                    .pick(x.into(), y.into(), gtk::PickFlags::DEFAULT)
+                    .unwrap();
+                hit == *button || hit.is_ancestor(button)
+            };
+            assert!(hits_cover(art.center().x(), art.center().y()));
+            assert!(!hits_cover(art.bottom_right().x() + 1.0, art.center().y()));
+            for label in [&*imp.track_title_label, &*imp.track_subtitle_label] {
+                let pt = label.compute_bounds(&bar).unwrap().center();
+                assert!(!hits_cover(pt.x(), pt.y()));
+            }
             // The solid play disc must keep high contrast against a dark bar.
             let disc = gtk::Snapshot::new();
             imp.transport_buttons_box

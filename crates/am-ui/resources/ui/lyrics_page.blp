@@ -724,13 +724,17 @@ template $HesperLyricsPage: Gtk.Widget {
         // 左下角：仅保留清爽的收起全屏 ⌄
         Gtk.Button collapse_button {
           halign: start;
-          icon-name: "go-down-symbolic";
           tooltip-text: "Exit Fullscreen Lyrics (Esc)";
           focus-on-click: false;
           width-request: 36;
           height-request: 36;
           valign: center;
           styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-lyrics-corner-btn", "hesper-lyrics-bottom-side"]
+
+          child: Gtk.Image {
+            icon-name: "hesper-collapse-symbolic";
+            pixel-size: 20;
+          };
         }
 
         // 右下角与中央的进度条分层，较长的时间标签不会把播放按钮挤离中线。

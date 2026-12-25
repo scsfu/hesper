@@ -693,8 +693,7 @@ enum UiUpdate {
         track_id: String,
         duration_ms: u64,
         seek_ms: u64,
-        is_same_track_seek: bool,
-        resume_restored_track: bool,
+        reuse_visuals: bool,
     },
     SearchResults {
         request_id: [u8; 16],
@@ -914,7 +913,7 @@ enum PlaybackWorkerOutcome {
 #[derive(Default)]
 struct UiBridgeState {
     active_session_id: u64,
-    lyrics_session_id: u64,
+    visuals_session_id: u64,
     active_track_id: Option<String>,
     active_duration_ms: u64,
     active_track_favorite: bool,
@@ -933,17 +932,17 @@ struct UiBridgeState {
 }
 
 impl UiBridgeState {
-    fn select_track(&mut self, session_id: u64, track_id: &str, same_track_seek: bool) {
-        // Seeking and quality switches replace the decoder without issuing a new lyrics request.
-        if !same_track_seek || self.active_track_id.as_deref() != Some(track_id) {
-            self.lyrics_session_id = session_id;
+    fn select_track(&mut self, session_id: u64, track_id: &str, reuse_visuals: bool) {
+        // Artwork and TTML can still be in flight when a decoder session changes.
+        if !reuse_visuals || self.active_track_id.as_deref() != Some(track_id) {
+            self.visuals_session_id = session_id;
         }
         self.active_session_id = session_id;
         self.active_track_id = Some(track_id.to_owned());
     }
 
-    fn accepts_lyrics(&self, session_id: u64, track_id: &str) -> bool {
-        self.lyrics_session_id == session_id && self.active_track_id.as_deref() == Some(track_id)
+    fn accepts_visuals(&self, session_id: u64, track_id: &str) -> bool {
+        self.visuals_session_id == session_id && self.active_track_id.as_deref() == Some(track_id)
     }
 
     fn next_row_revision(&mut self) -> u64 {
@@ -1119,7 +1118,7 @@ pub fn run_gui() -> anyhow::Result<()> {
     let backend_startup = std::rc::Rc::clone(&backend_slot);
     let startup_error_slot = std::rc::Rc::clone(&startup_error);
     app.connect_startup(move |app| {
-        am_ui::init_resources();
+        am_ui::load_base_stylesheet();
         match PrimaryBackend::start() {
             Ok(backend) => {
                 *backend_startup.borrow_mut() = Some(backend);
@@ -1152,7 +1151,6 @@ pub fn run_gui() -> anyhow::Result<()> {
             return;
         };
 
-        am_ui::load_base_stylesheet();
         let window = HesperWindow::new(app, Arc::clone(&clock_ui));
         #[cfg(feature = "online")]
         window.set_track_menu_capabilities(TrackMenuCapabilities::all());
@@ -2212,13 +2210,12 @@ fn wire_glib_event_loops(
                     track_id,
                     duration_ms,
                     seek_ms,
-                    is_same_track_seek,
-                    resume_restored_track,
+                    reuse_visuals,
                 } => {
                     let mut st = state_upd.borrow_mut();
-                    st.select_track(session_id, &track_id, is_same_track_seek);
+                    st.select_track(session_id, &track_id, reuse_visuals);
                     st.active_duration_ms = duration_ms;
-                    if !is_same_track_seek && !resume_restored_track {
+                    if !reuse_visuals {
                         st.active_track_favorite = false;
                         st.active_track_disliked = false;
                         st.rating_op_seq = 0;
@@ -2418,7 +2415,7 @@ fn wire_glib_event_loops(
                     lyrics,
                 } => {
                     let st = state_upd.borrow();
-                    if st.accepts_lyrics(session_id, &track_id) {
+                    if st.accepts_visuals(session_id, &track_id) {
                         let has_lyrics = lyrics.as_ref().is_some_and(|p| !p.is_empty());
                         if let Some(lv) = win.lyrics_view() {
                             lv.set_lyrics(lyrics);
@@ -2434,9 +2431,7 @@ fn wire_glib_event_loops(
                     mesh,
                 } => {
                     let st = state_upd.borrow();
-                    if st.active_session_id == session_id
-                        && st.active_track_id.as_deref() == Some(&track_id)
-                    {
+                    if st.accepts_visuals(session_id, &track_id) {
                         let gbytes = glib::Bytes::from_owned(bytes);
                         match gdk::Texture::from_bytes(&gbytes) {
                             Ok(tex) => win.set_artwork_texture(Some(&tex)),
@@ -2453,9 +2448,7 @@ fn wire_glib_event_loops(
                     track_id,
                 } => {
                     let st = state_upd.borrow();
-                    if st.active_session_id == session_id
-                        && st.active_track_id.as_deref() == Some(&track_id)
-                    {
+                    if st.accepts_visuals(session_id, &track_id) {
                         win.set_artwork_texture(None);
                         win.set_palette_pair(None);
                         win.lyrics_page().set_cover_mesh(None);
@@ -3148,8 +3141,7 @@ async fn run_backend_coordinator(
                 track_id: track.id.clone(),
                 duration_ms: track.duration_ms,
                 seek_ms: saved_session.position_ms,
-                is_same_track_seek: false,
-                resume_restored_track: false,
+                reuse_visuals: false,
             })
             .await;
         engine.snapshot_sender().send_modify(|snapshot| {
@@ -3948,8 +3940,7 @@ async fn run_backend_coordinator(
                                 track_id: track.id.clone(),
                                 duration_ms: track.duration_ms,
                                 seek_ms,
-                                is_same_track_seek: true,
-                                resume_restored_track: false,
+                                reuse_visuals: true,
                             }).await;
                             let _ = engine.event_sender().send(PlaybackEvent::Seeked {
                                 position_ms: seek_ms,
@@ -13141,19 +13132,21 @@ async fn start_track_session_with_quality(
             .current_track
             .as_ref()
             .is_some_and(|current| current.track_id == track.id);
+    // Startup already requested the restored artwork and lyrics. The first
+    // lyric click resumes playback without starting a second mesh crossfade
+    // or resetting the lyric springs while they move to the selected line.
+    let reuse_visuals = is_same_track_seek || resume_restored_track;
     let _ = ui_tx
         .send(UiUpdate::TrackSelected {
             session_id,
             track_id: track.id.clone(),
             duration_ms: track.duration_ms,
             seek_ms,
-            is_same_track_seek,
-            resume_restored_track,
+            reuse_visuals,
         })
         .await;
 
-    // 同曲 Seek 不清空也不重复拉取封面、歌词与喜爱状态；切歌时并行异步拉取
-    if !is_same_track_seek && let Some(amp) = amp_client {
+    if !reuse_visuals && let Some(amp) = amp_client {
         spawn_lyrics_task(
             session_id,
             Arc::clone(amp),
@@ -13171,6 +13164,8 @@ async fn start_track_session_with_quality(
             ui_tx.clone(),
             mpris_upd_tx.clone(),
         );
+    }
+    if !is_same_track_seek && let Some(amp) = amp_client {
         spawn_track_rating_task(session_id, Arc::clone(amp), track.id.clone(), ui_tx.clone());
     }
 
@@ -15213,18 +15208,18 @@ mod lyric_loading_tests {
     use super::*;
 
     #[test]
-    fn pending_lyrics_survive_seek_but_not_reselection() {
+    fn pending_artwork_and_lyrics_survive_resume_and_seek_but_not_reselection() {
         let mut ui = UiBridgeState::default();
         ui.select_track(1, "i.song", false);
         ui.select_track(2, "i.song", true);
         ui.select_track(3, "i.song", true);
-        assert!(ui.accepts_lyrics(1, "i.song"));
-        assert!(!ui.accepts_lyrics(1, "i.other"));
+        assert!(ui.accepts_visuals(1, "i.song"));
+        assert!(!ui.accepts_visuals(1, "i.other"));
         ui.select_track(4, "i.other", false);
-        assert!(!ui.accepts_lyrics(1, "i.song"));
+        assert!(!ui.accepts_visuals(1, "i.song"));
         ui.select_track(5, "i.song", false);
-        assert!(!ui.accepts_lyrics(1, "i.song"));
-        assert!(ui.accepts_lyrics(5, "i.song"));
+        assert!(!ui.accepts_visuals(1, "i.song"));
+        assert!(ui.accepts_visuals(5, "i.song"));
     }
 
     #[cfg(feature = "online")]

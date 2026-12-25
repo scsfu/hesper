@@ -78,12 +78,13 @@ pub fn init_resources() {
     });
 }
 
-/// 加载 `/io/github/scsfu/Hesper/style.css` 与内置符号图标路径到默认显示设备（在 `activate` 阶段调用）。
+/// 在主实例 `startup` 时注册内置样式、图标和默认窗口图标。
 pub fn load_base_stylesheet() {
     init_resources();
     if let Some(display) = gdk::Display::default() {
         let icon_theme = gtk4::IconTheme::for_display(&display);
         icon_theme.add_resource_path("/io/github/scsfu/Hesper/icons");
+        gtk4::Window::set_default_icon_name(APP_ID);
 
         let provider = gtk4::CssProvider::new();
         provider.load_from_resource("/io/github/scsfu/Hesper/style.css");
@@ -131,6 +132,28 @@ pub(crate) fn run_gtk_test(test: impl FnOnce() + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_and_window_share_the_application_icon() {
+        let desktop = include_str!("../../../data/io.github.scsfu.Hesper.desktop");
+        let icon = desktop.lines().find_map(|line| line.strip_prefix("Icon="));
+        assert_eq!(icon, Some(APP_ID));
+
+        init_resources();
+        let path = format!("{RESOURCE_PREFIX}/icons/scalable/apps/{APP_ID}.svg");
+        let asset = gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE).unwrap();
+        assert_eq!(
+            asset.as_ref(),
+            include_bytes!("../../../data/io.github.scsfu.Hesper.svg")
+        );
+
+        run_gtk_test(|| {
+            load_base_stylesheet();
+            let theme = gtk4::IconTheme::for_display(&gdk::Display::default().unwrap());
+            assert!(theme.has_icon(APP_ID));
+            assert_eq!(gtk4::Window::default_icon_name().as_deref(), Some(APP_ID));
+        });
+    }
 
     #[test]
     fn lossless_waveform_keeps_three_distinct_bands_at_native_and_double_scale() {

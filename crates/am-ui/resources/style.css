@@ -1309,14 +1309,24 @@ button.hesper-search-btn {
 }
 
 .hesper-bar-title {
-  font-size: 15.5px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--hesper-on-surface);
 }
 
 .hesper-bar-subtitle {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 400;
-  color: var(--hesper-on-surface-muted);
+  color: alpha(var(--hesper-on-surface-muted), 0.82);
+}
+
+.hesper-player-bar.is-compact .hesper-bar-title {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.hesper-player-bar.is-compact .hesper-bar-subtitle {
+  font-size: 12px;
 }
 
 .hesper-time-display {
@@ -1583,6 +1593,7 @@ menubutton.hesper-quality-error > button {
 }
 
 button.hesper-track-trigger-btn {
+  min-width: 0px;
   min-height: 0px;
   margin: 0px;
   border: none;
@@ -1596,11 +1607,10 @@ button.hesper-track-trigger-btn {
   background-color: rgba(0, 0, 0, 0.40);
   color: white;
   opacity: 0;
-  transition: opacity 150ms ease-out;
+  transition: opacity 200ms ease-out;
 }
 
-button.hesper-track-trigger-btn:hover .hesper-artwork-expand,
-button.hesper-track-trigger-btn:focus-visible .hesper-artwork-expand {
+button.hesper-track-trigger-btn:hover .hesper-artwork-expand {
   opacity: 1;
 }
 
@@ -1631,10 +1641,14 @@ button.favorite-btn:focus:not(:focus-visible) {
 .hesper-window scale:focus > trough,
 .hesper-window scale:focus-visible > trough,
 .hesper-window scale:focus trough,
-.hesper-window scale:focus-visible trough,
-button.hesper-track-trigger-btn:focus-visible {
+.hesper-window scale:focus-visible trough {
   outline: none;
   box-shadow: none;
+}
+
+.hesper-player-bar button.hesper-track-trigger-btn:focus-visible {
+  outline: 2px solid var(--accent-bg-color);
+  outline-offset: 2px;
 }
 
 /* GtkToggleButton 的 CSS 节点也是 button。GtkMenuButton 的实际热区是内部按钮。 */
@@ -1818,11 +1832,6 @@ button.hesper-lyrics-play-button image.hesper-triangle {
   margin-top: 0px;
 }
 
-/* Adwaita's go-down glyph has a 1px inset inside its 16px viewBox. */
-button.hesper-lyrics-bottom-side > image {
-  transform: translateX(-1px);
-}
-
 .hesper-lyrics-tools > button,
 .hesper-lyrics-tools > menubutton > button {
   background: transparent;
@@ -1873,6 +1882,7 @@ button.hesper-lyrics-bottom-side > image {
   transform: translateX(6px);
 }
 
+/* Move the circle and its centered 16×8 chevron together for the 34px inset. */
 .hesper-lyrics-page.has-compact-header button.hesper-lyrics-bottom-side {
   transform: translateY(4px);
 }

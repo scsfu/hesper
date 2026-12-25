@@ -48,6 +48,29 @@ cargo test --locked --workspace --all-features
 cargo run --locked -- smoke --help
 ```
 
+### Desktop icon for local builds
+
+The Arch package installs the launcher and icon. When running a local build,
+GTK can load embedded icons, but launchers and taskbars look up
+`io.github.scsfu.Hesper` in the desktop's XDG data directories.
+Run these commands from the repository root to register the local release build.
+The user launcher points directly at the binary so it also works when the
+desktop session cannot find `hesper` on `PATH`.
+
+```bash
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+app_id=io.github.scsfu.Hesper
+desktop-file-install --dir="$data_dir/applications" \
+  --set-key=Exec --set-value="\"$PWD/target/release/hesper\"" "data/$app_id.desktop"
+install -Dm644 "data/$app_id.svg" "$data_dir/icons/hicolor/scalable/apps/$app_id.svg"
+desktop-file-validate "$data_dir/applications/$app_id.desktop"
+gtk-launch "$app_id"
+```
+
+Repeat this after moving the checkout. If your launcher caches icons,
+restart it after installation. On Hyprland,
+`hyprctl clients` should show `io.github.scsfu.Hesper` as the native Wayland class.
+
 ### PipeWire Multi-Rate Setup (Bit-Perfect)
 
 By default, PipeWire often restricts `clock.allowed-rates` to `[ 48000 ]`, forcing resampling of `44.1` / `88.2` / `96` / `176.4` / `192 kHz` streams. To enable native rate switching, add `~/.config/pipewire/pipewire.conf.d/99-hesper-hires.conf`:

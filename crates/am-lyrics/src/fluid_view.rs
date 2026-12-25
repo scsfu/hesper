@@ -75,7 +75,12 @@ pub(crate) fn composite_additive(
     background: impl FnOnce(&gtk::Snapshot),
     foreground: impl FnOnce(&gtk::Snapshot),
 ) {
-    snapshot.push_clip(bounds);
+    // Apply fractional pixel coverage only after doubling RGB. An outer
+    // clip can propagate into both inputs on Cairo. Give the black matte
+    // a sampling gutter so even the last GL texel is fully opaque.
+    snapshot.push_mask(gsk::MaskMode::Alpha);
+    snapshot.append_color(&gdk::RGBA::WHITE, bounds);
+    snapshot.pop();
     snapshot.push_color_matrix(
         &graphene::Matrix::new_scale(2.0, 2.0, 2.0),
         &graphene::Vec4::zero(),
@@ -83,7 +88,7 @@ pub(crate) fn composite_additive(
     snapshot.push_cross_fade(0.5);
     background(snapshot);
     snapshot.pop();
-    snapshot.append_color(&gdk::RGBA::BLACK, bounds);
+    snapshot.append_color(&gdk::RGBA::BLACK, &bounds.inset_r(-1.0, -1.0));
     foreground(snapshot);
     snapshot.pop();
     snapshot.pop();
@@ -583,6 +588,57 @@ impl FluidBackgroundView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_lyrics_edges_preserve_the_background() {
+        crate::run_gtk_test(|| {
+            let display = gdk::Display::default().unwrap();
+            let bounds = graphene::Rect::new(0.0, 0.0, 100.0, 80.0);
+            let viewport = graphene::Rect::new(21.0, 13.0, 63.0, 57.0);
+            let bg = gdk::RGBA::new(0.18, 0.29, 0.4, 1.0);
+            let node = gsk::ColorNode::new(&bg, &bounds).upcast();
+            let snapshot = gtk::Snapshot::new();
+            snapshot.scale(1.6, 1.6);
+            composite_lyrics_node(&snapshot, &viewport, Some(&node), true, |s| {
+                s.append_color(
+                    &gdk::RGBA::WHITE,
+                    &graphene::Rect::new(45.0, 35.0, 10.0, 10.0),
+                );
+            });
+            let scene = snapshot.to_node().unwrap();
+            let cairo = gsk::CairoRenderer::new();
+            cairo.realize_for_display(&display).unwrap();
+            let gl = gsk::GLRenderer::new();
+            let mut renderers = vec![cairo.upcast::<gsk::Renderer>()];
+            if gl.realize_for_display(&display).is_ok() {
+                renderers.push(gl.upcast());
+            }
+            for renderer in renderers {
+                let texture = renderer.render_texture(&scene, None);
+                let stride = texture.width() as usize * 4;
+                let mut pixels = vec![0; stride * texture.height() as usize];
+                texture.download(&mut pixels, stride);
+                renderer.unrealize();
+                // Check both sides of all four edges, excluding the white ink.
+                let pixel = |x: usize, y: usize| &pixels[y * stride + x * 4..][..4];
+                let bg = pixel(10, 10);
+                assert_ne!(pixel(80, 64), bg);
+                for y in 10..120 {
+                    for x in 10..150 {
+                        if (70..90).contains(&x) && (54..74).contains(&y) {
+                            continue;
+                        }
+                        let actual = pixel(x, y);
+                        assert!(
+                            bg.iter().zip(actual).all(|(a, b)| a.abs_diff(*b) <= 1),
+                            "{} seam at ({x}, {y}): {actual:?} vs {bg:?}",
+                            renderer.type_().name()
+                        );
+                    }
+                }
+            }
+        });
+    }
 
     #[test]
     fn lyric_blend_adds_premultiplied_ink_only_inside_the_viewport() {

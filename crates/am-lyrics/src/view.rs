@@ -272,7 +272,8 @@ mod imp {
             obj.set_hexpand(true);
             obj.set_vexpand(true);
             obj.set_overflow(gtk::Overflow::Hidden);
-            obj.set_focusable(true);
+            // Click and scroll are handled by controllers, with no keyboard actions.
+            obj.set_focus_on_click(false);
             if let Ok(mut font_opts) = gtk::cairo::FontOptions::new() {
                 font_opts.set_hint_style(gtk::cairo::HintStyle::None);
                 font_opts.set_hint_metrics(gtk::cairo::HintMetrics::Off);
@@ -744,9 +745,14 @@ impl LyricsView {
     }
 
     pub fn set_lyrics(&self, lyrics: Option<Arc<ParsedLyrics>>) {
+        let imp = self.imp();
+        // A repeated delivery (e.g. a cache hit after resume) must not snap
+        // the springs or drop the hovered line and all baked glyphs.
+        if *imp.lyrics.borrow() == lyrics {
+            return;
+        }
         let line_count = lyrics.as_ref().map(|l| l.lines.len()).unwrap_or(0);
         tracing::debug!(line_count, "LyricsView updated lyrics");
-        let imp = self.imp();
         *imp.lyrics.borrow_mut() = lyrics;
         imp.engine.borrow_mut().invalidate_lyrics();
         imp.timeline.borrow_mut().reset();
@@ -1828,6 +1834,39 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(depth(&view).radii, expected, "hover progress {progress}");
             }
+        });
+    }
+
+    #[test]
+    fn first_click_on_restored_track_preserves_the_rendered_lyrics() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 2_000);
+            view.set_external_blend_mode(true);
+            assert!(!view.is_focusable());
+            assert!(!view.gets_focus_on_click());
+            let imp = view.imp();
+            let y = imp.engine.borrow().anims[1].pos_y.position() + 10.0;
+            view.handle_pointer_motion(Some(y));
+            imp.hover_intensity.set(1.0);
+            imp.engine.borrow_mut().anims[1].hover_alpha = 1.0;
+            depth(&view);
+            let requested = Rc::new(Cell::new(None));
+            let received = Rc::clone(&requested);
+            view.connect_seek_requested(move |ms| received.set(Some(ms)));
+            view.handle_click(y);
+            assert_eq!(requested.get(), Some(4_000));
+            view.set_playing(true);
+            imp.timeline.borrow_mut().sync(4_000, true);
+            view.sync_timeline_and_layout(LayoutReason::Seek, false, 4_000.0);
+            let before = imp.engine.borrow().anims[1].pos_y.position();
+            // A freshly parsed copy can arrive as playback resumes.
+            view.set_lyrics(Some(Arc::new(crate::parse_ttml(TIMED).unwrap())));
+            depth(&view);
+            let engine = imp.engine.borrow();
+            assert_eq!(engine.anims[1].hover_alpha, 1.0);
+            assert_eq!(engine.anims[1].pos_y.position(), before);
+            assert!(engine.anims[1].is_active);
+            assert!(engine.anims[1].pos_y.is_moving());
         });
     }
 
