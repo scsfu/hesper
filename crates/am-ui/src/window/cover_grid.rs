@@ -102,18 +102,22 @@ fn cover_column_geometry(width: i32, gap: i32, max_columns: i32, artist: bool) -
 }
 
 /// Search categories and featured releases share a 276px artwork threshold.
-/// As in the square grid, allow half the normal button gap when a new
-/// column first fits. The 8px inset on each button edge stays unchanged.
+/// Keep the column breakpoint independent of how much space the square
+/// grid gives its gutters. Both button types inset artwork by 8px per side.
 fn wide_column_geometry(width: i32, gap: i32, max_columns: i32) -> Columns {
     const MIN_CARD: i32 = 276 + 16;
     let minimum_gap = gap / 2;
     let count = ((width + minimum_gap) / (MIN_CARD + minimum_gap)).clamp(1, max_columns);
-    let card = ((width - (count - 1) * minimum_gap) / count).max(1);
+    // Match the square grid's actual gap after artist-pane alignment, then
+    // round card widths to the nearest pixel and distribute the remainder.
+    let square = cover_column_geometry(width, gap, max_columns, false);
+    let square_gap = square.x(1) - square.card;
+    let card = ((width - (count - 1) * square_gap + count / 2) / count).max(1);
     Columns {
         count: count as usize,
         card,
         gap_space: if count == 1 {
-            gap
+            square_gap
         } else {
             width - count * card
         },
@@ -655,7 +659,7 @@ mod tests {
                 assert_eq!(wide.count, 4, "window={window}");
                 let height = (f64::from(wide.card - 16) / 1.75).round() as i32;
                 assert!(
-                    (158..=191).contains(&height),
+                    (154..=191).contains(&height),
                     "window={window} height={height}"
                 );
                 assert!(height <= sq.card - 16, "window={window}");
@@ -667,6 +671,15 @@ mod tests {
                 _ => {}
             }
             if wide.count > 1 {
+                // Both button types inset their artwork by 8px per edge.
+                let square_gap = sq.x(1) - sq.card + 16;
+                for i in 1..wide.count {
+                    let wide_gap = wide.x(i) - wide.x(i - 1) - wide.card + 16;
+                    assert!(
+                        (wide_gap - square_gap).abs() <= 1,
+                        "window={window}: wide gap={wide_gap}, square gap={square_gap}"
+                    );
+                }
                 let next_x = wide.x(wide.count);
                 assert!(
                     next_x > full,

@@ -16,17 +16,14 @@ template $HesperPlayerBar: Gtk.Box {
       vexpand: true;
       valign: fill;
       margin-top: 7;
-      // The visible bar is 78px tall. A centered 28px icon button has 25px
-      // on either side and its 16px glyph starts another 6px inside.
-      margin-start: 25;
-      margin-end: 25;
+      // 8px + 4px inside the track button / after the toolbar = 12px at each end.
+      margin-start: 8;
+      margin-end: 8;
       styles ["hesper-player-bar-row"]
 
-      // 左栏：52×52 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
+      // 左栏：56×56 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
       [start]
       Gtk.Box track_trigger_slot {
-        // Together with the trigger's 4px padding, match the glyph's 6px inset.
-        margin-start: 2;
         hexpand: true;
         valign: center;
 
@@ -46,8 +43,6 @@ template $HesperPlayerBar: Gtk.Box {
             valign: center;
 
             $HesperArtworkFrame artwork_frame {
-              width-request: 52;
-              height-request: 52;
               valign: center;
               styles ["hesper-artwork-frame"]
             }
@@ -154,13 +149,13 @@ template $HesperPlayerBar: Gtk.Box {
         orientation: horizontal;
         halign: end;
         valign: center;
-        spacing: 0;
+        spacing: 4;
+        margin-end: 4;
 
         Gtk.Box time_display_box {
           orientation: horizontal;
           spacing: 3;
           valign: center;
-          margin-end: 12;
           styles ["hesper-time-display"]
 
           Gtk.Label position_label {
@@ -186,7 +181,6 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Audio Quality & Bit-Perfect Controls";
           focus-on-click: false;
           valign: center;
-          margin-end: 6;
           styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
           child: Gtk.Box {
@@ -375,10 +369,7 @@ template $HesperPlayerBar: Gtk.Box {
         }
 
         Gtk.ToggleButton queue_drawer_button {
-          child: Gtk.Image {
-            icon-name: "hesper-queue-symbolic";
-            pixel-size: 16;
-          };
+          icon-name: "view-list-symbolic";
           tooltip-text: "Up Next & Playback History";
           focus-on-click: false;
           valign: center;

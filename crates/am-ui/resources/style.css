@@ -1304,8 +1304,8 @@ button.hesper-search-btn {
 .hesper-player-bar-row {
   /* main_row_box starts cleanly at y=7 below the overlaid seek trough/border,
    * so equal top & bottom padding keeps Left/Center/Right strictly collinear at any height. */
-  padding-top: 9px;
-  padding-bottom: 9px;
+  padding-top: 8px;
+  padding-bottom: 8px;
 }
 
 .hesper-bar-title {
@@ -1591,11 +1591,12 @@ button.hesper-track-trigger-btn {
   border-radius: 12px;
 }
 
-/* Two adjacent 28px targets leave 12px between their 16px glyphs. */
+/* A 4px toolbar gap plus 10px on each side of the icons leaves 24px. */
 .hesper-player-bar menubutton.hesper-volume-trigger > button,
 .hesper-player-bar button.hesper-drawer-toggle {
-  min-width: 28px;
-  min-height: 28px;
+  min-width: 40px;
+  min-height: 40px;
+  -gtk-icon-size: 20px;
 }
 
 button.hesper-track-trigger-btn:hover {
@@ -3050,18 +3051,25 @@ label.hesper-preview-badge {
   opacity: 0.78;
 }
 
-.hesper-category-card-frame {
+.hesper-category-card-frame,
+.hesper-category-card-rim,
+.hesper-category-card-scrim {
   border-radius: 12px;
-  background-color: alpha(currentColor, 0.06);
-  box-shadow: 0px 0px 0px 1px rgba(255, 255, 255, 0.08);
 }
 
-.hesper-light .hesper-category-card-frame {
-  box-shadow: 0px 0px 0px 1px rgba(20, 20, 28, 0.08);
+.hesper-category-card-frame {
+  background-color: alpha(currentColor, 0.06);
+}
+
+.hesper-category-card-rim {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.hesper-light .hesper-category-card-rim {
+  box-shadow: inset 0 0 0 1px rgba(20, 20, 28, 0.08);
 }
 
 .hesper-category-card-scrim {
-  border-radius: 12px;
   background-image: linear-gradient(to top, rgba(0, 0, 0, 0.72), transparent 58%);
   padding: 10px 12px;
 }

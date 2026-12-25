@@ -184,7 +184,6 @@ mod tests {
             "/io/github/scsfu/Hesper/ui/settings_page.ui",
             "/io/github/scsfu/Hesper/icons/scalable/apps/io.github.scsfu.Hesper.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
-            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-queue-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-autoplay-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
