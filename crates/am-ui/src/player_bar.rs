@@ -265,6 +265,7 @@ mod optical_center_layout_imp {
     #[derive(Default)]
     pub struct OpticalCenterLayout {
         pub last_dy: Cell<f32>,
+        pub align_ink_right: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -297,21 +298,30 @@ mod optical_center_layout_imp {
             {
                 let (_, child_nat_h, _, _) = child.measure(gtk::Orientation::Vertical, width);
                 let child_h = child_nat_h.max(1);
-                let (dy, y_offset) = if let Some(label) = child.downcast_ref::<gtk::Label>() {
-                    let dy = compute_pango_optical_dy(label);
-                    let (_, logical) = label.layout().extents();
-                    let scale = gtk::pango::SCALE as f32;
-                    let logical_mid_local =
-                        (logical.y() as f32 + logical.height() as f32 * 0.5) / scale;
-                    let y_offset = (height as f32 * 0.5) - logical_mid_local + dy;
-                    (dy, y_offset)
-                } else {
-                    (0.0, (height - child_h) as f32 * 0.5)
-                };
+                let (dy, x_offset, y_offset) =
+                    if let Some(label) = child.downcast_ref::<gtk::Label>() {
+                        let dy = compute_pango_optical_dy(label);
+                        let (_, logical) = label.layout().extents();
+                        let scale = gtk::pango::SCALE as f32;
+                        let logical_mid_local =
+                            (logical.y() as f32 + logical.height() as f32 * 0.5) / scale;
+                        let y_offset = (height as f32 * 0.5) - logical_mid_local + dy;
+                        // Compensate for the final glyph's side bearing so each
+                        // spec ends on the same pixel as the switch below it.
+                        let x_offset = if self.align_ink_right.get() {
+                            let (ink, logical) = label.layout().pixel_extents();
+                            (logical.width() - ink.x() - ink.width()) as f32
+                        } else {
+                            0.0
+                        };
+                        (dy, x_offset, y_offset)
+                    } else {
+                        (0.0, 0.0, (height - child_h) as f32 * 0.5)
+                    };
                 self.last_dy.set(dy);
-                if y_offset.abs() > 1e-3 {
+                if x_offset != 0.0 || y_offset.abs() > 1e-3 {
                     let transform = gtk::gsk::Transform::new()
-                        .translate(&gtk::graphene::Point::new(0.0, y_offset));
+                        .translate(&gtk::graphene::Point::new(x_offset, y_offset));
                     child.allocate(width, child_h, -1, Some(transform));
                 } else {
                     child.allocate(width, child_h, -1, None);
@@ -965,15 +975,13 @@ impl HesperPlayerBar {
                     .build();
                 detail_lbl.add_css_class("caption");
                 detail_lbl.add_css_class("hesper-quality-option-detail");
-                row_box.append(&detail_lbl);
+                let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                let layout = glib::Object::new::<OpticalCenterLayout>();
+                layout.imp().align_ink_right.set(true);
+                slot.set_layout_manager(Some(layout));
+                slot.append(&detail_lbl);
+                row_box.append(&slot);
             }
-
-            // Keep the same checkmark slot on every row so the details align.
-            let check = gtk::Image::from_icon_name("object-select-symbolic");
-            check.set_pixel_size(14);
-            check.set_valign(gtk::Align::Center);
-            check.set_opacity(if opt.active { 1.0 } else { 0.0 });
-            row_box.append(&check);
 
             let btn = gtk::Button::builder()
                 .child(&row_box)
@@ -1225,8 +1233,6 @@ impl HesperPlayerBar {
         imp.repeat_button.set_visible(!compact);
 
         imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
-        imp.controls_right_box
-            .set_spacing(if compact { 4 } else { 6 });
     }
 
     pub fn quality_options_box(&self) -> &gtk::Box {
@@ -1483,6 +1489,70 @@ mod tests {
     }
 
     #[test]
+    fn quality_specs_share_the_strict_switch_right_edge() {
+        use AudioQualityPriority::*;
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let bar = HesperPlayerBar::new();
+            let imp = bar.imp();
+            let content = imp.quality_popover.child().unwrap();
+            let specs = [
+                (DolbyAtmos, Some("E-AC-3 JOC")),
+                (HiResLossless, None),
+                (Lossless48k, Some("24-bit / 44.1 kHz")),
+                (HighQualityAac, Some("256 kbps")),
+            ];
+            let previous = am_core::active_language();
+            am_core::set_active_language(am_core::AppLanguage::ZhCn);
+            bar.set_track_quality_state(Some(&TrackQualityState {
+                options: specs
+                    .map(|(tier, detail)| TrackQualityOption {
+                        tier,
+                        available: detail.is_some(),
+                        active: tier == DolbyAtmos,
+                        detail: detail.map(str::to_owned),
+                    })
+                    .into(),
+                ..Default::default()
+            }));
+            am_core::set_active_language(match previous {
+                am_core::ResolvedLanguage::ZhCn => am_core::AppLanguage::ZhCn,
+                am_core::ResolvedLanguage::En => am_core::AppLanguage::En,
+            });
+            let height = content.measure(gtk::Orientation::Vertical, 300).1;
+            content.allocate(300, height, -1, None);
+            let right = imp
+                .strict_switch
+                .compute_bounds(&content)
+                .unwrap()
+                .bottom_right()
+                .x();
+            let mut child = imp.quality_options_box.first_child();
+            for (tier, spec) in specs {
+                let button = child.unwrap().downcast::<gtk::Button>().unwrap();
+                child = button.next_sibling();
+                assert_eq!(button.has_css_class("is-active"), tier == DolbyAtmos);
+                let title = button.child().unwrap().first_child().unwrap();
+                let slot = title.next_sibling().unwrap();
+                let detail = slot.first_child().and_downcast::<gtk::Label>().unwrap();
+                assert_eq!(detail.label(), spec.unwrap_or("不可用"));
+                assert_eq!(detail.xalign(), 1.0);
+                let bounds = detail.compute_bounds(&content).unwrap();
+                let (ink, _) = detail.layout().pixel_extents();
+                let painted_right =
+                    bounds.x() + (detail.layout_offsets().0 + ink.x() + ink.width()) as f32;
+                assert_eq!(painted_right, right, "{tier:?}");
+                assert!(slot.next_sibling().is_none());
+                assert_eq!(
+                    slot.compute_bounds(&content).unwrap().bottom_right().x(),
+                    right
+                );
+            }
+            assert!(child.is_none());
+        });
+    }
+
+    #[test]
     fn quality_popover_keeps_long_status_and_single_line_options_compact() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -1511,7 +1581,8 @@ mod tests {
                 .and_downcast::<gtk::Box>()
                 .unwrap();
             let title = row.first_child().and_downcast::<gtk::Label>().unwrap();
-            let detail = title.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            let slot = title.next_sibling().unwrap();
+            let detail = slot.first_child().and_downcast::<gtk::Label>().unwrap();
             assert!(title.is_single_line_mode());
             assert!(detail.is_single_line_mode());
             assert_eq!(title.xalign(), 0.0);
@@ -1812,10 +1883,6 @@ mod tests {
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, width);
                 bar.allocate(width, 86, -1, None);
-                assert_eq!(
-                    imp.controls_right_box.spacing(),
-                    if compact { 4 } else { 6 }
-                );
                 let icon_size = |button: &gtk::Widget| {
                     let mut image = button.first_child().unwrap();
                     while !image.is::<gtk::Image>() {
@@ -1837,8 +1904,8 @@ mod tests {
                     assert_eq!(icon_size(button), 16);
                     check(button, 38);
                 }
-                check(imp.queue_drawer_button.upcast_ref(), 40);
-                check(&volume, 40);
+                check(imp.queue_drawer_button.upcast_ref(), 34);
+                check(&volume, 34);
             }
 
             let page = crate::HesperLyricsPage::new();
@@ -1933,8 +2000,27 @@ mod tests {
             assert_eq!(art.x(), 12.0);
             // Adwaita paints 14px inside the native 16px view-list icon.
             assert!((paint.width() - 14.0).abs() < 0.01);
-            assert!((right - 25.0).abs() < 0.01, "queue inset={right}");
+            assert!((right - 22.0).abs() < 0.01, "queue inset={right}");
         });
+    }
+
+    // Sample each child independently. The time has font side bearings and
+    // both symbolic icons occupy less space than their pointer targets.
+    fn tool_paint_span(tools: &gtk::Box, child: &gtk::Widget) -> (i32, i32) {
+        let snapshot = gtk::Snapshot::new();
+        tools.snapshot_child(child, &snapshot);
+        let mut mask =
+            gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, tools.width(), tools.height())
+                .unwrap();
+        snapshot
+            .to_node()
+            .unwrap()
+            .draw(&gtk::cairo::Context::new(&mask).unwrap());
+        let stride = mask.stride() as usize;
+        let pixels = mask.data().unwrap();
+        let mut visible = (0..tools.width())
+            .filter(|&x| pixels.chunks_exact(stride).any(|row| row[x as usize] > 4));
+        (visible.next().unwrap(), visible.next_back().unwrap() + 1)
     }
 
     #[test]
@@ -1943,6 +2029,18 @@ mod tests {
             crate::load_base_stylesheet();
             let win = gtk::Window::new();
             let bar = HesperPlayerBar::new();
+            let settings = gtk::Settings::default().unwrap();
+            let original_theme = settings.gtk_icon_theme_name();
+            settings.set_gtk_icon_theme_name(Some("Adwaita"));
+            bar.set_can_target(false);
+            bar.bind_snapshot(&PlaybackSnapshot {
+                badge: BitPerfectBadge::AtmosRendered {
+                    renderer: "orender".into(),
+                },
+                ..Default::default()
+            });
+            assert_eq!(bar.compact_badge_text(), "Atmos");
+            bar.update_volume_visuals(1.0, false);
             bar.track_title_label().set_label("夜曲 Nocturne");
             bar.track_subtitle_label()
                 .set_label("周杰伦 · 十一月的萧邦");
@@ -1952,19 +2050,15 @@ mod tests {
             win.present();
 
             let ctx = glib::MainContext::default();
-            let drain = || {
-                while ctx.pending() {
-                    ctx.iteration(false);
-                }
-            };
-            drain();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
 
             let imp = bar.imp();
             for bar_height in [86, 96] {
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, 1200);
                 bar.allocate(1200, bar_height, -1, None);
-                drain();
 
                 let row_b = imp.main_row_box.compute_bounds(&bar).unwrap();
                 assert!(
@@ -1989,13 +2083,41 @@ mod tests {
                 let next_b = imp.next_button.compute_bounds(&bar).unwrap();
                 assert_eq!(play_b.x() - prev_b.bottom_right().x(), 14.0);
                 assert_eq!(next_b.x() - play_b.bottom_right().x(), 14.0);
-                let expected_cy = (6.0 + bar_height as f32) * 0.5;
+                assert_eq!(row_b.bottom_right().y(), bar_height as f32);
+                let expected_cy = row_b.center().y();
+                let tools = &*imp.controls_right_box;
+                let spans = [
+                    imp.time_display_box.upcast_ref(),
+                    imp.quality_menu_button.upcast_ref(),
+                    imp.volume_menu_button.upcast_ref(),
+                    imp.queue_drawer_button.upcast_ref(),
+                ]
+                .map(|child| tool_paint_span(tools, child));
+                let gaps = [0, 1, 2].map(|i| spans[i + 1].0 - spans[i].1);
+                assert!(
+                    gaps.iter().all(|gap| (18..=20).contains(gap)),
+                    "expected 19px painted gaps (±1px for glyph bearings), got {gaps:?}"
+                );
                 let centers = [
                     ("left_btn", left_btn_b.center().y()),
                     ("left_art", left_art_b.center().y()),
                     ("left_meta", left_meta_b.center().y()),
                     ("center_box", center_box_b.center().y()),
+                    (
+                        "shuffle",
+                        imp.shuffle_button
+                            .compute_bounds(&bar)
+                            .unwrap()
+                            .center()
+                            .y(),
+                    ),
+                    ("previous", prev_b.center().y()),
                     ("play_btn", play_b.center().y()),
+                    ("next", next_b.center().y()),
+                    (
+                        "repeat",
+                        imp.repeat_button.compute_bounds(&bar).unwrap().center().y(),
+                    ),
                     ("right_box", right_box_b.center().y()),
                     ("time_box", time_b.center().y()),
                     ("quality_btn", quality_b.center().y()),
@@ -2004,20 +2126,12 @@ mod tests {
                 ];
                 for (name, cy) in centers {
                     assert!(
-                        (cy - expected_cy).abs() <= 1.0,
+                        (cy - expected_cy).abs() <= 0.5,
                         "h={bar_height}: {name} center_y={cy} deviates from expected {expected_cy}"
                     );
                 }
-                let left_cy = left_btn_b.center().y();
-                let center_cy = play_b.center().y();
-                let right_cy = right_box_b.center().y();
-                assert!(
-                    (left_cy - center_cy).abs() <= 1.0
-                        && (right_cy - center_cy).abs() <= 1.0
-                        && (left_cy - right_cy).abs() <= 1.0,
-                    "h={bar_height}: three zones must be strictly collinear (left={left_cy}, center={center_cy}, right={right_cy})"
-                );
             }
+            settings.set_gtk_icon_theme_name(original_theme.as_deref());
             win.close();
         });
     }

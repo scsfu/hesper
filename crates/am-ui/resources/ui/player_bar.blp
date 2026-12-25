@@ -161,12 +161,15 @@ template $HesperPlayerBar: Gtk.Box {
         orientation: horizontal;
         halign: end;
         valign: center;
-        spacing: 6;
+        // Equal visible gaps: allow for the time's trailing bearing, the
+        // speaker's 9px inset and the list icon's 10px inset.
+        spacing: 0;
 
         Gtk.Box time_display_box {
           orientation: horizontal;
           spacing: 3;
           valign: center;
+          margin-end: 18;
           styles ["hesper-time-display"]
 
           Gtk.Label position_label {
@@ -192,6 +195,7 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Audio Quality & Bit-Perfect Controls";
           focus-on-click: false;
           valign: center;
+          margin-end: 10;
           styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
           child: Gtk.Box {
@@ -316,8 +320,8 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Volume 100% (scroll to adjust)";
           focus-on-click: false;
           valign: center;
-          width-request: 40;
-          height-request: 40;
+          width-request: 34;
+          height-request: 34;
           styles ["flat", "circular", "hesper-icon-button", "hesper-volume-trigger"]
 
           popover: Gtk.Popover volume_popover {
@@ -376,8 +380,8 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Up Next & Playback History";
           focus-on-click: false;
           valign: center;
-          width-request: 40;
-          height-request: 40;
+          width-request: 34;
+          height-request: 34;
           styles ["flat", "circular", "hesper-icon-button", "hesper-drawer-toggle"]
         }
       }

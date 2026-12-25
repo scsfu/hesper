@@ -12271,7 +12271,7 @@ mod tests {
                 assert_eq!(icon_size, 16);
                 let icon_right =
                     icon.compute_bounds(player_bar).unwrap().center().x() + icon_size as f32 * 0.5;
-                assert_eq!(width as f32 - icon_right, 24.0);
+                assert_eq!(width as f32 - icon_right, 21.0);
                 let right_center_y = queue_bounds.y() + queue_bounds.height() / 2.0;
                 assert!(
                     (right_center_y - controls_center_y).abs() <= 0.5,

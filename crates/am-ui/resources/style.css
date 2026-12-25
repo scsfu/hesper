@@ -1309,18 +1309,17 @@ button.hesper-search-btn {
 }
 
 .hesper-bar-title {
-  font-size: 14.5px;
+  font-size: 15.5px;
   font-weight: 600;
 }
 
 .hesper-bar-subtitle {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 400;
   color: var(--hesper-on-surface-muted);
 }
 
 .hesper-time-display {
-  padding: 0px 6px;
   opacity: 0.80;
   font-feature-settings: "tnum";
 }
@@ -2026,7 +2025,7 @@ button.hesper-quality-option-btn:not(:disabled):hover {
 
 button.hesper-quality-option-btn.is-active {
   background-color: alpha(var(--accent-bg-color), 0.16);
-  color: mix(white, var(--accent-bg-color), 0.48);
+  color: mix(var(--hesper-on-surface, white), var(--accent-bg-color), 0.48);
 }
 
 button.hesper-quality-option-btn.is-active:hover {
@@ -2035,7 +2034,7 @@ button.hesper-quality-option-btn.is-active:hover {
 
 button.hesper-quality-option-btn.is-unavailable {
   opacity: 1;
-  color: rgba(248, 248, 250, 0.72);
+  color: alpha(var(--hesper-on-surface, white), 0.72);
 }
 
 .hesper-quality-option-title {
@@ -2052,6 +2051,7 @@ button.hesper-quality-option-btn.is-active .hesper-quality-option-title {
   opacity: 0.82;
 }
 
+button.hesper-quality-option-btn.is-active .hesper-quality-option-detail,
 button.hesper-quality-option-btn.is-unavailable .hesper-quality-option-detail {
   opacity: 1;
 }
