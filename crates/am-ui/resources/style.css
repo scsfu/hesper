@@ -285,8 +285,61 @@ preferencespage.hesper-settings-preferences-page list.boxed-list > row.expander 
   margin: 0;
 }
 
+.hesper-window row.combo popover > contents {
+  padding: 6px;
+  border-radius: 14px;
+  background-color: var(--hesper-menu-bg, rgb(28, 30, 38));
+  color: rgb(248, 248, 250);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow: 0px 12px 32px rgba(0, 0, 0, 0.36), 0px 2px 8px rgba(0, 0, 0, 0.18);
+}
+
+.hesper-light row.combo popover > contents {
+  background-color: var(--hesper-chrome-bg, rgb(250, 252, 255));
+  color: rgba(15, 26, 46, 0.94);
+  border: 1px solid rgba(15, 26, 46, 0.10);
+  box-shadow: 0px 12px 32px rgba(0, 0, 0, 0.14), 0px 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.hesper-window row.combo popover listview {
+  background-color: transparent;
+}
+
 .hesper-window row.combo popover listview > row {
-  margin-bottom: 0;
+  min-height: 36px;
+  padding: 6px 12px;
+  margin-top: 1px;
+  margin-bottom: 1px;
+  margin-left: 0px;
+  margin-right: 0px;
+  border-radius: 9px;
+  background-color: transparent;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.hesper-window row.combo popover listview > row:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.hesper-light row.combo popover listview > row:hover {
+  background-color: rgba(15, 26, 46, 0.06);
+}
+
+.hesper-window row.combo popover listview > row:selected,
+.hesper-window row.combo popover listview > row:selected:hover {
+  background-color: alpha(var(--accent-bg-color), 0.18);
+  color: var(--hesper-on-surface);
+}
+
+.hesper-light row.combo popover listview > row:selected,
+.hesper-light row.combo popover listview > row:selected:hover {
+  background-color: alpha(var(--accent-bg-color), 0.14);
+  color: var(--hesper-on-surface);
+}
+
+.hesper-window row.combo popover listview > row image.selected {
+  color: var(--accent-color);
+  margin-left: 8px;
 }
 
 preferencespage.hesper-settings-preferences-page list.boxed-list > row.expander list.nested {
@@ -652,7 +705,7 @@ button.hesper-category-card {
 }
 
 button.hesper-category-card {
-  border-radius: 24px;
+  border-radius: 20px;
 }
 
 button.hesper-cover-card.hesper-cover-card-hero {
@@ -1056,10 +1109,44 @@ button.hesper-artist-top-songs-heading:hover {
   padding: 0;
 }
 
-entry.hesper-search-entry {
-  min-height: 40px;
+box.hesper-search-bar {
+  min-height: 44px;
   border-radius: 9999px;
-  padding: 0px 16px;
+  padding: 4px 5px 4px 0px;
+  background-color: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0px 0px 0px 1px rgba(255, 255, 255, 0.10);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.hesper-light box.hesper-search-bar {
+  background-color: rgba(255, 255, 255, 0.78);
+  box-shadow: inset 0px 0px 0px 1px rgba(20, 20, 28, 0.10), 0px 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+box.hesper-search-bar:focus-within {
+  background-color: rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0px 0px 0px 2px alpha(var(--accent-bg-color), 0.72);
+}
+
+.hesper-light box.hesper-search-bar:focus-within {
+  background-color: rgba(255, 255, 255, 0.94);
+  box-shadow: inset 0px 0px 0px 2px alpha(var(--accent-bg-color), 0.68), 0px 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+entry.hesper-search-entry {
+  min-height: 36px;
+  border-radius: 9999px;
+  padding: 0px 8px 0px 16px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  outline-width: 0px;
+}
+
+entry.hesper-search-entry:focus-within {
+  outline-width: 0px;
+  box-shadow: none;
 }
 
 entry.hesper-search-entry > image {
@@ -1076,6 +1163,57 @@ entry.hesper-search-entry > text {
   margin: 0px;
   padding: 0px 2px;
   min-height: 0px;
+}
+
+box.hesper-search-scope {
+  padding: 2px;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0px 0px 0px 1px rgba(255, 255, 255, 0.06);
+}
+
+.hesper-light box.hesper-search-scope {
+  background-color: rgba(20, 20, 28, 0.06);
+  box-shadow: inset 0px 0px 0px 1px rgba(20, 20, 28, 0.05);
+}
+
+box.hesper-search-scope.linked > button,
+box.hesper-search-scope.linked > button:first-child,
+box.hesper-search-scope.linked > button:last-child {
+  min-height: 30px;
+  padding: 0px 12px;
+  margin: 0px;
+  border: none;
+  border-radius: 9999px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hesper-on-surface-muted);
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+box.hesper-search-scope.linked > button:hover:not(:checked) {
+  background-color: rgba(255, 255, 255, 0.06);
+  color: var(--hesper-on-surface);
+}
+
+.hesper-light box.hesper-search-scope.linked > button:hover:not(:checked) {
+  background-color: rgba(20, 20, 28, 0.05);
+  color: var(--hesper-on-surface);
+}
+
+box.hesper-search-scope.linked > button:checked {
+  background-color: rgba(255, 255, 255, 0.16);
+  color: var(--hesper-on-surface);
+  box-shadow: 0px 1px 3px rgba(0, 0, 0, 0.24), inset 0px 0px 0px 1px rgba(255, 255, 255, 0.10);
+}
+
+.hesper-light box.hesper-search-scope.linked > button:checked {
+  background-color: rgba(255, 255, 255, 0.96);
+  color: var(--hesper-on-surface);
+  box-shadow: 0px 1px 3px rgba(0, 0, 0, 0.12), inset 0px 0px 0px 1px rgba(20, 20, 28, 0.06);
 }
 
 button.hesper-search-btn {
@@ -2836,7 +2974,7 @@ label.hesper-preview-badge {
 }
 
 .hesper-category-card-frame {
-  border-radius: 16px;
+  border-radius: 12px;
   background-color: alpha(currentColor, 0.06);
   box-shadow: 0px 0px 0px 1px rgba(255, 255, 255, 0.08);
 }
@@ -2846,9 +2984,9 @@ label.hesper-preview-badge {
 }
 
 .hesper-category-card-scrim {
-  border-radius: 16px;
-  background-image: linear-gradient(to top, rgba(0, 0, 0, 0.70), transparent 65%);
-  padding: 14px 16px;
+  border-radius: 12px;
+  background-image: linear-gradient(to top, rgba(0, 0, 0, 0.72), transparent 58%);
+  padding: 10px 12px;
 }
 
 button.hesper-search-heading {
@@ -2875,9 +3013,9 @@ button.hesper-search-hit:hover {
 
 .hesper-category-card-title {
   color: #ffffff;
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 700;
-  text-shadow: 0px 1px 4px rgba(0, 0, 0, 0.45);
+  text-shadow: 0px 1px 3px rgba(0, 0, 0, 0.50);
 }
 
 button.hesper-shelf-pager-btn {

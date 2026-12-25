@@ -482,6 +482,7 @@ enum BackendAction {
     PersistLastPage(String),
     SetLyricsBlendPlusLighter(bool),
     SetFluidSettings(am_core::FluidSettings),
+    SetLongTitleScroll(bool),
     SetLyricsShowTranslations(bool),
     RequestArtworkThumbnail {
         url: String,
@@ -797,6 +798,7 @@ enum UiUpdate {
         controls: PlaybackControlState,
         lyrics_blend_plus_lighter: bool,
         fluid: am_core::FluidSettings,
+        long_title_scroll: bool,
         lyrics_show_translations: bool,
         audio_quality_priority: am_core::AudioQualityPriority,
         atmos_output_mode: am_core::AtmosOutputMode,
@@ -833,6 +835,7 @@ enum UiUpdate {
     },
     Language(am_core::AppLanguage),
     LyricsBlendPlusLighter(bool),
+    LongTitleScroll(bool),
     LyricsShowTranslations(bool),
     CacheCleared,
     CacheSummary {
@@ -1987,6 +1990,10 @@ fn wire_glib_event_loops(
                     win.set_fluid_settings(settings);
                     let _ = backend_act.try_send(BackendAction::SetFluidSettings(settings));
                 }
+                UiAction::SetLongTitleScroll(enabled) => {
+                    win.set_long_title_scroll(enabled);
+                    let _ = backend_act.try_send(BackendAction::SetLongTitleScroll(enabled));
+                }
                 UiAction::SetLyricsBlendPlusLighter(enabled) => {
                     win.set_lyrics_blend_plus_lighter(enabled);
                     let _ = backend_act.try_send(BackendAction::SetLyricsBlendPlusLighter(enabled));
@@ -2477,6 +2484,7 @@ fn wire_glib_event_loops(
                     controls,
                     lyrics_blend_plus_lighter,
                     fluid,
+                    long_title_scroll,
                     lyrics_show_translations,
                     audio_quality_priority,
                     atmos_output_mode,
@@ -2497,6 +2505,7 @@ fn wire_glib_event_loops(
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);
                     win.set_lyrics_blend_plus_lighter(lyrics_blend_plus_lighter);
                     win.set_fluid_settings(fluid);
+                    win.set_long_title_scroll(long_title_scroll);
                     win.set_lyrics_show_translations(lyrics_show_translations);
                     win.set_atmos_renderer_hint(orender_ready);
                     win.set_audio_quality_priority(audio_quality_priority);
@@ -2563,6 +2572,9 @@ fn wire_glib_event_loops(
                 }
                 UiUpdate::LyricsBlendPlusLighter(enabled) => {
                     win.set_lyrics_blend_plus_lighter(enabled);
+                }
+                UiUpdate::LongTitleScroll(enabled) => {
+                    win.set_long_title_scroll(enabled);
                 }
                 UiUpdate::LyricsShowTranslations(show) => {
                     win.set_lyrics_show_translations(show);
@@ -2969,6 +2981,7 @@ async fn run_backend_coordinator(
             controls,
             lyrics_blend_plus_lighter: config.lyrics_blend_plus_lighter,
             fluid: config.fluid,
+            long_title_scroll: config.long_title_scroll,
             lyrics_show_translations: config.lyrics_show_translations,
             audio_quality_priority: config.audio_quality_priority,
             atmos_output_mode: config.atmos_output_mode,
@@ -8861,6 +8874,11 @@ async fn run_backend_coordinator(
                     BackendAction::SetFluidSettings(settings) => {
                         config.fluid = settings;
                         persist_config_async(&config, &config_path);
+                    }
+                    BackendAction::SetLongTitleScroll(enabled) => {
+                        config.long_title_scroll = enabled;
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx.send(UiUpdate::LongTitleScroll(enabled)).await;
                     }
                     BackendAction::SetLyricsBlendPlusLighter(enabled) => {
                         config.lyrics_blend_plus_lighter = enabled;

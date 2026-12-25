@@ -915,6 +915,8 @@ pub(crate) mod settings_imp {
         #[template_child]
         pub freeze_fluid_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub long_title_scroll_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub blend_mode_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub language_row: TemplateChild<adw::ComboRow>,
@@ -1258,6 +1260,15 @@ impl HesperSettingsPage {
         });
 
         let page_weak = self.downgrade();
+        imp.long_title_scroll_row.connect_active_notify(move |row| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetLongTitleScroll(row.is_active()));
+            }
+        });
+
+        let page_weak = self.downgrade();
         imp.blend_mode_row.connect_active_notify(move |row| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
@@ -1576,11 +1587,7 @@ impl HesperSettingsPage {
             } else {
                 FluidEngine::Mesh
             },
-            frame_rate: if imp.fluid_rate_row.selected() == 0 {
-                FluidFrameRate::Fps30
-            } else {
-                FluidFrameRate::Fps60
-            },
+            frame_rate: FluidFrameRate::from_index(imp.fluid_rate_row.selected()),
             freeze_on_pause: imp.freeze_fluid_row.is_active(),
         }));
     }
@@ -1591,10 +1598,19 @@ impl HesperSettingsPage {
         imp.fluid_engine_row.set_selected(u32::from(
             settings.engine == am_core::FluidEngine::Isolation,
         ));
-        imp.fluid_rate_row.set_selected(u32::from(
-            settings.frame_rate == am_core::FluidFrameRate::Fps60,
-        ));
+        imp.fluid_rate_row
+            .set_selected(settings.frame_rate.to_index());
         imp.freeze_fluid_row.set_active(settings.freeze_on_pause);
+        imp.suppress_signals.set(prev);
+    }
+
+    pub(crate) fn set_long_title_scroll(&self, enabled: bool) {
+        let imp = self.imp();
+        if imp.long_title_scroll_row.is_active() == enabled {
+            return;
+        }
+        let prev = imp.suppress_signals.replace(true);
+        imp.long_title_scroll_row.set_active(enabled);
         imp.suppress_signals.set(prev);
     }
 
@@ -1800,6 +1816,30 @@ mod tests {
             assert_eq!(imp.fluid_engine_row.selected(), 0);
             assert_eq!(imp.fluid_rate_row.selected(), 1);
             assert!(!imp.freeze_fluid_row.is_active());
+            assert!(imp.long_title_scroll_row.is_active());
+            let rate_model = imp
+                .fluid_rate_row
+                .model()
+                .and_downcast::<gtk::StringList>()
+                .expect("fluid_rate_row StringList");
+            assert_eq!(rate_model.n_items(), 5);
+            assert_eq!(rate_model.string(0).as_deref(), Some("30 fps"));
+            assert_eq!(rate_model.string(1).as_deref(), Some("60 fps"));
+            assert_eq!(rate_model.string(2).as_deref(), Some("90 fps"));
+            assert_eq!(rate_model.string(3).as_deref(), Some("120 fps"));
+            assert_eq!(rate_model.string(4).as_deref(), Some("Follow Display"));
+
+            for rate in FluidFrameRate::ALL {
+                let settings = FluidSettings {
+                    engine: FluidEngine::Isolation,
+                    frame_rate: rate,
+                    freeze_on_pause: true,
+                };
+                page.set_fluid_settings(settings);
+                assert_eq!(imp.fluid_rate_row.selected(), rate.to_index());
+                assert!(rx.is_empty());
+            }
+
             let settings = FluidSettings {
                 engine: FluidEngine::Isolation,
                 frame_rate: FluidFrameRate::Fps30,
@@ -1818,18 +1858,34 @@ mod tests {
                     ..settings
                 }
             );
-            imp.fluid_rate_row.set_selected(1);
+            for rate in [
+                FluidFrameRate::Fps90,
+                FluidFrameRate::Fps120,
+                FluidFrameRate::Native,
+                FluidFrameRate::Fps60,
+            ] {
+                imp.fluid_rate_row.set_selected(rate.to_index());
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(UiAction::SetFluidSettings(FluidSettings {
+                        frame_rate,
+                        ..
+                    })) if frame_rate == rate
+                ));
+            }
             imp.fluid_engine_row.set_selected(0);
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(UiAction::SetFluidSettings(FluidSettings {
-                    frame_rate: FluidFrameRate::Fps60,
-                    ..
-                }))
-            ));
             assert!(
                 matches!(rx.try_recv(), Ok(UiAction::SetFluidSettings(s)) if s == FluidSettings::default())
             );
+
+            page.set_long_title_scroll(false);
+            assert!(!imp.long_title_scroll_row.is_active());
+            assert!(rx.is_empty());
+            imp.long_title_scroll_row.set_active(true);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::SetLongTitleScroll(true))
+            ));
         });
     }
 

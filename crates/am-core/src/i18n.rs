@@ -634,7 +634,13 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Mesh (Gradient Mesh)", "Mesh（网格流光）"),
     ("Isolation (Four Colors)", "Isolation（四色流动）"),
     ("Flow Background Frame Rate", "流光背景帧率"),
+    ("Follow Display", "跟随刷新率"),
     ("Freeze Background When Paused", "暂停时冻结流光背景"),
+    ("Scroll Long Track Titles", "过长歌名横向滚动"),
+    (
+        "Horizontally scroll track titles that exceed the display width",
+        "歌名超出显示宽度时自动横向滚动",
+    ),
     ("Background Blend", "背景融合"),
     (
         "Blend fullscreen lyrics with the album artwork",
@@ -1120,6 +1126,9 @@ mod tests {
             "Atmos Multichannel",
             "HDMI Passthrough",
             "Follow System",
+            "Follow Display",
+            "Scroll Long Track Titles",
+            "Horizontally scroll track titles that exceed the display width",
             "Restore Cached Session",
         ] {
             let zh = translate_ui_text(m3_key, ResolvedLanguage::ZhCn).unwrap_or_else(|| {

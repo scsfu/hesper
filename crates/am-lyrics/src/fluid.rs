@@ -2,7 +2,9 @@
 
 use std::f32::consts::{PI, TAU};
 
-use am_core::{DynamicPalette, FluidEngine, FluidFrameRate, FluidSettings, RgbaColor};
+#[cfg(test)]
+use am_core::FluidFrameRate;
+use am_core::{DynamicPalette, FluidEngine, FluidSettings, RgbaColor};
 use gtk4::{gdk, glib};
 
 use crate::mesh::{self, Mesh};
@@ -381,14 +383,15 @@ impl FluidBackground {
         if self.previous_frame.is_some() {
             self.mesh_fade_secs += dt;
         }
-        let interval = match self.settings.frame_rate {
-            FluidFrameRate::Fps30 => 33_333,
-            FluidFrameRate::Fps60 => 16_667,
+        let interval = self.settings.frame_rate.frame_interval_us();
+        let (elapsed, periods) = if interval <= 0 {
+            (0, 1)
+        } else {
+            // 选离目标时刻最近的显示帧，保留余数，避免 60/120/240 Hz 下因微秒取整跳帧。
+            let elapsed = self.last_regen_us.map_or(interval, |prev| now_us - prev);
+            let tolerance = ((dt * 500_000.0) as i64).min(interval / 2);
+            (elapsed, (elapsed + tolerance) / interval)
         };
-        // 选离目标时刻最近的显示帧，保留余数，避免 60/120/240 Hz 下因微秒取整跳帧。
-        let elapsed = self.last_regen_us.map_or(interval, |prev| now_us - prev);
-        let tolerance = ((dt * 500_000.0) as i64).min(interval / 2);
-        let periods = (elapsed + tolerance) / interval;
         let final_frame = (transitioning || was_moving) && !self.needs_tick(playing);
         if (periods > 0 && (self.needs_tick(playing) || self.buffer_dirty)) || final_frame {
             self.last_regen_us = Some(now_us - elapsed + periods * interval);

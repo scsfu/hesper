@@ -70,8 +70,8 @@ const ARTIST_HERO_MAX_HEIGHT: i32 = 702;
 const ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX: f64 = 262.0;
 /// Navigation (docked or overlaid) and the library artist list use the same logical width.
 const SIDEBAR_WIDTH_PX: i32 = 256;
-/// A 220px pitch gives six regular or five artist covers at 1600px.
-const COVER_CARD_PX: i32 = 192;
+/// Target a 252px pitch, close to the space taken by the library artist pane.
+const COVER_CARD_PX: i32 = 224;
 const COVER_MIN_SIDE: i32 = 100;
 const COVER_CARD_SPACING: i32 = 16;
 const COLLECTION_INITIAL_BATCH: usize = 36;
@@ -1132,6 +1132,7 @@ pub enum UiAction {
     PersistLastPage(String),
     SetLyricsBlendPlusLighter(bool),
     SetFluidSettings(am_core::FluidSettings),
+    SetLongTitleScroll(bool),
     SetLyricsShowTranslations(bool),
     RequestArtworkThumbnail {
         url: String,
@@ -1590,6 +1591,7 @@ impl fmt::Debug for UiAction {
             }
             Self::PersistLastPage(page) => f.debug_tuple("PersistLastPage").field(page).finish(),
             Self::SetFluidSettings(v) => f.debug_tuple("SetFluidSettings").field(v).finish(),
+            Self::SetLongTitleScroll(v) => f.debug_tuple("SetLongTitleScroll").field(v).finish(),
             Self::SetLyricsBlendPlusLighter(v) => {
                 f.debug_tuple("SetLyricsBlendPlusLighter").field(v).finish()
             }
@@ -2239,6 +2241,7 @@ mod imp {
         pub suppress_mode_sync: Cell<bool>,
         pub suppress_page_persist: Cell<bool>,
         pub applying_language: Cell<bool>,
+        pub long_title_scroll: Cell<bool>,
         pub playback_controls: Cell<PlaybackControlState>,
         pub queue_source_header: RefCell<Option<String>>,
         pub queue_has_manual: Cell<bool>,
@@ -2591,6 +2594,7 @@ mod imp {
                 suppress_mode_sync: Cell::new(false),
                 suppress_page_persist: Cell::new(false),
                 applying_language: Cell::new(false),
+                long_title_scroll: Cell::new(true),
                 playback_controls: Cell::new(PlaybackControlState::default()),
                 queue_source_header: RefCell::new(None),
                 queue_has_manual: Cell::new(false),
@@ -3514,6 +3518,12 @@ impl HesperWindow {
     pub fn set_fluid_settings(&self, settings: am_core::FluidSettings) {
         self.imp().settings_page.set_fluid_settings(settings);
         self.imp().lyrics_page.set_fluid_settings(settings);
+    }
+
+    pub fn set_long_title_scroll(&self, enabled: bool) {
+        self.imp().long_title_scroll.set(enabled);
+        self.imp().settings_page.set_long_title_scroll(enabled);
+        // TODO(integrate): imp.lyrics_page.set_long_title_scroll(enabled)
     }
 
     pub fn set_lyrics_blend_plus_lighter(&self, enabled: bool) {
@@ -8777,7 +8787,7 @@ impl HesperWindow {
 
     fn build_category_card_button(&self, cat: &BrowseCategoryViewModel) -> gtk::Button {
         let frame = HesperArtworkFrame::new();
-        frame.set_responsive_dimensions(COVER_MIN_SIDE, 216, 1, 144, Some(1.5));
+        frame.set_responsive_dimensions(COVER_MIN_SIDE, COVER_CARD_PX, 1, 150, Some(1.5));
         frame.add_css_class("hesper-category-card-frame");
         frame.set_hexpand(true);
         frame.set_halign(gtk::Align::Fill);
@@ -14746,7 +14756,7 @@ mod tests {
                     status_message: "Loaded 7".to_string(),
                 });
                 // The grid's two -8px CSS margins add 16px inside each allocation.
-                for (width, columns) in [(540, 2), (541, 3), (820, 4), (1060, 5)] {
+                for (width, columns) in [(540, 2), (541, 3), (820, 3), (1060, 4)] {
                     let (_, height, _, _) = grid.measure(gtk::Orientation::Vertical, width);
                     grid.allocate(width, height, -1, None);
                     let card = |index| grid.observe_children().item(index).and_downcast::<gtk::Button>().unwrap();
@@ -18431,8 +18441,8 @@ mod tests {
 
             // Include both sides of the fifth column threshold and ultra-wide displays.
             for content_w in [
-                500, 565, 612, 613, 760, 820, 844, 864, 1024, 1033, 1034, 1099, 1110, 1184, 1344,
-                1664, 2304, 3584,
+                500, 565, 612, 613, 760, 820, 844, 864, 1024, 1177, 1178, 1184, 1344, 1664, 2304,
+                3584,
             ] {
                 win.navigate_to(SidebarPage::LibraryAlbums);
                 allocate_content(content_w);
@@ -18440,7 +18450,7 @@ mod tests {
                     imp.library_albums_grid.upcast_ref(),
                     imp.library_albums_scroll.upcast_ref(),
                 );
-                if matches!(content_w, 1033 | 1034) {
+                if matches!(content_w, 1177 | 1178) {
                     let grid = &*imp.library_albums_grid;
                     let fifth = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
                         .nth(4)
@@ -18448,7 +18458,7 @@ mod tests {
                     let first = grid.first_child().unwrap().compute_bounds(grid).unwrap();
                     assert_eq!(
                         fifth.compute_bounds(grid).unwrap().y() == first.y(),
-                        content_w == 1034
+                        content_w == 1178
                     );
                 }
                 win.navigate_to(SidebarPage::LibraryRecentlyAdded);
@@ -18613,6 +18623,34 @@ mod tests {
                 "search bar y ({}) must sit cleanly below top window close button row",
                 entry_b.y()
             );
+
+            // Scope toggle must live inside the same horizontal search bar container (never an overlay),
+            // keeping ultra-long typed queries strictly to the left of the segmented switch at both desktop and narrow tile widths.
+            let search_bar = imp.search_entry.parent().expect("search_bar_box");
+            assert!(search_bar.is::<gtk::Box>());
+            let scope_box = imp.search_library.parent().expect("search_scope_switch");
+            assert_eq!(scope_box.parent().as_ref(), Some(&search_bar));
+            let long_query = "Extremely Long Apple Music Search Query That Must Never Overlap Or Hide Behind The Trailing Segmented Scope Switch 1234567890";
+            imp.search_entry.set_text(long_query);
+            for check_w in [1120, 500] {
+                imp.content_stack.allocate(check_w, 760, -1, None);
+                drain();
+                let entry_bounds = imp.search_entry.compute_bounds(&search_bar).unwrap();
+                let scope_bounds = scope_box.compute_bounds(&search_bar).unwrap();
+                assert!(
+                    entry_bounds.width() >= 120.0,
+                    "search_entry must retain usable width at {check_w}px, got {}",
+                    entry_bounds.width()
+                );
+                assert!(
+                    entry_bounds.x() + entry_bounds.width() <= scope_bounds.x() + 0.01,
+                    "search_entry right edge ({}) must stay strictly left of scope switch ({}) at {check_w}px",
+                    entry_bounds.x() + entry_bounds.width(),
+                    scope_bounds.x()
+                );
+            }
+            imp.content_stack.allocate(1120, 760, -1, None);
+            drain();
 
             // Search results split Albums/Playlists/Artists into CoverGrid matching Library Albums card size.
             imp.search_entry.set_text("Result");

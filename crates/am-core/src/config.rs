@@ -31,6 +31,62 @@ pub enum FluidFrameRate {
     #[default]
     #[serde(rename = "60")]
     Fps60,
+    #[serde(rename = "90")]
+    Fps90,
+    #[serde(rename = "120")]
+    Fps120,
+    #[serde(rename = "native")]
+    Native,
+}
+
+impl FluidFrameRate {
+    pub const ALL: [Self; 5] = [
+        Self::Fps30,
+        Self::Fps60,
+        Self::Fps90,
+        Self::Fps120,
+        Self::Native,
+    ];
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::Fps30 => 0,
+            Self::Fps60 => 1,
+            Self::Fps90 => 2,
+            Self::Fps120 => 3,
+            Self::Native => 4,
+        }
+    }
+
+    pub const fn from_index(idx: u32) -> Self {
+        match idx {
+            0 => Self::Fps30,
+            2 => Self::Fps90,
+            3 => Self::Fps120,
+            4 => Self::Native,
+            _ => Self::Fps60,
+        }
+    }
+
+    pub const fn target_fps(self) -> Option<u32> {
+        match self {
+            Self::Fps30 => Some(30),
+            Self::Fps60 => Some(60),
+            Self::Fps90 => Some(90),
+            Self::Fps120 => Some(120),
+            Self::Native => None,
+        }
+    }
+
+    pub const fn frame_interval_us(self) -> i64 {
+        match self {
+            Self::Fps30 => 33_333,
+            Self::Fps60 => 16_667,
+            Self::Fps90 => 11_111,
+            Self::Fps120 => 8_333,
+            Self::Native => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +368,8 @@ pub struct HesperConfig {
     pub fluid: FluidSettings,
     /// 全屏歌词页是否显示翻译/音译行（默认开启）。
     pub lyrics_show_translations: bool,
+    /// 过长歌名超出显示宽度时自动横向滚动（默认开启）。
+    pub long_title_scroll: bool,
     /// 在线流媒体音质优先级（默认 Hi-Res Lossless，选 `DolbyAtmos` 时启用 E-AC-3 JOC）。
     pub audio_quality_priority: AudioQualityPriority,
     /// M3：是否允许在支持的 Sink 上启用 HDMI IEC 61937 E-AC-3 直通（默认关闭）。
@@ -356,6 +414,7 @@ impl std::fmt::Debug for HesperConfig {
             .field("fluid", &self.fluid)
             .field("lyrics_blend_plus_lighter", &self.lyrics_blend_plus_lighter)
             .field("lyrics_show_translations", &self.lyrics_show_translations)
+            .field("long_title_scroll", &self.long_title_scroll)
             .field("audio_quality_priority", &self.audio_quality_priority)
             .field("hdmi_passthrough_enabled", &self.hdmi_passthrough_enabled)
             .field("atmos_route_mode", &self.atmos_route_mode)
@@ -395,6 +454,7 @@ impl Default for HesperConfig {
             lyrics_blend_plus_lighter: default_true(),
             fluid: FluidSettings::default(),
             lyrics_show_translations: default_true(),
+            long_title_scroll: default_true(),
             audio_quality_priority: AudioQualityPriority::HiResLossless,
             hdmi_passthrough_enabled: false,
             atmos_route_mode: OutputRouteMode::AtmosBinaural,
@@ -736,6 +796,7 @@ mod tests {
         assert!(legacy.lyrics_blend_plus_lighter);
         assert_eq!(legacy.fluid, FluidSettings::default());
         assert!(legacy.lyrics_show_translations);
+        assert!(legacy.long_title_scroll);
 
         // 兼容历史 `last_page = "library"` 配置（自动映射至 `library_songs`）
         fs::write(
@@ -761,6 +822,7 @@ mod tests {
             freeze_on_pause: true,
         };
         cfg.lyrics_show_translations = false;
+        cfg.long_title_scroll = false;
         cfg.save_at(&path).expect("save b2 fields");
         let reloaded_mode = HesperConfig::load_or_init_at(&path).expect("reload b2 fields");
         assert_eq!(
@@ -777,8 +839,45 @@ mod tests {
         assert!(!reloaded_mode.lyrics_blend_plus_lighter);
         assert_eq!(reloaded_mode.fluid, cfg.fluid);
         assert!(!reloaded_mode.lyrics_show_translations);
+        assert!(!reloaded_mode.long_title_scroll);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fluid_frame_rate_variants_index_interval_and_toml_roundtrip() {
+        let expected = [
+            (FluidFrameRate::Fps30, 0, Some(30), 33_333, "30"),
+            (FluidFrameRate::Fps60, 1, Some(60), 16_667, "60"),
+            (FluidFrameRate::Fps90, 2, Some(90), 11_111, "90"),
+            (FluidFrameRate::Fps120, 3, Some(120), 8_333, "120"),
+            (FluidFrameRate::Native, 4, None, 0, "native"),
+        ];
+        assert_eq!(FluidFrameRate::ALL.len(), expected.len());
+        for (idx, (variant, index, fps, interval_us, raw)) in expected.into_iter().enumerate() {
+            assert_eq!(FluidFrameRate::ALL[idx], variant);
+            assert_eq!(variant.to_index(), index);
+            assert_eq!(FluidFrameRate::from_index(index), variant);
+            assert_eq!(variant.target_fps(), fps);
+            assert_eq!(variant.frame_interval_us(), interval_us);
+
+            let cfg = HesperConfig {
+                fluid: FluidSettings {
+                    frame_rate: variant,
+                    ..FluidSettings::default()
+                },
+                ..HesperConfig::default()
+            };
+            let toml_str = toml::to_string(&cfg).expect("serialize fluid frame rate");
+            assert!(
+                toml_str.contains(&format!("frame_rate = \"{raw}\"")),
+                "expected frame_rate = \"{raw}\" in:\n{toml_str}"
+            );
+            let parsed: HesperConfig = toml::from_str(&toml_str).expect("deserialize");
+            assert_eq!(parsed.fluid.frame_rate, variant);
+        }
+        assert_eq!(FluidFrameRate::from_index(99), FluidFrameRate::Fps60);
+        assert_eq!(FluidFrameRate::default(), FluidFrameRate::Fps60);
     }
 
     #[test]

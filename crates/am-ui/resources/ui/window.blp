@@ -529,27 +529,12 @@ template $HesperWindow: Adw.ApplicationWindow {
                             }
                           }
 
-                          Gtk.Box {
-                            margin-start: 36;
-                            margin-end: 36;
-                            halign: start;
-                            styles ["linked"]
-
-                            Gtk.ToggleButton search_catalog {
-                              label: "Apple Music";
-                              active: true;
-                            }
-                            Gtk.ToggleButton search_library {
-                              label: "Your Library";
-                              group: search_catalog;
-                            }
-                          }
-
                           Gtk.Box search_bar_box {
                             orientation: horizontal;
-                            spacing: 0;
+                            spacing: 6;
                             margin-start: 36;
                             margin-end: 36;
+                            styles ["hesper-search-bar"]
 
                             Gtk.SearchEntry search_entry {
                               hexpand: true;
@@ -557,6 +542,26 @@ template $HesperWindow: Adw.ApplicationWindow {
                               search-delay: 320;
                               placeholder-text: "Search Apple Music catalog (songs, albums, playlists, artists)...";
                               styles ["hesper-search-entry"]
+                            }
+
+                            Gtk.Box search_scope_switch {
+                              orientation: horizontal;
+                              spacing: 0;
+                              halign: end;
+                              valign: center;
+                              hexpand: false;
+                              styles ["linked", "hesper-search-scope"]
+
+                              Gtk.ToggleButton search_catalog {
+                                label: "Apple Music";
+                                active: true;
+                                focus-on-click: false;
+                              }
+                              Gtk.ToggleButton search_library {
+                                label: "Your Library";
+                                group: search_catalog;
+                                focus-on-click: false;
+                              }
                             }
 
                             Gtk.Button search_submit_button {
