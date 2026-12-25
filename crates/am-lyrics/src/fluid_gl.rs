@@ -133,7 +133,7 @@ void main() {
 
 // AMLL `packages/core/src/bg-render/mesh-renderer/mesh.frag.glsl`
 // Flattens premultiplied alpha once over black (`vec4(result.rgb, 1.0)`) so downstream
-// GSK `Screen` compositing never double-composites the 0.95 alpha factor.
+// GSK additive compositing never double-composites the 0.95 alpha factor.
 const MESH_FRAG_GLES300: &str = r#"#version 300 es
 precision highp float;
 

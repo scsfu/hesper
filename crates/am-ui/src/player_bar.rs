@@ -1579,6 +1579,7 @@ mod tests {
             let prev_lang = am_core::active_language();
             let btn = bar.quality_menu_button();
             assert_eq!(bar.track_meta_box().margin_top(), 0);
+            assert_eq!(bar.track_meta_box().spacing(), 3);
             let icon = &*bar.imp().quality_icon;
             let label = &*bar.imp().badge_label;
             let slot = &*bar.imp().badge_label_slot;
@@ -1694,6 +1695,63 @@ mod tests {
     }
 
     #[test]
+    fn quality_capsules_share_neutral_output_and_semantic_warning_colors() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            root.add_css_class("hesper-window");
+            root.add_css_class("hesper-dark");
+            let bar = HesperPlayerBar::new();
+            let page = crate::HesperLyricsPage::new();
+            root.append(&bar);
+            root.append(&page);
+            let colors = |snapshot: PlaybackSnapshot| {
+                bar.bind_snapshot(&snapshot);
+                page.bind_snapshot(&snapshot);
+                let dock = bar.quality_menu_button().first_child().unwrap().color();
+                let fullscreen = page.quality_badge_button().first_child().unwrap().color();
+                assert_eq!(dock, fullscreen);
+                dock
+            };
+            let neutral = colors(PlaybackSnapshot::default());
+            assert!(neutral.red() > 0.9 && neutral.alpha() > 0.8);
+            assert_eq!(neutral.red(), neutral.green());
+            assert_eq!(neutral.green(), neutral.blue());
+            for badge in [
+                BitPerfectBadge::BitPerfect {
+                    rate_hz: 96_000,
+                    bit_depth: 24,
+                },
+                BitPerfectBadge::AtmosRendered {
+                    renderer: "orender".into(),
+                },
+            ] {
+                assert_eq!(
+                    colors(PlaybackSnapshot {
+                        badge,
+                        ..Default::default()
+                    }),
+                    neutral
+                );
+            }
+            let warning = colors(PlaybackSnapshot {
+                badge: BitPerfectBadge::NonBitPerfect {
+                    track_hz: 96_000,
+                    output_hz: 48_000,
+                    reason: am_core::NonBitPerfectReason::AllowedRatesNotConfigured,
+                },
+                ..Default::default()
+            });
+            assert!(warning.red() > warning.green() && warning.green() > warning.blue());
+            let error = colors(PlaybackSnapshot {
+                state: PlaybackState::Error(PlaybackError::AudioFailure("error".into())),
+                ..Default::default()
+            });
+            assert!(error.red() > error.green() && error.green() < warning.green());
+        });
+    }
+
+    #[test]
     fn icon_controls_keep_square_targets_while_pressed() {
         use gtk::cairo;
 
@@ -1763,11 +1821,12 @@ mod tests {
                     while !image.is::<gtk::Image>() {
                         image = image.first_child().unwrap();
                     }
-                    image.measure(gtk::Orientation::Horizontal, -1).0
+                    // Vertical measurement excludes the paused triangle's optical left margin.
+                    image.measure(gtk::Orientation::Vertical, -1).0
                 };
-                assert_eq!(icon_size(imp.play_pause_button.upcast_ref()), 22);
-                assert_eq!(icon_size(imp.queue_drawer_button.upcast_ref()), 20);
-                assert_eq!(icon_size(&volume), 20);
+                assert_eq!(icon_size(imp.play_pause_button.upcast_ref()), 18);
+                assert_eq!(icon_size(imp.queue_drawer_button.upcast_ref()), 16);
+                assert_eq!(icon_size(&volume), 16);
                 let buttons: [&gtk::Widget; 4] = [
                     imp.prev_button.upcast_ref(),
                     imp.next_button.upcast_ref(),
@@ -1775,7 +1834,7 @@ mod tests {
                     imp.repeat_button.upcast_ref(),
                 ];
                 for button in buttons.into_iter().filter(|b| b.get_visible()) {
-                    assert_eq!(icon_size(button), 19);
+                    assert_eq!(icon_size(button), 16);
                     check(button, 38);
                 }
                 check(imp.queue_drawer_button.upcast_ref(), 40);
@@ -1845,6 +1904,21 @@ mod tests {
             assert!(!overlay.can_target());
             assert_eq!(overlay.pixel_size(), 22);
             assert_eq!(overlay.icon_name().as_deref(), Some("go-up-symbolic"));
+            // The solid play disc must keep high contrast against a dark bar.
+            let disc = gtk::Snapshot::new();
+            imp.transport_buttons_box
+                .snapshot_child(&*imp.play_pause_button, &disc);
+            let node = disc.to_node().unwrap();
+            let center = node.bounds().center();
+            let mut sample =
+                gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 1).unwrap();
+            {
+                let cr = gtk::cairo::Context::new(&sample).unwrap();
+                cr.translate(-f64::from(center.x()), -f64::from(center.y()) + 14.0);
+                node.draw(&cr);
+            }
+            assert!(sample.data().unwrap()[..4].iter().all(|&c| c > 210));
+            assert!(imp.play_pause_button.color().red() < 0.3);
             let queue = gtk::Snapshot::new();
             imp.controls_right_box
                 .snapshot_child(&*imp.queue_drawer_button, &queue);
@@ -1857,8 +1931,9 @@ mod tests {
             assert_eq!(art.y() - top as f32, 12.0);
             assert_eq!(height as f32 - art.bottom_right().y(), 12.0);
             assert_eq!(art.x(), 12.0);
-            assert!((paint.width() - 20.0).abs() < 0.01);
-            assert!((right - 22.0).abs() < 0.01, "queue inset={right}");
+            // Adwaita paints 14px inside the native 16px view-list icon.
+            assert!((paint.width() - 14.0).abs() < 0.01);
+            assert!((right - 25.0).abs() < 0.01, "queue inset={right}");
         });
     }
 

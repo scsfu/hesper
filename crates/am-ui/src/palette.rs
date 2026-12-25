@@ -10,6 +10,7 @@ use gtk4::{gdk, prelude::*};
 use image::{DynamicImage, ImageReader};
 use material_colors::color::Rgb;
 use material_colors::dynamic_color::Variant;
+use material_colors::hct::Hct;
 use material_colors::quantize::{Quantizer, QuantizerCelebi};
 use material_colors::scheme::Scheme;
 use material_colors::score::Score;
@@ -184,7 +185,8 @@ impl PalettePair {
 impl Default for PalettePair {
     fn default() -> Self {
         static PAIR: std::sync::LazyLock<PalettePair> = std::sync::LazyLock::new(|| {
-            let mut pair = palette_pair_from_seed(Rgb::new(66, 133, 244), &[]);
+            let mut pair =
+                palette_pair_with_ink(Rgb::new(66, 133, 244), &[], Rgb::new(239, 239, 239));
             let stops = DynamicPalette::default_dark().fluid_stops;
             pair.dark.fluid_stops = stops;
             pair.light.fluid_stops = stops;
@@ -322,11 +324,28 @@ pub fn extract_palette_from_image_bytes(
 
 /// 基于 M3 种子色与 HCT 评分候选色构建暗/亮双色板。
 pub fn palette_pair_from_seed(seed: Rgb, scored_accents: &[Rgb]) -> PalettePair {
+    // SPlayer-Next 4f6dab8e derives --s-cover from the gamut-mapped cover
+    // base. Keep the original seed for all non-lyric Material surface roles.
+    let source = Hct::new(seed);
+    let base = Hct::from(
+        source.get_hue(),
+        source.get_chroma().clamp(12.0, 64.0),
+        source.get_tone().clamp(28.0, 72.0),
+    );
+    let ink = Hct::from(
+        base.get_hue(),
+        (base.get_chroma() * 0.48).clamp(14.0, 30.0),
+        88.0,
+    );
+    palette_pair_with_ink(seed, scored_accents, Rgb::from(ink))
+}
+
+fn palette_pair_with_ink(seed: Rgb, scored_accents: &[Rgb], ink: Rgb) -> PalettePair {
     let schemes = tonal_spot(seed);
     let stops =
         std::array::from_fn(|i| rgb_to_rgba(scored_accents.get(i).copied().unwrap_or(seed), 1.0));
-    let dark = build_dynamic_palette(seed, &schemes.dark, true, stops);
-    let light = build_dynamic_palette(seed, &schemes.light, false, stops);
+    let dark = build_dynamic_palette(seed, &schemes.dark, true, stops, ink);
+    let light = build_dynamic_palette(seed, &schemes.light, false, stops, ink);
     PalettePair { dark, light }
 }
 
@@ -344,6 +363,7 @@ fn build_dynamic_palette(
     scheme: &Scheme,
     is_dark: bool,
     fluid_stops: [RgbaColor; 4],
+    ink: Rgb,
 ) -> DynamicPalette {
     DynamicPalette {
         seed_argb: seed.as_argb_u32(),
@@ -352,9 +372,9 @@ fn build_dynamic_palette(
         on_accent: rgb_to_rgba(scheme.on_primary, 1.0),
         surface_tint: rgb_to_rgba(scheme.surface_tint, 1.0),
         surface_container: rgb_to_rgba(scheme.surface_container, 1.0),
-        lyric_active: rgb_to_rgba(scheme.primary_fixed, 1.0),
-        lyric_inactive: rgb_to_rgba(scheme.primary_fixed, 0.20),
-        lyric_bg_vocal: rgb_to_rgba(scheme.primary_fixed, 0.34),
+        lyric_active: rgb_to_rgba(ink, 1.0),
+        lyric_inactive: rgb_to_rgba(ink, 0.20),
+        lyric_bg_vocal: rgb_to_rgba(ink, 0.34),
         fluid_stops,
     }
 }
@@ -414,7 +434,7 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
         ("hesper-drawer-bg", ui.surface_container_low),
         ("hesper-chrome-bg", ui.surface_container),
         ("hesper-menu-bg", ui.surface_container_high),
-        // Dark primary tone 20 pairs with the cover's primary_fixed (tone 90).
+        // Dark primary tone 20 pairs with the cover foreground (tone 88).
         ("hesper-offset-bg", popup.on_primary),
     ] {
         writeln!(
@@ -593,6 +613,8 @@ mod tests {
         let light = default_palette_for_scheme(false);
         assert!(dark.is_dark);
         assert!(!light.is_dark);
+        assert_eq!(dark.lyric_active, rgb_to_rgba(Rgb::new(239, 239, 239), 1.0));
+        assert_eq!(light.lyric_active, dark.lyric_active);
 
         let css = generate_palette_css(&dark);
         assert!(css.contains(".hesper-window"));
@@ -619,7 +641,17 @@ mod tests {
         ] {
             let css = generate_palette_css(palette);
             assert_eq!(palette.seed_argb, seed.as_argb_u32());
-            assert_eq!(palette.lyric_active, rgb_to_rgba(scheme.primary_fixed, 1.0));
+            let ink = palette.lyric_active;
+            let rgb = Rgb::new(
+                (ink.r * 255.0).round() as u8,
+                (ink.g * 255.0).round() as u8,
+                (ink.b * 255.0).round() as u8,
+            );
+            let hct = Hct::new(rgb);
+            assert!((hct.get_tone() - 88.0).abs() < 0.3);
+            assert!((hct.get_chroma() - Hct::new(seed).get_chroma() * 0.48).abs() < 1.0);
+            assert_eq!(palette.lyric_inactive, rgb_to_rgba(rgb, 0.20));
+            assert_eq!(palette.lyric_bg_vocal, rgb_to_rgba(rgb, 0.34));
             for (variable, color) in [
                 ("--hesper-page-bg", scheme.surface),
                 ("--hesper-sidebar-bg", scheme.surface_container_low),

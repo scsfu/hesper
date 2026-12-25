@@ -15,7 +15,7 @@ pub mod view;
 pub mod word_anim;
 
 pub use fluid::{FLUID_TEXTURE_SIZE, FluidBackground};
-pub use fluid_view::{FluidBackgroundView, composite_screen_blend, composite_screen_blend_node};
+pub use fluid_view::{FluidBackgroundView, composite_lyrics, composite_lyrics_node};
 pub use interlude::{InterludeDotsSnapshot, InterludeDotsState};
 pub use layout_engine::NARROW_FULLSCREEN_LYRICS_INSET_PX;
 pub use mesh::Mesh as CoverMesh;

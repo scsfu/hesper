@@ -1309,14 +1309,14 @@ button.hesper-search-btn {
 }
 
 .hesper-bar-title {
-  font-size: 16px;
-  font-weight: 700;
+  font-size: 14.5px;
+  font-weight: 600;
 }
 
 .hesper-bar-subtitle {
-  font-size: 13.5px;
+  font-size: 12.5px;
   font-weight: 400;
-  opacity: 0.78;
+  color: var(--hesper-on-surface-muted);
 }
 
 .hesper-time-display {
@@ -1361,28 +1361,25 @@ button.hesper-play-button {
 }
 
 .hesper-player-bar button.hesper-play-button {
-  -gtk-icon-size: 22px;
-  color: var(--accent-bg-color);
-  background-color: alpha(var(--accent-bg-color), 0.16);
+  -gtk-icon-size: 18px;
+  color: var(--hesper-surface-container);
+  background-color: var(--hesper-on-surface);
 }
 
 .hesper-player-bar button.hesper-play-button:hover {
-  background-color: alpha(var(--accent-bg-color), 0.22);
+  background-color: alpha(var(--hesper-on-surface), 0.92);
 }
 
 .hesper-player-bar button.hesper-play-button:active {
-  background-color: alpha(var(--accent-bg-color), 0.28);
+  background-color: alpha(var(--hesper-on-surface), 0.82);
   opacity: 1;
 }
 
 .hesper-player-bar button.hesper-transport-btn,
-.hesper-player-bar button.hesper-mode-btn {
-  -gtk-icon-size: 19px;
-}
-
+.hesper-player-bar button.hesper-mode-btn,
 .hesper-player-bar menubutton.hesper-volume-trigger > button,
 .hesper-player-bar button.hesper-drawer-toggle {
-  -gtk-icon-size: 20px;
+  -gtk-icon-size: 16px;
 }
 
 button.hesper-play-button image {
@@ -1390,7 +1387,7 @@ button.hesper-play-button image {
 }
 
 button.hesper-play-button.hesper-play-paused image {
-  transform: translateX(0.75px);
+  margin-left: 2px;
 }
 
 menubutton.hesper-volume-trigger,
@@ -1411,12 +1408,6 @@ menubutton.hesper-lyrics-top-btn > button {
   padding: 0;
   border: none;
   border-radius: 50%;
-}
-
-/* Adwaita's view-list-symbolic draws in the inner 14 of 16 units.
- * Fill the 20px icon box without moving the centre of the 40px target. */
-.hesper-player-bar button.hesper-drawer-toggle > image {
-  transform: scale(1.142857);
 }
 
 /* 纤细统一的进度条与弹出音量滑块：统一 4px 圆角细条，悬停浮现 10px 圆点 */
@@ -1540,7 +1531,7 @@ scale.hesper-top-seek-scale.dragging trough slider {
   transform: scale(1);
 }
 
-/* The tier follows the source stream. Colour alone indicates output status. */
+/* Keep normal tiers neutral on both surfaces. Only warnings and errors use colour. */
 menubutton.hesper-quality-button > button,
 menubutton.hesper-lyrics-quality-badge > button {
   border-radius: 9999px;
@@ -1549,6 +1540,7 @@ menubutton.hesper-lyrics-quality-badge > button {
   font-weight: 500;
   font-size: 12px;
   line-height: 1;
+  color: alpha(white, 0.86);
   border: 1px solid alpha(currentColor, 0.10);
   box-shadow: none;
   background-color: alpha(currentColor, 0.06);
@@ -1566,14 +1558,6 @@ label.hesper-quality-badge-label {
   margin: 0px;
 }
 
-menubutton.hesper-lyrics-quality-badge > button {
-  color: alpha(var(--hesper-lyric-active, white), 0.84);
-}
-
-menubutton.hesper-quality-green > button {
-  color: #9ce5b1;
-}
-
 menubutton.hesper-quality-yellow > button {
   color: #f6c85c;
 }
@@ -1582,8 +1566,8 @@ menubutton.hesper-quality-error > button {
   color: #ff958f;
 }
 
-.hesper-light .hesper-quality-button.hesper-quality-green > button {
-  color: #146c2e;
+.hesper-light .hesper-quality-button > button {
+  color: alpha(black, 0.76);
 }
 
 .hesper-light .hesper-quality-button.hesper-quality-yellow > button {
@@ -1592,10 +1576,6 @@ menubutton.hesper-quality-error > button {
 
 .hesper-light .hesper-quality-button.hesper-quality-error > button {
   color: #a40e26;
-}
-
-menubutton.hesper-strict-active > button {
-  border-color: alpha(currentColor, 0.32);
 }
 
 .hesper-lyrics-toggle:checked {

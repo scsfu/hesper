@@ -28,6 +28,14 @@ pub const FULLSCREEN_SPLIT_LYRICS_WIDTH: i32 = 404;
 const UNSYNCED_FONT_SCALE: f32 = 0.75;
 const NARROW_FONT_CAP_PX: f32 = 34.0;
 const MAIN_LINE_HEIGHT_EM: f32 = 1.2;
+// SPlayer-Next 4f6dab8e public/fonts/font.css. Pango accepts an ordered,
+// comma-separated family list and selects the first installed face per script.
+const LYRIC_FAMILIES: &str = concat!(
+    "-apple-system,BlinkMacSystemFont,Segoe UI Variable,Segoe UI,Roboto,Ubuntu,",
+    "Cantarell,Noto Sans,Helvetica Neue,Arial,PingFang SC,Microsoft YaHei UI,",
+    "Microsoft YaHei,Source Han Sans CN,Noto Sans CJK SC,WenQuanYi Micro Hei,",
+    "sans-serif,Apple Color Emoji,Segoe UI Emoji,Noto Color Emoji"
+);
 pub(crate) const LINE_PAD_EM: f32 = 0.40;
 pub const OVERSCAN_PX: f64 = 300.0;
 pub const UNSYNCED_TOP_PAD_PX: f64 = 32.0;
@@ -112,6 +120,7 @@ impl BlurCacheKey {
 #[derive(Debug, Clone)]
 pub struct CachedLineVisuals {
     pub main_layout: pango::Layout,
+    pub(crate) line_x: f32,
     pub(crate) main_ink_offset_x: f32,
     pub main_height: f32,
     pub main_ink_y: (f32, f32),
@@ -494,7 +503,7 @@ impl LyricsLayoutEngine {
     #[must_use]
     pub fn font_desc(px: f32, weight: pango::Weight) -> pango::FontDescription {
         let mut desc = pango::FontDescription::new();
-        desc.set_family("Sans");
+        desc.set_family(LYRIC_FAMILIES);
         desc.set_weight(weight);
         desc.set_absolute_size(f64::from(px) * f64::from(pango::SCALE));
         desc
@@ -597,13 +606,8 @@ impl LyricsLayoutEngine {
         } else {
             pango::Weight::Bold
         };
-        if immersive_style {
-            self.bg_font_px = self.main_font_px * 0.75;
-            self.sub_font_px = (self.main_font_px * 0.5).max(12.0);
-        } else {
-            self.bg_font_px = (self.main_font_px * 0.7).max(10.0);
-            self.sub_font_px = (self.main_font_px * 0.5).max(10.0);
-        }
+        self.bg_font_px = (self.main_font_px * 0.7).max(10.0);
+        self.sub_font_px = (self.main_font_px * 0.5).max(if immersive_style { 12.0 } else { 10.0 });
 
         let dot_d = self.main_font_px * 0.3;
         let dot_gap = self.main_font_px * 0.18;
@@ -620,8 +624,13 @@ impl LyricsLayoutEngine {
         };
 
         let main_desc = Self::font_desc(self.main_font_px, main_weight);
-        let bg_desc = Self::font_desc(self.bg_font_px, pango::Weight::Semibold);
-        let sub_desc = Self::font_desc(self.sub_font_px, pango::Weight::Medium);
+        let (bg_weight, sub_weight) = if immersive_style && !proc_lyrics.is_unsynced {
+            (main_weight, main_weight)
+        } else {
+            (pango::Weight::Semibold, pango::Weight::Medium)
+        };
+        let bg_desc = Self::font_desc(self.bg_font_px, bg_weight);
+        let sub_desc = Self::font_desc(self.sub_font_px, sub_weight);
         let line_spacing_pad = self.main_font_px * LINE_PAD_EM;
         // An absolute line height also positions each wrapped baseline. Merely
         // shrinking the group's height would leave the glyphs at Pango's spacing.
@@ -639,7 +648,25 @@ impl LyricsLayoutEngine {
         // AMLL's .lyricSubLine follows the main line directly. The 0.3em
         // wrapper gap separates vocals, not translation and romanization.
         let sub_attrs = line_height(self.sub_font_px * 1.5);
+        let bg_attrs = line_height(self.bg_font_px * MAIN_LINE_HEIGHT_EM);
         let has_duet = proc_lyrics.has_duet_line;
+        // AMLL 0.7.2 .lyricLine uses border-box sizing inside the 1em
+        // wrapper. In duets the far 0.2em padding is replaced by 15%.
+        // Negative margins preserve the near edge for either singer.
+        let inset = if immersive_style
+            && !self.calculator.narrow_fullscreen_layout
+            && !proc_lyrics.is_unsynced
+        {
+            self.main_font_px * 0.2
+        } else {
+            0.0
+        };
+        let far_inset = if has_duet {
+            self.content_width * 0.15
+        } else {
+            inset
+        };
+        let max_w = (self.content_width - inset - far_inset).max(1.0);
 
         self.cached_lines.clear();
         self.cached_lines.reserve(proc_lyrics.lines.len());
@@ -653,10 +680,10 @@ impl LyricsLayoutEngine {
         }
 
         for (idx, line) in proc_lyrics.lines.iter().enumerate() {
-            let max_w = if has_duet {
-                self.content_width * 0.85
+            let x_off = if line.is_duet_right {
+                self.content_width - max_w
             } else {
-                self.content_width
+                0.0
             };
             let align = if line.is_duet_right {
                 pango::Alignment::Right
@@ -671,6 +698,13 @@ impl LyricsLayoutEngine {
             main_layout.set_wrap(pango::WrapMode::WordChar);
             main_layout.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
             main_layout.set_text(&line.main_text);
+            let balance_offset = if immersive_style && !proc_lyrics.is_unsynced {
+                let offset = balance_wrapped_line(&main_layout);
+                normalize_row_heights(&main_layout, self.main_font_px * MAIN_LINE_HEIGHT_EM);
+                offset
+            } else {
+                0.0
+            };
             let (mx0, mx1, main_h, main_ink_y) =
                 measure_layout_bounds(&main_layout, self.main_font_px * 1.15);
             let main_ink_offset_x =
@@ -680,7 +714,7 @@ impl LyricsLayoutEngine {
                     let (ink, _) = main_layout.extents();
                     -(ink.x() as f32 / pango::SCALE as f32)
                 } else {
-                    0.0
+                    balance_offset
                 };
             let mut raw_min_x = mx0 + main_ink_offset_x;
             let mut raw_max_x = mx1 + main_ink_offset_x;
@@ -726,6 +760,7 @@ impl LyricsLayoutEngine {
             let (bg_layout, bg_h, bg_ink_y, bg_local_ink_x) = if let Some(ref bt) = line.bg_text {
                 let l = pango::Layout::new(pango_ctx);
                 l.set_font_description(Some(&bg_desc));
+                l.set_attributes(bg_attrs.as_ref());
                 l.set_alignment(align);
                 l.set_wrap(pango::WrapMode::WordChar);
                 l.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
@@ -740,18 +775,13 @@ impl LyricsLayoutEngine {
             };
 
             let base_h = main_h + trans_h + roman_h + line_spacing_pad * 2.0;
-            let bg_gap = self.main_font_px * 0.22;
+            let bg_gap = self.main_font_px * 0.3;
             let bg_extra_height = if bg_layout.is_some() {
                 bg_h + bg_gap
             } else {
                 0.0
             };
 
-            let x_off = if has_duet && line.is_duet_right {
-                self.content_width * 0.15
-            } else {
-                0.0
-            };
             let visual_ink_x = base_ink_x
                 .map(|(x0, x1)| (x_off + x0, x_off + x1))
                 .unwrap_or((x_off, x_off + max_w));
@@ -769,6 +799,7 @@ impl LyricsLayoutEngine {
 
             self.cached_lines.push(CachedLineVisuals {
                 main_layout,
+                line_x: x_off,
                 main_ink_offset_x,
                 main_height: main_h,
                 main_ink_y,
@@ -833,7 +864,7 @@ impl LyricsLayoutEngine {
         };
 
         if !cached.main_words_built {
-            let main_desc = Self::font_desc(self.main_font_px, pango::Weight::Bold);
+            let main_desc = cached.main_layout.font_description().unwrap();
             let (words, spans, floats, emp_chars) = build_word_units(
                 pango_ctx,
                 &cached.main_layout,
@@ -852,7 +883,7 @@ impl LyricsLayoutEngine {
         if !cached.bg_words_built
             && let (Some(bg_layout), Some(bg_text)) = (&cached.bg_layout, &line.bg_text)
         {
-            let bg_desc = Self::font_desc(self.bg_font_px, pango::Weight::Semibold);
+            let bg_desc = bg_layout.font_description().unwrap();
             let (words, spans, floats, emp_chars) = build_word_units(
                 pango_ctx,
                 bg_layout,
@@ -979,6 +1010,62 @@ fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32, 
         (0.0, h)
     };
     (min_x, max_x, h, ink_y)
+}
+
+// Pango applies absolute leading per font run. A row containing Latin and
+// CJK faces can therefore grow by their baseline difference. Compensate
+// only affected rows, without changing the font or the word byte ranges.
+fn normalize_row_heights(layout: &pango::Layout, px: f32) {
+    let target = (px * pango::SCALE as f32).round() as i32;
+    if layout.size().1 == layout.line_count() * target {
+        return;
+    }
+    let attrs = pango::AttrList::new();
+    for line in layout.lines_readonly() {
+        let (_, logical) = line.extents();
+        let height = (2 * target - logical.height()).max(1);
+        let mut attr = pango::AttrInt::new_line_height_absolute(height);
+        attr.set_start_index(line.start_index() as u32);
+        attr.set_end_index((line.start_index() + line.length()) as u32);
+        attrs.insert(attr);
+    }
+    layout.set_attributes(Some(&attrs));
+}
+
+// Balance wrapped rows at measurement time, retaining Pango's native word
+// and grapheme boundaries and the original TTML byte offsets for the sweep.
+// Find the narrowest measure that preserves the minimum row count. Keep
+// the right edge fixed for duet responses.
+fn balance_wrapped_line(layout: &pango::Layout) -> f32 {
+    if !layout.is_wrapped() {
+        return 0.0;
+    }
+    let width = layout.width();
+    // Never introduce a mid-word break for balance. An oversized token
+    // already needs WordChar fallback at full width.
+    layout.set_wrap(pango::WrapMode::Word);
+    if layout.size().0 > width {
+        layout.set_wrap(pango::WrapMode::WordChar);
+        return 0.0;
+    }
+    let rows = layout.line_count();
+    let mut lo = 1;
+    let mut hi = width;
+    while hi - lo > pango::SCALE {
+        let mid = lo + (hi - lo) / 2;
+        layout.set_width(mid);
+        if layout.line_count() > rows || layout.size().0 > mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    layout.set_width(hi);
+    if layout.alignment() == pango::Alignment::Right {
+        (width - hi) as f32 / pango::SCALE as f32
+    } else {
+        0.0
+    }
 }
 
 fn extract_visual_lines(layout: &pango::Layout) -> Vec<VisualLineMetrics> {
@@ -1463,10 +1550,70 @@ mod tests {
             assert!(engine.ensure_measured(&context, column, viewport, None, true, true));
             assert_eq!(engine.main_font_px, px);
             assert_eq!(engine.sub_font_px, (px * 0.5).max(12.0));
-            assert_eq!(engine.bg_font_px, px * 0.75);
+            assert_eq!(engine.bg_font_px, (px * 0.7).max(10.0));
             assert!(!engine.set_fullscreen_size(width, height));
             assert!(!engine.ensure_measured(&context, column, viewport, None, true, true));
         }
+    }
+
+    #[test]
+    fn classic_solo_and_duet_use_amll_border_box_widths_and_balanced_rows() {
+        crate::run_gtk_test(|| {
+            use gtk4::prelude::WidgetExt;
+            let context = gtk4::Label::new(None).pango_context();
+            let mut engine = LyricsLayoutEngine::default();
+            for duet in [false, true] {
+                let singer = if duet { "v2" } else { "v1" };
+                let lyrics = Arc::new(crate::parse_ttml(&format!(
+                    "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
+                    <p begin='0s' end='4s' ttm:agent='v1'>中文 Test</p>\
+                    <p begin='4s' end='8s' ttm:agent='{singer}'>应答</p>\
+                    <p begin='8s' end='12s' ttm:agent='{singer}'>一二三四五六七八九十一二三四五六七八九十</p>\
+                    </div></body></tt>"
+                )).unwrap());
+                for (width, height, column, solo_w, duet_w) in [
+                    (1600, 1000, 800, 693.333, 595.556),
+                    (1280, 800, 624, 538.667, 462.844),
+                ] {
+                    engine.set_fullscreen_size(width, height);
+                    engine.ensure_measured(
+                        &context,
+                        column,
+                        height - 136,
+                        Some(&lyrics),
+                        true,
+                        true,
+                    );
+                    let expected = if duet { duet_w } else { solo_w };
+                    let measure = |line: &CachedLineVisuals| {
+                        line.main_layout.width() as f32 / pango::SCALE as f32
+                    };
+                    let lines = &engine.cached_lines;
+                    assert_eq!(lines[0].line_x, 0.0);
+                    assert_eq!(
+                        lines[0].main_layout.font_description().unwrap().weight(),
+                        pango::Weight::Bold
+                    );
+                    assert!((lines[0].main_height - engine.main_font_px * 1.2).abs() < 0.002);
+                    for line in &lines[..2] {
+                        assert!((measure(line) - expected).abs() < 0.002);
+                    }
+                    let rows = extract_visual_lines(&lines[2].main_layout);
+                    assert_eq!(rows.len(), 2);
+                    assert!((rows[0].width - rows[1].width).abs() < 1.0);
+                    assert_eq!(rows[0].byte_end, rows[1].byte_start);
+                    assert_eq!(rows[1].byte_end, 60);
+                    for line in &lines[1..] {
+                        let x = line.line_x + line.main_ink_offset_x;
+                        if duet {
+                            assert!((x + measure(line) - engine.content_width).abs() < 0.002);
+                        } else {
+                            assert_eq!(x, 0.0);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     #[test]

@@ -19,16 +19,16 @@ use gtk4::subclass::prelude::*;
 use crate::fluid::FluidBackground;
 use crate::fluid_gl::{self, MeshGlRenderer};
 
-/// 在公共父容器的 `snapshot()` 中将 `fluid_bg` 与前景歌词以 GSK `Screen` 混合合成（零 CPU 读回）。
+/// 在公共父容器的 `snapshot()` 中将 `fluid_bg` 与前景歌词以 GSK `plus-lighter` 混合合成（零 CPU 读回）。
 ///
 /// 当 `fluid_bg` 处于 GPU `GtkGLArea` 模式时，`parent.snapshot_child(fluid_bg, &bg_snap)`
 /// 直接输出 GPU `GdkGLTexture` 节点，全程零 CPU 回读。
-pub fn composite_screen_blend<P, F>(
+pub fn composite_lyrics<P, F>(
     snapshot: &gtk::Snapshot,
     bounds: &graphene::Rect,
     parent: &P,
     fluid_bg: &FluidBackgroundView,
-    screen_blend: bool,
+    plus_lighter: bool,
     draw_foreground: F,
 ) where
     P: IsA<gtk::Widget>,
@@ -37,21 +37,21 @@ pub fn composite_screen_blend<P, F>(
     let bg_snap = gtk::Snapshot::new();
     parent.snapshot_child(fluid_bg, &bg_snap);
     let bg_node = bg_snap.to_node();
-    composite_screen_blend_node(
+    composite_lyrics_node(
         snapshot,
         bounds,
         bg_node.as_ref(),
-        screen_blend,
+        plus_lighter,
         draw_foreground,
     );
 }
 
-/// 复用已捕获的背景 [`gsk::RenderNode`]，在 `bounds` 内以 GSK `Screen` 混合叠加前景歌词。
-pub fn composite_screen_blend_node<F>(
+/// 复用已捕获的背景 [`gsk::RenderNode`]，在 `bounds` 内以 GSK `plus-lighter` 混合叠加前景歌词。
+pub fn composite_lyrics_node<F>(
     snapshot: &gtk::Snapshot,
     bounds: &graphene::Rect,
     bg_node: Option<&gsk::RenderNode>,
-    screen_blend: bool,
+    plus_lighter: bool,
     draw_foreground: F,
 ) where
     F: FnOnce(&gtk::Snapshot),
@@ -59,17 +59,35 @@ pub fn composite_screen_blend_node<F>(
     if let Some(node) = bg_node {
         snapshot.append_node(node);
     }
-    if screen_blend && let Some(node) = bg_node {
-        snapshot.push_clip(bounds);
-        snapshot.push_blend(gsk::BlendMode::Screen);
-        snapshot.append_node(node);
-        snapshot.pop();
-        draw_foreground(snapshot);
-        snapshot.pop();
-        snapshot.pop();
+    if plus_lighter && let Some(node) = bg_node {
+        composite_additive(snapshot, bounds, |s| s.append_node(node), draw_foreground);
     } else {
         draw_foreground(snapshot);
     }
+}
+
+// GTK 4.16 lacks an additive BlendMode. With the foreground over black,
+// both inputs are opaque and a 50% cross-fade averages B and alpha * F.
+// Doubling RGB yields min(1, B + alpha * F) without any CPU readback.
+pub(crate) fn composite_additive(
+    snapshot: &gtk::Snapshot,
+    bounds: &graphene::Rect,
+    background: impl FnOnce(&gtk::Snapshot),
+    foreground: impl FnOnce(&gtk::Snapshot),
+) {
+    snapshot.push_clip(bounds);
+    snapshot.push_color_matrix(
+        &graphene::Matrix::new_scale(2.0, 2.0, 2.0),
+        &graphene::Vec4::zero(),
+    );
+    snapshot.push_cross_fade(0.5);
+    background(snapshot);
+    snapshot.pop();
+    snapshot.append_color(&gdk::RGBA::BLACK, bounds);
+    foreground(snapshot);
+    snapshot.pop();
+    snapshot.pop();
+    snapshot.pop();
 }
 
 mod imp {
@@ -426,7 +444,7 @@ impl FluidBackgroundView {
             self.queue_draw();
         }
         // When external (common-parent) blend mode is enabled, LyricsView keeps
-        // its cached foreground node and the parent re-composites with Screen.
+        // its cached foreground node and the parent re-composites with plus-lighter.
         if let Some(target) = self.imp().blend_target.upgrade()
             && target.is_mapped()
             && target.blend_plus_lighter()
@@ -565,6 +583,46 @@ impl FluidBackgroundView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyric_blend_adds_premultiplied_ink_only_inside_the_viewport() {
+        crate::run_gtk_test(|| {
+            let bounds = graphene::Rect::new(0.0, 0.0, 3.0, 1.0);
+            let bg = gdk::RGBA::new(0.25, 0.4, 0.6, 1.0);
+            let node = gsk::ColorNode::new(&bg, &bounds).upcast();
+            for alpha in [0.0, 0.20, 0.34, 0.85] {
+                let snapshot = gtk::Snapshot::new();
+                let ink = gdk::RGBA::new(0.95, 0.8, 0.7, alpha);
+                let viewport = graphene::Rect::new(1.0, 0.0, 2.0, 1.0);
+                composite_lyrics_node(&snapshot, &viewport, Some(&node), true, |s| {
+                    s.append_color(&ink, &graphene::Rect::new(0.0, 0.0, 2.0, 1.0));
+                });
+                let mut surface =
+                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 3, 1).unwrap();
+                snapshot
+                    .to_node()
+                    .unwrap()
+                    .draw(&gtk::cairo::Context::new(&surface).unwrap());
+                let pixels = surface.data().unwrap();
+                for (x, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                    let [a, r, g, b] = u32::from_ne_bytes(*pixel).to_be_bytes();
+                    assert_eq!(a, 255);
+                    for (byte, base, channel) in [
+                        (r, bg.red(), ink.red()),
+                        (g, bg.green(), ink.green()),
+                        (b, bg.blue(), ink.blue()),
+                    ] {
+                        let contribution = if x == 1 { channel * alpha } else { 0.0 };
+                        let expected = (base + contribution).min(1.0) * 255.0;
+                        assert!(
+                            (f32::from(byte) - expected).abs() <= 3.0,
+                            "x={x} alpha={alpha} expected {expected}, got {byte}"
+                        );
+                    }
+                }
+            }
+        });
+    }
 
     #[test]
     fn headless_gl_fallback_does_not_panic_and_switches_engines() {

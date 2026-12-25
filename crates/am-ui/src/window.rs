@@ -12268,10 +12268,10 @@ mod tests {
                     .unwrap();
                 let icon = player_bar.queue_drawer_button().child().unwrap();
                 let icon_size = icon.measure(gtk::Orientation::Horizontal, -1).0;
-                assert_eq!(icon_size, 20);
+                assert_eq!(icon_size, 16);
                 let icon_right =
                     icon.compute_bounds(player_bar).unwrap().center().x() + icon_size as f32 * 0.5;
-                assert_eq!(width as f32 - icon_right, 22.0);
+                assert_eq!(width as f32 - icon_right, 24.0);
                 let right_center_y = queue_bounds.y() + queue_bounds.height() / 2.0;
                 assert!(
                     (right_center_y - controls_center_y).abs() <= 0.5,

@@ -1,7 +1,7 @@
 //! GTK4 GSK 240Hz 纯原生歌词渲染管线（零 `GskGLShader`、零热路径 CSS 查询）。
 //!
 //! 特性：
-//! - `Screen`（暗色）/ `Multiply`（亮色）原生 `gsk::BlendMode` 混合通道；
+//! - 两种主题共用原生 GSK 加色合成通道；
 //! - 顶底各 11 个采样点的平滑渐隐遮罩（Unsynced 按 `scroll_y` 动态引入，纯音乐占位跳过）；
 //! - 逐词/逐字素簇独立单元亚像素平移（`f32` `snapshot.translate`）、连续扫光波前（`push_mask(Alpha)`）、
 //!   `gsk::Shadow` 柔和辉光、以及确定性双层亮度交叉淡出；
@@ -32,8 +32,9 @@ const GTK_SHADOW_RADIUS_SCALE: f32 = 2.0;
 const AMBIENT_GLOW_ALPHA: f32 = 0.24;
 const AMBIENT_GLOW_RADIUS_EM: f32 = 0.28;
 const MAIN_ALPHA_INACTIVE: f32 = 0.20;
+// AMLL applies the highlighted group opacity once, after its 1 / 0.4 mask.
 const MAIN_ALPHA_SUNG: f32 = 0.85;
-const MAIN_ALPHA_UNSUNG: f32 = 0.34;
+const MAIN_ALPHA_UNSUNG: f32 = MAIN_ALPHA_SUNG * 0.4;
 const MAX_BLUR_BAKES_PER_FRAME: usize = 1;
 /// 逐词/逐字 GPU 白字形纹理四周扩展透明内边距（逻辑 px），防止双线性采样边缘裁切。
 const GLYPH_TEX_PAD_PX: f32 = 2.0;
@@ -229,11 +230,7 @@ pub fn prepare_blurred_line_caches(
                 continue;
             }
 
-            let line_x_off = if has_duet && line.is_duet_right {
-                content_w * 0.15
-            } else {
-                0.0
-            };
+            let line_x_off = cached.line_x;
             let anchor_x = if has_duet && line.is_duet_right {
                 content_w
             } else {
@@ -858,11 +855,7 @@ fn capture_single_line_group(
     colors: &LyricsColorSet,
 ) -> Option<ForegroundGroup> {
     let draw_y = anim.pos_y.position() as f32;
-    let line_x_off = if has_duet && line.is_duet_right {
-        content_w * 0.15
-    } else {
-        0.0
-    };
+    let line_x_off = cached.line_x;
 
     let snapshot = gtk::Snapshot::new();
     let origin = graphene::Point::new(h_pad, draw_y);
@@ -897,7 +890,7 @@ fn capture_single_line_group(
         0.0
     };
     let line_spacing_pad = main_font_px * LINE_PAD_EM;
-    let bg_gap = main_font_px * 0.22;
+    let bg_gap = cached.bg_extra_height - cached.bg_height;
 
     // 背景人声几何计算（bgSlideY + bgScale）
     let slide_y = anim.bg_slide_y.position() as f32;
@@ -984,7 +977,7 @@ fn capture_single_line_group(
     }
     cur_y += cached.main_height;
 
-    // 翻译与音译副行（位于同一 Screen 混合通道内，保持柔和次要层次）
+    // 翻译与音译副行（位于同一加色合成通道内，保持柔和次要层次）
     if show_translations {
         let sub_alpha_factor = compute_secondary_line_alpha(
             anim.main_anim.bright_mix as f32,

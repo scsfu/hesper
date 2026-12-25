@@ -39,7 +39,7 @@ const MAX_FRAME_DELTA_SECS: f64 = 0.25;
 const ISOLATION_TONE_KNEE_L: f32 = 0.42;
 
 /// Isolation OkLab `L` 渐近上限：使纯白封面映射到 `L ≈ 0.533` (sRGB `≈ 0.44`)，
-/// 在不叠加任何暗色遮罩的前提下，确保白字 GSK `Screen` 混合仍具备充足对比度。
+/// 在不叠加任何暗色遮罩的前提下，确保白字加色混合仍具备充足对比度。
 const ISOLATION_TONE_MAX_L: f32 = 0.56;
 
 const DAMPING_TIME_SECS: f64 = 0.35;
@@ -50,7 +50,7 @@ const PALETTE_TRANSITION_SECS: f64 = 1.0;
 /// 仅作用于 Isolation 停靠点的 C¹ OkLab 高光滚降（不触碰 Mesh 或全局层）。
 ///
 /// 上游 AMLL `isolation.frag.glsl:118-120` 刻意不压暗纯白封面（`L = 1.0`），
-/// 依赖外层 `#00000060` 容器或常规混合；而 GSK `Screen(white, white) = 1.0` 会完全
+/// 依赖外层 `#00000060` 容器或常规混合；而 白底上的加色混合 会完全
 /// 淹没歌词。本函数在 `L <= 0.42` 保持恒等，在 `L > 0.42` 以切线连续的双曲肩部平滑
 /// 压至 `< 0.56`，同时保留高光色相层次并适度收敛色度防止出界削顶。
 #[inline]
@@ -590,7 +590,7 @@ impl FluidBackground {
         {
             mesh.render(self.mesh_time_ms, width, height, &mut self.pixel_buf);
             // AMLL composites the FBO using SRC_ALPHA. Flatten once over black
-            // so the lyrics Screen pass cannot double-compose the 0.95 alpha
+            // so the additive lyrics pass cannot double-compose the 0.95 alpha
             // over the underlying fullscreen copy and leave a visible seam.
             for pixel in self.pixel_buf.as_chunks_mut::<4>().0 {
                 let alpha = u16::from(pixel[3]);
@@ -978,14 +978,14 @@ mod tests {
     }
 
     #[test]
-    fn isolation_bright_white_cover_stays_readable_for_screen_blend() {
+    fn isolation_bright_white_cover_stays_readable_for_additive_blend() {
         // Dark stops remain untouched below the highlight knee (0.42).
         let dark = srgb_to_oklab(RgbaColor::rgb(0.08, 0.10, 0.14));
         assert!(dark[0] < ISOLATION_TONE_KNEE_L);
         assert_eq!(tone_map_isolation_oklab(dark), dark);
 
         // Pure white album cover must be smoothly rolled off below 0.56 OkLab L
-        // so white Screen-blended lyrics maintain strong contrast without any scrim.
+        // so additive lyrics maintain strong contrast without any scrim.
         let white_mapped = tone_map_isolation_oklab(srgb_to_oklab(RgbaColor::rgb(1.0, 1.0, 1.0)));
         assert!(white_mapped[0] <= ISOLATION_TONE_MAX_L);
         assert!(white_mapped[0] >= 0.50);
@@ -1022,14 +1022,14 @@ mod tests {
         assert!(max_ch <= 135, "white cover too bright: max_ch={max_ch}");
         assert!(
             mean_luma <= 0.50,
-            "white cover mean luma too high for Screen lyrics: {mean_luma:.3}"
+            "white cover mean luma too high for additive lyrics: {mean_luma:.3}"
         );
-        // Screen(0.92, mean_luma) vs mean_luma keeps clear separation (>= 0.45 sRGB delta).
-        let screen_fg = 0.92 + mean_luma - 0.92 * mean_luma;
+        // Active ink at 85% opacity keeps at least 0.45 sRGB contrast.
+        let sung = (0.92 * 0.85 + mean_luma).min(1.0);
         assert!(
-            screen_fg - mean_luma >= 0.45,
-            "Screen lyric contrast delta too low: {:.3}",
-            screen_fg - mean_luma
+            sung - mean_luma >= 0.45,
+            "Additive lyric contrast delta too low: {:.3}",
+            sung - mean_luma
         );
 
         // Two distinct bright pastel stops remain strictly distinct and monotonic.

@@ -21,7 +21,7 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
 use crate::fluid::FluidBackground;
-use crate::fluid_view::FluidBackgroundView;
+use crate::fluid_view::{FluidBackgroundView, composite_additive};
 use crate::interlude::InterludeDotsState;
 use crate::layout_engine::{LineAnimEntry, LyricsLayoutEngine};
 use crate::metrics::{
@@ -37,27 +37,19 @@ use crate::timeline::{
 };
 use crate::ttml::ParsedLyrics;
 
-const AUTO_ALIGN_RESUME_DELAY_US: i64 = 1_500_000;
+// AMLL base/scroll.ts ends a wheel burst after 150 ms, then allows
+// auto-alignment after another 500 ms. One frame-clock deadline covers both.
+const WHEEL_IDLE_TIMEOUT_US: i64 = 150_000;
+const AUTO_ALIGN_RESUME_DELAY_US: i64 = 500_000;
 const BRIGHTNESS_WINDOW_LINES: usize = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LyricFollow {
-    Playback,
-    Browsing,
-    ReturningAt(i64),
-}
-
-impl LyricFollow {
-    fn manual(pointer_inside: bool, now_us: i64) -> Self {
-        if pointer_inside {
-            Self::Browsing
-        } else {
-            Self::ReturningAt(now_us + AUTO_ALIGN_RESUME_DELAY_US)
-        }
-    }
-
-    fn awaiting_return(self) -> bool {
-        matches!(self, Self::ReturningAt(_))
+fn scroll_pixels(unit: gdk::ScrollUnit, dy: f64) -> f64 {
+    // Chromium on Linux delivers one detent as 120 DOM_DELTA_PIXEL units
+    // (ui/events/event.cc). AMLL consumes that delta as-is. Its ×50 fallback
+    // is for DOM line/page events. GDK normalizes wheel detents to 1.0.
+    match unit {
+        gdk::ScrollUnit::Wheel => dy * 120.0,
+        _ => dy,
     }
 }
 
@@ -88,7 +80,6 @@ pub struct LyricsRenderLayer {
 struct LyricsBlendBackdrop {
     texture: gdk::MemoryTexture,
     bounds: graphene::Rect,
-    mode: gsk::BlendMode,
     shared: Option<glib::WeakRef<FluidBackgroundView>>,
 }
 
@@ -127,9 +118,8 @@ impl LyricsRenderLayer {
         } else {
             self.viewport
         };
-        snapshot.push_clip(&clip);
+        let draw = |s: &gtk::Snapshot| self.foreground.snapshot(s, opacity, fade_blur_px);
         if let Some(backdrop) = backdrop {
-            snapshot.push_blend(backdrop.mode);
             // A retained foreground can outlive the live widget on fade-out.
             // Keep its blend sample in sync with the fluid background below.
             let current = if opacity < 1.0 {
@@ -141,17 +131,18 @@ impl LyricsRenderLayer {
             } else {
                 None
             };
-            snapshot.append_texture(
-                current.as_ref().unwrap_or(&backdrop.texture),
-                &backdrop.bounds,
+            let texture = current.as_ref().unwrap_or(&backdrop.texture);
+            composite_additive(
+                snapshot,
+                &clip,
+                |s| s.append_texture(texture, &backdrop.bounds),
+                draw,
             );
+        } else {
+            snapshot.push_clip(&clip);
+            draw(snapshot);
             snapshot.pop();
         }
-        self.foreground.snapshot(snapshot, opacity, fade_blur_px);
-        if backdrop.is_some() {
-            snapshot.pop();
-        }
-        snapshot.pop();
     }
 }
 
@@ -186,9 +177,10 @@ mod imp {
         pub(super) max_scroll: Cell<f64>,
         pub(super) focal_top_y: Cell<f64>,
         pub(super) focal_anchor_offset: Cell<f64>,
-        pub(super) follow: Cell<LyricFollow>,
+        pub(super) resume_follow_at_us: Cell<Option<i64>>,
 
         pub(super) pointer_y: Cell<Option<f64>>,
+        pub(super) hover_idle: Cell<bool>,
         pub(super) hover_intensity: Cell<f32>,
         pub(super) hovered_line: Cell<Option<usize>>,
         pub(super) transition_until_us: Cell<i64>,
@@ -233,9 +225,10 @@ mod imp {
                 max_scroll: Cell::new(0.0),
                 focal_top_y: Cell::new(0.0),
                 focal_anchor_offset: Cell::new(0.0),
-                follow: Cell::new(LyricFollow::Playback),
+                resume_follow_at_us: Cell::new(None),
 
                 pointer_y: Cell::new(None),
+                hover_idle: Cell::new(false),
                 hover_intensity: Cell::new(0.0),
                 hovered_line: Cell::new(None),
                 transition_until_us: Cell::new(0),
@@ -281,9 +274,9 @@ mod imp {
             let scroll_ctrl =
                 gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             let view_weak = obj.downgrade();
-            scroll_ctrl.connect_scroll(move |_, _dx, dy| {
+            scroll_ctrl.connect_scroll(move |controller, _dx, dy| {
                 if let Some(view) = view_weak.upgrade() {
-                    view.handle_scroll_delta(dy);
+                    view.handle_scroll_delta(controller.unit(), dy);
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
@@ -346,7 +339,8 @@ mod imp {
             // Hiding the slot can remove it from hit testing without a leave
             // event. Clear pointer feedback before the next map.
             self.pointer_y.set(None);
-            if self.follow.replace(LyricFollow::Playback) != LyricFollow::Playback {
+            self.hover_idle.set(false);
+            if self.resume_follow_at_us.take().is_some() {
                 self.scroll_offset.set(0.0);
             }
             self.hover_intensity.set(0.0);
@@ -416,24 +410,23 @@ mod imp {
                         return;
                     }
                     if let Some((texture, bounds)) = &shared_tex_and_rect {
-                        snapshot.push_clip(&viewport_bounds);
-                        snapshot.push_blend(gsk::BlendMode::Screen);
-                        snapshot.append_texture(texture, bounds);
-                        snapshot.pop();
-                        snapshot.append_node(node);
-                        snapshot.pop();
-                        snapshot.pop();
+                        composite_additive(
+                            snapshot,
+                            &viewport_bounds,
+                            |s| s.append_texture(texture, bounds),
+                            |s| s.append_node(node),
+                        );
                         return;
                     }
                 }
             }
             self.static_foreground.take();
 
-            let use_screen_blend = blend_plus_lighter
+            let use_plus_lighter = blend_plus_lighter
                 && (external_blend
                     || shared_tex_and_rect.is_some()
                     || self.render_background.get());
-            let colors = build_lyrics_color_set(&palette, use_screen_blend);
+            let colors = build_lyrics_color_set(&palette, use_plus_lighter);
 
             let lyrics_opt = self.lyrics.borrow().clone();
             let pango_ctx = widget.pango_context();
@@ -442,7 +435,7 @@ mod imp {
             // 纯音乐 / 无歌词居中占位分支（不施加顶底羽化遮罩）
             if !lyrics_opt.as_deref().is_some_and(|l| !l.lines.is_empty()) {
                 self.render_layer.take();
-                if !use_screen_blend
+                if !use_plus_lighter
                     && !external_blend
                     && shared_bg.is_none()
                     && self.render_background.get()
@@ -458,29 +451,31 @@ mod imp {
                 let ox = ((width - pw) * 0.5).max(16.0);
                 let oy = (height * 0.46 - ph * 0.5).max(16.0);
 
-                if use_screen_blend && !external_blend {
-                    snapshot.push_clip(&viewport_bounds);
-                    snapshot.push_blend(gsk::BlendMode::Screen);
-                    self.append_blend_backdrop(snapshot, &shared_tex_and_rect, &viewport_bounds);
-                    snapshot.pop();
-                }
-
                 if let Some(ref placeholder) = engine.placeholder_layout {
-                    snapshot.save();
-                    snapshot.translate(&graphene::Point::new(ox, oy));
-                    let c = gdk::RGBA::new(
-                        colors.active.red(),
-                        colors.active.green(),
-                        colors.active.blue(),
-                        (colors.active.alpha() * 0.72).clamp(0.0, 1.0),
-                    );
-                    snapshot.append_layout(placeholder, &c);
-                    snapshot.restore();
-                }
-
-                if use_screen_blend && !external_blend {
-                    snapshot.pop();
-                    snapshot.pop();
+                    let draw = |s: &gtk::Snapshot| {
+                        s.save();
+                        s.translate(&graphene::Point::new(ox, oy));
+                        let mut c = colors.active;
+                        c.set_alpha(c.alpha() * 0.72);
+                        s.append_layout(placeholder, &c);
+                        s.restore();
+                    };
+                    if use_plus_lighter && !external_blend {
+                        composite_additive(
+                            snapshot,
+                            &viewport_bounds,
+                            |s| {
+                                self.append_blend_backdrop(
+                                    s,
+                                    &shared_tex_and_rect,
+                                    &viewport_bounds,
+                                )
+                            },
+                            draw,
+                        );
+                    } else {
+                        draw(snapshot);
+                    }
                 }
                 drop(engine);
                 drop(palette);
@@ -619,8 +614,7 @@ mod imp {
                 (1.0, 1.0)
             };
 
-            let backdrop = if use_screen_blend && !external_blend {
-                let mode = gsk::BlendMode::Screen;
+            let backdrop = if use_plus_lighter && !external_blend {
                 let (texture, bounds) = shared_tex_and_rect.unwrap_or_else(|| {
                     (
                         self.fluid_bg.borrow_mut().ensure_texture().clone(),
@@ -630,7 +624,6 @@ mod imp {
                 Some(LyricsBlendBackdrop {
                     texture,
                     bounds,
-                    mode,
                     shared: shared_bg.as_ref().map(ObjectExt::downgrade),
                 })
             } else {
@@ -751,7 +744,7 @@ impl LyricsView {
         imp.interlude_dots.borrow_mut().clear_interlude(true);
         imp.clock_tracker.borrow_mut().reset();
         imp.scroll_offset.set(0.0);
-        imp.follow.set(LyricFollow::Playback);
+        imp.resume_follow_at_us.set(None);
         imp.hovered_line.set(None);
         imp.last_effective_ms.set(0.0);
         imp.last_tick_mono_us.set(None);
@@ -863,7 +856,7 @@ impl LyricsView {
             // frame its active line, surrounding blur, and intro dots.
             timeline.sync(now_ms.max(0.0) as u64, true);
         }
-        if imp.follow.get() == LyricFollow::Playback {
+        if imp.resume_follow_at_us.get().is_none() {
             imp.focus_ctrl.borrow_mut().reset();
         }
         imp.interlude_dots.borrow_mut().clear_interlude(true);
@@ -961,8 +954,8 @@ impl LyricsView {
         self.imp().blend_plus_lighter.get()
     }
 
-    /// 启用由公共父容器驱动的 GSK `Screen` 混合合成（零 CPU 背景纹理拷贝/回读）。
-    /// 开启后 `LyricsView` 仅渲染前景歌词（保留 Screen 配色校准与静态前景节点缓存），
+    /// 启用由公共父容器驱动的 GSK `plus-lighter` 混合合成（零 CPU 背景纹理拷贝/回读）。
+    /// 开启后 `LyricsView` 仅渲染前景歌词（保留 plus-lighter 配色校准与静态前景节点缓存），
     /// 且不再调用 `FluidBackgroundView::ensure_texture_clone()`。
     pub fn set_external_blend_mode(&self, enabled: bool) {
         if self.imp().external_blend_mode.replace(enabled) != enabled {
@@ -1109,40 +1102,38 @@ impl LyricsView {
         let hit = viewport_y.and_then(|y| imp.engine.borrow().hit_test(y).map(|(idx, _)| idx));
         let hovering = viewport_y.is_some();
         let entered_or_left = imp.pointer_y.replace(viewport_y).is_some() != hovering;
-        if entered_or_left && imp.follow.get() != LyricFollow::Playback {
-            imp.follow
-                .set(LyricFollow::manual(hovering, glib::monotonic_time()));
-        }
-        if imp.hovered_line.replace(hit) != hit || entered_or_left {
+        let was_idle = imp.hover_idle.replace(false);
+        if imp.hovered_line.replace(hit) != hit || entered_or_left || was_idle {
             self.sync_tick_state();
             self.queue_foreground();
         }
     }
 
     fn reading_target(&self) -> f32 {
+        // The manual scroll anchor may outlive the pointer. Only actual
+        // hover keeps lyrics clear, so leaving starts the fade immediately.
         let imp = self.imp();
-        if imp.pointer_y.get().is_some() || imp.follow.get() != LyricFollow::Playback {
-            1.0
-        } else {
-            0.0
-        }
+        f32::from(imp.pointer_y.get().is_some() && !imp.hover_idle.get())
     }
 
-    fn handle_scroll_delta(&self, dy: f64) {
+    fn handle_scroll_delta(&self, unit: gdk::ScrollUnit, dy: f64) {
+        if dy == 0.0 || !dy.is_finite() {
+            return;
+        }
         let imp = self.imp();
         let engine = imp.engine.borrow();
         let Some(lyrics) = engine.processed.as_ref().filter(|p| !p.lines.is_empty()) else {
             return;
         };
         if !lyrics.is_unsynced {
-            imp.follow.set(LyricFollow::manual(
-                imp.pointer_y.get().is_some(),
-                glib::monotonic_time(),
+            imp.hover_idle.set(false);
+            imp.resume_follow_at_us.set(Some(
+                glib::monotonic_time() + WHEEL_IDLE_TIMEOUT_US + AUTO_ALIGN_RESUME_DELAY_US,
             ));
         }
         drop(engine);
 
-        let step = if dy.abs() < 4.0 { dy * 50.0 } else { dy };
+        let step = scroll_pixels(unit, dy);
         let next =
             (imp.scroll_offset.get() + step).clamp(imp.min_scroll.get(), imp.max_scroll.get());
         imp.scroll_offset.set(next);
@@ -1161,7 +1152,7 @@ impl LyricsView {
         let hit = imp.engine.borrow().hit_test(viewport_y);
         if let Some((_idx, target_ms)) = hit {
             imp.scroll_offset.set(0.0);
-            imp.follow.set(LyricFollow::Playback);
+            imp.resume_follow_at_us.set(None);
             // The line carries lyric time. The player expects audio time.
             self.emit_seek_requested(
                 target_ms.saturating_add_signed(-i64::from(imp.offset_ms.get())),
@@ -1201,7 +1192,7 @@ impl LyricsView {
                     && (anims_moving
                         || hover_moving
                         || interlude_moving
-                        || imp.follow.get().awaiting_return()
+                        || imp.resume_follow_at_us.get().is_some()
                         || in_transition))
                 || bg_animating);
 
@@ -1261,13 +1252,18 @@ impl LyricsView {
         let bg_changed = imp.render_background.get()
             && imp.fluid_bg.borrow_mut().step(dt_secs, now_us, is_playing);
 
-        // Only a pointer exit starts the countdown. An audio clock re-anchor
-        // (including pause/resume) must not interrupt manual browsing.
-        let resume_follow =
-            matches!(imp.follow.get(), LyricFollow::ReturningAt(deadline) if now_us >= deadline);
+        // A stationary pointer (or a missed leave) must not hold the manual
+        // anchor or a fully sharp foreground forever. Keep its coordinates
+        // so another wheel burst can re-arm hover without a motion event.
+        let resume_follow = imp
+            .resume_follow_at_us
+            .get()
+            .is_some_and(|deadline| now_us >= deadline);
         if resume_follow {
-            imp.follow.set(LyricFollow::Playback);
+            imp.resume_follow_at_us.set(None);
             imp.scroll_offset.set(0.0);
+            imp.hover_idle.set(imp.pointer_y.get().is_some());
+            imp.hovered_line.set(None);
         }
 
         // 4. 推进时间线并在状态变化或长间隔恢复时刷新排版目标
@@ -1330,7 +1326,10 @@ impl LyricsView {
 
         let hover_moved = imp.hover_intensity.get() != prev_hover;
         // Rows move under a stationary pointer during scrolling and follow.
-        if !is_unsynced && let Some(y) = imp.pointer_y.get() {
+        if !is_unsynced
+            && !imp.hover_idle.get()
+            && let Some(y) = imp.pointer_y.get()
+        {
             let hit = imp.engine.borrow().hit_test(y).map(|(idx, _)| idx);
             imp.hovered_line.set(hit);
         }
@@ -1411,7 +1410,7 @@ impl LyricsView {
             || hover_moved
             || hover_pending
             || bg_still_animating
-            || imp.follow.get().awaiting_return()
+            || imp.resume_follow_at_us.get().is_some()
             || glib::monotonic_time() < imp.transition_until_us.get()
         {
             glib::ControlFlow::Continue
@@ -1529,7 +1528,7 @@ impl LyricsView {
             &snap,
             line_count,
             FocusResolveFlags {
-                is_auto_align_suspended: imp.follow.get() != LyricFollow::Playback,
+                is_auto_align_suspended: imp.resume_follow_at_us.get().is_some(),
                 has_bottom_content: false,
                 can_display_interlude,
             },
@@ -1831,8 +1830,8 @@ mod tests {
             let received = Rc::clone(&requested);
             view.connect_seek_requested(move |ms| received.set(Some(ms)));
             view.handle_pointer_motion(Some(320.0));
-            assert_eq!(imp.follow.get(), LyricFollow::Playback);
-            view.handle_scroll_delta(1.0);
+            assert_eq!(imp.resume_follow_at_us.get(), None);
+            view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 1.0);
             let scroll = imp.scroll_offset.get();
             assert!(scroll > 0.0);
             imp.timeline.borrow_mut().sync(5000, true);
@@ -1844,7 +1843,7 @@ mod tests {
             drop(engine);
             view.handle_click(click_y);
             assert_eq!(requested.get(), Some(8000));
-            assert_eq!(imp.follow.get(), LyricFollow::Playback);
+            assert_eq!(imp.resume_follow_at_us.get(), None);
             assert_eq!(imp.scroll_offset.get(), 0.0);
             imp.timeline.borrow_mut().sync(8000, true);
             view.sync_timeline_and_layout(LayoutReason::Seek, true, 8000.0);
@@ -1853,51 +1852,100 @@ mod tests {
     }
 
     #[test]
+    fn wheel_units_and_surface_pixels_keep_their_own_scale() {
+        for dy in [-5.0, -1.0, -0.25, 0.25, 1.0, 3.99, 4.0, 5.0] {
+            assert_eq!(scroll_pixels(gdk::ScrollUnit::Wheel, dy), dy * 120.0);
+            assert_eq!(scroll_pixels(gdk::ScrollUnit::Surface, dy), dy);
+        }
+    }
+
+    fn mapped_paused_view() -> (gtk::Window, LyricsView) {
+        // Enough rows for a whole wheel detent without hitting the bottom.
+        let view = test_lyrics_view(
+            "<tt><body><div>\
+             <p begin='0s' end='4s'>Active</p><p begin='4s' end='8s'>Next</p>\
+             <p begin='8s' end='12s'>Later</p><p begin='12s' end='16s'>More</p>\
+             <p begin='16s' end='20s'>Last</p></div></body></tt>",
+            2000,
+        );
+        view.set_can_target(false);
+        let window = gtk::Window::builder()
+            .default_width(560)
+            .default_height(800)
+            .opacity(0.0)
+            .child(&view)
+            .build();
+        window.set_visible(true);
+        wait_for_frame(&|| view.is_mapped() && view.width() > 0);
+        (window, view)
+    }
+
+    #[test]
+    fn scrolling_then_leaving_restores_depth_before_follow_resumes() {
+        crate::run_gtk_test(|| {
+            let (window, view) = mapped_paused_view();
+            let imp = view.imp();
+            let before = depth(&view);
+            let blurred_rows = before.radii.len() + before.textures;
+            assert!(blurred_rows >= 2);
+            view.handle_pointer_motion(Some(0.0));
+            wait_for_frame(&|| imp.hover_intensity.get() == 1.0);
+            view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 1.0);
+            assert_eq!(imp.scroll_offset.get(), 120.0);
+            assert_eq!(depth(&view), Depth::default());
+            view.clear_pointer_hover();
+            assert_eq!(
+                view.reading_target(),
+                0.0,
+                "leave must restore depth even during the return delay"
+            );
+            wait_for_frame(&|| imp.hover_intensity.get() < 0.8);
+            assert!(imp.hover_intensity.get() > 0.0);
+            assert!(!depth(&view).radii.is_empty());
+            assert!(imp.resume_follow_at_us.get().is_some());
+            assert_eq!(imp.scroll_offset.get(), 120.0);
+            wait_for_frame(&|| imp.resume_follow_at_us.get().is_none());
+            wait_for_frame(&|| imp.tick_id.borrow().is_none());
+            assert_eq!(imp.scroll_offset.get(), 0.0);
+            assert_eq!(imp.hover_intensity.get(), 0.0);
+            let restored = depth(&view);
+            assert_eq!(restored.radii.len() + restored.textures, blurred_rows);
+            window.close();
+        });
+    }
+
+    #[test]
     fn inactive_depth_settles_after_paused_scroll_and_rapid_hover_reversal() {
         crate::run_gtk_test(|| {
-            let view = test_lyrics_view(TIMED, 2000);
-            view.set_can_target(false);
-            let window = gtk::Window::builder()
-                .default_width(560)
-                .default_height(800)
-                .opacity(0.0)
-                .child(&view)
-                .build();
-            window.set_visible(true);
+            let (window, view) = mapped_paused_view();
             let imp = view.imp();
-            wait_for_frame(&|| view.is_mapped() && view.width() > 0);
-            let _ = depth(&view);
             view.handle_pointer_motion(Some(0.0));
-            view.handle_scroll_delta(1.0);
-            assert!(imp.scroll_offset.get() > 0.0);
-            assert_eq!(imp.follow.get(), LyricFollow::Browsing);
-            // A held pointer does not require permanent ticks while paused.
-            wait_for_frame(&|| imp.tick_id.borrow().is_none());
-            assert_eq!(imp.hover_intensity.get(), 1.0);
-            assert_eq!(depth(&view), Depth::default());
-            let before_leave = glib::monotonic_time();
-            view.clear_pointer_hover();
-            let LyricFollow::ReturningAt(deadline) = imp.follow.get() else {
-                panic!("missing return delay")
-            };
-            assert!(deadline >= before_leave + 1_500_000);
-            view.handle_pointer_motion(Some(0.0));
-            assert_eq!(imp.follow.get(), LyricFollow::Browsing);
-            view.clear_pointer_hover();
+            view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 1.0);
+            let first_deadline = imp.resume_follow_at_us.get().unwrap();
+            wait_for_frame(&|| imp.hover_intensity.get() == 1.0);
+            let before_scroll = glib::monotonic_time();
+            view.handle_scroll_delta(gdk::ScrollUnit::Surface, -0.5);
+            assert_eq!(imp.scroll_offset.get(), 119.5);
+            let deadline = imp.resume_follow_at_us.get().unwrap();
+            assert!(deadline > first_deadline && deadline >= before_scroll + 650_000);
+            view.handle_scroll_delta(gdk::ScrollUnit::Surface, 0.0);
+            assert_eq!(imp.resume_follow_at_us.get(), Some(deadline));
+            // Even without leave, the last wheel input starts a bounded
+            // cooldown. Paused views must keep ticking through the return.
             let previous = imp.engine.borrow().anims[0].pos_y.position();
-            imp.follow
-                .set(LyricFollow::ReturningAt(glib::monotonic_time()));
-            wait_for_frame(&|| imp.follow.get() == LyricFollow::Playback);
+            wait_for_frame(&|| imp.resume_follow_at_us.get().is_none());
             let engine = imp.engine.borrow();
             assert!(engine.anims[0].pos_y.is_moving());
             assert!(engine.anims[0].pos_y.target() > previous);
             drop(engine);
             assert_eq!(imp.scroll_offset.get(), 0.0);
             wait_for_frame(&|| imp.hover_intensity.get() < 0.8);
-            view.handle_pointer_motion(Some(0.0));
+            view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 0.25);
+            assert_eq!(view.reading_target(), 1.0);
             wait_for_frame(&|| imp.hover_intensity.get() > 0.9);
             view.clear_pointer_hover();
             wait_for_frame(&|| imp.hover_intensity.get() < 0.6);
+            wait_for_frame(&|| imp.resume_follow_at_us.get().is_none());
             view.handle_pointer_motion(Some(0.0));
             wait_for_frame(&|| imp.tick_id.borrow().is_none());
             assert_eq!(imp.hover_intensity.get(), 1.0);
@@ -2068,7 +2116,7 @@ mod tests {
             let warm = depth(&view);
             assert_eq!(warm.textures, 1, "one texture bake per frame");
             assert_eq!(warm.radii, &before.radii[..1]);
-            view.handle_scroll_delta(1.0);
+            view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 1.0);
             for _ in 0..6 {
                 imp.latency_tracker.borrow_mut().record(5.0);
             }
@@ -2099,8 +2147,8 @@ mod tests {
             let view = test_lyrics_view("<tt><body><div><p>One</p><p>Two</p></div></body></tt>", 0);
             assert_eq!(depth(&view), Depth::default());
             view.handle_pointer_motion(Some(48.0));
-            view.handle_scroll_delta(1.0);
-            assert_eq!(view.imp().follow.get(), LyricFollow::Playback);
+            view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 1.0);
+            assert_eq!(view.imp().resume_follow_at_us.get(), None);
             assert_eq!(depth(&view), Depth::default());
         });
     }
@@ -2167,11 +2215,11 @@ mod tests {
     }
 
     #[test]
-    fn external_blend_mode_skips_cpu_texture_clone_and_composites_screen() {
+    fn external_blend_mode_skips_cpu_texture_clone_and_composites_additively() {
         crate::run_gtk_test(|| {
             let bg = FluidBackgroundView::new();
             let view = test_lyrics_view(
-                "<tt><body><div><p begin='0s' end='4s'>Hello Screen</p></div></body></tt>",
+                "<tt><body><div><p begin='0s' end='4s'>Hello plus-lighter</p></div></body></tt>",
                 1_000,
             );
             view.bind_shared_background(&bg);
@@ -2209,45 +2257,20 @@ mod tests {
             assert!(empty_snap.to_node().is_some());
             assert_eq!(bg.texture_clone_count(), 0);
 
-            // Common-parent Screen blend composition wraps foreground over background node.
+            // Common-parent plus-lighter blend composition wraps foreground over background node.
             let bounds = graphene::Rect::new(0.0, 0.0, 560.0, 800.0);
             let bg_only = gtk::Snapshot::new();
             bg_only.append_color(&gdk::RGBA::new(0.1, 0.2, 0.4, 1.0), &bounds);
             let bg_node = bg_only.to_node();
 
             let composed = gtk::Snapshot::new();
-            crate::composite_screen_blend_node(&composed, &bounds, bg_node.as_ref(), true, |s| {
+            crate::composite_lyrics_node(&composed, &bounds, bg_node.as_ref(), true, |s| {
                 if let Some(fg) = &fg_node {
                     s.append_node(fg);
                 }
             });
             let root = composed.to_node().expect("composed render node");
-            assert!(
-                node_contains_blend(&root, gsk::BlendMode::Screen),
-                "expected Screen BlendNode in composed tree"
-            );
+            assert!(String::from_utf8_lossy(root.serialize().as_ref()).contains("cross-fade {"));
         });
-    }
-
-    fn node_contains_blend(node: &gsk::RenderNode, target: gsk::BlendMode) -> bool {
-        if let Some(blend) = node.downcast_ref::<gsk::BlendNode>() {
-            if blend.blend_mode() == target {
-                return true;
-            }
-            return node_contains_blend(&blend.bottom_child(), target)
-                || node_contains_blend(&blend.top_child(), target);
-        }
-        if let Some(container) = node.downcast_ref::<gsk::ContainerNode>() {
-            for i in 0..container.n_children() {
-                if node_contains_blend(&container.child(i), target) {
-                    return true;
-                }
-            }
-        } else if let Some(clip) = node.downcast_ref::<gsk::ClipNode>() {
-            return node_contains_blend(&clip.child(), target);
-        } else if let Some(tf) = node.downcast_ref::<gsk::TransformNode>() {
-            return node_contains_blend(&tf.child(), target);
-        }
-        false
     }
 }

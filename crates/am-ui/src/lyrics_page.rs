@@ -1040,7 +1040,7 @@ mod scene_imp {
                     Some((layer, opacity, bounds))
                 });
 
-            let use_screen_blend = imp
+            let use_plus_lighter = imp
                 .lyrics_slot
                 .first_child()
                 .and_downcast::<LyricsView>()
@@ -1052,11 +1052,11 @@ mod scene_imp {
                 } else {
                     LyricsFade::Defocus
                 };
-                am_lyrics::composite_screen_blend_node(
+                am_lyrics::composite_lyrics_node(
                     snapshot,
                     &bounds,
                     bg_node.as_ref(),
-                    use_screen_blend,
+                    use_plus_lighter,
                     |s| {
                         s.save();
                         s.translate(&body_offset);
@@ -1738,7 +1738,7 @@ impl HesperLyricsPage {
         self.sync_seek_tick_state();
     }
 
-    /// 将 [`LyricsView`] 挂载进歌词区，并绑定外层共享 `FluidBackgroundView` 以启用 `Screen` 融合。
+    /// 将 [`LyricsView`] 挂载进歌词区，并绑定外层共享 `FluidBackgroundView` 以启用 `plus-lighter` 融合。
     pub fn mount_lyrics_view(&self, lv: &LyricsView) {
         if let Some(bg) = self.imp().fluid_bg.get() {
             lv.bind_shared_background(bg);
@@ -2788,7 +2788,7 @@ impl HesperLyricsPage {
         };
         self.set_lyrics_visibility_transition(true);
         // Wide Vulkan transitions miss vblank when the animated line blur feeds
-        // the screen/multiply pass. Keep the normal depth and fade directly
+        // the additive pass. Keep the normal depth and fade directly
         // over the shared backdrop until the transition has settled.
         body.vulkan_fade.set(
             !self.is_narrow()
@@ -3519,9 +3519,12 @@ mod tests {
                 .map(|index| assert_line_blurs(container.child(index), depth))
                 .sum();
         }
-        if let Some(blend) = node.downcast_ref::<gsk::BlendNode>() {
-            assert_eq!(assert_line_blurs(blend.bottom_child(), depth), 0);
-            return assert_line_blurs(blend.top_child(), depth);
+        if let Some(matrix) = node.downcast_ref::<gsk::ColorMatrixNode>() {
+            return assert_line_blurs(matrix.child(), depth);
+        }
+        if let Some(fade) = node.downcast_ref::<gsk::CrossFadeNode>() {
+            assert_eq!(assert_line_blurs(fade.start_child(), depth), 0);
+            return assert_line_blurs(fade.end_child(), depth);
         }
         if let Some(mask) = node.downcast_ref::<gsk::MaskNode>() {
             return assert_line_blurs(mask.source(), depth);
@@ -5344,7 +5347,7 @@ mod tests {
     }
 
     #[test]
-    fn common_parent_screen_blend_wires_external_mode_without_blending_chrome() {
+    fn common_parent_additive_blend_wires_external_mode_without_blending_chrome() {
         crate::run_gtk_test(|| {
             let page = HesperLyricsPage::new();
             let lyrics = LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
@@ -5355,7 +5358,7 @@ mod tests {
             let parsed = am_lyrics::parse_ttml(
                 r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
                 <body><div>
-                    <p begin="00:00.000" end="00:05.000">Screen blend test line</p>
+                    <p begin="00:00.000" end="00:05.000">additive blend test line</p>
                 </div></body>
                 </tt>"#,
             )
@@ -5386,7 +5389,7 @@ mod tests {
             for _ in 0..8 {
                 ctx.iteration(false);
             }
-            page.bind_snapshot(&playing_snapshot("screen-blend"));
+            page.bind_snapshot(&playing_snapshot("additive-blend"));
             page.set_has_lyrics(true);
             page.prepare_for_window_size(1280, 800);
             for _ in 0..4 {
@@ -5405,8 +5408,8 @@ mod tests {
                 .expect("lyrics page should produce a render node");
             let serialized = String::from_utf8_lossy(node.serialize().as_ref()).into_owned();
             assert!(
-                serialized.contains("blend {") && serialized.contains("screen"),
-                "expected common-parent Screen blend node in HesperLyricsPage snapshot (lyrics_slot_vis={}, last_frame_lyrics={}, gl_mesh={}, gl_avail={})",
+                serialized.contains("cross-fade {") && serialized.contains("color-matrix {"),
+                "expected common-parent additive blend node in HesperLyricsPage snapshot (lyrics_slot_vis={}, last_frame_lyrics={}, gl_mesh={}, gl_avail={})",
                 page.lyrics_slot().is_visible(),
                 page.imp()
                     .body_box
@@ -5433,7 +5436,7 @@ mod tests {
                     .as_ref()
                     .and_then(|f| f.lyrics.as_ref())
                     .is_some_and(|l| !String::from_utf8_lossy(l.node.serialize().as_ref())
-                        .contains("blend {")),
+                        .contains("cross-fade {")),
                 "retained LyricsLayer inside HesperLyricsBody must stay pure foreground"
             );
 
@@ -5448,35 +5451,8 @@ mod tests {
                 refreshed.to_node().unwrap().as_ptr(),
                 "background redraw did not reach the page"
             );
-            // Turning off blend_plus_lighter removes the Screen blend node cleanly.
-            fn count_screen_blends(node: &gsk::RenderNode) -> usize {
-                if let Some(b) = node.downcast_ref::<gsk::BlendNode>() {
-                    let here = usize::from(b.blend_mode() == gsk::BlendMode::Screen);
-                    return here
-                        + count_screen_blends(&b.bottom_child())
-                        + count_screen_blends(&b.top_child());
-                }
-                if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
-                    return (0..c.n_children())
-                        .map(|i| count_screen_blends(&c.child(i)))
-                        .sum();
-                }
-                if let Some(c) = node.downcast_ref::<gsk::ClipNode>() {
-                    return count_screen_blends(&c.child());
-                }
-                if let Some(t) = node.downcast_ref::<gsk::TransformNode>() {
-                    return count_screen_blends(&t.child());
-                }
-                if let Some(o) = node.downcast_ref::<gsk::OpacityNode>() {
-                    return count_screen_blends(&o.child());
-                }
-                0
-            }
-            assert_eq!(
-                count_screen_blends(&node),
-                1,
-                "expected exactly 1 Screen blend node"
-            );
+            // Turning off blend_plus_lighter removes the additive blend node cleanly.
+            assert_eq!(serialized.matches("cross-fade {").count(), 1);
 
             lyrics.set_blend_plus_lighter(false);
             assert!(!lyrics.blend_plus_lighter());
@@ -5484,11 +5460,9 @@ mod tests {
             win.snapshot_child(&page, &snap_off);
             let node_off = snap_off
                 .to_node()
-                .expect("lyrics page without screen blend should still render");
-            assert_eq!(
-                count_screen_blends(&node_off),
-                0,
-                "expected 0 Screen blend nodes when blend_plus_lighter is disabled"
+                .expect("lyrics page without additive blend should still render");
+            assert!(
+                !String::from_utf8_lossy(node_off.serialize().as_ref()).contains("cross-fade {")
             );
 
             win.close();

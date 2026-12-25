@@ -22,11 +22,12 @@ impl Default for SpringParams {
     }
 }
 
-/// AMLL 歌词组纵向滚动默认弹簧参数（`lyric-player/base/index.ts:187-191`）。
+/// SPlayer-Next `settings.ts` overrides the AMLL vertical spring. Its
+/// playback policy changes stiffness and damping but preserves this mass.
 pub const POS_Y_DEFAULT: SpringParams = SpringParams {
-    mass: 0.9,
+    mass: 1.0,
     damping: 15.0,
-    stiffness: 90.0,
+    stiffness: 100.0,
     soft: false,
 };
 
@@ -446,7 +447,11 @@ mod tests {
 
     #[test]
     fn pos_y_policy_matches_amll_curve() {
+        assert_eq!(POS_Y_DEFAULT.mass, 1.0);
+        assert_eq!(POS_Y_DEFAULT.damping, 15.0);
+        assert_eq!(POS_Y_DEFAULT.stiffness, 100.0);
         let seek = pos_y_spring_policy(true, false, Some(200.0), false);
+        assert_eq!(seek.mass, 1.0);
         assert_eq!(seek.stiffness, 90.0);
         assert_eq!(seek.damping, 15.0);
 
