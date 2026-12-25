@@ -539,6 +539,7 @@ mod body_imp {
         pub(super) from_frame: RefCell<Option<LyricsBodyFrame>>,
         pub(super) pending_animation: RefCell<Option<adw::SpringAnimation>>,
         pub(super) vulkan_fade: Cell<bool>,
+        pub(super) suppress_lyrics_draw: Cell<bool>,
         pub(super) progress: Cell<f64>,
     }
 
@@ -698,7 +699,9 @@ mod body_imp {
                 frame.lyrics_opacity =
                     from.lyrics_opacity + (frame.lyrics_opacity - from.lyrics_opacity) * progress;
             }
-            if let Some(lyrics) = &frame.lyrics {
+            if !self.suppress_lyrics_draw.get()
+                && let Some(lyrics) = &frame.lyrics
+            {
                 let fade = if self.vulkan_fade.get() {
                     LyricsFade::Foreground
                 } else {
@@ -1399,6 +1402,112 @@ mod imp {
             state.dragging_volume = false;
         }
 
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let page = self.obj();
+            let page_w = page.width() as f32;
+            let page_h = page.height() as f32;
+            if page_w <= 0.0 || page_h <= 0.0 {
+                return;
+            }
+            let Some(bg) = self.fluid_bg.get() else {
+                self.parent_snapshot(snapshot);
+                return;
+            };
+            if !self.body_box.imp().suppress_lyrics_draw.get() {
+                self.parent_snapshot(snapshot);
+                return;
+            }
+
+            // Capture FluidBackgroundView once through root_overlay so GtkGLArea emits
+            // a GPU GdkGLTexture node with zero CPU readback.
+            let bg_snap = gtk::Snapshot::new();
+            self.root_overlay.snapshot_child(bg, &bg_snap);
+            let bg_node = bg_snap.to_node();
+
+            // Capture foreground_box first so HesperLyricsBody refreshes last_frame when
+            // invalidated, while returning GTK's cached node on background-only ticks.
+            let fg_node = if self.foreground_box.is_visible() {
+                let fg_snap = gtk::Snapshot::new();
+                self.root_overlay
+                    .snapshot_child(&*self.foreground_box, &fg_snap);
+                fg_snap.to_node()
+            } else {
+                None
+            };
+
+            let page_bounds = graphene::Rect::new(0.0, 0.0, page_w, page_h);
+            let body_offset = self
+                .body_box
+                .compute_point(&*self.root_overlay, &graphene::Point::zero())
+                .filter(|pt| finite_render_point(*pt))
+                .unwrap_or_else(graphene::Point::zero);
+            let lyrics_draw = self
+                .body_box
+                .imp()
+                .last_frame
+                .borrow()
+                .as_ref()
+                .and_then(|frame| {
+                    let layer = frame.lyrics.clone()?;
+                    let opacity = frame.lyrics_opacity;
+                    if !opacity.is_finite() || opacity <= 0.0 {
+                        return None;
+                    }
+                    let slot_bounds = self
+                        .lyrics_slot
+                        .is_visible()
+                        .then(|| self.lyrics_slot.compute_bounds(&*self.root_overlay))
+                        .flatten();
+                    let bounds = slot_bounds
+                        .unwrap_or(page_bounds)
+                        .intersection(&page_bounds)
+                        .unwrap_or(page_bounds);
+                    Some((layer, opacity, bounds))
+                });
+
+            let use_screen_blend = self
+                .lyrics_slot
+                .first_child()
+                .and_downcast::<LyricsView>()
+                .is_some_and(|lv| lv.external_blend_mode() && lv.blend_plus_lighter());
+
+            if let Some((layer, opacity, bounds)) = lyrics_draw {
+                let fade = if self.body_box.imp().vulkan_fade.get() {
+                    LyricsFade::Foreground
+                } else {
+                    LyricsFade::Defocus
+                };
+                am_lyrics::composite_screen_blend_node(
+                    snapshot,
+                    &bounds,
+                    bg_node.as_ref(),
+                    use_screen_blend,
+                    |s| {
+                        s.save();
+                        s.translate(&body_offset);
+                        layer.snapshot(s, opacity, fade);
+                        s.restore();
+                    },
+                );
+            } else if let Some(node) = bg_node.as_ref() {
+                snapshot.append_node(node);
+            }
+
+            if let Some(node) = fg_node {
+                snapshot.append_node(node);
+            }
+
+            let bg_widget = bg.upcast_ref::<gtk::Widget>();
+            let fg_widget = self.foreground_box.upcast_ref::<gtk::Widget>();
+            let mut child_opt = self.root_overlay.first_child();
+            while let Some(child) = child_opt {
+                child_opt = child.next_sibling();
+                if child != *bg_widget && child != *fg_widget && child.is_visible() {
+                    self.root_overlay.snapshot_child(&child, snapshot);
+                }
+            }
+        }
+
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             if width <= 0 || height <= 0 {
                 return;
@@ -1466,12 +1575,8 @@ impl HesperLyricsPage {
         Self::default()
     }
 
-    /// 展开歌词页前同步预热流体背景纹理与左栏封面尺寸，避免切页动画第 2 帧二次重排跳变。
+    /// 展开歌词页前同步预热左栏封面尺寸，避免切页动画第 2 帧二次重排跳变。
     pub fn prepare_for_window_size(&self, width: i32, height: i32) {
-        let imp = self.imp();
-        if let Some(bg) = imp.fluid_bg.get() {
-            let _ = bg.ensure_texture_clone();
-        }
         if width > 0 && height > 0 {
             self.sync_layout_for_size(width, height);
         }
@@ -1592,6 +1697,8 @@ impl HesperLyricsPage {
     pub fn mount_lyrics_view(&self, lv: &LyricsView) {
         if let Some(bg) = self.imp().fluid_bg.get() {
             lv.bind_shared_background(bg);
+            lv.set_external_blend_mode(true);
+            self.imp().body_box.imp().suppress_lyrics_draw.set(true);
         } else {
             lv.set_render_background(false);
         }
@@ -5179,6 +5286,153 @@ mod tests {
             bar.bind_snapshot(&next_snap);
             assert_eq!(page.quality_badge_text(), "Atmos");
             assert_eq!(page.quality_badge_text(), bar.compact_badge_text());
+        });
+    }
+
+    #[test]
+    fn common_parent_screen_blend_wires_external_mode_without_blending_chrome() {
+        crate::run_gtk_test(|| {
+            let page = HesperLyricsPage::new();
+            let lyrics = LyricsView::new(Arc::new(am_core::AtomicClockStore::new()));
+            page.mount_lyrics_view(&lyrics);
+            assert!(lyrics.external_blend_mode());
+            assert!(page.imp().body_box.imp().suppress_lyrics_draw.get());
+
+            let parsed = am_lyrics::parse_ttml(
+                r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+                <body><div>
+                    <p begin="00:00.000" end="00:05.000">Screen blend test line</p>
+                </div></body>
+                </tt>"#,
+            )
+            .unwrap();
+            lyrics.set_lyrics(Some(Arc::new(parsed)));
+            lyrics.set_blend_plus_lighter(true);
+            page.set_palette(&DynamicPalette::default_dark());
+            page.set_has_lyrics(true);
+            let mut cover = [0u8; 32 * 32 * 4];
+            for (i, px) in cover.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *px = [(i * 7) as u8, 90, 220u8.wrapping_sub(i as u8), 255];
+            }
+            page.set_cover_mesh(Some(am_lyrics::CoverMesh::from_cover(&cover, 0)));
+            page.set_fluid_settings(am_core::FluidSettings {
+                engine: am_core::FluidEngine::Mesh,
+                frame_rate: am_core::FluidFrameRate::Fps60,
+                freeze_on_pause: true,
+            });
+
+            let win = gtk::Window::builder()
+                .default_width(1280)
+                .default_height(800)
+                .child(&page)
+                .build();
+            win.present();
+            let ctx = glib::MainContext::default();
+            for _ in 0..8 {
+                ctx.iteration(false);
+            }
+            page.bind_snapshot(&playing_snapshot("screen-blend"));
+            page.set_has_lyrics(true);
+            page.prepare_for_window_size(1280, 800);
+            for _ in 0..4 {
+                ctx.iteration(false);
+            }
+            page.allocate(1280, 800, -1, None);
+            if let Some(anim) = page.imp().poster_anim.borrow().clone() {
+                anim.skip();
+            }
+            page.allocate(1280, 800, -1, None);
+
+            let snap = gtk::Snapshot::new();
+            win.snapshot_child(&page, &snap);
+            let node = snap
+                .to_node()
+                .expect("lyrics page should produce a render node");
+            let serialized = String::from_utf8_lossy(node.serialize().as_ref()).into_owned();
+            assert!(
+                serialized.contains("blend {") && serialized.contains("screen"),
+                "expected common-parent Screen blend node in HesperLyricsPage snapshot (lyrics_slot_vis={}, last_frame_lyrics={}, gl_mesh={}, gl_avail={})",
+                page.lyrics_slot().is_visible(),
+                page.imp()
+                    .body_box
+                    .imp()
+                    .last_frame
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|f| f.lyrics.is_some()),
+                page.imp()
+                    .fluid_bg
+                    .get()
+                    .is_some_and(|b| b.is_using_gl_mesh()),
+                page.imp()
+                    .fluid_bg
+                    .get()
+                    .is_some_and(|b| b.is_gl_available()),
+            );
+            assert!(
+                page.imp()
+                    .body_box
+                    .imp()
+                    .last_frame
+                    .borrow()
+                    .as_ref()
+                    .and_then(|f| f.lyrics.as_ref())
+                    .is_some_and(|l| !String::from_utf8_lossy(l.node.serialize().as_ref())
+                        .contains("blend {")),
+                "retained LyricsLayer inside HesperLyricsBody must stay pure foreground"
+            );
+
+            // Turning off blend_plus_lighter removes the Screen blend node cleanly.
+            fn count_screen_blends(node: &gsk::RenderNode) -> usize {
+                if let Some(b) = node.downcast_ref::<gsk::BlendNode>() {
+                    let here = usize::from(b.blend_mode() == gsk::BlendMode::Screen);
+                    return here
+                        + count_screen_blends(&b.bottom_child())
+                        + count_screen_blends(&b.top_child());
+                }
+                if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+                    return (0..c.n_children())
+                        .map(|i| count_screen_blends(&c.child(i)))
+                        .sum();
+                }
+                if let Some(c) = node.downcast_ref::<gsk::ClipNode>() {
+                    return count_screen_blends(&c.child());
+                }
+                if let Some(t) = node.downcast_ref::<gsk::TransformNode>() {
+                    return count_screen_blends(&t.child());
+                }
+                if let Some(o) = node.downcast_ref::<gsk::OpacityNode>() {
+                    return count_screen_blends(&o.child());
+                }
+                0
+            }
+            assert_eq!(
+                count_screen_blends(&node),
+                1,
+                "expected exactly 1 Screen blend node"
+            );
+
+            lyrics.set_blend_plus_lighter(false);
+            assert!(!lyrics.blend_plus_lighter());
+            for _ in 0..4 {
+                ctx.iteration(false);
+            }
+            page.allocate(1280, 800, -1, None);
+            let snap_off = gtk::Snapshot::new();
+            win.snapshot_child(&page, &snap_off);
+            let node_off = snap_off
+                .to_node()
+                .expect("lyrics page without screen blend should still render");
+            assert_eq!(
+                count_screen_blends(&node_off),
+                0,
+                "expected 0 Screen blend nodes when blend_plus_lighter is disabled"
+            );
+
+            win.close();
+            for _ in 0..4 {
+                ctx.iteration(false);
+            }
         });
     }
 }

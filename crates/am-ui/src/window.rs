@@ -7233,6 +7233,7 @@ impl HesperWindow {
     /// 更新底部音质弹窗中的当前曲目临时音质切换器状态（不影响设置页全局音质优先级）。
     pub fn set_track_quality_state(&self, state: Option<&crate::TrackQualityState>) {
         self.imp().player_bar.set_track_quality_state(state);
+        self.imp().lyrics_page.set_track_quality_state(state);
     }
 
     /// 同步设置页杜比全景声输出模式、自定义 `.sofa` HRTF 与自定义 `.yaml` 扬声器布局状态。
@@ -18950,6 +18951,49 @@ mod tests {
                     );
                 }
             }
+            win.close();
+        });
+    }
+
+    #[test]
+    fn window_syncs_atmos_quality_state_to_player_bar_and_lyrics_page() {
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperWindowAtmosSyncTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            let snap = PlaybackSnapshot {
+                state: PlaybackState::Playing,
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: "win-atmos".into(),
+                    title: "Atmos Track".into(),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    codec: "UNKNOWN".into(),
+                    sample_rate_hz: 0,
+                    bit_depth: 0,
+                    channels: 0,
+                    duration_ms: 210_000,
+                }),
+                badge: BitPerfectBadge::Inactive,
+                ..Default::default()
+            };
+            win.bind_playback_snapshot(&snap);
+            win.set_track_quality_state(Some(&crate::TrackQualityState {
+                track_id: "win-atmos".into(),
+                options: vec![crate::TrackQualityOption {
+                    tier: am_core::AudioQualityPriority::DolbyAtmos,
+                    available: true,
+                    active: true,
+                    detail: Some("Dolby Atmos".into()),
+                }],
+                ..Default::default()
+            }));
+            assert_eq!(imp.player_bar.compact_badge_text(), "Atmos");
+            assert_eq!(imp.lyrics_page.quality_badge_text(), "Atmos");
             win.close();
         });
     }
