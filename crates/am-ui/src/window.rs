@@ -3523,7 +3523,7 @@ impl HesperWindow {
     pub fn set_long_title_scroll(&self, enabled: bool) {
         self.imp().long_title_scroll.set(enabled);
         self.imp().settings_page.set_long_title_scroll(enabled);
-        // TODO(integrate): imp.lyrics_page.set_long_title_scroll(enabled)
+        self.imp().lyrics_page.set_long_title_scroll(enabled);
     }
 
     pub fn set_lyrics_blend_plus_lighter(&self, enabled: bool) {

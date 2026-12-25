@@ -690,6 +690,15 @@ mod tests {
         assert_eq!(target_interval_us(None), 0);
         // 防御 0 FPS 输入，避免除零 panic
         assert_eq!(target_interval_us(Some(0)), 1_000_000);
+        // 集成校验：五档 FluidFrameRate 直接接入 step()，Native (0) 不节流且不除零
+        let mut bg = FluidBackground::default();
+        bg.set_settings(FluidSettings {
+            frame_rate: FluidFrameRate::Native,
+            ..Default::default()
+        });
+        assert_eq!(FluidFrameRate::Native.frame_interval_us(), 0);
+        assert!(bg.step(0.004, 4_000, true));
+        assert!(bg.step(0.004, 8_000, true));
     }
 
     #[test]

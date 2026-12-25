@@ -1595,7 +1595,6 @@ impl HesperLyricsPage {
         self.apply_offset();
     }
 
-    #[allow(dead_code)] // Wired by HesperWindow::set_long_title_scroll on integration.
     pub(crate) fn set_long_title_scroll(&self, enabled: bool) {
         self.imp().title_badge_row.set_scroll_enabled(enabled);
     }
