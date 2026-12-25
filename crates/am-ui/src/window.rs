@@ -72,7 +72,11 @@ const ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX: f64 = 262.0;
 const SIDEBAR_WIDTH_PX: i32 = 256;
 /// A 220px pitch gives six regular or five artist covers at 1600px.
 const COVER_CARD_PX: i32 = 192;
-const WIDE_ARTWORK_HEIGHT: i32 = 195;
+// Keep the natural width in the 800px thumbnail bucket for HiDPI displays.
+// The responsive column threshold is independent of the image request.
+const WIDE_ARTWORK_WIDTH: i32 = 336;
+const WIDE_ARTWORK_HEIGHT: i32 = 192;
+const WIDE_ARTWORK_ASPECT: f64 = WIDE_ARTWORK_WIDTH as f64 / WIDE_ARTWORK_HEIGHT as f64;
 const COVER_MIN_SIDE: i32 = 100;
 const COVER_CARD_SPACING: i32 = 16;
 const COLLECTION_INITIAL_BATCH: usize = 36;
@@ -8704,7 +8708,12 @@ impl HesperWindow {
             CardGeometry::GridSquare => (COVER_CARD_PX, COVER_CARD_PX, "hesper-cover-card-art", 18),
             CardGeometry::HeroPoster => (224, 298, "hesper-hero-card-art", 22),
             CardGeometry::HeroSquareComposite => (224, 224, "hesper-hero-composite-art", 20),
-            CardGeometry::WideHero => (340, WIDE_ARTWORK_HEIGHT, "hesper-wide-hero-art", 32),
+            CardGeometry::WideHero => (
+                WIDE_ARTWORK_WIDTH,
+                WIDE_ARTWORK_HEIGHT,
+                "hesper-wide-hero-art",
+                32,
+            ),
         };
 
         let is_grid = geometry == CardGeometry::GridSquare;
@@ -8733,13 +8742,7 @@ impl HesperWindow {
             thumb.set_halign(gtk::Align::Fill);
             thumb.set_valign(gtk::Align::Start);
         } else if is_wide_hero {
-            thumb.set_responsive_dimensions(
-                160,
-                art_w,
-                1,
-                art_h,
-                Some(f64::from(art_w) / f64::from(art_h)),
-            );
+            thumb.set_responsive_dimensions(160, art_w, 1, art_h, Some(WIDE_ARTWORK_ASPECT));
             thumb.set_halign(gtk::Align::Fill);
             thumb.set_valign(gtk::Align::Start);
         } else {
@@ -8819,14 +8822,13 @@ impl HesperWindow {
     }
 
     fn build_category_card_button(&self, cat: &BrowseCategoryViewModel) -> gtk::Button {
-        let grid = &*self.imp().search_categories_grid;
         let frame = HesperArtworkFrame::new();
         frame.set_responsive_dimensions(
             COVER_MIN_SIDE,
-            grid.artwork_width(),
+            WIDE_ARTWORK_WIDTH,
             1,
             WIDE_ARTWORK_HEIGHT,
-            Some(grid.artwork_aspect()),
+            Some(WIDE_ARTWORK_ASPECT),
         );
         frame.add_css_class("hesper-category-card-frame");
         frame.set_hexpand(true);
@@ -8912,8 +8914,14 @@ impl HesperWindow {
             175,
             "hesper-wide-composite-art",
         );
-        thumb.set_valign(gtk::Align::Center);
-        banner.append(&thumb);
+        // The artwork slot must shrink with the 1.75:1 banner. A fixed
+        // 175px thumbnail overflows a four-column tile on smaller screens.
+        thumb.set_responsive_size(COVER_MIN_SIDE, 175);
+        thumb.set_halign(gtk::Align::Fill);
+        thumb.set_valign(gtk::Align::Fill);
+        let slot = gtk::AspectFrame::new(0.0, 0.5, 1.0, false);
+        slot.set_child(Some(&thumb));
+        banner.append(&slot);
 
         let meta_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
         meta_box.set_hexpand(true);
@@ -12256,7 +12264,7 @@ mod tests {
                     .compute_bounds(player_bar)
                     .unwrap();
                 let left_margin = art_bounds.x();
-                let right_margin = width as f32 - (queue_bounds.x() + queue_bounds.width());
+                let right_margin = width as f32 - (queue_bounds.center().x() + 8.0);
                 assert!(
                     (left_margin - right_margin).abs() <= 0.5,
                     "visual left cover margin ({left_margin}px) != right queue icon margin ({right_margin}px) at {width}px"
@@ -18538,10 +18546,11 @@ mod tests {
             };
 
             // Include both sides of the fifth column threshold and ultra-wide displays.
+            const TILED: i32 = 1500 - SIDEBAR_WIDTH_PX;
             const DOCKED: i32 = 1707 - SIDEBAR_WIDTH_PX;
             for content_w in [
-                500, 565, 612, 613, 760, 820, 844, 864, 1024, 1177, 1178, 1184, 1344, DOCKED, 1664,
-                1707, 2304, 3584,
+                500, 565, 612, 613, 760, 820, 844, 864, 1024, 1177, 1178, 1184, TILED, 1344,
+                DOCKED, 1664, 1707, 2304, 3584,
             ] {
                 win.navigate_to(SidebarPage::LibraryAlbums);
                 allocate_content(content_w);
@@ -18587,12 +18596,13 @@ mod tests {
                 let last = row.last().unwrap();
                 assert_eq!(last.x() + last.width(), content_w as f32 - row[0].x());
                 assert!((row[0].width() / 1.75 - row[0].height()).abs() <= 0.5);
-                if matches!(content_w, DOCKED | 1707) {
-                    assert_eq!(row.len(), 4);
-                    assert_eq!(
-                        row[0].height(),
-                        if content_w == DOCKED { 185.0 } else { 221.0 }
-                    );
+                if (TILED..=DOCKED).contains(&content_w) {
+                    assert_eq!(row.len(), 4, "content={content_w}");
+                    assert!((158.0..=191.0).contains(&row[0].height()));
+                    assert!(row[0].height() <= albums_metrics.1);
+                }
+                if content_w == 1707 {
+                    assert_eq!(row.len(), 5, "content width excludes the sidebar");
                 }
                 assert!(
                     (albums_metrics.0 - albums_metrics.1).abs() <= 0.5,
@@ -18960,7 +18970,9 @@ mod tests {
             let sq_rail = &*imp.new_top_albums_box;
             let content = &*imp.content_stack;
 
-            for content_w in [500, 760, 864, 1024, 1344, 1664] {
+            const TILED: i32 = 1500 - SIDEBAR_WIDTH_PX;
+            const DOCKED: i32 = 1707 - SIDEBAR_WIDTH_PX;
+            for content_w in [500, 760, 864, 1024, TILED, 1344, DOCKED, 1664] {
                 drain();
                 imp.new_scroll.hadjustment().set_value(0.0);
                 content.allocate(content_w, 800, -1, None);
@@ -19003,6 +19015,27 @@ mod tests {
                     (last_visible_right - right_limit).abs() <= 1.0,
                     "content_w={content_w}: wide right ({last_visible_right}) must align flush with square grid ({right_limit})"
                 );
+                if (TILED..=DOCKED).contains(&content_w) {
+                    assert_eq!(wide_cards.iter().filter(|b| b.x() < right_limit).count(), 4);
+                    let artwork =
+                        |card: gtk::Widget| card.first_child().unwrap().first_child().unwrap();
+                    let first = wide_rail.first_child().unwrap();
+                    let second = first.next_sibling().unwrap();
+                    let wide = artwork(first);
+                    let square = artwork(sq_rail.first_child().unwrap());
+                    assert!(
+                        (f64::from(wide.width()) / 1.75 - f64::from(wide.height())).abs() <= 0.5
+                    );
+                    assert!((158..=191).contains(&wide.height()));
+                    assert!(wide.height() <= square.height());
+
+                    let composite = artwork(second);
+                    assert_eq!(composite.height(), wide.height());
+                    let banner = composite.first_child().unwrap();
+                    let thumb = banner.first_child().unwrap().first_child().unwrap();
+                    assert_eq!(thumb.width(), thumb.height());
+                    assert!(thumb.height() <= banner.height());
+                }
                 // Adjacent wide card and wide composite card must share identical height.
                 if wide_cards.len() >= 2 {
                     assert!(

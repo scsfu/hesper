@@ -788,9 +788,9 @@ mod controls_box_imp {
 mod meta_row_layout_imp {
     use super::*;
 
-    const META_ROW_SPACING: i32 = 6;
+    const META_ROW_SPACING: i32 = 4;
 
-    /// Horizontally lays out `[icon, label]` with spacing `6`, shifting the icon
+    /// Horizontally lays out `[icon, label]`, shifting the icon
     /// vertically to match the label's visible Pango `ink_rect` center (same optical
     /// formula as `player_bar::OpticalCenterLayout`).
     #[derive(Default)]
@@ -2878,9 +2878,11 @@ impl HesperLyricsPage {
         // PlayerData: gap-[0.5em], my-1 on both sides of the badge row.
         let em = (f64::from(height) * 14.0 / 1080.0).clamp(12.0, 16.0);
         let gap = if wide { (em * 0.5).round() as i32 } else { 6 };
+        // The reference layout uses 20px icons at its 14px base font.
+        let icon_size = (20.0 * em / 14.0).round() as i32;
         for icon in [&*imp.artist_icon, &*imp.album_icon] {
             icon.set_visible(wide);
-            icon.set_pixel_size((em * 1.2).round() as i32);
+            icon.set_pixel_size(icon_size);
         }
         imp.meta_text_box.set_spacing(gap);
         imp.secondary_meta_box.set_spacing(gap);
@@ -4242,9 +4244,11 @@ mod tests {
                     (&*imp.album_label, &*imp.album_icon),
                 ] {
                     let icon = icon.compute_bounds(&page).unwrap();
+                    let size = (20.0 * em / 14.0).round();
+                    assert_eq!((icon.width(), icon.height()), (size, size));
                     assert_eq!(
                         label.compute_bounds(&page).unwrap().x() - icon.x() - icon.width(),
-                        6.0
+                        4.0
                     );
                 }
                 assert_eq!(
@@ -5195,7 +5199,8 @@ mod tests {
                         "artist={artist} album={album}: icon_cy={} ink_mid={ink_mid}",
                         icon_b.center().y()
                     );
-                    assert_eq!(label_b.x() - icon_b.x() - icon_b.width(), 6.0);
+                    assert_eq!(label_b.x() - icon_b.x() - icon_b.width(), 4.0);
+                    assert!((label.color().alpha() - 0.70).abs() <= 0.005);
                 }
             }
 

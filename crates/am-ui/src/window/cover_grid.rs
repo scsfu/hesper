@@ -5,7 +5,9 @@ use gtk::subclass::prelude::*;
 use gtk::{glib, graphene, gsk};
 use gtk4 as gtk;
 
-use super::{COVER_CARD_PX, COVER_CARD_SPACING, SIDEBAR_WIDTH_PX, WIDE_ARTWORK_HEIGHT};
+use super::{
+    COVER_CARD_PX, COVER_CARD_SPACING, SIDEBAR_WIDTH_PX, WIDE_ARTWORK_ASPECT, WIDE_ARTWORK_WIDTH,
+};
 
 /// 统一卡片网格与横向货架的单卡目标宽度（`COVER_CARD_PX` + `.hesper-cover-card` 左右各 `8px` 内边距）。
 /// 以常量而非子项文本自然宽度决定列数，消除主页、新发现、广播与资料库网格之间的列宽偏移。
@@ -99,34 +101,22 @@ fn cover_column_geometry(width: i32, gap: i32, max_columns: i32, artist: bool) -
     }
 }
 
-/// Computes wide hero card columns aligned to the square grid below.
-/// When the square grid has an even column count, each wide card spans
-/// exactly two square columns; otherwise `(count + 1) / 2` equal cards
-/// span the full viewport width with flush edges and matching gap rhythm.
+/// Search categories and featured releases share a 276px artwork threshold.
+/// As in the square grid, allow half the normal button gap when a new
+/// column first fits. The 8px inset on each button edge stays unchanged.
 fn wide_column_geometry(width: i32, gap: i32, max_columns: i32) -> Columns {
-    let square = cover_column_geometry(width, gap, max_columns, false);
-    if square.count <= 2 {
-        return Columns {
-            count: 1,
-            card: width.max(1),
-            gap_space: gap,
-        };
-    }
-    let count = square.count.div_ceil(2);
-    if square.count.is_multiple_of(2) {
-        let card = square.x(1) + square.card;
-        return Columns {
-            count,
-            card,
-            gap_space: width - count as i32 * card,
-        };
-    }
-    let sq_gap = square.x(1) - square.card;
-    let card = ((width - (count as i32 - 1) * sq_gap) / count as i32).max(1);
+    const MIN_CARD: i32 = 276 + 16;
+    let minimum_gap = gap / 2;
+    let count = ((width + minimum_gap) / (MIN_CARD + minimum_gap)).clamp(1, max_columns);
+    let card = ((width - (count - 1) * minimum_gap) / count).max(1);
     Columns {
-        count,
+        count: count as usize,
         card,
-        gap_space: width - count as i32 * card,
+        gap_space: if count == 1 {
+            gap
+        } else {
+            width - count * card
+        },
     }
 }
 
@@ -142,8 +132,8 @@ mod imp {
         max_columns: Cell<i32>,
         #[property(get, construct_only)]
         min_column_width: Cell<i32>,
-        #[property(get, construct_only, minimum = 1.0, default = 1.0)]
-        artwork_aspect: Cell<f64>,
+        #[property(get, construct_only)]
+        wide: Cell<bool>,
         #[property(get, construct_only)]
         artist_pane: Cell<bool>,
     }
@@ -154,7 +144,7 @@ mod imp {
                 column_spacing: Cell::new(COVER_CARD_COLUMN_SPACING),
                 max_columns: Cell::new(COVER_CARD_MAX_COLUMNS),
                 min_column_width: Cell::new(0),
-                artwork_aspect: Cell::new(1.0),
+                wide: Cell::new(false),
                 artist_pane: Cell::new(false),
             }
         }
@@ -402,10 +392,6 @@ glib::wrapper! {
 }
 
 impl CoverGrid {
-    pub(super) fn artwork_width(&self) -> i32 {
-        (f64::from(WIDE_ARTWORK_HEIGHT) * self.artwork_aspect()).round() as i32
-    }
-
     fn layout_children(&self) -> Vec<gtk::Widget> {
         std::iter::successors(self.first_child(), WidgetExt::next_sibling)
             .filter(WidgetExt::should_layout)
@@ -413,18 +399,14 @@ impl CoverGrid {
     }
 
     fn column_geometry(&self, width: i32) -> Columns {
-        if self.min_column_width() > 0 || self.artwork_aspect() > 1.0 {
+        if self.wide() {
+            return wide_column_geometry(width, self.column_spacing(), self.max_columns());
+        }
+        if self.min_column_width() > 0 {
+            // Horizontal search cards and grouped song lists have a hard minimum.
             let gap = self.column_spacing();
-            let count = if self.min_column_width() > 0 {
-                // Horizontal search cards and grouped song lists have a hard minimum.
-                (width + gap) / (self.min_column_width() + gap)
-            } else {
-                // Round to the wide hero's target height. Keep button padding
-                // unscaled and prefer larger artwork between breakpoints.
-                let pitch = self.artwork_width() + 16 + gap;
-                (width + pitch / 2) / pitch
-            }
-            .clamp(1, self.max_columns());
+            let count =
+                ((width + gap) / (self.min_column_width() + gap)).clamp(1, self.max_columns());
             let card = ((width - (count - 1) * gap) / count).max(1);
             return Columns {
                 count: count as usize,
@@ -500,7 +482,7 @@ impl CoverRail {
         } else if self.wide() {
             Columns {
                 count: 1,
-                card: 356,
+                card: WIDE_ARTWORK_WIDTH + 16,
                 gap_space: self.column_spacing(),
             }
         } else {
@@ -548,12 +530,14 @@ mod wide_banner_layout_imp {
             for_size: i32,
         ) -> (i32, i32, i32, i32) {
             if orientation == gtk::Orientation::Horizontal {
-                (160, 340, -1, -1)
+                (160, WIDE_ARTWORK_WIDTH, -1, -1)
             } else {
-                let w = if for_size > 0 { for_size } else { 340 };
-                let h = (f64::from(w) / (340.0 / f64::from(WIDE_ARTWORK_HEIGHT)))
-                    .round()
-                    .max(1.0) as i32;
+                let w = if for_size > 0 {
+                    for_size
+                } else {
+                    WIDE_ARTWORK_WIDTH
+                };
+                let h = (f64::from(w) / WIDE_ARTWORK_ASPECT).round().max(1.0) as i32;
                 (h, h, -1, -1)
             }
         }
@@ -649,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_column_geometry_aligns_flush_and_matches_even_square_pairs() {
+    fn wide_column_geometry_fits_four_across_tiled_and_full_desktops() {
         for content in 500..=2560 {
             let full = content - 2 * (36 - 8);
             let sq = cover_column_geometry(
@@ -666,18 +650,21 @@ mod tests {
                 full,
                 "content={content}: wide row must end flush with viewport right edge"
             );
-            if sq.count.is_multiple_of(2) && sq.count >= 4 {
-                assert_eq!(wide.count, sq.count / 2, "content={content}");
-                for i in 0..wide.count {
-                    let sq_left = sq.x(i * 2);
-                    let sq_right = sq.x(i * 2 + 1) + sq.card;
-                    let w_left = wide.x(i);
-                    let w_right = w_left + wide.card;
-                    assert!(
-                        (w_left - sq_left).abs() <= 1 && (w_right - sq_right).abs() <= 1,
-                        "content={content}, i={i}: wide=[{w_left},{w_right}] vs sq=[{sq_left},{sq_right}]"
-                    );
-                }
+            let window = content + SIDEBAR_WIDTH_PX;
+            if (1500..=1707).contains(&window) {
+                assert_eq!(wide.count, 4, "window={window}");
+                let height = (f64::from(wide.card - 16) / 1.75).round() as i32;
+                assert!(
+                    (158..=191).contains(&height),
+                    "window={window} height={height}"
+                );
+                assert!(height <= sq.card - 16, "window={window}");
+            }
+            match window {
+                1497 => assert_eq!(wide.count, 3),
+                1498 | 1795 => assert_eq!(wide.count, 4),
+                1796 => assert_eq!(wide.count, 5),
+                _ => {}
             }
             if wide.count > 1 {
                 let next_x = wide.x(wide.count);

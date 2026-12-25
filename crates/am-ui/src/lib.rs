@@ -281,11 +281,22 @@ mod tests {
         assert!(combo_value.contains("background: transparent;"));
         assert!(combo_value.contains("margin: 0;"));
         let combo_surface = rule(".hesper-window row.combo popover > contents {");
+        assert!(combo_surface.contains("--hesper-combo-radius: 15px;"));
+        assert!(combo_surface.contains("--hesper-combo-padding: 6px;"));
+        assert!(combo_surface.contains("--hesper-combo-border: 1px;"));
+        assert!(combo_surface.contains("border: var(--hesper-combo-border) solid"));
         assert!(combo_surface.contains("padding: var(--hesper-combo-padding);"));
         assert!(combo_surface.contains("border-radius: var(--hesper-combo-radius);"));
-        assert!(rule("row.combo popover listview {").contains("padding: 0;"));
+        for selector in [
+            "row.combo popover scrolledwindow,",
+            "row.combo popover listview {",
+        ] {
+            let inner = rule(selector);
+            assert!(inner.contains("padding: 0;"));
+            assert!(inner.contains("margin: 0;"));
+        }
         assert!(rule("row.combo popover listview > row {").contains(
-            "border-radius: calc(var(--hesper-combo-radius) - var(--hesper-combo-padding));"
+            "border-radius: calc(var(--hesper-combo-radius) - var(--hesper-combo-border) - var(--hesper-combo-padding));"
         ));
         assert!(css.contains(".hesper-nav-icon"));
         assert!(css.contains(".hesper-nav-section-header"));

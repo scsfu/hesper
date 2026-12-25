@@ -16,13 +16,17 @@ template $HesperPlayerBar: Gtk.Box {
       vexpand: true;
       valign: fill;
       margin-top: 7;
-      margin-start: 9;
-      margin-end: 9;
+      // The visible bar is 78px tall. A centered 28px icon button has 25px
+      // on either side and its 16px glyph starts another 6px inside.
+      margin-start: 25;
+      margin-end: 25;
       styles ["hesper-player-bar-row"]
 
       // 左栏：52×52 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
       [start]
       Gtk.Box track_trigger_slot {
+        // Together with the trigger's 4px padding, match the glyph's 6px inset.
+        margin-start: 2;
         hexpand: true;
         valign: center;
 
@@ -182,7 +186,7 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Audio Quality & Bit-Perfect Controls";
           focus-on-click: false;
           valign: center;
-          margin-end: 3;
+          margin-end: 6;
           styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
           child: Gtk.Box {
@@ -317,8 +321,6 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Volume 100% (scroll to adjust)";
           focus-on-click: false;
           valign: center;
-          width-request: 34;
-          height-request: 34;
           styles ["flat", "circular", "hesper-icon-button", "hesper-volume-trigger"]
 
           popover: Gtk.Popover volume_popover {
@@ -375,15 +377,11 @@ template $HesperPlayerBar: Gtk.Box {
         Gtk.ToggleButton queue_drawer_button {
           child: Gtk.Image {
             icon-name: "hesper-queue-symbolic";
-            pixel-size: 52;
+            pixel-size: 16;
           };
           tooltip-text: "Up Next & Playback History";
           focus-on-click: false;
           valign: center;
-          width-request: 52;
-          height-request: 52;
-          margin-start: 3;
-          margin-end: 4;
           styles ["flat", "circular", "hesper-icon-button", "hesper-drawer-toggle"]
         }
       }

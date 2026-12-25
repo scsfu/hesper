@@ -293,12 +293,14 @@ preferencespage.hesper-settings-preferences-page list.boxed-list > row.expander 
 }
 
 .hesper-window row.combo popover > contents {
-  --hesper-combo-radius: 14px;
+  --hesper-combo-radius: 15px;
   --hesper-combo-padding: 6px;
+  --hesper-combo-border: 1px;
+  border: var(--hesper-combo-border) solid rgba(255, 255, 255, 0.10);
   padding: var(--hesper-combo-padding);
   border-radius: var(--hesper-combo-radius);
   color: rgb(248, 248, 250);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10), 0px 10px 28px rgba(0, 0, 0, 0.34), 0px 2px 8px rgba(0, 0, 0, 0.18);
+  box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.34), 0px 2px 8px rgba(0, 0, 0, 0.18);
 }
 
 .hesper-light row.combo popover > arrow,
@@ -308,31 +310,31 @@ preferencespage.hesper-settings-preferences-page list.boxed-list > row.expander 
 
 .hesper-light row.combo popover > contents {
   color: rgba(15, 26, 46, 0.94);
-  box-shadow: inset 0 0 0 1px rgba(15, 26, 46, 0.10), 0px 10px 28px rgba(0, 0, 0, 0.14), 0px 2px 8px rgba(0, 0, 0, 0.08);
+  border-color: rgba(15, 26, 46, 0.10);
+  box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.14), 0px 2px 8px rgba(0, 0, 0, 0.08);
 }
 
 /* Adwaita adds vertical list padding inside the popover. Keep all four
  * insets on contents so the highlighted rows share its corner centres. */
+.hesper-window row.combo popover scrolledwindow,
 .hesper-window row.combo popover listview {
   padding: 0;
   margin: 0;
+  border: none;
   background-color: transparent;
 }
 
 .hesper-window row.combo popover listview > row {
   min-height: 28px;
   padding: 4px 10px;
-  margin-top: 0px;
-  margin-bottom: 1px;
-  margin-left: 0px;
-  margin-right: 0px;
-  border-radius: calc(var(--hesper-combo-radius) - var(--hesper-combo-padding));
+  margin: 0;
+  border-radius: calc(var(--hesper-combo-radius) - var(--hesper-combo-border) - var(--hesper-combo-padding));
   background-color: transparent;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
-.hesper-window row.combo popover listview > row:last-child {
-  margin-bottom: 0px;
+.hesper-window row.combo popover listview > row + row {
+  margin-top: 1px;
 }
 
 .hesper-window row.combo popover listview > row:hover {
@@ -1589,9 +1591,11 @@ button.hesper-track-trigger-btn {
   border-radius: 12px;
 }
 
-/* Keep the hover and checked states concentric with the queue icon. */
+/* Two adjacent 28px targets leave 12px between their 16px glyphs. */
+.hesper-player-bar menubutton.hesper-volume-trigger > button,
 .hesper-player-bar button.hesper-drawer-toggle {
-  border-radius: 8px;
+  min-width: 28px;
+  min-height: 28px;
 }
 
 button.hesper-track-trigger-btn:hover {
@@ -1848,7 +1852,7 @@ button.hesper-lyrics-bottom-side > image {
 .hesper-lyrics-track-subtitle {
   font-size: 14px;
   font-weight: 400;
-  color: alpha(var(--hesper-lyric-active, white), 0.60);
+  color: alpha(var(--hesper-lyric-active, white), 0.70);
 }
 
 .hesper-lyrics-artwork-frame.is-paused {

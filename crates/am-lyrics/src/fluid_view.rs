@@ -201,6 +201,9 @@ mod imp {
             self.last_frame_time_us.set(None);
             let obj = self.obj();
             obj.sync_gl_visibility();
+            // GLArea caches the last texture with auto-render disabled. Publish
+            // any changes received offscreen even if playback is now paused.
+            obj.redraw_background();
             obj.sync_tick_state();
         }
 
@@ -315,7 +318,7 @@ impl FluidBackgroundView {
         glib::idle_add_local_once(move || {
             if let Some(view) = weak.upgrade() {
                 view.sync_gl_visibility();
-                view.queue_draw();
+                view.redraw_background();
             }
         });
     }
@@ -352,7 +355,6 @@ impl FluidBackgroundView {
         match unsafe { MeshGlRenderer::new(gl, profile) } {
             Ok(renderer) => {
                 *self.imp().gl_renderer.borrow_mut() = Some(renderer);
-                area.queue_render();
             }
             Err(err) => {
                 self.disable_gl_fallback(&err);
@@ -370,7 +372,7 @@ impl FluidBackgroundView {
     }
 
     fn on_gl_render(&self, area: &gtk::GLArea) -> glib::Propagation {
-        if !self.should_use_gl_mesh() {
+        if !area.is_mapped() || !self.should_use_gl_mesh() {
             return glib::Propagation::Stop;
         }
         if let Some(err) = area.error() {
@@ -411,6 +413,9 @@ impl FluidBackgroundView {
     }
 
     fn redraw_background(&self) {
+        if !self.is_mapped() {
+            return;
+        }
         if self.should_use_gl_mesh()
             && let Some(area) = self.imp().gl_area.borrow().as_ref()
             && area.is_visible()
@@ -450,9 +455,9 @@ impl FluidBackgroundView {
     }
 
     pub fn set_mesh(&self, mesh: Option<crate::CoverMesh>) {
-        let was_some = self.imp().fluid_bg.borrow().active_mesh().is_some();
-        self.imp().fluid_bg.borrow_mut().set_mesh(mesh);
-        if !was_some {
+        let animate = self.is_mapped() && self.imp().fluid_bg.borrow().active_mesh().is_some();
+        self.imp().fluid_bg.borrow_mut().set_mesh(mesh, animate);
+        if !animate {
             self.imp().gl_force_snap_mesh.set(true);
         }
         self.sync_gl_visibility();
@@ -469,9 +474,9 @@ impl FluidBackgroundView {
 
     /// 根据手动冻结偏好与播放状态调整目标流速。
     pub fn set_playing(&self, playing: bool) {
-        self.imp().is_playing.set(playing);
-        self.sync_tick_state();
-        self.queue_draw();
+        if self.imp().is_playing.replace(playing) != playing {
+            self.sync_tick_state();
+        }
     }
 
     /// 零拷贝克隆当前 `GdkMemoryTexture` 引用（仅用于旧版自混合或 headless 回退路径）。
@@ -622,6 +627,56 @@ mod tests {
                 assert_eq!((area.width(), area.height()), (width, height));
                 assert_eq!((bg.width(), bg.height()), (321, 202));
             }
+        });
+    }
+
+    #[test]
+    fn hidden_mesh_stops_ticking_and_reopens_on_the_latest_cover() {
+        crate::run_gtk_test(|| {
+            let bg = FluidBackgroundView::new();
+            let area = bg.imp().gl_area.borrow().clone().unwrap();
+            bg.set_mesh(Some(crate::CoverMesh::from_cover(&[200; 4096], 1)));
+            bg.set_playing(true);
+            let stack = gtk::Stack::new();
+            stack.add_named(&bg, Some("lyrics"));
+            stack.add_named(&gtk::Label::new(None), Some("main"));
+            let win = gtk::Window::builder()
+                .child(&stack)
+                .default_width(320)
+                .default_height(200)
+                .build();
+            win.present();
+            let ctx = glib::MainContext::default();
+            let wait_for_frame = || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while bg.imp().gl_force_snap_mesh.get() && std::time::Instant::now() < deadline {
+                    ctx.iteration(false);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                assert!(area.is_mapped());
+                assert!(!bg.imp().gl_force_snap_mesh.get());
+            };
+            wait_for_frame();
+            assert!(bg.imp().tick_id.borrow().is_some());
+            stack.set_visible_child_name("main");
+            assert!(!bg.is_mapped() && !area.is_mapped());
+            let generation = bg.texture_generation();
+            bg.set_playing(false);
+            bg.set_palette(&DynamicPalette::default_dark());
+            bg.set_mesh(Some(crate::CoverMesh::from_cover(&[100; 4096], 2)));
+            bg.set_settings(am_core::FluidSettings {
+                render_scale: am_core::FluidRenderScale::Half,
+                ..Default::default()
+            });
+            assert!(bg.imp().tick_id.borrow().is_none());
+            assert!(bg.imp().last_frame_time_us.get().is_none());
+            assert_eq!(bg.texture_generation(), generation);
+            assert!(bg.imp().fluid_bg.borrow().mesh_fade_weight().is_none());
+            assert!(bg.imp().gl_force_snap_mesh.get());
+            stack.set_visible_child_name("lyrics");
+            wait_for_frame();
+            assert_eq!(area.width(), (bg.width() + 1) / 2);
+            win.close();
         });
     }
 

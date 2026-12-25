@@ -1816,6 +1816,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn combo_popover_keeps_equal_insets_around_the_first_and_last_rows() {
+        fn descendant(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+            if widget.css_name() == name {
+                return Some(widget.clone());
+            }
+            std::iter::successors(widget.first_child(), WidgetExt::next_sibling)
+                .find_map(|child| descendant(&child, name))
+        }
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let row = adw::ComboRow::builder()
+                .title("Flow Render Scale")
+                .model(&gtk::StringList::new(&["0.5x", "0.75x", "1.0x"]))
+                .selected(2)
+                .build();
+            let list = gtk::ListBox::new();
+            list.add_css_class("boxed-list");
+            list.append(&row);
+            let host = gtk::Window::builder()
+                .child(&list)
+                .default_width(480)
+                .build();
+            host.add_css_class("hesper-window");
+            host.present();
+            let popover = descendant(row.upcast_ref(), "popover")
+                .and_downcast::<gtk::Popover>()
+                .unwrap();
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            popover.popup();
+            let contents = descendant(popover.upcast_ref(), "contents").unwrap();
+            let view = descendant(&contents, "listview").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while view.height() == 0 && std::time::Instant::now() < deadline {
+                ctx.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let bounds = contents.compute_bounds(&popover).unwrap();
+            let first = view
+                .first_child()
+                .unwrap()
+                .compute_bounds(&popover)
+                .unwrap();
+            let last = view.last_child().unwrap().compute_bounds(&popover).unwrap();
+            // 1px border + 6px padding. Measure real row bounds, including
+            // any extra spacing GTK may add inside the scroll container.
+            assert!(last.y() > first.y());
+            assert_eq!(first.x() - bounds.x(), 7.0);
+            assert_eq!(first.y() - bounds.y(), 7.0);
+            assert_eq!(bounds.bottom_right().x() - last.bottom_right().x(), 7.0);
+            assert_eq!(bounds.bottom_right().y() - last.bottom_right().y(), 7.0);
+            popover.popdown();
+            host.close();
+        });
+    }
+
+    #[test]
     fn fluid_rows_default_to_mesh_60_full_and_restore_without_emitting_changes() {
         use am_core::{FluidEngine, FluidFrameRate, FluidRenderScale, FluidSettings};
         crate::run_gtk_test(|| {

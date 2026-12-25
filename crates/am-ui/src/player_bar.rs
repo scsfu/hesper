@@ -544,6 +544,7 @@ mod imp {
     impl WidgetImpl for HesperPlayerBar {
         fn map(&self) {
             self.parent_map();
+            self.obj().sync_time_gap();
             self.clock_sampler.borrow_mut().reset();
             self.has_valid_clock_sample.set(false);
             self.obj().sync_seek_tick_state();
@@ -653,6 +654,13 @@ impl HesperPlayerBar {
 
     fn wire_signals(&self) {
         let imp = self.imp();
+
+        let bar_weak = self.downgrade();
+        imp.duration_label.connect_label_notify(move |_| {
+            if let Some(bar) = bar_weak.upgrade() {
+                bar.sync_time_gap();
+            }
+        });
 
         let bar_weak = self.downgrade();
         imp.open_lyrics_button.connect_clicked(move |_| {
@@ -1218,6 +1226,20 @@ impl HesperPlayerBar {
         self.set_layout(compact, !compact, !compact);
     }
 
+    fn sync_time_gap(&self) {
+        let imp = self.imp();
+        // The last digit's right bearing depends on the typeface and duration.
+        // Measure only when that label or the layout changes, never on a tick.
+        let (ink, logical) = imp.duration_label.layout().pixel_extents();
+        let trailing = (logical.width() - ink.x() - ink.width()).max(0);
+        let gap = if imp.quality_menu_button.get_visible() {
+            12
+        } else {
+            6
+        };
+        imp.time_display_box.set_margin_end((gap - trailing).max(0));
+    }
+
     pub(crate) fn set_layout(&self, compact: bool, show_quality: bool, show_time: bool) {
         let imp = self.imp();
         if compact {
@@ -1235,23 +1257,14 @@ impl HesperPlayerBar {
 
         let side_btn_px = if compact { 32 } else { 34 };
         let play_btn_px = if compact { 38 } else { 42 };
-        // The volume icon has transparent padding inside its hit target. The
-        // badge and queue icon have visible surfaces up to their edges.
-        let visual_gap = 12;
-        let volume_gap = visual_gap - (side_btn_px - 16) / 2;
         imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
         imp.transport_buttons_box
             .set_spacing(if compact { 4 } else { 10 });
         imp.controls_right_box.set_spacing(0);
-        imp.time_display_box
-            .set_margin_end(if show_quality { visual_gap } else { volume_gap });
-        imp.quality_menu_button.set_margin_end(volume_gap);
-        imp.queue_drawer_button.set_margin_start(volume_gap);
+        self.sync_time_gap();
 
         imp.prev_button.set_size_request(side_btn_px, side_btn_px);
         imp.next_button.set_size_request(side_btn_px, side_btn_px);
-        imp.volume_menu_button
-            .set_size_request(side_btn_px, side_btn_px);
         imp.play_pause_button
             .set_size_request(play_btn_px, play_btn_px);
     }
@@ -1766,11 +1779,11 @@ mod tests {
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, width);
                 bar.allocate(width, 85, -1, None);
-                check(imp.queue_drawer_button.upcast_ref(), 52);
-                let buttons: [&gtk::Widget; 5] = [
+                check(imp.queue_drawer_button.upcast_ref(), 28);
+                check(&volume, 28);
+                let buttons: [&gtk::Widget; 4] = [
                     imp.prev_button.upcast_ref(),
                     imp.next_button.upcast_ref(),
-                    &volume,
                     imp.shuffle_button.upcast_ref(),
                     imp.repeat_button.upcast_ref(),
                 ];
@@ -1931,40 +1944,49 @@ mod tests {
                     gtk::graphene::Rect::new(cx - size * 0.5, cy - size * 0.5, size, size)
                 };
                 let art_b = imp.artwork_frame.compute_bounds(&bar).unwrap();
-                let time_b = imp.time_display_box.compute_bounds(&bar).unwrap();
+                let duration = &*imp.duration_label;
+                let duration_b = duration.compute_bounds(&bar).unwrap();
+                let (ink, _) = duration.layout().pixel_extents();
+                let time_b = gtk::graphene::Rect::new(
+                    duration_b.x() + (duration.layout_offsets().0 + ink.x()) as f32,
+                    duration_b.y(),
+                    ink.width() as f32,
+                    duration_b.height(),
+                );
                 let quality_b = imp.quality_menu_button.compute_bounds(&bar).unwrap();
                 let vol_btn = imp.volume_menu_button.first_child().expect("vol button");
                 let vol_icon = find_image(&vol_btn).expect("vol icon");
                 let vol_icon_b = glyph_rect(&vol_icon);
                 let queue_icon =
                     find_image(imp.queue_drawer_button.upcast_ref()).expect("queue icon");
-                let queue_b = queue_icon.compute_bounds(&bar).unwrap();
-                assert_eq!(
-                    queue_b,
-                    imp.queue_drawer_button.compute_bounds(&bar).unwrap()
-                );
-                // Measure the visible icon independently of its button's hit area.
+                let queue_b = glyph_rect(&queue_icon);
+                // The complete button should paint only the three 16px bars
+                // and leave the full 6px hit padding transparent.
+                let queue = &*imp.queue_drawer_button;
+                let parent = queue.parent().unwrap();
+                let bounds = queue.compute_bounds(&parent).unwrap();
+                assert_eq!((bounds.width(), bounds.height()), (28., 28.));
                 let snapshot = gtk::Snapshot::new();
-                imp.queue_drawer_button
-                    .snapshot_child(&queue_icon, &snapshot);
+                parent.snapshot_child(queue, &snapshot);
                 let mut mask =
-                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, 52, 52).unwrap();
-                snapshot
-                    .to_node()
-                    .unwrap()
-                    .draw(&gtk::cairo::Context::new(&mask).unwrap());
+                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, 28, 28).unwrap();
+                {
+                    let cr = gtk::cairo::Context::new(&mask).unwrap();
+                    cr.translate(-f64::from(bounds.x()), -f64::from(bounds.y()));
+                    snapshot.to_node().unwrap().draw(&cr);
+                }
                 let stride = mask.stride() as usize;
                 let pixels = mask.data().unwrap();
-                for (x, y) in [(0, 26), (51, 26), (26, 0), (26, 51)] {
-                    assert!(
-                        pixels[y * stride + x] > 8,
-                        "transparent queue edge at {x},{y}"
-                    );
+                for y in 0..28 {
+                    for x in 0..28 {
+                        let alpha = pixels[y * stride + x];
+                        if (6..22).contains(&x) && matches!(y, 6 | 7 | 13 | 14 | 20 | 21) {
+                            assert!(alpha > 80, "missing queue ink at {x},{y}: {alpha}");
+                        } else {
+                            assert!(alpha < 8, "unexpected queue fill at {x},{y}: {alpha}");
+                        }
+                    }
                 }
-                for y in [18, 26, 34] {
-                    assert!(pixels[y * stride + 26] > 160, "missing queue line at {y}");
-                }
-                assert!(pixels[22 * stride + 26] < 80);
                 let mut previous = queue_b;
                 for bounds in [
                     Some(vol_icon_b),
@@ -1984,22 +2006,13 @@ mod tests {
 
                 let left_margin = art_b.x();
                 let right_margin = width as f32 - (queue_b.x() + queue_b.width());
-                let art_top = art_b.y() - 7.0;
-                let art_bottom = 85.0 - (art_b.y() + art_b.height());
                 let queue_top = queue_b.y() - 7.0;
                 let queue_bottom = 85.0 - (queue_b.y() + queue_b.height());
                 assert!(
-                    [
-                        left_margin,
-                        right_margin,
-                        art_top,
-                        art_bottom,
-                        queue_top,
-                        queue_bottom
-                    ]
-                    .into_iter()
-                    .all(|margin| (margin - 13.0).abs() <= 0.5),
-                    "w={width}: art margins={left_margin}/{art_top}/{art_bottom}, queue margins={right_margin}/{queue_top}/{queue_bottom}"
+                    [left_margin, right_margin, queue_top, queue_bottom]
+                        .into_iter()
+                        .all(|margin| (margin - 31.0).abs() <= 0.5),
+                    "w={width}: left margin={left_margin}, queue margins={right_margin}/{queue_top}/{queue_bottom}"
                 );
             }
             win.close();

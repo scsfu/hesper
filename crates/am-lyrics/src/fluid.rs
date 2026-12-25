@@ -360,9 +360,11 @@ impl FluidBackground {
         self.last_regen_us = None;
     }
 
-    pub(crate) fn set_mesh(&mut self, mesh: Option<Mesh>) {
-        let can_fade =
-            mesh.is_some() && self.mesh.is_some() && self.settings.engine == FluidEngine::Mesh;
+    pub(crate) fn set_mesh(&mut self, mesh: Option<Mesh>, animate: bool) {
+        let can_fade = animate
+            && mesh.is_some()
+            && self.mesh.is_some()
+            && self.settings.engine == FluidEngine::Mesh;
         self.previous_frame = (can_fade && !self.buffer_dirty).then(|| self.pixel_buf.clone());
         self.mesh_fade_secs = if can_fade { 0.0 } else { MESH_FADE_SECS };
         self.mesh = mesh;
@@ -704,7 +706,7 @@ mod tests {
         use gtk4::prelude::TextureExt;
         crate::run_gtk_test(|| {
             let mut bg = FluidBackground::default();
-            bg.set_mesh(Some(Mesh::from_cover(&[175; 4096], 4)));
+            bg.set_mesh(Some(Mesh::from_cover(&[175; 4096], 4)), true);
             for (engine, width, height) in [
                 (FluidEngine::Mesh, mesh::WIDTH, mesh::HEIGHT),
                 (
@@ -738,7 +740,7 @@ mod tests {
         crate::run_gtk_test(|| {
             let mut bg = FluidBackground::default();
             bg.set_palette(&DynamicPalette::default_dark());
-            bg.set_mesh(Some(Mesh::from_cover(&[255; 4096], 1)));
+            bg.set_mesh(Some(Mesh::from_cover(&[255; 4096], 1)), true);
             let size = |bg: &mut FluidBackground| {
                 let texture = bg.ensure_texture();
                 (texture.width(), texture.height())
@@ -750,7 +752,7 @@ mod tests {
             assert_eq!(size(&mut bg), (mesh::WIDTH as i32, mesh::HEIGHT as i32));
             assert!(bg.step(0.01, 1_000_000, false));
             let previous = bg.pixel_buf.clone();
-            bg.set_mesh(Some(Mesh::from_cover(&[0; 4096], 2)));
+            bg.set_mesh(Some(Mesh::from_cover(&[0; 4096], 2)), true);
             assert!(bg.step(0.0, 1_000_000, false));
             assert_eq!(bg.pixel_buf, previous);
             for i in 1..=60 {
@@ -774,7 +776,7 @@ mod tests {
             );
             bg.set_settings(FluidSettings::default());
             assert_eq!(size(&mut bg), (mesh::WIDTH as i32, mesh::HEIGHT as i32));
-            bg.set_mesh(None);
+            bg.set_mesh(None, true);
             assert_eq!(
                 size(&mut bg),
                 (FLUID_TEXTURE_SIZE as i32, FLUID_TEXTURE_SIZE as i32)
@@ -906,7 +908,7 @@ mod tests {
                 255,
             ];
         }
-        bg.set_mesh(Some(Mesh::from_cover(&cover, 42)));
+        bg.set_mesh(Some(Mesh::from_cover(&cover, 42)), true);
         bg.set_settings(FluidSettings {
             engine: FluidEngine::Mesh,
             frame_rate: FluidFrameRate::Fps30,
@@ -1053,7 +1055,7 @@ mod tests {
                 render_scale: am_core::FluidRenderScale::Full,
                 freeze_on_pause: true,
             });
-            bg.set_mesh(Some(Mesh::from_cover(&[180; 4096], 7)));
+            bg.set_mesh(Some(Mesh::from_cover(&[180; 4096], 7)), true);
             let frames = (0..240)
                 .filter(|i| bg.step_no_cpu_mesh(1.0 / 240.0, i * 1_000_000 / 240, true))
                 .count();
