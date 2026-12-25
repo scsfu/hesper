@@ -9,19 +9,43 @@ pub enum SearchSection {
     Playlists,
     Stations,
     RadioEpisodes,
-    MusicVideos,
+    RadioShows,
+    Curators,
+    Categories,
+    RecordLabels,
 }
 
 impl SearchSection {
-    // Radio episodes arrive in the stations stream, not as a separate query type.
-    const RESOURCES: [Self; 6] = [
+    const RESOURCES: [Self; 10] = [
         Self::Songs,
         Self::Albums,
         Self::Artists,
         Self::Playlists,
         Self::Stations,
-        Self::MusicVideos,
+        Self::RadioEpisodes,
+        Self::RadioShows,
+        Self::Curators,
+        Self::Categories,
+        Self::RecordLabels,
     ];
+
+    const LIBRARY_RESOURCES: [Self; 4] =
+        [Self::Songs, Self::Albums, Self::Artists, Self::Playlists];
+
+    fn group(self) -> &'static str {
+        match self {
+            Self::Songs => "song",
+            Self::Artists => "artist",
+            Self::Albums => "album",
+            Self::Playlists => "playlist",
+            Self::Stations => "station",
+            Self::RadioEpisodes => "radio_episode",
+            Self::RadioShows => "radio_show",
+            Self::Curators => "curator",
+            Self::Categories => "category",
+            Self::RecordLabels => "record_label",
+        }
+    }
 
     fn resource(self, library: bool) -> Option<&'static str> {
         Some(match (self, library) {
@@ -29,19 +53,51 @@ impl SearchSection {
             (Self::Artists, false) => "artists",
             (Self::Albums, false) => "albums",
             (Self::Playlists, false) => "playlists",
-            (Self::MusicVideos, false) => "music-videos",
             (Self::Stations | Self::RadioEpisodes, false) => "stations",
+            (Self::RadioShows | Self::Curators | Self::Categories, false) => "apple-curators",
+            (Self::RecordLabels, false) => "record-labels",
             (Self::Songs, true) => "library-songs",
             (Self::Artists, true) => "library-artists",
             (Self::Albums, true) => "library-albums",
             (Self::Playlists, true) => "library-playlists",
-            (Self::MusicVideos, true) => "library-music-videos",
-            (Self::Stations | Self::RadioEpisodes, true) => return None,
+            (
+                Self::Stations
+                | Self::RadioEpisodes
+                | Self::RadioShows
+                | Self::Curators
+                | Self::Categories
+                | Self::RecordLabels,
+                true,
+            ) => return None,
         })
+    }
+
+    /// AMP returns singular snake_case group keys when `with=serverBubbles` is
+    /// sent, and plural kebab-case resource keys otherwise. Accept both.
+    fn response_keys(self, library: bool) -> &'static [&'static str] {
+        match (self, library) {
+            (Self::Songs, false) => &["song", "songs"],
+            (Self::Artists, false) => &["artist", "artists"],
+            (Self::Albums, false) => &["album", "albums"],
+            (Self::Playlists, false) => &["playlist", "playlists"],
+            (Self::Stations, false) => &["station", "stations"],
+            (Self::RadioEpisodes, false) => &["radio_episode", "radio-episodes"],
+            (Self::RadioShows, false) => &["radio_show", "radio-shows"],
+            (Self::Curators, false) => &["curator", "curators", "apple-curators"],
+            (Self::Categories, false) => &["category", "activities"],
+            (Self::RecordLabels, false) => &["record_label", "record-labels"],
+            (Self::Songs, true) => &["library-songs"],
+            (Self::Artists, true) => &["library-artists"],
+            (Self::Albums, true) => &["library-albums"],
+            (Self::Playlists, true) => &["library-playlists"],
+            _ => &[],
+        }
     }
 }
 
-const CATALOG_SEARCH_TYPES: &str = "activities,albums,apple-curators,artists,curators,music-movies,music-videos,playlists,record-labels,songs,stations,tv-episodes,uploaded-videos";
+const CATALOG_SEARCH_TYPES: &str =
+    "activities,albums,apple-curators,artists,curators,playlists,record-labels,songs,stations";
+const CATALOG_SEARCH_WITH: &str = "serverBubbles,lyrics,lyricHighlights,subtitles,naturalLanguage";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchMedia {
@@ -52,6 +108,8 @@ pub struct SearchMedia {
     pub url: Option<String>,
     /// Only track-based, on-demand audio stations can enter Hesper's queue.
     pub playable: bool,
+    /// Present when this entry is an `apple-curators` page openable in-app.
+    pub curator_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -62,7 +120,10 @@ pub struct CatalogSearchResults {
     pub artists: Vec<LibraryArtistSummary>,
     pub stations: Vec<SearchMedia>,
     pub radio_episodes: Vec<SearchMedia>,
-    pub music_videos: Vec<SearchMedia>,
+    pub radio_shows: Vec<SearchMedia>,
+    pub curators: Vec<SearchMedia>,
+    pub categories: Vec<SearchMedia>,
+    pub record_labels: Vec<SearchMedia>,
     /// Ordered references into the typed results, as ranked by the service.
     pub top: Vec<(SearchSection, String)>,
     pub next_offsets: HashMap<SearchSection, u32>,
@@ -112,14 +173,14 @@ fn search_url(
     let mut url = url::Url::parse(&format!("{base}/v1/{path}/search"))
         .map_err(|e| AmpError::Parse(e.to_string()))?;
     let types = match (library, section) {
-        (false, None) => CATALOG_SEARCH_TYPES.to_owned(),
-        (_, Some(kind)) => kind
-            .resource(library)
-            .ok_or_else(|| AmpError::Parse("资料库不支持搜索电台".into()))?
+        (false, _) => CATALOG_SEARCH_TYPES.to_owned(),
+        (true, Some(kind)) => kind
+            .resource(true)
+            .ok_or_else(|| AmpError::Parse("资料库不支持搜索该分类".into()))?
             .to_owned(),
-        (true, None) => SearchSection::RESOURCES
+        (true, None) => SearchSection::LIBRARY_RESOURCES
             .iter()
-            .filter_map(|kind| kind.resource(library))
+            .filter_map(|kind| kind.resource(true))
             .collect::<Vec<_>>()
             .join(","),
     };
@@ -138,26 +199,28 @@ fn search_url(
             url.query_pairs_mut()
                 .append_pair(&format!("include[{resource}]"), relationships);
         }
-    } else if section.is_none() {
-        url.query_pairs_mut().append_pair(
-            "with",
-            "serverBubbles,lyrics,lyricHighlights,subtitles,naturalLanguage",
-        );
+    } else {
         url.query_pairs_mut()
-            .append_pair("include[albums]", "artists")
-            .append_pair("include[music-videos]", "artists")
-            .append_pair("relate[albums]", "artists")
-            .append_pair("relate[songs]", "albums");
-    }
-    if !library
-        && section
-            .is_none_or(|s| matches!(s, SearchSection::Stations | SearchSection::RadioEpisodes))
-    {
-        // Radio programs/episodes are exposed through the stations
-        // relationship. `radio-shows` is a response resource, not a
-        // documented catalog-search `types` value.
-        url.query_pairs_mut()
-            .append_pair("include[stations]", "radio-show");
+            .append_pair("with", CATALOG_SEARCH_WITH);
+        if let Some(kind) = section {
+            url.query_pairs_mut().append_pair("groups", kind.group());
+        } else {
+            url.query_pairs_mut().append_pair("relate[songs]", "albums");
+        }
+        if section.is_none_or(|s| s == SearchSection::Albums) {
+            url.query_pairs_mut()
+                .append_pair("include[albums]", "artists")
+                .append_pair("relate[albums]", "artists");
+        }
+        if section.is_none_or(|s| {
+            matches!(
+                s,
+                SearchSection::Stations | SearchSection::RadioEpisodes | SearchSection::RadioShows
+            )
+        }) {
+            url.query_pairs_mut()
+                .append_pair("include[stations]", "radio-show");
+        }
     }
     if section.is_none_or(|s| s == SearchSection::Songs) {
         url.query_pairs_mut()
@@ -176,23 +239,48 @@ pub(super) fn parse_search_results_json(
     use SearchSection::*;
     let pages = &v["results"];
     let mut out = CatalogSearchResults::default();
-    for kind in SearchSection::RESOURCES {
-        let Some(page) = kind.resource(library).and_then(|key| pages.get(key)) else {
+    let sections: &[SearchSection] = if library {
+        &SearchSection::LIBRARY_RESOURCES
+    } else {
+        &SearchSection::RESOURCES
+    };
+    let has_explicit_curator_group = !library && pages.get("curator").is_some();
+    for &kind in sections {
+        let keys = kind.response_keys(library);
+        let matched: Vec<(&str, &Value)> = keys
+            .iter()
+            .filter_map(|&key| pages.get(key).map(|page| (key, page)))
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        // In serverBubbles mode, `category` and `curator` both hold `apple-curators`.
+        // Only merge plural `apple-curators` into `curators` when no `curator` group is present
+        // (legacy no-`with` responses), and never duplicate across `category` / `radio_show`.
+        let pages_for_kind: Vec<(&str, &Value)> = match kind {
+            Curators if has_explicit_curator_group => matched
+                .into_iter()
+                .filter(|(key, _)| *key == "curator")
+                .collect(),
+            _ => matched,
+        };
+        let Some(&(primary_key, primary_page)) = pages_for_kind.first() else {
             continue;
         };
-        if let Some(next) = page_next_offset(page, offset) {
+        if let Some(next) = page_next_offset(primary_page, offset) {
             out.next_offsets.insert(kind, next);
-            if kind == Stations {
-                out.next_offsets.insert(RadioEpisodes, next);
-            }
         }
-        let data = page.get("data").and_then(Value::as_array);
+        let primary_data = primary_page.get("data").and_then(Value::as_array);
         match kind {
             Songs => {
                 out.songs = if library {
-                    parse_library_songs_page_json(page, offset, limit)?.items
+                    parse_library_songs_page_json(primary_page, offset, limit)?.items
                 } else {
-                    parse_search_songs_json(v)?
+                    primary_data
+                        .into_iter()
+                        .flatten()
+                        .map(|item| parse_song_node(v, item))
+                        .collect::<Result<Vec<_>, _>>()?
                 }
             }
             Albums | Playlists => {
@@ -202,9 +290,10 @@ pub(super) fn parse_search_results_json(
                     CatalogCollectionKind::Playlist
                 };
                 let items = if library {
-                    parse_library_collections_page_json(page, collection, offset, limit)?.items
+                    parse_library_collections_page_json(primary_page, collection, offset, limit)?
+                        .items
                 } else {
-                    parse_collection_array_json(data, collection)
+                    parse_collection_array_json(primary_data, collection)
                 };
                 if kind == Albums {
                     out.albums = items;
@@ -214,41 +303,33 @@ pub(super) fn parse_search_results_json(
             }
             Artists => {
                 out.artists = if library {
-                    parse_library_artists_page_json(page, offset, limit)?.items
+                    parse_library_artists_page_json(primary_page, offset, limit)?.items
                 } else {
-                    data.into_iter()
+                    primary_data
+                        .into_iter()
                         .flatten()
                         .filter_map(parse_catalog_artist_summary)
                         .collect()
                 }
             }
-            Stations | RadioEpisodes | MusicVideos => {
-                for raw in data.into_iter().flatten() {
-                    add_media(v, raw, kind, &mut out);
-                    if kind == Stations {
-                        add_related_radio_show(v, raw, &mut out);
+            Stations | RadioEpisodes | RadioShows | Curators | Categories | RecordLabels => {
+                for (_, page) in pages_for_kind {
+                    let data = page.get("data").and_then(Value::as_array);
+                    for raw in data.into_iter().flatten() {
+                        add_media(v, raw, kind, &mut out);
+                        if primary_key == "stations" || kind == Stations {
+                            add_related_radio_show(v, raw, &mut out);
+                        }
                     }
                 }
             }
         }
     }
-    // AMP has returned both `radio-episodes` and `radio-shows` shelves in
-    // catalog responses over time. They are not documented `types` values
-    // for the search endpoint, so accept either response key without adding
-    // an unsupported value to the request query.
-    if !library {
-        for (key, kind) in [("radio-episodes", RadioEpisodes), ("radio-shows", Stations)] {
-            if let Some(episodes) = pages
-                .pointer(&format!("/{key}/data"))
-                .and_then(Value::as_array)
-            {
-                for episode in episodes {
-                    add_media(v, episode, kind, &mut out);
-                }
-            }
-        }
-    }
-    if let Some(top) = pages.pointer("/top/data").and_then(Value::as_array) {
+    if let Some(top) = pages
+        .pointer("/top/data")
+        .or_else(|| pages.pointer("/topResults/data"))
+        .and_then(Value::as_array)
+    {
         parse_top(v, top, &mut out);
     }
     Ok(out)
@@ -291,6 +372,44 @@ fn parse_top(v: &Value, top: &[Value], out: &mut CatalogSearchResults) {
                 }
                 Albums
             }
+            Some("playlists") => {
+                if !out.playlists.iter().any(|p| p.id == id) {
+                    let Some(playlist) =
+                        parse_collection_summary(item, CatalogCollectionKind::Playlist)
+                    else {
+                        continue;
+                    };
+                    out.playlists.push(playlist);
+                }
+                Playlists
+            }
+            Some("stations") => {
+                if is_radio_episode(item) {
+                    add_media(v, item, RadioEpisodes, out);
+                    RadioEpisodes
+                } else {
+                    add_media(v, item, Stations, out);
+                    Stations
+                }
+            }
+            Some("apple-curators") | Some("curators") => {
+                if !out.categories.iter().any(|m| m.id == id)
+                    && !out.radio_shows.iter().any(|m| m.id == id)
+                {
+                    add_media(v, item, Curators, out);
+                }
+                if out.categories.iter().any(|m| m.id == id) {
+                    Categories
+                } else if out.radio_shows.iter().any(|m| m.id == id) {
+                    RadioShows
+                } else {
+                    Curators
+                }
+            }
+            Some("record-labels") => {
+                add_media(v, item, RecordLabels, out);
+                RecordLabels
+            }
             _ => continue,
         };
         let reference = (kind, id.to_owned());
@@ -300,23 +419,31 @@ fn parse_top(v: &Value, top: &[Value], out: &mut CatalogSearchResults) {
     }
 }
 
+fn is_radio_episode(item: &Value) -> bool {
+    let attrs = &item["attributes"];
+    non_empty_str(attrs.get("episodeNumber")).is_some()
+        || attrs["episodeNumber"].is_number()
+        || non_empty_str(attrs.get("streamingRadioSubType"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("Episode"))
+}
+
 fn add_media(root: &Value, raw: &Value, kind: SearchSection, out: &mut CatalogSearchResults) {
     use SearchSection::*;
     let item = resolve_map_node(root, raw);
-    let attrs = &item["attributes"];
-    let episode = kind == RadioEpisodes
-        || non_empty_str(attrs.get("episodeNumber")).is_some()
-        || attrs["episodeNumber"].is_number()
-        || non_empty_str(attrs.get("streamingRadioSubType"))
-            .is_some_and(|s| s.eq_ignore_ascii_case("Episode"));
-    let dest = if kind == MusicVideos {
-        &mut out.music_videos
-    } else if episode {
-        &mut out.radio_episodes
-    } else {
-        &mut out.stations
+    let target = match kind {
+        Stations if is_radio_episode(item) => RadioEpisodes,
+        other => other,
     };
-    if let Some(media) = parse_media(root, item, kind == Stations && !episode)
+    let dest = match target {
+        Stations => &mut out.stations,
+        RadioEpisodes => &mut out.radio_episodes,
+        RadioShows => &mut out.radio_shows,
+        Curators => &mut out.curators,
+        Categories => &mut out.categories,
+        RecordLabels => &mut out.record_labels,
+        Songs | Artists | Albums | Playlists => return,
+    };
+    if let Some(media) = parse_media(root, item, target == Stations)
         && !dest.iter().any(|m| m.id == media.id)
     {
         dest.push(media);
@@ -332,12 +459,14 @@ fn add_related_radio_show(root: &Value, raw: &Value, out: &mut CatalogSearchResu
         .as_array()
         .map_or_else(|| std::slice::from_ref(data), |v| v.as_slice());
     for node in nodes {
-        add_media(root, node, SearchSection::Stations, out);
+        add_media(root, node, SearchSection::RadioShows, out);
     }
 }
 
 fn parse_media(root: &Value, item: &Value, station: bool) -> Option<SearchMedia> {
     let attrs = item.get("attributes")?;
+    let id = non_empty_str(item.get("id"))?.to_owned();
+    let item_type = non_empty_str(item.get("type"));
     let catalog = item
         .pointer("/relationships/catalog/data/0")
         .map(|node| resolve_map_node(root, node))
@@ -347,16 +476,20 @@ fn parse_media(root: &Value, item: &Value, station: bool) -> Option<SearchMedia>
         .and_then(|url| url::Url::parse(url).ok())
         .filter(|url| url.scheme() == "https" && url.host_str() == Some("music.apple.com"))
         .map(Into::into);
+    let curator_id = (item_type == Some("apple-curators")).then(|| id.clone());
     Some(SearchMedia {
-        id: non_empty_str(item.get("id"))?.to_owned(),
+        id,
         title: non_empty_str(attrs.get("name"))?.to_owned(),
         subtitle: non_empty_str(attrs.get("artistName"))
             .or_else(|| non_empty_str(attrs.get("stationProviderName")))
+            .or_else(|| non_empty_str(attrs.get("showHostName")))
+            .or_else(|| non_empty_str(attrs.get("shortName")))
             .unwrap_or_default()
             .to_owned(),
         artwork_url: extract_item_artwork_url(root, item, 600),
         url,
         playable: station && is_playable_on_demand_station(item),
+        curator_id,
     })
 }
 
@@ -384,49 +517,178 @@ mod tests {
         assert_eq!(catalog.path(), "/v1/catalog/us/search");
         let q: HashMap<_, _> = catalog.query_pairs().collect();
         assert_eq!(q["term"], "a + b & 星");
-        assert_eq!(
-            q["with"],
-            "serverBubbles,lyrics,lyricHighlights,subtitles,naturalLanguage"
-        );
+        assert_eq!(q["with"], CATALOG_SEARCH_WITH);
         assert_eq!(q["include[stations]"], "radio-show");
-        assert_eq!(
-            q["types"],
-            "activities,albums,apple-curators,artists,curators,music-movies,music-videos,playlists,record-labels,songs,stations,tv-episodes,uploaded-videos"
-        );
+        assert_eq!(q["types"], CATALOG_SEARCH_TYPES);
+        assert!(!q["types"].contains("video"));
+        assert!(!q["types"].contains("movie"));
+        assert!(!q["types"].contains("tv-episodes"));
+        assert!(!q.contains_key("include[music-videos]"));
+        assert!(!q.contains_key("groups"));
 
         let library = url(true, None);
         assert_eq!(library.path(), "/v1/me/library/search");
         let q: HashMap<_, _> = library.query_pairs().collect();
         assert_eq!(
             q["types"],
-            "library-songs,library-albums,library-artists,library-playlists,library-music-videos"
+            "library-songs,library-albums,library-artists,library-playlists"
         );
         assert_eq!(q["include[library-songs]"], "artists,catalog");
         assert!(!q.contains_key("with"));
         assert!(!q.contains_key("include[stations]"));
 
-        for (library, section, resource) in [
-            (true, Albums, "library-albums"),
-            (false, Stations, "stations"),
-            (false, RadioEpisodes, "stations"),
-            (true, MusicVideos, "library-music-videos"),
+        for (library, section, expected_types, expected_group) in [
+            (true, Albums, "library-albums", None),
+            (false, Playlists, CATALOG_SEARCH_TYPES, Some("playlist")),
+            (false, Stations, CATALOG_SEARCH_TYPES, Some("station")),
+            (
+                false,
+                RadioEpisodes,
+                CATALOG_SEARCH_TYPES,
+                Some("radio_episode"),
+            ),
+            (false, RadioShows, CATALOG_SEARCH_TYPES, Some("radio_show")),
+            (false, Curators, CATALOG_SEARCH_TYPES, Some("curator")),
+            (false, Categories, CATALOG_SEARCH_TYPES, Some("category")),
+            (
+                false,
+                RecordLabels,
+                CATALOG_SEARCH_TYPES,
+                Some("record_label"),
+            ),
         ] {
             let single = url(library, Some(section));
             let q: HashMap<_, _> = single.query_pairs().collect();
-            assert_eq!(q["types"], resource);
+            assert_eq!(q["types"], expected_types);
             assert_eq!(q["offset"], "17");
-            assert!(!q.contains_key("with"));
+            assert_eq!(q.get("groups").map(AsRef::as_ref), expected_group);
         }
+        assert!(search_url(AMP_API_BASE_URL, "us", "chill", true, Some(Stations), 0, 20).is_err());
     }
 
     #[test]
-    fn catalog_preserves_rank_and_splits_station_streams_without_moving_cursors() {
+    fn parses_live_server_bubbles_singular_keys_and_excludes_video_groups() {
+        // Sanitized fixture modeled directly after live cn storefront `with=serverBubbles` response.
+        let data = json!({"results":{
+            "song":{"groupId":"song","next":"/v1/catalog/cn/search?groups=song&offset=20&term=chill&types=activities,albums,apple-curators,artists,curators,playlists,record-labels,songs,stations","data":[
+                {"id":"1","type":"songs","attributes":{"name":"Calm Track","artistName":"Artist A","albumName":"Album A"}}
+            ]},
+            "album":{"groupId":"album","data":[
+                {"id":"10","type":"albums","attributes":{"name":"Night Album","artistName":"Artist A"}}
+            ]},
+            "artist":{"groupId":"artist","next":"/v1/catalog/cn/search?groups=artist&offset=21&term=chill","data":[
+                {"id":"20","type":"artists","attributes":{"name":"Artist A","genreNames":["Chill"]}}
+            ]},
+            "playlist":{"groupId":"playlist","next":"/v1/catalog/cn/search?groups=playlist&offset=20&term=chill","data":[
+                {"id":"pl.1","type":"playlists","attributes":{"name":"Chill Mix","curatorName":"Apple Music"}}
+            ]},
+            "station":{"groupId":"station","next":"/v1/catalog/cn/search?groups=station&offset=20&term=chill","data":[
+                {"id":"ra.1","type":"stations","attributes":{
+                    "name":"Chill Station","isLive":false,"kind":"editorial","mediaKind":"audio",
+                    "playParams":{"format":"tracks"},"url":"https://music.apple.com/cn/station/ra.1"
+                }}
+            ]},
+            "radio_episode":{"groupId":"radio_episode","next":"/v1/catalog/cn/search?groups=radio_episode&offset=20&term=chill","data":[
+                {"id":"ra.ep1","type":"stations","attributes":{
+                    "name":"Ep 1","isLive":false,"kind":"streaming","mediaKind":"audio",
+                    "streamingRadioSubType":"Episode","playParams":{"format":"stream"},
+                    "url":"https://music.apple.com/cn/station/ra.ep1"
+                }}
+            ]},
+            "radio_show":{"groupId":"radio_show","data":[
+                {"id":"1009001","type":"apple-curators","attributes":{
+                    "name":"Host Radio","kind":"Show","showHostName":"Host A",
+                    "url":"https://music.apple.com/cn/curator/host-radio"
+                }}
+            ]},
+            "curator":{"groupId":"curator","data":[
+                {"id":"1468001","type":"curators","attributes":{
+                    "name":"Chill Curator","url":"https://music.apple.com/cn/curator/chill-curator"
+                }},
+                {"id":"1668001","type":"apple-curators","attributes":{
+                    "name":"Apple Curator","shortName":"Curated",
+                    "url":"https://music.apple.com/cn/curator/apple-curator"
+                }}
+            ]},
+            "category":{"groupId":"category","data":[
+                {"id":"1558001","type":"apple-curators","attributes":{
+                    "name":"Relax","shortName":"Mood",
+                    "url":"https://music.apple.com/cn/curator/relax"
+                }}
+            ]},
+            "record_label":{"groupId":"record_label","data":[
+                {"id":"1544001","type":"record-labels","attributes":{
+                    "name":"Example Records","url":"https://music.apple.com/cn/label/example-records"
+                }}
+            ]},
+            "music_video":{"groupId":"music_video","data":[
+                {"id":"mv.1","type":"music-videos","attributes":{"name":"Ignore MV"}}
+            ]},
+            "video_extra":{"groupId":"video_extra","data":[
+                {"id":"ve.1","type":"tv-episodes","attributes":{"name":"Ignore Video Extra"}}
+            ]},
+            "top":{"groupId":"top","data":[
+                {"id":"1558001","type":"apple-curators","attributes":{"name":"Relax"}},
+                {"id":"pl.1","type":"playlists","attributes":{"name":"Chill Mix"}},
+                {"id":"pl.top","type":"playlists","attributes":{"name":"Top-Only Mix","curatorName":"Apple Music"}},
+                {"id":"ra.1","type":"stations","attributes":{"name":"Chill Station"}},
+                {"id":"1","type":"songs","attributes":{"name":"Calm Track"}}
+            ]}
+        }});
+        let r = parse_search_results_json(&data, false, 0, 20).unwrap();
+        assert_eq!(r.songs.len(), 1);
+        assert_eq!(r.albums.len(), 1);
+        assert_eq!(r.artists.len(), 1);
+        assert_eq!(r.playlists.len(), 2);
+        assert_eq!(r.playlists[1].id, "pl.top");
+        assert_eq!(r.stations.len(), 1);
+        assert!(r.stations[0].playable);
+        assert!(r.stations[0].curator_id.is_none());
+        assert_eq!(r.radio_episodes.len(), 1);
+        assert!(!r.radio_episodes[0].playable);
+        assert_eq!(r.radio_shows.len(), 1);
+        assert_eq!(r.radio_shows[0].subtitle, "Host A");
+        assert_eq!(r.radio_shows[0].curator_id.as_deref(), Some("1009001"));
+        assert_eq!(r.curators.len(), 2);
+        assert!(r.curators[0].curator_id.is_none());
+        assert_eq!(r.curators[1].curator_id.as_deref(), Some("1668001"));
+        assert_eq!(r.categories.len(), 1);
+        assert_eq!(r.categories[0].curator_id.as_deref(), Some("1558001"));
+        assert_eq!(r.record_labels.len(), 1);
+        assert_eq!(r.record_labels[0].title, "Example Records");
+        assert_eq!(
+            r.top,
+            [
+                (Categories, "1558001".into()),
+                (Playlists, "pl.1".into()),
+                (Playlists, "pl.top".into()),
+                (Stations, "ra.1".into()),
+                (Songs, "1".into()),
+            ]
+        );
+        assert_eq!(
+            r.next_offsets,
+            HashMap::from([
+                (Songs, 20),
+                (Artists, 21),
+                (Playlists, 20),
+                (Stations, 20),
+                (RadioEpisodes, 20),
+            ])
+        );
+    }
+
+    #[test]
+    fn legacy_plural_keys_and_station_splits_remain_supported() {
         let data = json!({"results":{
             "songs":{"next":"/v1/catalog/us/search?offset=24&types=songs","data":[
                 {"id":"1","type":"songs","attributes":{"name":"One"}}
             ]},
             "artists":{"data":[{"id":"1","type":"artists","attributes":{"name":"Band"}}]},
-            "top":{"data":[
+            "playlists":{"data":[{"id":"pl.1","type":"playlists","attributes":{"name":"Mix"}}]},
+            "apple-curators":{"data":[{"id":"ac.1","type":"apple-curators","attributes":{"name":"Mood"}}]},
+            "record-labels":{"data":[{"id":"rl.1","type":"record-labels","attributes":{"name":"Label"}}]},
+            "topResults":{"data":[
                 {"type":"artists","id":"1"},
                 {"type":"albums","id":"3","attributes":{"name":"Top-only"}},
                 {"type":"songs","id":"1"}, {"type":"songs","id":"1"},
@@ -454,22 +716,22 @@ mod tests {
             [
                 (Artists, "1".into()),
                 (Albums, "3".into()),
-                (Songs, "1".into())
+                (Songs, "1".into()),
+                (Playlists, "pl.1".into()),
             ]
         );
         assert_eq!(r.albums[0].name, "Top-only");
         assert_eq!(r.songs.len(), 1);
+        assert_eq!(r.playlists.len(), 1);
+        assert_eq!(r.curators.len(), 1);
+        assert_eq!(r.record_labels.len(), 1);
         assert_eq!(r.radio_episodes.len(), 3);
-        assert_eq!(r.stations.len(), 3);
+        assert_eq!(r.stations.len(), 2);
         assert!(r.stations[0].playable);
         assert!(!r.stations[1].playable);
         assert!(r.stations[1].url.is_some());
-        assert_eq!(r.music_videos[0].subtitle, "Band");
-        assert!(r.music_videos[0].url.is_none());
-        assert_eq!(
-            r.next_offsets,
-            HashMap::from([(Songs, 24), (Stations, 15), (RadioEpisodes, 15)])
-        );
+        assert_eq!(r.radio_shows.len(), 1);
+        assert_eq!(r.next_offsets, HashMap::from([(Songs, 24), (Stations, 15)]));
     }
 
     #[test]
@@ -482,7 +744,7 @@ mod tests {
             "library-albums":{"data":[{"id":"l.1","attributes":{"name":"Album"},"relationships":{"catalog":{"data":[{"id":"99"}]}}}]},
             "library-playlists":{"data":[{"id":"p.1","attributes":{"name":"Mix"}}]},
             "library-artists":{"data":[{"id":"r.1","attributes":{"name":"Band"},"relationships":{"catalog":{"data":[{"id":"31"}]}}}]},
-            "library-music-videos":{"data":[{"id":"v.a","attributes":{"name":"Video"},"relationships":{"catalog":{"data":[{"id":"7","attributes":{"url":"https://music.apple.com/us/music-video/7"}}]}}}]}
+            "library-music-videos":{"data":[{"id":"v.a","attributes":{"name":"Video"}}]}
         }});
         let r = parse_search_results_json(&data, true, 5, 2).unwrap();
         assert_eq!(r.songs[0].id, "42");
@@ -493,10 +755,6 @@ mod tests {
         assert_eq!(r.playlists[0].id, "p.1");
         assert_eq!(r.artists[0].id, "r.1");
         assert_eq!(r.artists[0].catalog_id.as_deref(), Some("31"));
-        assert_eq!(
-            r.music_videos[0].url.as_deref(),
-            Some("https://music.apple.com/us/music-video/7")
-        );
         assert_eq!(r.next_offsets, HashMap::from([(Songs, 7)]));
         assert!(r.top.is_empty());
     }
@@ -519,13 +777,7 @@ mod tests {
             }}}
         });
         let parsed = parse_search_results_json(&data, false, 0, 25).unwrap();
-        assert_eq!(
-            parsed
-                .stations
-                .iter()
-                .map(|item| item.title.as_str())
-                .collect::<Vec<_>>(),
-            ["Radio", "Program"]
-        );
+        assert_eq!(parsed.stations[0].title, "Radio");
+        assert_eq!(parsed.radio_shows[0].title, "Program");
     }
 }

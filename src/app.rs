@@ -13909,14 +13909,17 @@ async fn resolve_track_related(
 }
 
 #[cfg(feature = "online")]
-const SEARCH_SECTIONS: [(SearchSection, ApiSection); 7] = [
+const SEARCH_SECTIONS: [(SearchSection, ApiSection); 10] = [
     (SearchSection::Songs, ApiSection::Songs),
     (SearchSection::Albums, ApiSection::Albums),
     (SearchSection::Artists, ApiSection::Artists),
     (SearchSection::Playlists, ApiSection::Playlists),
     (SearchSection::Stations, ApiSection::Stations),
     (SearchSection::RadioEpisodes, ApiSection::RadioEpisodes),
-    (SearchSection::MusicVideos, ApiSection::MusicVideos),
+    (SearchSection::RadioShows, ApiSection::RadioShows),
+    (SearchSection::Curators, ApiSection::Curators),
+    (SearchSection::Categories, ApiSection::Categories),
+    (SearchSection::RecordLabels, ApiSection::RecordLabels),
 ];
 
 #[cfg(feature = "online")]
@@ -14009,15 +14012,19 @@ fn search_results_to_ui(
                 ApiSection::Artists => SearchResultKind::Artist,
                 ApiSection::Albums => SearchResultKind::Album,
                 ApiSection::Songs => SearchResultKind::Song,
+                ApiSection::Playlists => SearchResultKind::Playlist,
                 _ => return None,
             };
             Some((kind, id))
         })
         .collect();
     let media = [
-        (SearchSection::RadioEpisodes, results.radio_episodes),
         (SearchSection::Stations, results.stations),
-        (SearchSection::MusicVideos, results.music_videos),
+        (SearchSection::RadioEpisodes, results.radio_episodes),
+        (SearchSection::RadioShows, results.radio_shows),
+        (SearchSection::Curators, results.curators),
+        (SearchSection::Categories, results.categories),
+        (SearchSection::RecordLabels, results.record_labels),
     ]
     .into_iter()
     .filter(|(_, items)| !items.is_empty())
@@ -14033,6 +14040,7 @@ fn search_results_to_ui(
                     artwork_url: m.artwork_url,
                     url: m.url,
                     playable: m.playable,
+                    curator_id: m.curator_id,
                 })
                 .collect(),
         )

@@ -9,21 +9,27 @@ pub enum SearchSection {
     Albums,
     Songs,
     Playlists,
-    RadioEpisodes,
     Stations,
-    MusicVideos,
+    RadioEpisodes,
+    RadioShows,
+    Curators,
+    Categories,
+    RecordLabels,
 }
 
 impl SearchSection {
-    const ORDER: [Self; 8] = [
+    const ORDER: [Self; 11] = [
         Self::Top,
         Self::Artists,
         Self::Albums,
         Self::Songs,
         Self::Playlists,
-        Self::RadioEpisodes,
         Self::Stations,
-        Self::MusicVideos,
+        Self::RadioEpisodes,
+        Self::RadioShows,
+        Self::Curators,
+        Self::Categories,
+        Self::RecordLabels,
     ];
 
     fn title(self) -> &'static str {
@@ -33,9 +39,12 @@ impl SearchSection {
             Self::Albums => "Albums",
             Self::Songs => "Songs",
             Self::Playlists => "Playlists",
-            Self::RadioEpisodes => "Radio Episodes",
             Self::Stations => "Stations",
-            Self::MusicVideos => "Music Videos",
+            Self::RadioEpisodes => "Radio Episodes",
+            Self::RadioShows => "Radio Shows",
+            Self::Curators => "Curators",
+            Self::Categories => "Categories",
+            Self::RecordLabels => "Record Labels",
         })
     }
 
@@ -67,6 +76,7 @@ pub struct SearchMedia {
     pub artwork_url: Option<String>,
     pub url: Option<String>,
     pub playable: bool,
+    pub curator_id: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -100,6 +110,7 @@ impl SearchPage {
                 SearchResultKind::Song,
                 SearchResultKind::Artist,
                 SearchResultKind::Album,
+                SearchResultKind::Playlist,
             ] {
                 for (rank, item) in self.items.iter().filter(|i| i.kind == kind).enumerate() {
                     ranked.push(((item.title.to_lowercase() != query, rank), item));
@@ -115,10 +126,7 @@ impl SearchPage {
 
     fn has(&self, section: SearchSection) -> bool {
         if section == SearchSection::Top {
-            return self
-                .items
-                .iter()
-                .any(|i| i.kind != SearchResultKind::Playlist);
+            return !self.items.is_empty();
         }
         self.items.iter().any(|i| Some(i.kind) == section.kind())
             || self.media.get(&section).is_some_and(|v| !v.is_empty())
@@ -483,7 +491,7 @@ impl HesperWindow {
     }
 
     fn search_media_card(&self, item: &SearchMedia, section: SearchSection) -> gtk::Button {
-        let action = if item.playable && section != SearchSection::MusicVideos {
+        let action = if item.playable && section == SearchSection::Stations {
             UiAction::OpenDiscoveryItem(DiscoveryCardItem {
                 id: item.id.clone(),
                 kind: DiscoveryCardKind::Station,
@@ -494,6 +502,11 @@ impl HesperWindow {
                 has_portrait_artwork: false,
                 has_wide_artwork: false,
             })
+        } else if let Some(curator_id) = item.curator_id.as_deref() {
+            UiAction::OpenBrowseCategory {
+                title: item.title.clone(),
+                target: BrowseCategoryTargetUi::Curator(curator_id.to_owned()),
+            }
         } else {
             let url = item
                 .url
@@ -509,22 +522,13 @@ impl HesperWindow {
             UiAction::OpenAppleMusic(url)
         };
         let external = matches!(action, UiAction::OpenAppleMusic(_));
-        let (button, frame) = self.build_cover_card_button_with_frame(
+        let (button, _frame) = self.build_cover_card_button_with_frame(
             item.artwork_url.as_deref(),
             &item.title,
             &item.subtitle,
             CardGeometry::GridSquare,
             move || action.clone(),
         );
-        if section == SearchSection::MusicVideos {
-            frame.set_responsive_dimensions(
-                COVER_MIN_SIDE,
-                COVER_CARD_PX,
-                1,
-                108,
-                Some(16.0 / 9.0),
-            );
-        }
         if external {
             button.set_tooltip_text(Some(am_core::tr("Open in Apple Music")));
         }
@@ -559,21 +563,30 @@ mod tests {
             item(Playlist, "playlist"),
         ]);
         let media = [
-            SearchSection::RadioEpisodes,
             SearchSection::Stations,
-            SearchSection::MusicVideos,
+            SearchSection::RadioEpisodes,
+            SearchSection::RadioShows,
+            SearchSection::Curators,
+            SearchSection::Categories,
+            SearchSection::RecordLabels,
         ]
         .into_iter()
         .map(|section| {
+            let curator_id = matches!(
+                section,
+                SearchSection::RadioShows | SearchSection::Curators | SearchSection::Categories
+            )
+            .then(|| format!("c-{section:?}"));
             (
                 section,
                 vec![SearchMedia {
-                    id: "media".into(),
-                    title: "Clip".into(),
+                    id: format!("media-{section:?}"),
+                    title: "Item".into(),
                     subtitle: String::new(),
                     artwork_url: None,
                     url: None,
                     playable: section == SearchSection::Stations,
+                    curator_id,
                 }],
             )
         })
@@ -590,7 +603,7 @@ mod tests {
     fn ranking_keeps_api_order_and_interleaves_unranked_types() {
         let mut page = overview();
         let hits = page.top_hits("title & album");
-        assert_eq!(hits.len(), 10);
+        assert_eq!(hits.len(), 11);
         assert_eq!(
             (&*hits[0].id, &*hits[1].id, &*hits[2].id),
             ("artist", "2", "album")
@@ -598,8 +611,8 @@ mod tests {
         page.top.clear();
         let hits = page.top_hits("title & album");
         assert_eq!(
-            (hits[0].kind, hits[1].kind, hits[2].kind),
-            (Album, Song, Artist)
+            (hits[0].kind, hits[1].kind, hits[2].kind, hits[3].kind),
+            (Album, Song, Artist, Playlist)
         );
     }
 
@@ -642,7 +655,57 @@ mod tests {
                 WidgetExt::next_sibling,
             )
             .collect();
-            assert_eq!(shelves.len(), 8);
+            assert_eq!(shelves.len(), 11);
+            let find_first_button = |root: &gtk::Widget| {
+                let mut stack = vec![root.clone()];
+                while let Some(node) = stack.pop() {
+                    if let Ok(btn) = node.clone().downcast::<gtk::Button>() {
+                        return Some(btn);
+                    }
+                    let mut child = node.last_child();
+                    while let Some(c) = child {
+                        stack.push(c.clone());
+                        child = c.prev_sibling();
+                    }
+                }
+                None
+            };
+            let click_first_card = |shelf: &gtk::Widget| {
+                while rx.try_recv().is_ok() {}
+                let overlay = shelf.last_child().unwrap();
+                let btn = find_first_button(&overlay).unwrap();
+                btn.emit_clicked();
+                rx.try_recv().unwrap()
+            };
+            assert!(matches!(
+                click_first_card(&shelves[5]),
+                UiAction::OpenDiscoveryItem(card) if card.kind == DiscoveryCardKind::Station
+            ));
+            assert!(matches!(
+                click_first_card(&shelves[7]),
+                UiAction::OpenBrowseCategory {
+                    target: BrowseCategoryTargetUi::Curator(id),
+                    ..
+                } if id == "c-RadioShows"
+            ));
+            assert!(matches!(
+                click_first_card(&shelves[8]),
+                UiAction::OpenBrowseCategory {
+                    target: BrowseCategoryTargetUi::Curator(id),
+                    ..
+                } if id == "c-Curators"
+            ));
+            assert!(matches!(
+                click_first_card(&shelves[9]),
+                UiAction::OpenBrowseCategory {
+                    target: BrowseCategoryTargetUi::Curator(id),
+                    ..
+                } if id == "c-Categories"
+            ));
+            assert!(matches!(
+                click_first_card(&shelves[10]),
+                UiAction::OpenAppleMusic(url) if url.starts_with("https://music.apple.com/")
+            ));
             let top = shelves[0].last_child().and_downcast::<CoverGrid>().unwrap();
             let cards: Vec<_> =
                 std::iter::successors(top.first_child(), WidgetExt::next_sibling).collect();
