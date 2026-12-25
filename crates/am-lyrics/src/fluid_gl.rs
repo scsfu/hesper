@@ -561,6 +561,11 @@ impl MeshGlRenderer {
         let (mesh_vs, mesh_fs) = mesh_shader_sources(profile);
         let (quad_vs, quad_fs) = quad_shader_sources(profile);
         unsafe {
+            tracing::info!(
+                renderer = %gl.get_parameter_string(glow::RENDERER),
+                version = %gl.get_parameter_string(glow::VERSION),
+                "Fluid mesh GL context"
+            );
             let mesh_program = compile_program(&gl, mesh_vs, mesh_fs, "amll-mesh")?;
             let quad_program = match compile_program(&gl, quad_vs, quad_fs, "amll-mesh-quad") {
                 Ok(p) => p,

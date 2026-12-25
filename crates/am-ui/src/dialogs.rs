@@ -913,6 +913,8 @@ pub(crate) mod settings_imp {
         #[template_child]
         pub fluid_rate_row: TemplateChild<adw::ComboRow>,
         #[template_child]
+        pub fluid_scale_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
         pub freeze_fluid_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub long_title_scroll_row: TemplateChild<adw::SwitchRow>,
@@ -1245,7 +1247,11 @@ impl HesperSettingsPage {
         });
 
         let page_weak = self.downgrade();
-        for row in [&imp.fluid_engine_row, &imp.fluid_rate_row] {
+        for row in [
+            &imp.fluid_engine_row,
+            &imp.fluid_rate_row,
+            &imp.fluid_scale_row,
+        ] {
             let weak = self.downgrade();
             row.connect_selected_notify(move |_| {
                 if let Some(page) = weak.upgrade() {
@@ -1576,7 +1582,7 @@ impl HesperSettingsPage {
     }
 
     fn emit_fluid_settings(&self) {
-        use am_core::{FluidEngine, FluidFrameRate, FluidSettings};
+        use am_core::{FluidEngine, FluidFrameRate, FluidRenderScale, FluidSettings};
         let imp = self.imp();
         if imp.suppress_signals.get() {
             return;
@@ -1588,6 +1594,7 @@ impl HesperSettingsPage {
                 FluidEngine::Mesh
             },
             frame_rate: FluidFrameRate::from_index(imp.fluid_rate_row.selected()),
+            render_scale: FluidRenderScale::from_index(imp.fluid_scale_row.selected()),
             freeze_on_pause: imp.freeze_fluid_row.is_active(),
         }));
     }
@@ -1600,6 +1607,8 @@ impl HesperSettingsPage {
         ));
         imp.fluid_rate_row
             .set_selected(settings.frame_rate.to_index());
+        imp.fluid_scale_row
+            .set_selected(settings.render_scale.to_index());
         imp.freeze_fluid_row.set_active(settings.freeze_on_pause);
         imp.suppress_signals.set(prev);
     }
@@ -1807,14 +1816,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fluid_rows_default_to_mesh_60_and_restore_without_emitting_changes() {
-        use am_core::{FluidEngine, FluidFrameRate, FluidSettings};
+    fn fluid_rows_default_to_mesh_60_full_and_restore_without_emitting_changes() {
+        use am_core::{FluidEngine, FluidFrameRate, FluidRenderScale, FluidSettings};
         crate::run_gtk_test(|| {
             let (tx, rx) = async_channel::unbounded();
             let page = HesperSettingsPage::new(tx);
             let imp = page.imp();
             assert_eq!(imp.fluid_engine_row.selected(), 0);
             assert_eq!(imp.fluid_rate_row.selected(), 1);
+            assert_eq!(imp.fluid_scale_row.selected(), 2);
             assert!(!imp.freeze_fluid_row.is_active());
             assert!(imp.long_title_scroll_row.is_active());
             let rate_model = imp
@@ -1828,25 +1838,55 @@ mod tests {
             assert_eq!(rate_model.string(2).as_deref(), Some("90 fps"));
             assert_eq!(rate_model.string(3).as_deref(), Some("120 fps"));
             assert_eq!(rate_model.string(4).as_deref(), Some("Follow Display"));
+            let scale_model = imp
+                .fluid_scale_row
+                .model()
+                .and_downcast::<gtk::StringList>()
+                .expect("fluid_scale_row StringList");
+            assert_eq!(scale_model.n_items(), 3);
+            assert_eq!(scale_model.string(0).as_deref(), Some("0.5x"));
+            assert_eq!(scale_model.string(1).as_deref(), Some("0.75x"));
+            assert_eq!(scale_model.string(2).as_deref(), Some("1.0x"));
 
             for rate in FluidFrameRate::ALL {
                 let settings = FluidSettings {
                     engine: FluidEngine::Isolation,
                     frame_rate: rate,
+                    render_scale: FluidRenderScale::ThreeQuarters,
                     freeze_on_pause: true,
                 };
                 page.set_fluid_settings(settings);
                 assert_eq!(imp.fluid_rate_row.selected(), rate.to_index());
+                assert_eq!(imp.fluid_scale_row.selected(), 1);
                 assert!(rx.is_empty());
             }
 
             let settings = FluidSettings {
                 engine: FluidEngine::Isolation,
                 frame_rate: FluidFrameRate::Fps30,
+                render_scale: FluidRenderScale::Full,
                 freeze_on_pause: true,
             };
             page.set_fluid_settings(settings);
             assert!(rx.is_empty());
+            for scale in [
+                FluidRenderScale::Half,
+                FluidRenderScale::ThreeQuarters,
+                FluidRenderScale::Full,
+            ] {
+                imp.fluid_scale_row.set_selected(scale.to_index());
+                let Ok(UiAction::SetFluidSettings(actual)) = rx.try_recv() else {
+                    panic!("missing scale change");
+                };
+                assert_eq!(
+                    actual,
+                    FluidSettings {
+                        render_scale: scale,
+                        ..settings
+                    }
+                );
+                assert!(rx.is_empty());
+            }
             imp.freeze_fluid_row.set_active(false);
             let UiAction::SetFluidSettings(actual) = rx.try_recv().unwrap() else {
                 panic!("unexpected action")

@@ -935,6 +935,152 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 
+// The blend belongs to the immediate parent of the two layers. Bypassing
+// GtkOverlay's own snapshot leaves it dirty, so GTK stops propagating later
+// queue_draw() calls from either layer before they reach the window.
+mod scene_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct HesperLyricsScene {
+        pub(super) page: glib::WeakRef<super::HesperLyricsPage>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for HesperLyricsScene {
+        const NAME: &'static str = "HesperLyricsScene";
+        type Type = super::HesperLyricsScene;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for HesperLyricsScene {
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for HesperLyricsScene {
+        // Like the original overlay, the foreground must not impose its
+        // natural size on the window before the narrow layout takes over.
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            let mut next = self.obj().first_child();
+            while let Some(child) = next {
+                next = child.next_sibling();
+                if child.should_layout() {
+                    child.allocate(width, height, baseline, None);
+                }
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let scene = self.obj();
+            let Some(page) = self.page.upgrade() else {
+                return;
+            };
+            let imp = page.imp();
+            let page_w = scene.width() as f32;
+            let page_h = scene.height() as f32;
+            if page_w <= 0.0 || page_h <= 0.0 {
+                return;
+            }
+            let Some(bg) = imp.fluid_bg.get() else {
+                self.parent_snapshot(snapshot);
+                return;
+            };
+            if !imp.body_box.imp().suppress_lyrics_draw.get() {
+                self.parent_snapshot(snapshot);
+                return;
+            }
+
+            // Capture FluidBackgroundView once through its direct parent so GtkGLArea emits
+            // a GPU GdkGLTexture node with zero CPU readback.
+            let bg_snap = gtk::Snapshot::new();
+            scene.snapshot_child(bg, &bg_snap);
+            let bg_node = bg_snap.to_node();
+
+            // Capture foreground_box first so HesperLyricsBody refreshes last_frame when
+            // invalidated, while returning GTK's cached node on background-only ticks.
+            let fg_node = if imp.foreground_box.is_visible() {
+                let fg_snap = gtk::Snapshot::new();
+                scene.snapshot_child(&*imp.foreground_box, &fg_snap);
+                fg_snap.to_node()
+            } else {
+                None
+            };
+
+            let page_bounds = graphene::Rect::new(0.0, 0.0, page_w, page_h);
+            let body_offset = imp
+                .body_box
+                .compute_point(&*scene, &graphene::Point::zero())
+                .filter(|pt| finite_render_point(*pt))
+                .unwrap_or_else(graphene::Point::zero);
+            let lyrics_draw = imp
+                .body_box
+                .imp()
+                .last_frame
+                .borrow()
+                .as_ref()
+                .and_then(|frame| {
+                    let layer = frame.lyrics.clone()?;
+                    let opacity = frame.lyrics_opacity;
+                    if !opacity.is_finite() || opacity <= 0.0 {
+                        return None;
+                    }
+                    let slot_bounds = imp
+                        .lyrics_slot
+                        .is_visible()
+                        .then(|| imp.lyrics_slot.compute_bounds(&*scene))
+                        .flatten();
+                    let bounds = slot_bounds
+                        .unwrap_or(page_bounds)
+                        .intersection(&page_bounds)
+                        .unwrap_or(page_bounds);
+                    Some((layer, opacity, bounds))
+                });
+
+            let use_screen_blend = imp
+                .lyrics_slot
+                .first_child()
+                .and_downcast::<LyricsView>()
+                .is_some_and(|lv| lv.external_blend_mode() && lv.blend_plus_lighter());
+
+            if let Some((layer, opacity, bounds)) = lyrics_draw {
+                let fade = if imp.body_box.imp().vulkan_fade.get() {
+                    LyricsFade::Foreground
+                } else {
+                    LyricsFade::Defocus
+                };
+                am_lyrics::composite_screen_blend_node(
+                    snapshot,
+                    &bounds,
+                    bg_node.as_ref(),
+                    use_screen_blend,
+                    |s| {
+                        s.save();
+                        s.translate(&body_offset);
+                        layer.snapshot(s, opacity, fade);
+                        s.restore();
+                    },
+                );
+            } else if let Some(node) = bg_node.as_ref() {
+                snapshot.append_node(node);
+            }
+
+            if let Some(node) = fg_node {
+                snapshot.append_node(node);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct HesperLyricsScene(ObjectSubclass<scene_imp::HesperLyricsScene>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
 mod imp {
     use super::*;
 
@@ -943,6 +1089,8 @@ mod imp {
     pub struct HesperLyricsPage {
         #[template_child]
         pub root_overlay: TemplateChild<gtk::Overlay>,
+        #[template_child]
+        pub scene: TemplateChild<HesperLyricsScene>,
         #[template_child]
         pub foreground_box: TemplateChild<gtk::Box>,
         #[template_child]
@@ -1158,6 +1306,7 @@ mod imp {
         fn default() -> Self {
             Self {
                 root_overlay: Default::default(),
+                scene: Default::default(),
                 foreground_box: Default::default(),
                 top_bar: Default::default(),
                 collapse_button: Default::default(),
@@ -1298,6 +1447,7 @@ mod imp {
             HesperArtworkFrame::ensure_type();
             HesperTitleMarquee::ensure_type();
             HesperLyricsBody::ensure_type();
+            HesperLyricsScene::ensure_type();
             HesperControlsBox::ensure_type();
             klass.bind_template();
         }
@@ -1332,7 +1482,8 @@ mod imp {
                 slot.set(Some(widget));
             }
             let fluid_bg = FluidBackgroundView::new();
-            self.root_overlay.set_child(Some(&fluid_bg));
+            self.scene.imp().page.set(Some(&*self.obj()));
+            fluid_bg.insert_before(&*self.scene, Some(&*self.foreground_box));
             let _ = self.fluid_bg.set(fluid_bg);
 
             self.cover_frame.set_responsive_size(120, 400);
@@ -1400,112 +1551,6 @@ mod imp {
             state.pointer_in_controls = false;
             state.dragging_seek = false;
             state.dragging_volume = false;
-        }
-
-        fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            let page = self.obj();
-            let page_w = page.width() as f32;
-            let page_h = page.height() as f32;
-            if page_w <= 0.0 || page_h <= 0.0 {
-                return;
-            }
-            let Some(bg) = self.fluid_bg.get() else {
-                self.parent_snapshot(snapshot);
-                return;
-            };
-            if !self.body_box.imp().suppress_lyrics_draw.get() {
-                self.parent_snapshot(snapshot);
-                return;
-            }
-
-            // Capture FluidBackgroundView once through root_overlay so GtkGLArea emits
-            // a GPU GdkGLTexture node with zero CPU readback.
-            let bg_snap = gtk::Snapshot::new();
-            self.root_overlay.snapshot_child(bg, &bg_snap);
-            let bg_node = bg_snap.to_node();
-
-            // Capture foreground_box first so HesperLyricsBody refreshes last_frame when
-            // invalidated, while returning GTK's cached node on background-only ticks.
-            let fg_node = if self.foreground_box.is_visible() {
-                let fg_snap = gtk::Snapshot::new();
-                self.root_overlay
-                    .snapshot_child(&*self.foreground_box, &fg_snap);
-                fg_snap.to_node()
-            } else {
-                None
-            };
-
-            let page_bounds = graphene::Rect::new(0.0, 0.0, page_w, page_h);
-            let body_offset = self
-                .body_box
-                .compute_point(&*self.root_overlay, &graphene::Point::zero())
-                .filter(|pt| finite_render_point(*pt))
-                .unwrap_or_else(graphene::Point::zero);
-            let lyrics_draw = self
-                .body_box
-                .imp()
-                .last_frame
-                .borrow()
-                .as_ref()
-                .and_then(|frame| {
-                    let layer = frame.lyrics.clone()?;
-                    let opacity = frame.lyrics_opacity;
-                    if !opacity.is_finite() || opacity <= 0.0 {
-                        return None;
-                    }
-                    let slot_bounds = self
-                        .lyrics_slot
-                        .is_visible()
-                        .then(|| self.lyrics_slot.compute_bounds(&*self.root_overlay))
-                        .flatten();
-                    let bounds = slot_bounds
-                        .unwrap_or(page_bounds)
-                        .intersection(&page_bounds)
-                        .unwrap_or(page_bounds);
-                    Some((layer, opacity, bounds))
-                });
-
-            let use_screen_blend = self
-                .lyrics_slot
-                .first_child()
-                .and_downcast::<LyricsView>()
-                .is_some_and(|lv| lv.external_blend_mode() && lv.blend_plus_lighter());
-
-            if let Some((layer, opacity, bounds)) = lyrics_draw {
-                let fade = if self.body_box.imp().vulkan_fade.get() {
-                    LyricsFade::Foreground
-                } else {
-                    LyricsFade::Defocus
-                };
-                am_lyrics::composite_screen_blend_node(
-                    snapshot,
-                    &bounds,
-                    bg_node.as_ref(),
-                    use_screen_blend,
-                    |s| {
-                        s.save();
-                        s.translate(&body_offset);
-                        layer.snapshot(s, opacity, fade);
-                        s.restore();
-                    },
-                );
-            } else if let Some(node) = bg_node.as_ref() {
-                snapshot.append_node(node);
-            }
-
-            if let Some(node) = fg_node {
-                snapshot.append_node(node);
-            }
-
-            let bg_widget = bg.upcast_ref::<gtk::Widget>();
-            let fg_widget = self.foreground_box.upcast_ref::<gtk::Widget>();
-            let mut child_opt = self.root_overlay.first_child();
-            while let Some(child) = child_opt {
-                child_opt = child.next_sibling();
-                if child != *bg_widget && child != *fg_widget && child.is_visible() {
-                    self.root_overlay.snapshot_child(&child, snapshot);
-                }
-            }
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
@@ -5318,6 +5363,7 @@ mod tests {
             page.set_fluid_settings(am_core::FluidSettings {
                 engine: am_core::FluidEngine::Mesh,
                 frame_rate: am_core::FluidFrameRate::Fps60,
+                render_scale: am_core::FluidRenderScale::Full,
                 freeze_on_pause: true,
             });
 
@@ -5382,6 +5428,17 @@ mod tests {
                 "retained LyricsLayer inside HesperLyricsBody must stay pure foreground"
             );
 
+            // A descendant must invalidate the page on its own. No allocation, event
+            // loop iteration or unrelated label change may rescue a stale ancestor.
+            let bg = page.imp().fluid_bg.get().unwrap();
+            bg.queue_draw();
+            let refreshed = gtk::Snapshot::new();
+            win.snapshot_child(&page, &refreshed);
+            assert_ne!(
+                node.as_ptr(),
+                refreshed.to_node().unwrap().as_ptr(),
+                "background redraw did not reach the page"
+            );
             // Turning off blend_plus_lighter removes the Screen blend node cleanly.
             fn count_screen_blends(node: &gsk::RenderNode) -> usize {
                 if let Some(b) = node.downcast_ref::<gsk::BlendNode>() {
@@ -5414,10 +5471,6 @@ mod tests {
 
             lyrics.set_blend_plus_lighter(false);
             assert!(!lyrics.blend_plus_lighter());
-            for _ in 0..4 {
-                ctx.iteration(false);
-            }
-            page.allocate(1280, 800, -1, None);
             let snap_off = gtk::Snapshot::new();
             win.snapshot_child(&page, &snap_off);
             let node_off = snap_off

@@ -638,6 +638,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Mesh (Gradient Mesh)", "Mesh（网格流光）"),
     ("Isolation (Four Colors)", "Isolation（四色流动）"),
     ("Flow Background Frame Rate", "流光背景帧率"),
+    ("Flow Render Scale", "流光渲染比例"),
     ("Follow Display", "跟随刷新率"),
     ("Freeze Background When Paused", "暂停时冻结流光背景"),
     ("Scroll Long Track Titles", "过长歌名横向滚动"),

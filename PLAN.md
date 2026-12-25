@@ -346,7 +346,7 @@ pub struct LyricsOffsetStore {
 
 ### 3.4 M3 动态色板结构体（`crates/am-core/src/theme.rs`）
 
-全局 UI 直接使用 MCU TonalSpot 角色，`lyric_active` 为播放封面的浅色 primary_fixed，`fluid_stops` 为独立 AutoPalette 四色。`HesperConfig.fluid` 保存 `FluidSettings`，引擎 Mesh / Isolation，共用 30 / 60 fps 和暂停冻结开关。旧配置默认 Mesh、60 fps、暂停继续流动。
+全局 UI 直接使用 MCU TonalSpot 角色，`lyric_active` 为播放封面的浅色 primary_fixed，`fluid_stops` 为独立 AutoPalette 四色。`HesperConfig.fluid` 保存 `FluidSettings`，引擎 Mesh / Isolation，共用 30 / 60 / 90 / 120 fps 或跟随显示器、暂停冻结开关及 `render_scale: FluidRenderScale`（TOML 字符串 `"0.5"` / `"0.75"` / `"1.0"`）。比例仅缩放流光背景的渲染尺寸，切换时实时生效。旧配置缺失字段分别默认 Mesh、60 fps、暂停继续流动、1.0x。
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]

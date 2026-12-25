@@ -233,6 +233,10 @@ mod tests {
             let (tx, rx) = async_channel::unbounded();
             let page = HesperSettingsPage::new(tx);
             page.set_audio_quality_priority(am_core::AudioQualityPriority::DolbyAtmos);
+            page.set_fluid_settings(am_core::FluidSettings {
+                render_scale: am_core::FluidRenderScale::ThreeQuarters,
+                ..Default::default()
+            });
             page.set_atmos_renderer_hint(false);
             page.set_atmos_output_config(am_core::AtmosOutputMode::Binaural, None, None);
             page.set_hdmi_passthrough_enabled(true);
@@ -260,6 +264,8 @@ mod tests {
                 Some("恢复缓存会话")
             );
             assert_eq!(imp.audio_quality_row.title().as_str(), "音质优先级");
+            assert_eq!(imp.fluid_scale_row.title().as_str(), "流光渲染比例");
+            assert_eq!(imp.fluid_scale_row.selected(), 1);
             assert_eq!(
                 imp.audio_quality_row.subtitle().as_deref(),
                 Some("全景声渲染器：5.1 Core PCM 回退（未安装 orender）")
@@ -391,6 +397,8 @@ mod tests {
                 imp.audio_quality_row.title().as_str(),
                 "Audio Quality Priority"
             );
+            assert_eq!(imp.fluid_scale_row.title().as_str(), "Flow Render Scale");
+            assert_eq!(imp.fluid_scale_row.selected(), 1);
             assert_eq!(
                 imp.audio_quality_row.subtitle().as_deref(),
                 Some("Atmos renderer: 5.1 Core PCM fallback (orender not installed)")

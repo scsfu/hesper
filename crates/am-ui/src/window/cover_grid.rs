@@ -5,7 +5,7 @@ use gtk::subclass::prelude::*;
 use gtk::{glib, graphene, gsk};
 use gtk4 as gtk;
 
-use super::{COVER_CARD_PX, COVER_CARD_SPACING, SIDEBAR_WIDTH_PX};
+use super::{COVER_CARD_PX, COVER_CARD_SPACING, SIDEBAR_WIDTH_PX, WIDE_ARTWORK_HEIGHT};
 
 /// 统一卡片网格与横向货架的单卡目标宽度（`COVER_CARD_PX` + `.hesper-cover-card` 左右各 `8px` 内边距）。
 /// 以常量而非子项文本自然宽度决定列数，消除主页、新发现、广播与资料库网格之间的列宽偏移。
@@ -142,6 +142,8 @@ mod imp {
         max_columns: Cell<i32>,
         #[property(get, construct_only)]
         min_column_width: Cell<i32>,
+        #[property(get, construct_only, minimum = 1.0, default = 1.0)]
+        artwork_aspect: Cell<f64>,
         #[property(get, construct_only)]
         artist_pane: Cell<bool>,
     }
@@ -152,6 +154,7 @@ mod imp {
                 column_spacing: Cell::new(COVER_CARD_COLUMN_SPACING),
                 max_columns: Cell::new(COVER_CARD_MAX_COLUMNS),
                 min_column_width: Cell::new(0),
+                artwork_aspect: Cell::new(1.0),
                 artist_pane: Cell::new(false),
             }
         }
@@ -399,6 +402,10 @@ glib::wrapper! {
 }
 
 impl CoverGrid {
+    pub(super) fn artwork_width(&self) -> i32 {
+        (f64::from(WIDE_ARTWORK_HEIGHT) * self.artwork_aspect()).round() as i32
+    }
+
     fn layout_children(&self) -> Vec<gtk::Widget> {
         std::iter::successors(self.first_child(), WidgetExt::next_sibling)
             .filter(WidgetExt::should_layout)
@@ -406,12 +413,18 @@ impl CoverGrid {
     }
 
     fn column_geometry(&self, width: i32) -> Columns {
-        if self.min_column_width() > 0 {
-            // Horizontal search cards and grouped song lists use the same
-            // height-for-width layout with wider, bounded column counts.
+        if self.min_column_width() > 0 || self.artwork_aspect() > 1.0 {
             let gap = self.column_spacing();
-            let count =
-                ((width + gap) / (self.min_column_width() + gap)).clamp(1, self.max_columns());
+            let count = if self.min_column_width() > 0 {
+                // Horizontal search cards and grouped song lists have a hard minimum.
+                (width + gap) / (self.min_column_width() + gap)
+            } else {
+                // Round to the wide hero's target height. Keep button padding
+                // unscaled and prefer larger artwork between breakpoints.
+                let pitch = self.artwork_width() + 16 + gap;
+                (width + pitch / 2) / pitch
+            }
+            .clamp(1, self.max_columns());
             let card = ((width - (count - 1) * gap) / count).max(1);
             return Columns {
                 count: count as usize,
@@ -538,7 +551,9 @@ mod wide_banner_layout_imp {
                 (160, 340, -1, -1)
             } else {
                 let w = if for_size > 0 { for_size } else { 340 };
-                let h = (f64::from(w) / (340.0 / 195.0)).round().max(1.0) as i32;
+                let h = (f64::from(w) / (340.0 / f64::from(WIDE_ARTWORK_HEIGHT)))
+                    .round()
+                    .max(1.0) as i32;
                 (h, h, -1, -1)
             }
         }

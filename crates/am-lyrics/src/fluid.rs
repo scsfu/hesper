@@ -339,11 +339,18 @@ impl FluidBackground {
             Some(crate::fluid_gl::ease_in_out_sine(progress))
         }
     }
+
+    pub(crate) fn render_scale(&self) -> am_core::FluidRenderScale {
+        self.settings.render_scale
+    }
+
     fn dimensions(&self) -> (usize, usize) {
+        let scale = self.render_scale().factor();
+        let scaled = |n: usize| (n as f32 * scale) as usize;
         if self.mesh.is_some() && self.settings.engine == FluidEngine::Mesh {
-            (mesh::WIDTH, mesh::HEIGHT)
+            (scaled(mesh::WIDTH), scaled(mesh::HEIGHT))
         } else {
-            (FLUID_TEXTURE_SIZE, FLUID_TEXTURE_SIZE)
+            (scaled(FLUID_TEXTURE_SIZE), scaled(FLUID_TEXTURE_SIZE))
         }
     }
 
@@ -366,6 +373,11 @@ impl FluidBackground {
         if self.settings.engine != settings.engine {
             self.previous_frame = None;
             self.mesh_fade_secs = MESH_FADE_SECS;
+            self.invalidate();
+        } else if self.settings.render_scale != settings.render_scale {
+            // The old CPU frame has a different stride. GL crossfades keep
+            // their mesh slots and continue at the same animation phase.
+            self.previous_frame = None;
             self.invalidate();
         } else if self.settings.frame_rate != settings.frame_rate {
             self.last_regen_us = None;
@@ -574,7 +586,7 @@ impl FluidBackground {
         if self.settings.engine == FluidEngine::Mesh
             && let Some(mesh) = &self.mesh
         {
-            mesh.render(self.mesh_time_ms, &mut self.pixel_buf);
+            mesh.render(self.mesh_time_ms, width, height, &mut self.pixel_buf);
             // AMLL composites the FBO using SRC_ALPHA. Flatten once over black
             // so the lyrics Screen pass cannot double-compose the 0.95 alpha
             // over the underlying fullscreen copy and leave a visible seam.
@@ -606,12 +618,12 @@ impl FluidBackground {
         let tilt = self.flow.tilt;
         let angle_jitter = self.flow.angle_jitter;
         let colors = self.cur_oklab;
-        let inv_n = 1.0f32 / (FLUID_TEXTURE_SIZE as f32);
+        let inv_n = 1.0f32 / width as f32;
 
-        for y in 0..FLUID_TEXTURE_SIZE {
+        for y in 0..height {
             let uv_y = ((y as f32) + 0.5) * inv_n;
-            let row_offset = y * FLUID_TEXTURE_SIZE * 4;
-            for x in 0..FLUID_TEXTURE_SIZE {
+            let row_offset = y * width * 4;
+            for x in 0..width {
                 let uv_x = ((x as f32) + 0.5) * inv_n;
                 let gx0 = uv_x - 0.5;
                 let gy0 = uv_y - 0.5;
@@ -687,6 +699,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changing_scale_rebuilds_cached_cpu_textures_without_advancing_time() {
+        use am_core::FluidRenderScale::{Full, Half, ThreeQuarters};
+        use gtk4::prelude::TextureExt;
+        crate::run_gtk_test(|| {
+            let mut bg = FluidBackground::default();
+            bg.set_mesh(Some(Mesh::from_cover(&[175; 4096], 4)));
+            for (engine, width, height) in [
+                (FluidEngine::Mesh, mesh::WIDTH, mesh::HEIGHT),
+                (
+                    FluidEngine::Isolation,
+                    FLUID_TEXTURE_SIZE,
+                    FLUID_TEXTURE_SIZE,
+                ),
+            ] {
+                for (render_scale, quarters) in
+                    [(Full, 4), (Half, 2), (ThreeQuarters, 3), (Full, 4)]
+                {
+                    bg.set_settings(FluidSettings {
+                        engine,
+                        render_scale,
+                        ..Default::default()
+                    });
+                    let texture = bg.ensure_texture();
+                    assert_eq!(texture.width() as usize, width * quarters / 4);
+                    assert_eq!(texture.height() as usize, height * quarters / 4);
+                    assert_eq!(bg.pixel_buf.len(), width * height * quarters * quarters / 4);
+                    assert_eq!(bg.mesh_time_ms(), 0.);
+                    assert_eq!(bg.isolation_time_ms(), 0.);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn mesh_frame_clock_fade_and_manual_engine_selection() {
         use gtk4::prelude::TextureExt;
         crate::run_gtk_test(|| {
@@ -715,6 +761,7 @@ mod tests {
             bg.set_settings(FluidSettings {
                 engine: FluidEngine::Isolation,
                 frame_rate: FluidFrameRate::Fps30,
+                render_scale: am_core::FluidRenderScale::Full,
                 freeze_on_pause: false,
             });
             let frames = (0..240)
@@ -819,6 +866,7 @@ mod tests {
         bg.set_settings(FluidSettings {
             engine: FluidEngine::Isolation,
             frame_rate: FluidFrameRate::Fps60,
+            render_scale: am_core::FluidRenderScale::Full,
             freeze_on_pause: true,
         });
         let iso = bg.advance_and_render_rgba(1.25).to_vec();
@@ -862,6 +910,7 @@ mod tests {
         bg.set_settings(FluidSettings {
             engine: FluidEngine::Mesh,
             frame_rate: FluidFrameRate::Fps30,
+            render_scale: am_core::FluidRenderScale::Full,
             freeze_on_pause: false,
         });
         let mesh_frame = bg.advance_and_render_rgba(2.5).to_vec();
@@ -912,6 +961,7 @@ mod tests {
         bg.set_settings(FluidSettings {
             engine: FluidEngine::Isolation,
             frame_rate: FluidFrameRate::Native,
+            render_scale: am_core::FluidRenderScale::Full,
             freeze_on_pause: true,
         });
         bg.step(1.0 / 60.0, 16_667, true);
@@ -943,6 +993,7 @@ mod tests {
         bg.set_settings(FluidSettings {
             engine: FluidEngine::Isolation,
             frame_rate: FluidFrameRate::Fps60,
+            render_scale: am_core::FluidRenderScale::Full,
             freeze_on_pause: true,
         });
         let mut white_palette = DynamicPalette::default_dark();
@@ -999,6 +1050,7 @@ mod tests {
             bg.set_settings(FluidSettings {
                 engine: FluidEngine::Mesh,
                 frame_rate: rate,
+                render_scale: am_core::FluidRenderScale::Full,
                 freeze_on_pause: true,
             });
             bg.set_mesh(Some(Mesh::from_cover(&[180; 4096], 7)));

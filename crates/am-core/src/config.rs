@@ -89,11 +89,50 @@ impl FluidFrameRate {
     }
 }
 
+/// 流光渲染宽高相对于原生尺寸的比例，不改变歌词或控件的清晰度。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FluidRenderScale {
+    #[serde(rename = "0.5")]
+    Half,
+    #[serde(rename = "0.75")]
+    ThreeQuarters,
+    #[default]
+    #[serde(rename = "1.0")]
+    Full,
+}
+
+impl FluidRenderScale {
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Half => 0.5,
+            Self::ThreeQuarters => 0.75,
+            Self::Full => 1.0,
+        }
+    }
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::Half => 0,
+            Self::ThreeQuarters => 1,
+            Self::Full => 2,
+        }
+    }
+
+    pub const fn from_index(idx: u32) -> Self {
+        match idx {
+            0 => Self::Half,
+            1 => Self::ThreeQuarters,
+            _ => Self::Full,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FluidSettings {
     pub engine: FluidEngine,
     pub frame_rate: FluidFrameRate,
+    pub render_scale: FluidRenderScale,
     pub freeze_on_pause: bool,
 }
 
@@ -819,6 +858,7 @@ mod tests {
         cfg.fluid = FluidSettings {
             engine: FluidEngine::Isolation,
             frame_rate: FluidFrameRate::Fps30,
+            render_scale: FluidRenderScale::ThreeQuarters,
             freeze_on_pause: true,
         };
         cfg.lyrics_show_translations = false;
@@ -842,6 +882,35 @@ mod tests {
         assert!(!reloaded_mode.long_title_scroll);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fluid_render_scale_roundtrips_and_defaults_to_native_for_legacy_configs() {
+        let legacy: HesperConfig =
+            toml::from_str("[fluid]\nengine = \"isolation\"\nframe_rate = \"90\"").unwrap();
+        assert_eq!(legacy.fluid.engine, FluidEngine::Isolation);
+        assert_eq!(legacy.fluid.frame_rate, FluidFrameRate::Fps90);
+        assert_eq!(legacy.fluid.render_scale, FluidRenderScale::Full);
+        assert_eq!(
+            FluidRenderScale::from_index(u32::MAX),
+            FluidRenderScale::Full
+        );
+        for (index, scale, factor, raw) in [
+            (0, FluidRenderScale::Half, 0.5, "0.5"),
+            (1, FluidRenderScale::ThreeQuarters, 0.75, "0.75"),
+            (2, FluidRenderScale::Full, 1.0, "1.0"),
+        ] {
+            assert_eq!(FluidRenderScale::from_index(index), scale);
+            assert_eq!(scale.to_index(), index);
+            assert_eq!(scale.factor(), factor);
+            let settings = FluidSettings {
+                render_scale: scale,
+                ..legacy.fluid
+            };
+            let text = toml::to_string(&settings).unwrap();
+            assert!(text.contains(&format!("render_scale = \"{raw}\"")));
+            assert_eq!(toml::from_str::<FluidSettings>(&text).unwrap(), settings);
+        }
     }
 
     #[test]

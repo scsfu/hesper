@@ -12,108 +12,187 @@ template $HesperLyricsPage: Gtk.Widget {
     hexpand: true;
     vexpand: true;
 
-    [overlay]
-    Gtk.Box foreground_box {
-      orientation: vertical;
-      spacing: 0;
-      hexpand: true;
-      vexpand: true;
-      margin-top: 0;
-      margin-bottom: 0;
-      styles ["hesper-lyrics-page-fg"]
-
-      $HesperLyricsBody body_box {
-        orientation: horizontal;
-        spacing: 44;
+    $HesperLyricsScene scene {
+      Gtk.Box foreground_box {
+        orientation: vertical;
+        spacing: 0;
         hexpand: true;
         vexpand: true;
-        margin-start: 0;
-        margin-end: 0;
+        margin-top: 0;
+        margin-bottom: 0;
+        styles ["hesper-lyrics-page-fg"]
 
-        // 宽屏左栏 / 窄屏曲目头 / 居中海报
-        Gtk.Box left_column {
-          orientation: vertical;
-          hexpand: false;
-          valign: center;
-          halign: fill;
-          styles ["hesper-lyrics-left-column"]
+        $HesperLyricsBody body_box {
+          orientation: horizontal;
+          spacing: 44;
+          hexpand: true;
+          vexpand: true;
+          margin-start: 0;
+          margin-end: 0;
 
-          Gtk.DrawingArea left_width_guide {
-            content-width: 460;
-            content-height: 0;
-            can-target: false;
-            focusable: false;
-          }
-
-          Adw.Clamp left_clamp {
-            maximum-size: 400;
-            tightening-threshold: 280;
+          // 宽屏左栏 / 窄屏曲目头 / 居中海报
+          Gtk.Box left_column {
+            orientation: vertical;
             hexpand: false;
-            halign: center;
             valign: center;
+            halign: fill;
+            styles ["hesper-lyrics-left-column"]
 
-            child: Gtk.Box left_inner_box {
-              orientation: vertical;
-              spacing: 14;
-              hexpand: true;
-              halign: fill;
+            Gtk.DrawingArea left_width_guide {
+              content-width: 460;
+              content-height: 0;
+              can-target: false;
+              focusable: false;
+            }
+
+            Adw.Clamp left_clamp {
+              maximum-size: 400;
+              tightening-threshold: 280;
+              hexpand: false;
+              halign: center;
               valign: center;
 
-              Gtk.Box meta_header_box {
+              child: Gtk.Box left_inner_box {
                 orientation: vertical;
-                spacing: 20;
+                spacing: 14;
+                hexpand: true;
                 halign: fill;
+                valign: center;
 
-                $HesperArtworkFrame cover_frame {
-                  halign: center;
-                  valign: center;
-                  styles ["hesper-lyrics-artwork-frame"]
-                }
-
-                // 曲目信息：歌名、歌手、音质与专辑。
-                Gtk.Box meta_text_box {
+                Gtk.Box meta_header_box {
                   orientation: vertical;
-                  spacing: 6;
-                  hexpand: true;
+                  spacing: 20;
                   halign: fill;
-                  valign: center;
 
-                  // 超宽歌名循环横向滚动。
-                  $HesperTitleMarquee title_badge_row {
-                    overflow: hidden;
+                  $HesperArtworkFrame cover_frame {
+                    halign: center;
+                    valign: center;
+                    styles ["hesper-lyrics-artwork-frame"]
+                  }
+
+                  // 曲目信息：歌名、歌手、音质与专辑。
+                  Gtk.Box meta_text_box {
+                    orientation: vertical;
+                    spacing: 6;
                     hexpand: true;
                     halign: fill;
                     valign: center;
 
-                    Gtk.Label title_label {
-                      label: "Not Playing";
+                    // 超宽歌名循环横向滚动。
+                    $HesperTitleMarquee title_badge_row {
+                      overflow: hidden;
                       hexpand: true;
-                      xalign: 0.0;
-                      single-line-mode: true;
-                      styles ["hesper-lyrics-track-title"]
+                      halign: fill;
+                      valign: center;
+
+                      Gtk.Label title_label {
+                        label: "Not Playing";
+                        hexpand: true;
+                        xalign: 0.0;
+                        single-line-mode: true;
+                        styles ["hesper-lyrics-track-title"]
+                      }
                     }
-                  }
 
-                  Gtk.Box secondary_meta_box {
-                    orientation: vertical;
-                    spacing: 6;
+                    Gtk.Box secondary_meta_box {
+                      orientation: vertical;
+                      spacing: 6;
 
-                    // 歌手
-                    Gtk.Box artist_row {
+                      // 歌手
+                      Gtk.Box artist_row {
+                        orientation: horizontal;
+                        spacing: 6;
+                        hexpand: true;
+                        valign: center;
+
+                        Gtk.Image artist_icon {
+                          icon-name: "audio-input-microphone-symbolic";
+                          valign: center;
+                          visible: false;
+                          styles ["hesper-lyrics-meta-icon"]
+                        }
+
+                        Gtk.Label subtitle_label {
+                          label: "Select a track to play";
+                          hexpand: true;
+                          xalign: 0.0;
+                          width-chars: 6;
+                          ellipsize: end;
+                          single-line-mode: true;
+                          styles ["hesper-lyrics-track-subtitle"]
+                        }
+                      }
+
+                      // 音质档位徽章，点击展开详情。
+                      Gtk.MenuButton quality_badge_button {
+                        hexpand: false;
+                        halign: start;
+                        valign: center;
+                        focus-on-click: false;
+                        tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
+                        styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
+
+                        child: Gtk.Box {
+                          orientation: horizontal;
+                          spacing: 4;
+                          valign: fill;
+
+                          Gtk.Image quality_icon {
+                            pixel-size: 18;
+                            valign: center;
+                            visible: false;
+                          }
+
+                          Gtk.Stack quality_label_stack {
+                            transition-type: crossfade;
+                            transition-duration: 220;
+                            hhomogeneous: false;
+                            vhomogeneous: true;
+                            valign: fill;
+
+                            Gtk.StackPage {
+                              name: "a";
+                              child: Gtk.Box {
+                                Gtk.Label quality_label_a {
+                                  label: "Idle";
+                                  single-line-mode: true;
+                                  styles ["hesper-quality-badge-label"]
+                                }
+                              };
+                            }
+
+                            Gtk.StackPage {
+                              name: "b";
+                              child: Gtk.Box {
+                                Gtk.Label quality_label_b {
+                                  label: "Idle";
+                                  single-line-mode: true;
+                                  styles ["hesper-quality-badge-label"]
+                                }
+                              };
+                            }
+                          }
+                        };
+                      }
+                    }
+
+                    // 专辑
+                    Gtk.Box album_row {
                       orientation: horizontal;
                       spacing: 6;
                       hexpand: true;
                       valign: center;
+                      visible: false;
 
-                      Gtk.Image artist_icon {
-                        icon-name: "audio-input-microphone-symbolic";
+                      Gtk.Image album_icon {
+                        icon-name: "media-optical-symbolic";
                         valign: center;
                         visible: false;
                         styles ["hesper-lyrics-meta-icon"]
                       }
 
-                      Gtk.Label subtitle_label {
-                        label: "Select a track to play";
+                      Gtk.Label album_label {
+                        label: "";
                         hexpand: true;
                         xalign: 0.0;
                         width-chars: 6;
@@ -122,96 +201,18 @@ template $HesperLyricsPage: Gtk.Widget {
                         styles ["hesper-lyrics-track-subtitle"]
                       }
                     }
-
-                    // 音质档位徽章，点击展开详情。
-                    Gtk.MenuButton quality_badge_button {
-                      hexpand: false;
-                      halign: start;
-                      valign: center;
-                      focus-on-click: false;
-                      tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
-                      styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
-
-                      child: Gtk.Box {
-                        orientation: horizontal;
-                        spacing: 4;
-                        valign: fill;
-
-                        Gtk.Image quality_icon {
-                          pixel-size: 18;
-                          valign: center;
-                          visible: false;
-                        }
-
-                        Gtk.Stack quality_label_stack {
-                          transition-type: crossfade;
-                          transition-duration: 220;
-                          hhomogeneous: false;
-                          vhomogeneous: true;
-                          valign: fill;
-
-                          Gtk.StackPage {
-                            name: "a";
-                            child: Gtk.Box {
-                              Gtk.Label quality_label_a {
-                                label: "Idle";
-                                single-line-mode: true;
-                                styles ["hesper-quality-badge-label"]
-                              }
-                            };
-                          }
-
-                          Gtk.StackPage {
-                            name: "b";
-                            child: Gtk.Box {
-                              Gtk.Label quality_label_b {
-                                label: "Idle";
-                                single-line-mode: true;
-                                styles ["hesper-quality-badge-label"]
-                              }
-                            };
-                          }
-                        }
-                      };
-                    }
-                  }
-
-                  // 专辑
-                  Gtk.Box album_row {
-                    orientation: horizontal;
-                    spacing: 6;
-                    hexpand: true;
-                    valign: center;
-                    visible: false;
-
-                    Gtk.Image album_icon {
-                      icon-name: "media-optical-symbolic";
-                      valign: center;
-                      visible: false;
-                      styles ["hesper-lyrics-meta-icon"]
-                    }
-
-                    Gtk.Label album_label {
-                      label: "";
-                      hexpand: true;
-                      xalign: 0.0;
-                      width-chars: 6;
-                      ellipsize: end;
-                      single-line-mode: true;
-                      styles ["hesper-lyrics-track-subtitle"]
-                    }
                   }
                 }
-              }
-            };
+              };
+            }
           }
-        }
 
-        // 右栏（宽屏）/ 下方主区（窄屏）：直接挂载 LyricsView，严禁外套 GtkScrolledWindow
-        Gtk.Box lyrics_slot {
-          orientation: vertical;
-          hexpand: true;
-          vexpand: true;
+          // 右栏（宽屏）/ 下方主区（窄屏）：直接挂载 LyricsView，严禁外套 GtkScrolledWindow
+          Gtk.Box lyrics_slot {
+            orientation: vertical;
+            hexpand: true;
+            vexpand: true;
+          }
         }
       }
     }

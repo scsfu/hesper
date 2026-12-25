@@ -94,12 +94,14 @@ impl Mesh {
         &self.prepared_rgba8
     }
 
-    pub(crate) fn render(&self, frame_time_ms: f64, out: &mut [u8]) {
-        debug_assert_eq!(out.len(), WIDTH * HEIGHT * 4);
+    pub(crate) fn render(&self, frame_time_ms: f64, width: usize, height: usize, out: &mut [u8]) {
+        debug_assert_eq!(out.len(), width * height * 4);
         let u_time = frame_time_ms / 10_000.0;
         let (sin, cos) = ((u_time + VOLUME) * 2.0).sin_cos();
         let (sin, cos) = (sin as f32, cos as f32);
-        for (sample, pixel) in self.samples.iter().zip(out.as_chunks_mut::<4>().0) {
+        // Reuse the precomputed full-size UV map, sampling pixel centres
+        // across the whole image even when the fallback texture is smaller.
+        let shade = |sample: &Sample, pixel: &mut [u8; 4]| {
             let su = 0.5 + cos * sample.u - sin * sample.v;
             let sv = 0.5 + sin * sample.u + cos * sample.v;
             let sampled = sample_bspline(&self.cover, su, sv);
@@ -111,6 +113,14 @@ impl Mesh {
                     (color + sample.dither) * sample.vignette
                 };
                 pixel[k] = (value + 0.5) as u8;
+            }
+        };
+        for (y, row) in out.chunks_exact_mut(width * 4).enumerate() {
+            let src_y = (2 * y + 1) * HEIGHT / (2 * height);
+            let samples = &self.samples[src_y * WIDTH..][..WIDTH];
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let src_x = (2 * x + 1) * WIDTH / (2 * width);
+                shade(&samples[src_x], pixel);
             }
         }
     }
@@ -817,7 +827,7 @@ mod tests {
             let mesh = Mesh::from_cover(&cover, seed);
             for phase_ms in [0.0, 4_000.0, 12_500.0] {
                 let mut frame = vec![0u8; WIDTH * HEIGHT * 4];
-                mesh.render(phase_ms, &mut frame);
+                mesh.render(phase_ms, WIDTH, HEIGHT, &mut frame);
                 let mut max_delta = 0i32;
                 for y in 0..HEIGHT {
                     for x in 0..WIDTH {
@@ -852,7 +862,7 @@ mod tests {
     fn beat_disabled_applies_level_and_uv_zoom() {
         let mesh = Mesh::from_cover(&[255; TEXELS * 4], 0);
         let mut frame = vec![0; WIDTH * HEIGHT * 4];
-        mesh.render(0.0, &mut frame);
+        mesh.render(0.0, WIDTH, HEIGHT, &mut frame);
         assert_eq!(UV_SCALE, 0.8);
         assert!(frame.as_chunks::<4>().0.iter().all(|px| px[3] == 242));
         assert_eq!(
@@ -867,11 +877,11 @@ mod tests {
         cover[..TEXELS * 2].fill(0);
         let mesh = Mesh::from_cover(&cover, 0);
         let mut start = vec![0; WIDTH * HEIGHT * 4];
-        mesh.render(0.0, &mut start);
+        mesh.render(0.0, WIDTH, HEIGHT, &mut start);
         let mut frame = start.clone();
-        mesh.render(4_000.0, &mut frame);
+        mesh.render(4_000.0, WIDTH, HEIGHT, &mut frame);
         assert_ne!(frame, start);
-        mesh.render(std::f64::consts::PI * 10_000.0, &mut frame);
+        mesh.render(std::f64::consts::PI * 10_000.0, WIDTH, HEIGHT, &mut frame);
         assert_eq!(frame, start);
     }
 }

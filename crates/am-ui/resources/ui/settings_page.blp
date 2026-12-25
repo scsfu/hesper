@@ -251,6 +251,14 @@ template $HesperSettingsPage: Adw.Bin {
         selected: 1;
       }
 
+      Adw.ComboRow fluid_scale_row {
+        title: "Flow Render Scale";
+        model: Gtk.StringList {
+          strings ["0.5x", "0.75x", "1.0x"]
+        };
+        selected: 2;
+      }
+
       Adw.SwitchRow freeze_fluid_row {
         title: "Freeze Background When Paused";
       }

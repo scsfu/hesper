@@ -72,6 +72,7 @@ const ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX: f64 = 262.0;
 const SIDEBAR_WIDTH_PX: i32 = 256;
 /// A 220px pitch gives six regular or five artist covers at 1600px.
 const COVER_CARD_PX: i32 = 192;
+const WIDE_ARTWORK_HEIGHT: i32 = 195;
 const COVER_MIN_SIDE: i32 = 100;
 const COVER_CARD_SPACING: i32 = 16;
 const COLLECTION_INITIAL_BATCH: usize = 36;
@@ -4095,7 +4096,7 @@ impl HesperWindow {
             .set_visible_child_name(if is_empty { "empty" } else { "content" });
     }
 
-    /// 搜索分类与搜索结果共用列宽，分类封面保留 1.75:1 的比例。
+    /// 分类宽卡以新发现宽卡的目标高度为基准，按 1.75:1 自适应排列。
     pub fn set_search_landing(&self, vm: &SearchLandingViewModel) {
         let imp = self.imp();
         self.prune_dead_thumb_slots();
@@ -8703,7 +8704,7 @@ impl HesperWindow {
             CardGeometry::GridSquare => (COVER_CARD_PX, COVER_CARD_PX, "hesper-cover-card-art", 18),
             CardGeometry::HeroPoster => (224, 298, "hesper-hero-card-art", 22),
             CardGeometry::HeroSquareComposite => (224, 224, "hesper-hero-composite-art", 20),
-            CardGeometry::WideHero => (340, 195, "hesper-wide-hero-art", 32),
+            CardGeometry::WideHero => (340, WIDE_ARTWORK_HEIGHT, "hesper-wide-hero-art", 32),
         };
 
         let is_grid = geometry == CardGeometry::GridSquare;
@@ -8732,7 +8733,13 @@ impl HesperWindow {
             thumb.set_halign(gtk::Align::Fill);
             thumb.set_valign(gtk::Align::Start);
         } else if is_wide_hero {
-            thumb.set_responsive_dimensions(160, art_w, 1, art_h, Some(340.0 / 195.0));
+            thumb.set_responsive_dimensions(
+                160,
+                art_w,
+                1,
+                art_h,
+                Some(f64::from(art_w) / f64::from(art_h)),
+            );
             thumb.set_halign(gtk::Align::Fill);
             thumb.set_valign(gtk::Align::Start);
         } else {
@@ -8812,13 +8819,14 @@ impl HesperWindow {
     }
 
     fn build_category_card_button(&self, cat: &BrowseCategoryViewModel) -> gtk::Button {
+        let grid = &*self.imp().search_categories_grid;
         let frame = HesperArtworkFrame::new();
         frame.set_responsive_dimensions(
             COVER_MIN_SIDE,
-            COVER_CARD_PX,
+            grid.artwork_width(),
             1,
-            (COVER_CARD_PX as f32 / 1.75).round() as i32,
-            Some(1.75),
+            WIDE_ARTWORK_HEIGHT,
+            Some(grid.artwork_aspect()),
         );
         frame.add_css_class("hesper-category-card-frame");
         frame.set_hexpand(true);
@@ -10975,6 +10983,41 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_icons_and_labels_follow_the_selected_row_despite_host_theme() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperSidebarTintTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let display = WidgetExt::display(&win);
+            let host = gtk::CssProvider::new();
+            host.load_from_string(".navigation-sidebar row:selected * { color: #ebdfe9; }");
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &host,
+                gtk::STYLE_PROVIDER_PRIORITY_USER,
+            );
+            win.navigate_to(SidebarPage::Home);
+            let row = win.imp().nav_discovery_list.selected_row().unwrap();
+            let line = row.child().unwrap();
+            let icon = line.first_child().unwrap();
+            let label = line.last_child().unwrap();
+            let pair =
+                crate::palette_pair_from_seed(material_colors::color::Rgb::new(25, 180, 100), &[]);
+            for palette in [&pair.dark, &pair.light] {
+                win.set_palette(palette);
+                assert_eq!(icon.color(), row.color());
+                assert_eq!(label.color(), row.color());
+            }
+            gtk::style_context_remove_provider_for_display(&display, &host);
+            win.close();
+        });
+    }
+
+    #[test]
     fn global_tint_uses_visible_detail_then_playback_then_theme() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -12213,7 +12256,7 @@ mod tests {
                     .compute_bounds(player_bar)
                     .unwrap();
                 let left_margin = art_bounds.x();
-                let right_margin = width as f32 - (queue_bounds.center().x() + 8.0);
+                let right_margin = width as f32 - (queue_bounds.x() + queue_bounds.width());
                 assert!(
                     (left_margin - right_margin).abs() <= 0.5,
                     "visual left cover margin ({left_margin}px) != right queue icon margin ({right_margin}px) at {width}px"
@@ -18495,9 +18538,10 @@ mod tests {
             };
 
             // Include both sides of the fifth column threshold and ultra-wide displays.
+            const DOCKED: i32 = 1707 - SIDEBAR_WIDTH_PX;
             for content_w in [
-                500, 565, 612, 613, 760, 820, 844, 864, 1024, 1177, 1178, 1184, 1344, 1664, 2304,
-                3584,
+                500, 565, 612, 613, 760, 820, 844, 864, 1024, 1177, 1178, 1184, 1344, DOCKED, 1664,
+                1707, 2304, 3584,
             ] {
                 win.navigate_to(SidebarPage::LibraryAlbums);
                 allocate_content(content_w);
@@ -18525,13 +18569,31 @@ mod tests {
                 assert_eq!(recent, albums_metrics);
                 win.navigate_to(SidebarPage::Search);
                 allocate_content(content_w);
-                let category = measure_first_two(
-                    imp.search_categories_grid.upcast_ref(),
-                    imp.content_stack.upcast_ref(),
-                );
-                assert_eq!(category.0, albums_metrics.0);
-                assert_eq!(category.3, albums_metrics.3);
-                assert!((category.0 / 1.75 - category.1).abs() <= 0.5);
+                let grid = &*imp.search_categories_grid;
+                let first = grid.first_child().unwrap().compute_bounds(grid).unwrap();
+                let row: Vec<_> =
+                    std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
+                        .take_while(|card| card.compute_bounds(grid).unwrap().y() == first.y())
+                        .map(|card| {
+                            card.first_child()
+                                .unwrap()
+                                .first_child()
+                                .unwrap()
+                                .compute_bounds(&*imp.content_stack)
+                                .unwrap()
+                        })
+                        .collect();
+                assert_eq!(row[0].x(), TRACK_TABLE_CONTENT_MARGIN as f32);
+                let last = row.last().unwrap();
+                assert_eq!(last.x() + last.width(), content_w as f32 - row[0].x());
+                assert!((row[0].width() / 1.75 - row[0].height()).abs() <= 0.5);
+                if matches!(content_w, DOCKED | 1707) {
+                    assert_eq!(row.len(), 4);
+                    assert_eq!(
+                        row[0].height(),
+                        if content_w == DOCKED { 185.0 } else { 221.0 }
+                    );
+                }
                 assert!(
                     (albums_metrics.0 - albums_metrics.1).abs() <= 0.5,
                     "albums artwork must remain square at {content_w}px: {albums_metrics:?}"

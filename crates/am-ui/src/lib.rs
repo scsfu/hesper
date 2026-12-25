@@ -184,6 +184,7 @@ mod tests {
             "/io/github/scsfu/Hesper/ui/settings_page.ui",
             "/io/github/scsfu/Hesper/icons/scalable/apps/io.github.scsfu.Hesper.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-queue-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-autoplay-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
@@ -279,9 +280,24 @@ mod tests {
         let combo_value = rule("row.combo listview.inline > row {");
         assert!(combo_value.contains("background: transparent;"));
         assert!(combo_value.contains("margin: 0;"));
+        let combo_surface = rule(".hesper-window row.combo popover > contents {");
+        assert!(combo_surface.contains("padding: var(--hesper-combo-padding);"));
+        assert!(combo_surface.contains("border-radius: var(--hesper-combo-radius);"));
+        assert!(rule("row.combo popover listview {").contains("padding: 0;"));
+        assert!(rule("row.combo popover listview > row {").contains(
+            "border-radius: calc(var(--hesper-combo-radius) - var(--hesper-combo-padding));"
+        ));
         assert!(css.contains(".hesper-nav-icon"));
         assert!(css.contains(".hesper-nav-section-header"));
         assert!(rule(".hesper-nav-footer {").contains("border: none;"));
+        assert!(
+            rule(".hesper-window switch:checked {")
+                .contains("background-color: var(--accent-bg-color);")
+        );
+        assert!(
+            rule(".hesper-window switch:checked > slider {")
+                .contains("background-color: var(--accent-fg-color);")
+        );
         assert!(css.contains("button.hesper-cover-card"));
         assert!(css.contains(".hesper-detail-artwork"));
         assert!(css.contains("hesper-play-paused"));

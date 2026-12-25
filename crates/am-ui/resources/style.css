@@ -9,6 +9,7 @@
  */
 
 .hesper-window {
+  --accent-color: var(--accent-bg-color);
   --accent-bg-color: rgb(97, 191, 255);
   --accent-fg-color: rgb(8, 28, 56);
   --hesper-surface-tint: rgba(97, 191, 255, 0.16);
@@ -285,31 +286,36 @@ preferencespage.hesper-settings-preferences-page list.boxed-list > row.expander 
   margin: 0;
 }
 
-.hesper-window row.combo popover > arrow,
-.hesper-window row.combo popover > contents {
+.hesper-window row.combo popover > contents,
+.hesper-window row.combo popover > arrow {
   background-color: var(--hesper-menu-bg, rgb(28, 30, 38));
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  border: none;
 }
 
 .hesper-window row.combo popover > contents {
-  padding: 4px;
-  border-radius: 12px;
+  --hesper-combo-radius: 14px;
+  --hesper-combo-padding: 6px;
+  padding: var(--hesper-combo-padding);
+  border-radius: var(--hesper-combo-radius);
   color: rgb(248, 248, 250);
-  box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.34), 0px 2px 8px rgba(0, 0, 0, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10), 0px 10px 28px rgba(0, 0, 0, 0.34), 0px 2px 8px rgba(0, 0, 0, 0.18);
 }
 
 .hesper-light row.combo popover > arrow,
 .hesper-light row.combo popover > contents {
   background-color: var(--hesper-chrome-bg, rgb(250, 252, 255));
-  border: 1px solid rgba(15, 26, 46, 0.10);
 }
 
 .hesper-light row.combo popover > contents {
   color: rgba(15, 26, 46, 0.94);
-  box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.14), 0px 2px 8px rgba(0, 0, 0, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(15, 26, 46, 0.10), 0px 10px 28px rgba(0, 0, 0, 0.14), 0px 2px 8px rgba(0, 0, 0, 0.08);
 }
 
+/* Adwaita adds vertical list padding inside the popover. Keep all four
+ * insets on contents so the highlighted rows share its corner centres. */
 .hesper-window row.combo popover listview {
+  padding: 0;
+  margin: 0;
   background-color: transparent;
 }
 
@@ -320,7 +326,7 @@ preferencespage.hesper-settings-preferences-page list.boxed-list > row.expander 
   margin-bottom: 1px;
   margin-left: 0px;
   margin-right: 0px;
-  border-radius: 8px;
+  border-radius: calc(var(--hesper-combo-radius) - var(--hesper-combo-padding));
   background-color: transparent;
   transition: background-color 120ms ease, color 120ms ease;
 }
@@ -477,6 +483,7 @@ headerbar.hesper-content-header button.hesper-content-back > image {
 }
 
 .hesper-nav-list > row {
+  color: var(--hesper-on-surface);
   min-height: 36px;
   border-radius: 9999px;
   padding: 0px 8px;
@@ -488,6 +495,20 @@ headerbar.hesper-content-header button.hesper-content-back > image {
 row.hesper-library-artist-row,
 row.hesper-library-artist-row * {
   transition: color 240ms ease, background-color 240ms ease;
+}
+
+/* Host themes can set color directly on every descendant, bypassing the
+ * selected row's inherited foreground even at a lower provider priority. */
+.hesper-nav-list > row * {
+  color: inherit;
+}
+
+.hesper-nav-list > row:hover {
+  background-color: alpha(var(--hesper-on-surface), 0.08);
+}
+
+.hesper-nav-list > row:active {
+  background-color: alpha(var(--hesper-on-surface), 0.12);
 }
 
 .hesper-nav-list > row:selected,
@@ -512,6 +533,27 @@ row.hesper-library-artist-row * {
   border: none;
   padding-top: 6px;
   margin-top: 2px;
+}
+
+/* GTK themes may also bind the track and thumb directly to named colors. */
+.hesper-window switch {
+  background-color: var(--hesper-surface-container-highest, var(--hesper-surface-container-high));
+  border-color: var(--hesper-outline, var(--hesper-on-surface-muted));
+  color: var(--hesper-on-surface-muted);
+}
+
+.hesper-window switch > slider {
+  background-color: var(--hesper-outline, var(--hesper-on-surface-muted));
+}
+
+.hesper-window switch:checked {
+  background-color: var(--accent-bg-color);
+  border-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}
+
+.hesper-window switch:checked > slider {
+  background-color: var(--accent-fg-color);
 }
 
 .hesper-library-artists-master,
@@ -1545,6 +1587,11 @@ button.hesper-track-trigger-btn {
   border: none;
   padding: 4px;
   border-radius: 12px;
+}
+
+/* Keep the hover and checked states concentric with the queue icon. */
+.hesper-player-bar button.hesper-drawer-toggle {
+  border-radius: 8px;
 }
 
 button.hesper-track-trigger-btn:hover {

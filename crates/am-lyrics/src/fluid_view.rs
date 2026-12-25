@@ -81,6 +81,7 @@ mod imp {
         pub(super) gl_area: RefCell<Option<gtk::GLArea>>,
         pub(super) gl_renderer: RefCell<Option<MeshGlRenderer>>,
         pub(super) gl_available: Cell<bool>,
+        pub(super) viewport: Cell<(i32, i32)>,
         pub(super) gl_pending_clear_fade: Cell<bool>,
         pub(super) gl_force_snap_mesh: Cell<bool>,
         pub(super) is_playing: Cell<bool>,
@@ -98,6 +99,7 @@ mod imp {
                 gl_area: RefCell::new(None),
                 gl_renderer: RefCell::new(None),
                 gl_available: Cell::new(true),
+                viewport: Cell::default(),
                 gl_pending_clear_fade: Cell::new(false),
                 gl_force_snap_mesh: Cell::new(false),
                 is_playing: Cell::new(false),
@@ -149,6 +151,15 @@ mod imp {
                     view.on_gl_unrealize(area);
                 }
             });
+            // GTK supplies physical framebuffer dimensions, including
+            // fractional surface scaling. Never multiply by scale_factor again.
+            let weak_resize = obj.downgrade();
+            gl_area.connect_resize(move |_, width, height| {
+                if let Some(view) = weak_resize.upgrade() {
+                    view.imp().viewport.set((width, height));
+                    tracing::debug!(width, height, "Fluid mesh viewport");
+                }
+            });
             let weak_render = obj.downgrade();
             gl_area.connect_render(move |area, _ctx| {
                 if let Some(view) = weak_render.upgrade() {
@@ -177,7 +188,11 @@ mod imp {
             if let Some(area) = self.gl_area.borrow().as_ref()
                 && area.is_visible()
             {
-                area.allocate(width, height, baseline, None);
+                // Shrink the actual GLArea attachment (and crossfade FBO),
+                // then let GSK sample it at the original page size.
+                let scale = self.fluid_bg.borrow().render_scale().factor();
+                let scaled = |n: i32| ((n as f32 * scale).round() as i32).max(1);
+                area.allocate(scaled(width), scaled(height), -1, None);
             }
         }
 
@@ -209,7 +224,13 @@ mod imp {
                 && area.is_visible()
                 && area.error().is_none()
             {
+                if area.width() <= 0 || area.height() <= 0 {
+                    return;
+                }
+                snapshot.save();
+                snapshot.scale(w / area.width() as f32, h / area.height() as f32);
                 widget.snapshot_child(area, snapshot);
+                snapshot.restore();
                 return;
             }
             let mut fluid = self.fluid_bg.borrow_mut();
@@ -288,10 +309,15 @@ impl FluidBackgroundView {
             reason,
             "FluidBackgroundView falling back to CPU Mesh renderer"
         );
-        if let Some(area) = imp.gl_area.borrow().as_ref() {
-            area.set_visible(false);
-        }
-        self.queue_draw();
+        // Failure may occur inside GLArea::render while GTK is building the
+        // current snapshot. Invalidate once it is cached, even when paused.
+        let weak = self.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(view) = weak.upgrade() {
+                view.sync_gl_visibility();
+                view.queue_draw();
+            }
+        });
     }
 
     fn on_gl_realize(&self, area: &gtk::GLArea) {
@@ -304,6 +330,9 @@ impl FluidBackgroundView {
             self.disable_gl_fallback("GLArea has no GdkGLContext");
             return;
         };
+        if let Some(renderer) = self.native().and_then(|native| native.renderer()) {
+            tracing::info!(gsk = renderer.type_().name(), "Fluid mesh compositor");
+        }
         let is_gles = ctx.api().contains(gdk::GLAPI::GLES) && !ctx.api().contains(gdk::GLAPI::GL);
         let (major, minor) = ctx.version();
         let profile = match fluid_gl::select_shader_profile(is_gles, major, minor) {
@@ -373,9 +402,7 @@ impl FluidBackgroundView {
             unsafe { renderer.clear_previous() };
         }
 
-        let scale = area.scale_factor().max(1);
-        let width = area.width().saturating_mul(scale);
-        let height = area.height().saturating_mul(scale);
+        let (width, height) = imp.viewport.get();
         if let Err(err) = unsafe { renderer.render(width, height, frame_time_ms, fade_weight) } {
             drop(renderer_opt);
             self.disable_gl_fallback(&err);
@@ -388,9 +415,11 @@ impl FluidBackgroundView {
             && let Some(area) = self.imp().gl_area.borrow().as_ref()
             && area.is_visible()
         {
+            // queue_render already invalidates the GLArea and its ancestors.
             area.queue_render();
+        } else {
+            self.queue_draw();
         }
-        self.queue_draw();
         // When external (common-parent) blend mode is enabled, LyricsView keeps
         // its cached foreground node and the parent re-composites with Screen.
         if let Some(target) = self.imp().blend_target.upgrade()
@@ -403,8 +432,14 @@ impl FluidBackgroundView {
     }
 
     pub fn set_settings(&self, settings: am_core::FluidSettings) {
-        let prev_engine = self.imp().fluid_bg.borrow().engine();
-        self.imp().fluid_bg.borrow_mut().set_settings(settings);
+        let mut fluid = self.imp().fluid_bg.borrow_mut();
+        let prev_engine = fluid.engine();
+        let scale_changed = fluid.render_scale() != settings.render_scale;
+        fluid.set_settings(settings);
+        drop(fluid);
+        if scale_changed {
+            self.queue_allocate();
+        }
         if prev_engine != settings.engine && settings.engine == FluidEngine::Mesh {
             self.imp().gl_force_snap_mesh.set(true);
             self.imp().gl_pending_clear_fade.set(true);
@@ -535,6 +570,7 @@ mod tests {
             bg.set_settings(am_core::FluidSettings {
                 engine: FluidEngine::Mesh,
                 frame_rate: am_core::FluidFrameRate::Fps60,
+                render_scale: am_core::FluidRenderScale::Full,
                 freeze_on_pause: true,
             });
             bg.allocate(320, 200, -1, None);
@@ -542,6 +578,11 @@ mod tests {
             bg.disable_gl_fallback("headless test");
             assert!(!bg.is_gl_available());
             assert!(!bg.is_using_gl_mesh());
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            assert!(!bg.imp().gl_area.borrow().as_ref().unwrap().get_visible());
 
             let snap = gtk::Snapshot::new();
             bg.imp().snapshot(&snap);
@@ -551,11 +592,36 @@ mod tests {
             bg.set_settings(am_core::FluidSettings {
                 engine: FluidEngine::Isolation,
                 frame_rate: am_core::FluidFrameRate::Native,
+                render_scale: am_core::FluidRenderScale::Full,
                 freeze_on_pause: false,
             });
             let iso_snap = gtk::Snapshot::new();
             bg.imp().snapshot(&iso_snap);
             assert!(iso_snap.to_node().is_some());
+        });
+    }
+
+    #[test]
+    fn render_scale_changes_gl_allocation_only() {
+        use am_core::FluidRenderScale::{Full, Half, ThreeQuarters};
+        crate::run_gtk_test(|| {
+            let bg = FluidBackgroundView::new();
+            bg.set_mesh(Some(crate::CoverMesh::from_cover(&[200; 4096], 1)));
+            let area = bg.imp().gl_area.borrow().clone().unwrap();
+            for (render_scale, width, height) in [
+                (Full, 321, 202),
+                (Half, 161, 101),
+                (ThreeQuarters, 241, 152),
+                (Full, 321, 202),
+            ] {
+                bg.set_settings(am_core::FluidSettings {
+                    render_scale,
+                    ..Default::default()
+                });
+                bg.allocate(321, 202, -1, None);
+                assert_eq!((area.width(), area.height()), (width, height));
+                assert_eq!((bg.width(), bg.height()), (321, 202));
+            }
         });
     }
 
@@ -572,6 +638,7 @@ mod tests {
             bg.set_settings(am_core::FluidSettings {
                 engine: FluidEngine::Mesh,
                 frame_rate: am_core::FluidFrameRate::Fps60,
+                render_scale: am_core::FluidRenderScale::Full,
                 freeze_on_pause: true,
             });
             let win = gtk::Window::builder()
