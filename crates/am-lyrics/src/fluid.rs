@@ -23,12 +23,50 @@ pub(crate) fn target_interval_us(fps: Option<u32>) -> i64 {
     }
 }
 
-/// 两个引擎共用 SPlayer-Next 的默认 flowSpeed。
-const FLOW_SPEED: f64 = 4.0;
+/// Mesh 使用 SPlayer-Next `dev/src/stores/setting.ts:541` 的 `playerBackgroundFlowSpeed: 4`
+///（`u_time = frame_time_ms / 10_000`，角速度 `0.8 rad/s`）。
+pub(crate) const MESH_FLOW_SPEED: f64 = 4.0;
+
+/// Isolation 使用上游 AMLL `BaseRenderer.flowSpeed = 1.0` 默认值（`base.ts:73`）。
+/// 因 `isolation/index.ts:353` 使用 `u_time = frame_time_ms / 1_000`（比 Mesh 快 10×），
+/// 若沿用 Mesh 的 `4.0` 会导致波纹速度飙升至 `3.0 rad/s`（过快 4×）。
+pub(crate) const ISOLATION_FLOW_SPEED: f64 = 1.0;
+
+/// 单帧最大 delta 上限（对齐 AMLL `isolation/index.ts:393` `Math.min(delta, 250ms)`）。
+const MAX_FRAME_DELTA_SECS: f64 = 0.25;
+
+/// Isolation 高光肩部压缩拐点（OkLab `L`）。暗/中调 (`L <= 0.42`) 保持原样不变。
+const ISOLATION_TONE_KNEE_L: f32 = 0.42;
+
+/// Isolation OkLab `L` 渐近上限：使纯白封面映射到 `L ≈ 0.533` (sRGB `≈ 0.44`)，
+/// 在不叠加任何暗色遮罩的前提下，确保白字 GSK `Screen` 混合仍具备充足对比度。
+const ISOLATION_TONE_MAX_L: f32 = 0.56;
+
 const DAMPING_TIME_SECS: f64 = 0.35;
 
 /// 换封面时 OkLab 调色板过渡时长（`isolation/index.ts:39`）。
 const PALETTE_TRANSITION_SECS: f64 = 1.0;
+
+/// 仅作用于 Isolation 停靠点的 C¹ OkLab 高光滚降（不触碰 Mesh 或全局层）。
+///
+/// 上游 AMLL `isolation.frag.glsl:118-120` 刻意不压暗纯白封面（`L = 1.0`），
+/// 依赖外层 `#00000060` 容器或常规混合；而 GSK `Screen(white, white) = 1.0` 会完全
+/// 淹没歌词。本函数在 `L <= 0.42` 保持恒等，在 `L > 0.42` 以切线连续的双曲肩部平滑
+/// 压至 `< 0.56`，同时保留高光色相层次并适度收敛色度防止出界削顶。
+#[inline]
+#[must_use]
+pub(crate) fn tone_map_isolation_oklab(ok: [f32; 3]) -> [f32; 3] {
+    let l = ok[0].clamp(0.0, 1.0);
+    if l <= ISOLATION_TONE_KNEE_L {
+        return [l, ok[1], ok[2]];
+    }
+    let excess = l - ISOLATION_TONE_KNEE_L;
+    let span = ISOLATION_TONE_MAX_L - ISOLATION_TONE_KNEE_L;
+    let mapped_l = ISOLATION_TONE_KNEE_L + span * (excess / (excess + span));
+    let ratio = (mapped_l / l).clamp(0.0, 1.0);
+    let chroma_scale = lerp(1.0, ratio, 0.5);
+    [mapped_l, ok[1] * chroma_scale, ok[2] * chroma_scale]
+}
 
 #[inline]
 fn channel_to_linear(v: f32) -> f64 {
@@ -233,7 +271,8 @@ pub struct FluidBackground {
     flow: FlowParams,
     light_wave: bool,
     dithering: bool,
-    frame_time_ms: f64,
+    mesh_time_ms: f64,
+    isolation_time_ms: f64,
     last_regen_us: Option<i64>,
     pixel_buf: Vec<u8>,
     buffer_dirty: bool,
@@ -244,7 +283,9 @@ pub struct FluidBackground {
 impl Default for FluidBackground {
     fn default() -> Self {
         let initial_palette = DynamicPalette::default_dark();
-        let initial_oklab = initial_palette.fluid_stops.map(srgb_to_oklab);
+        let initial_oklab = initial_palette
+            .fluid_stops
+            .map(|c| tone_map_isolation_oklab(srgb_to_oklab(c)));
         Self {
             mesh: None,
             settings: FluidSettings::default(),
@@ -260,7 +301,8 @@ impl Default for FluidBackground {
             flow: FlowParams::from_seed(initial_palette.seed_argb),
             light_wave: false,
             dithering: true,
-            frame_time_ms: 0.0,
+            mesh_time_ms: 0.0,
+            isolation_time_ms: 0.0,
             last_regen_us: None,
             pixel_buf: vec![0u8; FLUID_TEXTURE_SIZE * FLUID_TEXTURE_SIZE * 4],
             buffer_dirty: true,
@@ -271,6 +313,32 @@ impl Default for FluidBackground {
 }
 
 impl FluidBackground {
+    pub(crate) fn engine(&self) -> FluidEngine {
+        self.settings.engine
+    }
+
+    pub(crate) fn active_mesh(&self) -> Option<&Mesh> {
+        self.mesh.as_ref()
+    }
+
+    pub(crate) fn mesh_time_ms(&self) -> f64 {
+        self.mesh_time_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolation_time_ms(&self) -> f64 {
+        self.isolation_time_ms
+    }
+
+    /// 返回 500ms Mesh 封面交叉淡入的 `easeInOutSine` 权重；过渡结束返回 `None`。
+    pub(crate) fn mesh_fade_weight(&self) -> Option<f32> {
+        if self.mesh_fade_secs >= MESH_FADE_SECS {
+            None
+        } else {
+            let progress = (self.mesh_fade_secs / MESH_FADE_SECS).clamp(0.0, 1.0) as f32;
+            Some(crate::fluid_gl::ease_in_out_sine(progress))
+        }
+    }
     fn dimensions(&self) -> (usize, usize) {
         if self.mesh.is_some() && self.settings.engine == FluidEngine::Mesh {
             (mesh::WIDTH, mesh::HEIGHT)
@@ -286,12 +354,10 @@ impl FluidBackground {
     }
 
     pub(crate) fn set_mesh(&mut self, mesh: Option<Mesh>) {
-        self.previous_frame = (mesh.is_some()
-            && self.mesh.is_some()
-            && self.settings.engine == FluidEngine::Mesh
-            && !self.buffer_dirty)
-            .then(|| self.pixel_buf.clone());
-        self.mesh_fade_secs = 0.0;
+        let can_fade =
+            mesh.is_some() && self.mesh.is_some() && self.settings.engine == FluidEngine::Mesh;
+        self.previous_frame = (can_fade && !self.buffer_dirty).then(|| self.pixel_buf.clone());
+        self.mesh_fade_secs = if can_fade { 0.0 } else { MESH_FADE_SECS };
         self.mesh = mesh;
         self.invalidate();
     }
@@ -299,6 +365,7 @@ impl FluidBackground {
     pub fn set_settings(&mut self, settings: FluidSettings) {
         if self.settings.engine != settings.engine {
             self.previous_frame = None;
+            self.mesh_fade_secs = MESH_FADE_SECS;
             self.invalidate();
         } else if self.settings.frame_rate != settings.frame_rate {
             self.last_regen_us = None;
@@ -311,6 +378,7 @@ impl FluidBackground {
             || !self.settings.freeze_on_pause
             || self.velocity > 0.0
             || !self.is_palette_settled()
+            || self.mesh_fade_secs < MESH_FADE_SECS
     }
 
     /// 最近一次生成离屏纹理的递增版本号（供共享该纹理的 `LyricsView` 同步重绘）。
@@ -328,7 +396,7 @@ impl FluidBackground {
 
         let mut ordered = [[0.0f32; 3]; 4];
         for (i, &src_idx) in self.flow.order.iter().enumerate() {
-            ordered[i] = srgb_to_oklab(palette.fluid_stops[src_idx]);
+            ordered[i] = tone_map_isolation_oklab(srgb_to_oklab(palette.fluid_stops[src_idx]));
         }
 
         if !self.has_initialized_stops {
@@ -356,14 +424,31 @@ impl FluidBackground {
     /// 色板是否已完成向目标曲目颜色的 1000ms OkLab 收敛。
     #[must_use]
     pub fn is_palette_settled(&self) -> bool {
-        self.transition_elapsed_secs >= PALETTE_TRANSITION_SECS && self.previous_frame.is_none()
+        self.transition_elapsed_secs >= PALETTE_TRANSITION_SECS
+            && self.previous_frame.is_none()
+            && self.mesh_fade_secs >= MESH_FADE_SECS
     }
 
     /// 按帧时钟推进，采样频率与歌词动画解耦。
     pub fn step(&mut self, dt_secs: f64, now_us: i64, playing: bool) -> bool {
-        // 隐藏时由控件重置时间戳。正常运行时积累真实帧时差，低帧率不拖慢流速。
+        self.step_inner(dt_secs, now_us, playing, false)
+    }
+
+    /// GPU Mesh 路径：推进时钟、阻尼与 5 档节流，跳过 CPU 像素光栅化。
+    pub(crate) fn step_no_cpu_mesh(&mut self, dt_secs: f64, now_us: i64, playing: bool) -> bool {
+        self.step_inner(dt_secs, now_us, playing, true)
+    }
+
+    fn step_inner(
+        &mut self,
+        dt_secs: f64,
+        now_us: i64,
+        playing: bool,
+        skip_cpu_render: bool,
+    ) -> bool {
+        // 隐藏时由控件重置时间戳；单帧 delta 封顶 250ms（对齐 AMLL `isolation/index.ts:393`）。
         let dt = if dt_secs.is_finite() {
-            dt_secs.max(0.0)
+            dt_secs.clamp(0.0, MAX_FRAME_DELTA_SECS)
         } else {
             0.0
         };
@@ -373,6 +458,7 @@ impl FluidBackground {
             0.0
         };
         let was_moving = self.velocity > 0.0;
+        let was_fading = self.mesh_fade_secs < MESH_FADE_SECS;
         // 一阶阻尼的解析积分，暂停/恢复中途反向时速度连续。
         let diff = self.velocity - goal;
         let decay = (-dt / DAMPING_TIME_SECS).exp();
@@ -382,7 +468,8 @@ impl FluidBackground {
         } else {
             goal + diff * decay
         };
-        self.frame_time_ms += motion_secs * 1000.0 * FLOW_SPEED;
+        self.mesh_time_ms += motion_secs * 1000.0 * MESH_FLOW_SPEED;
+        self.isolation_time_ms += motion_secs * 1000.0 * ISOLATION_FLOW_SPEED;
 
         let transitioning = self.transition_elapsed_secs < PALETTE_TRANSITION_SECS;
         if transitioning {
@@ -391,11 +478,14 @@ impl FluidBackground {
             self.update_color_buffer();
         }
 
-        if self.previous_frame.is_some() {
-            self.mesh_fade_secs += dt;
+        if self.previous_frame.is_some() || self.mesh_fade_secs < MESH_FADE_SECS {
+            self.mesh_fade_secs = (self.mesh_fade_secs + dt).min(MESH_FADE_SECS);
+            if self.mesh_fade_secs >= MESH_FADE_SECS {
+                self.previous_frame = None;
+            }
         }
         let interval = self.settings.frame_rate.frame_interval_us();
-        let final_frame = (transitioning || was_moving) && !self.needs_tick(playing);
+        let final_frame = (transitioning || was_moving || was_fading) && !self.needs_tick(playing);
         // 选离目标时刻最近的显示帧，保留余数，避免 60/120/240 Hz 下因微秒取整跳帧。
         // interval == 0 表示原生刷新率，不节流。
         let should_render = if interval <= 0 {
@@ -417,9 +507,14 @@ impl FluidBackground {
             }
         };
         if should_render {
-            self.render_rgba_buffer();
-            self.buffer_dirty = false;
-            self.cached_texture = None;
+            if skip_cpu_render {
+                self.generation = self.generation.wrapping_add(1);
+                self.buffer_dirty = true;
+            } else {
+                self.render_rgba_buffer();
+                self.buffer_dirty = false;
+                self.cached_texture = None;
+            }
             true
         } else {
             false
@@ -452,7 +547,8 @@ impl FluidBackground {
 
     /// 直接推进给定相位并渲染 RGBA8 像素切片（供纯单元测试无显示服务器校验）。
     pub fn advance_and_render_rgba(&mut self, phase_secs: f64) -> &[u8] {
-        self.frame_time_ms = phase_secs * 1000.0 * FLOW_SPEED;
+        self.mesh_time_ms = phase_secs * 1000.0 * MESH_FLOW_SPEED;
+        self.isolation_time_ms = phase_secs * 1000.0 * ISOLATION_FLOW_SPEED;
         self.render_rgba_buffer();
         &self.pixel_buf
     }
@@ -478,7 +574,7 @@ impl FluidBackground {
         if self.settings.engine == FluidEngine::Mesh
             && let Some(mesh) = &self.mesh
         {
-            mesh.render(self.frame_time_ms, &mut self.pixel_buf);
+            mesh.render(self.mesh_time_ms, &mut self.pixel_buf);
             // AMLL composites the FBO using SRC_ALPHA. Flatten once over black
             // so the lyrics Screen pass cannot double-compose the 0.95 alpha
             // over the underlying fullscreen copy and leave a visible seam.
@@ -495,14 +591,14 @@ impl FluidBackground {
                 && previous.len() == self.pixel_buf.len()
             {
                 let progress = (self.mesh_fade_secs / MESH_FADE_SECS) as f32;
-                let weight = 0.5 - 0.5 * (PI * progress).cos();
+                let weight = crate::fluid_gl::ease_in_out_sine(progress);
                 for (new, old) in self.pixel_buf.iter_mut().zip(previous) {
                     *new = lerp(f32::from(*old), f32::from(*new), weight).round() as u8;
                 }
             }
             return;
         }
-        let t = (self.frame_time_ms / 1000.0) as f32;
+        let t = (self.isolation_time_ms / 1000.0) as f32;
         let rnd = self.flow.random;
         let freq = self.flow.freq;
         let amp = self.flow.amp;
@@ -650,17 +746,24 @@ mod tests {
             for i in 1..=hz * 4 {
                 bg.step(1.0 / hz as f64, i * 1_000_000 / hz, i <= hz);
                 if i == hz {
-                    assert!((bg.frame_time_ms - 4_000.0).abs() < 0.01);
+                    assert!((bg.mesh_time_ms() - 4_000.0).abs() < 0.01);
+                    assert!((bg.isolation_time_ms() - 1_000.0).abs() < 0.01);
                 }
             }
             assert!(!bg.needs_tick(false));
-            assert!((bg.frame_time_ms - 5_400.0).abs() < 2.0);
-            let stopped = bg.frame_time_ms;
+            assert!((bg.mesh_time_ms() - 5_400.0).abs() < 2.0);
+            assert!((bg.isolation_time_ms() - 1_350.0).abs() < 0.5);
+            let stopped_mesh = bg.mesh_time_ms();
+            let stopped_iso = bg.isolation_time_ms();
             bg.step(0.01, 4_010_000, false);
-            assert_eq!(bg.frame_time_ms, stopped);
+            assert_eq!(bg.mesh_time_ms(), stopped_mesh);
+            assert_eq!(bg.isolation_time_ms(), stopped_iso);
             bg.step(0.01, 4_020_000, true);
             assert!((0.0..0.1).contains(&bg.velocity));
-            assert!(bg.frame_time_ms > stopped && bg.frame_time_ms < stopped + 1.0);
+            assert!(bg.mesh_time_ms() > stopped_mesh && bg.mesh_time_ms() < stopped_mesh + 1.0);
+            assert!(
+                bg.isolation_time_ms() > stopped_iso && bg.isolation_time_ms() < stopped_iso + 0.25
+            );
         }
     }
 
@@ -801,5 +904,111 @@ mod tests {
             bg.step(0.033, i * 33_333, true);
         }
         assert!(bg.is_palette_settled());
+    }
+
+    #[test]
+    fn isolation_speed_matches_upstream_and_clamps_frame_delta() {
+        let mut bg = FluidBackground::default();
+        bg.set_settings(FluidSettings {
+            engine: FluidEngine::Isolation,
+            frame_rate: FluidFrameRate::Native,
+            freeze_on_pause: true,
+        });
+        bg.step(1.0 / 60.0, 16_667, true);
+        // Upstream AMLL IsolationRenderer: flowSpeed = 1.0 -> u_time += dt (16.667ms per 60Hz frame).
+        assert!((bg.isolation_time_ms() - (1000.0 / 60.0)).abs() < 0.05);
+        // Upstream AMLL clamps large tab-switch deltas to 250ms.
+        let before = bg.isolation_time_ms();
+        bg.step(5.0, 5_016_667, true);
+        assert!((bg.isolation_time_ms() - (before + 250.0)).abs() < 0.5);
+        // Verify ratio: Mesh runs at 4x (SPlayer flowSpeed=4), Isolation at 1x (AMLL default=1).
+        assert!((bg.mesh_time_ms() / bg.isolation_time_ms() - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn isolation_bright_white_cover_stays_readable_for_screen_blend() {
+        // Dark stops remain untouched below the highlight knee (0.42).
+        let dark = srgb_to_oklab(RgbaColor::rgb(0.08, 0.10, 0.14));
+        assert!(dark[0] < ISOLATION_TONE_KNEE_L);
+        assert_eq!(tone_map_isolation_oklab(dark), dark);
+
+        // Pure white album cover must be smoothly rolled off below 0.56 OkLab L
+        // so white Screen-blended lyrics maintain strong contrast without any scrim.
+        let white_mapped = tone_map_isolation_oklab(srgb_to_oklab(RgbaColor::rgb(1.0, 1.0, 1.0)));
+        assert!(white_mapped[0] <= ISOLATION_TONE_MAX_L);
+        assert!(white_mapped[0] >= 0.50);
+
+        // Full rendered Isolation frame for a pure white cover stays strictly readable.
+        let mut bg = FluidBackground::default();
+        bg.set_settings(FluidSettings {
+            engine: FluidEngine::Isolation,
+            frame_rate: FluidFrameRate::Fps60,
+            freeze_on_pause: true,
+        });
+        let mut white_palette = DynamicPalette::default_dark();
+        white_palette.seed_argb = 0xFFFF_FFFF;
+        white_palette.fluid_stops = [RgbaColor::rgb(1.0, 1.0, 1.0); 4];
+        bg.set_palette(&white_palette);
+        let frame = bg.advance_and_render_rgba(0.5);
+        let max_ch = frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| px[..3].iter().copied())
+            .max()
+            .unwrap_or(255);
+        let mean_luma: f64 = frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| {
+                0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2])
+            })
+            .sum::<f64>()
+            / ((FLUID_TEXTURE_SIZE * FLUID_TEXTURE_SIZE) as f64 * 255.0);
+        assert!(max_ch <= 135, "white cover too bright: max_ch={max_ch}");
+        assert!(
+            mean_luma <= 0.50,
+            "white cover mean luma too high for Screen lyrics: {mean_luma:.3}"
+        );
+        // Screen(0.92, mean_luma) vs mean_luma keeps clear separation (>= 0.45 sRGB delta).
+        let screen_fg = 0.92 + mean_luma - 0.92 * mean_luma;
+        assert!(
+            screen_fg - mean_luma >= 0.45,
+            "Screen lyric contrast delta too low: {:.3}",
+            screen_fg - mean_luma
+        );
+
+        // Two distinct bright pastel stops remain strictly distinct and monotonic.
+        let p_a = tone_map_isolation_oklab(srgb_to_oklab(RgbaColor::rgb(0.98, 0.85, 0.80)));
+        let p_b = tone_map_isolation_oklab(srgb_to_oklab(RgbaColor::rgb(0.75, 0.90, 0.98)));
+        assert_ne!(p_a, p_b);
+        assert!(p_a[0] <= ISOLATION_TONE_MAX_L && p_b[0] <= ISOLATION_TONE_MAX_L);
+    }
+
+    #[test]
+    fn all_five_frame_rate_tiers_throttle_step_and_gl_step() {
+        for (rate, expected_frames) in [
+            (FluidFrameRate::Fps30, 30),
+            (FluidFrameRate::Fps60, 60),
+            (FluidFrameRate::Fps90, 90),
+            (FluidFrameRate::Fps120, 120),
+            (FluidFrameRate::Native, 240),
+        ] {
+            let mut bg = FluidBackground::default();
+            bg.set_settings(FluidSettings {
+                engine: FluidEngine::Mesh,
+                frame_rate: rate,
+                freeze_on_pause: true,
+            });
+            bg.set_mesh(Some(Mesh::from_cover(&[180; 4096], 7)));
+            let frames = (0..240)
+                .filter(|i| bg.step_no_cpu_mesh(1.0 / 240.0, i * 1_000_000 / 240, true))
+                .count();
+            assert!(
+                (frames as i32 - expected_frames).abs() <= 1,
+                "rate {rate:?}: expected ~{expected_frames} frames at 240Hz, got {frames}"
+            );
+        }
     }
 }

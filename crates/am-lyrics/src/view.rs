@@ -168,6 +168,7 @@ mod imp {
         pub(super) shared_bg: RefCell<Option<glib::WeakRef<FluidBackgroundView>>>,
         pub(super) render_background: Cell<bool>,
         pub(super) blend_plus_lighter: Cell<bool>,
+        pub(super) external_blend_mode: Cell<bool>,
         pub(super) show_translations: Cell<bool>,
         pub(super) immersive_style: Cell<bool>,
         pub(super) is_playing: Cell<bool>,
@@ -214,6 +215,7 @@ mod imp {
                 shared_bg: RefCell::new(None),
                 render_background: Cell::new(true),
                 blend_plus_lighter: Cell::new(true),
+                external_blend_mode: Cell::new(false),
                 show_translations: Cell::new(true),
                 immersive_style: Cell::new(true),
                 is_playing: Cell::new(false),
@@ -373,10 +375,14 @@ mod imp {
 
             let palette = self.palette.borrow();
             let blend_plus_lighter = self.blend_plus_lighter.get();
+            let external_blend = self.external_blend_mode.get();
             let shared_bg = self.shared_bg.borrow().as_ref().and_then(|w| w.upgrade());
             let viewport_bounds = graphene::Rect::new(0.0, 0.0, width, height);
 
-            let shared_tex_and_rect = if blend_plus_lighter && let Some(ref bg_widget) = shared_bg {
+            let shared_tex_and_rect = if blend_plus_lighter
+                && !external_blend
+                && let Some(ref bg_widget) = shared_bg
+            {
                 let tex = bg_widget.ensure_texture_clone();
                 let bg_w = bg_widget.width() as f32;
                 let bg_h = bg_widget.height() as f32;
@@ -395,7 +401,7 @@ mod imp {
             // node (glyphs, depth textures and masks). No Pango, timeline scan
             // or texture baking, even when motion continues during pause.
             if !self.foreground_dirty.replace(false)
-                && let Some((texture, bounds)) = &shared_tex_and_rect
+                && (external_blend || shared_tex_and_rect.is_some())
                 && let Some(layer) = self.render_layer.borrow().as_ref()
             {
                 let mut retained = self.static_foreground.borrow_mut();
@@ -405,20 +411,28 @@ mod imp {
                     *retained = foreground.to_node();
                 }
                 if let Some(node) = retained.as_ref() {
-                    snapshot.push_clip(&viewport_bounds);
-                    snapshot.push_blend(gsk::BlendMode::Screen);
-                    snapshot.append_texture(texture, bounds);
-                    snapshot.pop();
-                    snapshot.append_node(node);
-                    snapshot.pop();
-                    snapshot.pop();
-                    return;
+                    if external_blend {
+                        snapshot.append_node(node);
+                        return;
+                    }
+                    if let Some((texture, bounds)) = &shared_tex_and_rect {
+                        snapshot.push_clip(&viewport_bounds);
+                        snapshot.push_blend(gsk::BlendMode::Screen);
+                        snapshot.append_texture(texture, bounds);
+                        snapshot.pop();
+                        snapshot.append_node(node);
+                        snapshot.pop();
+                        snapshot.pop();
+                        return;
+                    }
                 }
             }
             self.static_foreground.take();
 
             let use_screen_blend = blend_plus_lighter
-                && (shared_tex_and_rect.is_some() || self.render_background.get());
+                && (external_blend
+                    || shared_tex_and_rect.is_some()
+                    || self.render_background.get());
             let colors = build_lyrics_color_set(&palette, use_screen_blend);
 
             let lyrics_opt = self.lyrics.borrow().clone();
@@ -428,7 +442,11 @@ mod imp {
             // 纯音乐 / 无歌词居中占位分支（不施加顶底羽化遮罩）
             if !lyrics_opt.as_deref().is_some_and(|l| !l.lines.is_empty()) {
                 self.render_layer.take();
-                if !use_screen_blend && shared_bg.is_none() && self.render_background.get() {
+                if !use_screen_blend
+                    && !external_blend
+                    && shared_bg.is_none()
+                    && self.render_background.get()
+                {
                     let mut fluid = self.fluid_bg.borrow_mut();
                     let tex = fluid.ensure_texture();
                     snapshot.append_texture(tex, &viewport_bounds);
@@ -440,7 +458,7 @@ mod imp {
                 let ox = ((width - pw) * 0.5).max(16.0);
                 let oy = (height * 0.46 - ph * 0.5).max(16.0);
 
-                if use_screen_blend {
+                if use_screen_blend && !external_blend {
                     snapshot.push_clip(&viewport_bounds);
                     snapshot.push_blend(gsk::BlendMode::Screen);
                     self.append_blend_backdrop(snapshot, &shared_tex_and_rect, &viewport_bounds);
@@ -460,7 +478,7 @@ mod imp {
                     snapshot.restore();
                 }
 
-                if use_screen_blend {
+                if use_screen_blend && !external_blend {
                     snapshot.pop();
                     snapshot.pop();
                 }
@@ -601,7 +619,7 @@ mod imp {
                 (1.0, 1.0)
             };
 
-            let backdrop = if use_screen_blend {
+            let backdrop = if use_screen_blend && !external_blend {
                 let mode = gsk::BlendMode::Screen;
                 let (texture, bounds) = shared_tex_and_rect.unwrap_or_else(|| {
                     (
@@ -616,7 +634,7 @@ mod imp {
                     shared: shared_bg.as_ref().map(ObjectExt::downgrade),
                 })
             } else {
-                if shared_bg.is_none() && self.render_background.get() {
+                if !external_blend && shared_bg.is_none() && self.render_background.get() {
                     let mut fluid = self.fluid_bg.borrow_mut();
                     let tex = fluid.ensure_texture();
                     snapshot.append_texture(tex, &viewport_bounds);
@@ -941,6 +959,20 @@ impl LyricsView {
     #[must_use]
     pub fn blend_plus_lighter(&self) -> bool {
         self.imp().blend_plus_lighter.get()
+    }
+
+    /// 启用由公共父容器驱动的 GSK `Screen` 混合合成（零 CPU 背景纹理拷贝/回读）。
+    /// 开启后 `LyricsView` 仅渲染前景歌词（保留 Screen 配色校准与静态前景节点缓存），
+    /// 且不再调用 `FluidBackgroundView::ensure_texture_clone()`。
+    pub fn set_external_blend_mode(&self, enabled: bool) {
+        if self.imp().external_blend_mode.replace(enabled) != enabled {
+            self.queue_foreground();
+        }
+    }
+
+    #[must_use]
+    pub fn external_blend_mode(&self) -> bool {
+        self.imp().external_blend_mode.get()
     }
 
     /// Position the first static lyric's ink inside the scrollable content, in logical pixels.
@@ -2132,5 +2164,90 @@ mod tests {
             assert_eq!(resumed.bg_scale.target(), 75.0);
             window.close();
         });
+    }
+
+    #[test]
+    fn external_blend_mode_skips_cpu_texture_clone_and_composites_screen() {
+        crate::run_gtk_test(|| {
+            let bg = FluidBackgroundView::new();
+            let view = test_lyrics_view(
+                "<tt><body><div><p begin='0s' end='4s'>Hello Screen</p></div></body></tt>",
+                1_000,
+            );
+            view.bind_shared_background(&bg);
+            view.set_blend_plus_lighter(true);
+            view.set_external_blend_mode(true);
+            assert!(view.external_blend_mode());
+
+            // First full snapshot + retained static foreground snapshot + fade-out layer snapshot.
+            let snap1 = gtk::Snapshot::new();
+            view.imp().snapshot(&snap1);
+            let fg_node = snap1.to_node();
+            assert!(fg_node.is_some());
+            assert_eq!(bg.texture_clone_count(), 0);
+            assert!(
+                view.render_layer()
+                    .as_ref()
+                    .is_some_and(|layer| layer.backdrop.is_none())
+            );
+
+            let snap2 = gtk::Snapshot::new();
+            view.imp().snapshot(&snap2);
+            assert!(snap2.to_node().is_some());
+            assert_eq!(bg.texture_clone_count(), 0);
+
+            if let Some(layer) = view.render_layer() {
+                let fade_snap = gtk::Snapshot::new();
+                layer.snapshot(&fade_snap, 0.5, 0.0);
+                assert_eq!(bg.texture_clone_count(), 0);
+            }
+
+            // Placeholder (no lyrics) path also avoids ensure_texture_clone().
+            view.set_lyrics(None);
+            let empty_snap = gtk::Snapshot::new();
+            view.imp().snapshot(&empty_snap);
+            assert!(empty_snap.to_node().is_some());
+            assert_eq!(bg.texture_clone_count(), 0);
+
+            // Common-parent Screen blend composition wraps foreground over background node.
+            let bounds = graphene::Rect::new(0.0, 0.0, 560.0, 800.0);
+            let bg_only = gtk::Snapshot::new();
+            bg_only.append_color(&gdk::RGBA::new(0.1, 0.2, 0.4, 1.0), &bounds);
+            let bg_node = bg_only.to_node();
+
+            let composed = gtk::Snapshot::new();
+            crate::composite_screen_blend_node(&composed, &bounds, bg_node.as_ref(), true, |s| {
+                if let Some(fg) = &fg_node {
+                    s.append_node(fg);
+                }
+            });
+            let root = composed.to_node().expect("composed render node");
+            assert!(
+                node_contains_blend(&root, gsk::BlendMode::Screen),
+                "expected Screen BlendNode in composed tree"
+            );
+        });
+    }
+
+    fn node_contains_blend(node: &gsk::RenderNode, target: gsk::BlendMode) -> bool {
+        if let Some(blend) = node.downcast_ref::<gsk::BlendNode>() {
+            if blend.blend_mode() == target {
+                return true;
+            }
+            return node_contains_blend(&blend.bottom_child(), target)
+                || node_contains_blend(&blend.top_child(), target);
+        }
+        if let Some(container) = node.downcast_ref::<gsk::ContainerNode>() {
+            for i in 0..container.n_children() {
+                if node_contains_blend(&container.child(i), target) {
+                    return true;
+                }
+            }
+        } else if let Some(clip) = node.downcast_ref::<gsk::ClipNode>() {
+            return node_contains_blend(&clip.child(), target);
+        } else if let Some(tf) = node.downcast_ref::<gsk::TransformNode>() {
+            return node_contains_blend(&tf.child(), target);
+        }
+        false
     }
 }

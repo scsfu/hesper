@@ -1,6 +1,7 @@
 //! `am-lyrics`: 原生 TTML 解析与 240Hz GTK4 AMLL 歌词渲染引擎。
 
 pub mod fluid;
+pub mod fluid_gl;
 pub mod fluid_view;
 pub mod interlude;
 pub mod layout_engine;
@@ -14,7 +15,7 @@ pub mod view;
 pub mod word_anim;
 
 pub use fluid::{FLUID_TEXTURE_SIZE, FluidBackground};
-pub use fluid_view::FluidBackgroundView;
+pub use fluid_view::{FluidBackgroundView, composite_screen_blend, composite_screen_blend_node};
 pub use interlude::{InterludeDotsSnapshot, InterludeDotsState};
 pub use layout_engine::NARROW_FULLSCREEN_LYRICS_INSET_PX;
 pub use mesh::Mesh as CoverMesh;

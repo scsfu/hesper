@@ -4,18 +4,31 @@
 //! 剧烈挤压接缝），在 256×160 网格上光栅化连续 UV 表；帧循环用 f32 四遍盒式模糊
 //! 后的 32×32 封面纹理配合镜像对称的三次 B 样条（C² 连续、零过冲）采样并写入 RGBA8。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::fluid::{SplitMix64, interleaved_gradient_noise};
 
 pub(crate) const WIDTH: usize = 256;
 pub(crate) const HEIGHT: usize = 160;
-const SIDE: usize = 32;
-const TEXELS: usize = SIDE * SIDE;
+pub(crate) const SIDE: usize = 32;
+pub(crate) const TEXELS: usize = SIDE * SIDE;
+/// 上游 AMLL `BHPMesh.resetSubdivition(50)` 的每片曲面细分密度。
+pub(crate) const SUBDIVISIONS: usize = 50;
 // SPlayer-Next ff20e83 关闭节拍时的 u_volume。
-const VOLUME: f64 = 0.1;
+pub(crate) const VOLUME: f64 = 0.1;
 const UV_SCALE: f32 = (1.0 - VOLUME * 2.0) as f32;
 const LEVEL: f32 = (1.0 - VOLUME * 0.5) as f32;
 /// 最小有向面积 / 名义面积比，确保所有 Hermite 曲面片严格保向、无折叠、无剧烈挤压接缝。
 const MIN_JACOBIAN_RATIO: f32 = 0.30;
+
+static NEXT_MESH_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// GPU `BHPMesh` 顶点与索引数据（交错 `[px, py, r, g, b, u, v]`，严格匹配 AMLL 原始未松弛曲面）。
+#[derive(Debug)]
+pub(crate) struct GpuMeshGeometry {
+    pub vertices: Vec<f32>,
+    pub indices: Vec<u16>,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Sample {
@@ -27,13 +40,23 @@ struct Sample {
 
 #[derive(Debug)]
 pub struct Mesh {
+    revision: u64,
+    seed: u64,
     cover: Box<[[f32; 4]]>,
+    prepared_rgba8: Box<[u8; TEXELS * 4]>,
     samples: Box<[Sample]>,
 }
 
 impl Mesh {
     /// Build the sampling map off the GTK thread from a 32×32 RGBA8 cover.
     pub fn from_cover(rgba: &[u8; SIDE * SIDE * 4], seed: u64) -> Self {
+        let cover = prepare_cover(rgba);
+        let mut prepared_rgba8 = Box::new([0u8; TEXELS * 4]);
+        for (src, dst) in cover.iter().zip(prepared_rgba8.as_chunks_mut::<4>().0) {
+            for k in 0..4 {
+                dst[k] = (src[k].clamp(0.0, 255.0) + 0.5) as u8;
+            }
+        }
         let (side, points) = control_grid(seed);
         let samples = rasterize(side, &points)
             .into_iter()
@@ -51,9 +74,24 @@ impl Mesh {
             })
             .collect();
         Self {
-            cover: prepare_cover(rgba),
+            revision: NEXT_MESH_REVISION.fetch_add(1, Ordering::Relaxed),
+            seed,
+            cover,
+            prepared_rgba8,
             samples,
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    pub(crate) fn prepared_rgba8(&self) -> &[u8; TEXELS * 4] {
+        &self.prepared_rgba8
     }
 
     pub(crate) fn render(&self, frame_time_ms: f64, out: &mut [u8]) {
@@ -196,6 +234,11 @@ fn regular_grid(side: usize) -> Vec<Knot> {
             [x, y, 0.0, 0.0, 1.0, 1.0]
         })
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn is_random_6x6_seed(seed: u64) -> bool {
+    raw_control_grid(seed).0 == 6
 }
 
 fn control_grid(seed: u64) -> (usize, Vec<Knot>) {
@@ -483,6 +526,68 @@ fn relax_grid_for_smoothness(side: usize, grid: &mut [Knot]) {
         }
     }
     grid.copy_from_slice(&regular);
+}
+
+/// 构建 GPU 端 AMLL 原始 `BHPMesh` 顶点与索引缓冲（50×50 细分，无人工 Jacobian 松弛）。
+///
+/// 共享曲面片边界顶点以避免接缝裂纹与退化三角形：最大 6×6 控制网格产生
+/// `(5 * 49 + 1)^2 = 246^2 = 60_516` 顶点，严格落在 `u16` 索引范围内。
+pub(crate) fn build_gpu_mesh_geometry(seed: u64) -> GpuMeshGeometry {
+    let (side, raw_grid) = raw_control_grid(seed);
+    let patch_count = side - 1;
+    let span = patch_count as f32;
+    let sub_m1 = SUBDIVISIONS - 1;
+    let vert_side = patch_count * sub_m1 + 1;
+    let points = patch_points(side, &raw_grid);
+    let basis: [(f32, [f32; 4]); SUBDIVISIONS] = std::array::from_fn(|i| {
+        let t = i as f32 / sub_m1 as f32;
+        (t, hermite(t))
+    });
+
+    let mut vertices = vec![0.0f32; vert_side * vert_side * 7];
+    for py_idx in 0..patch_count {
+        for px_idx in 0..patch_count {
+            let i = py_idx * side + px_idx;
+            let corners = [
+                points[i],
+                points[i + 1],
+                points[i + side],
+                points[i + side + 1],
+            ];
+            let u_start = if px_idx == 0 { 0 } else { 1 };
+            let v_start = if py_idx == 0 { 0 } else { 1 };
+            for (vi, &(v_norm, bv)) in basis.iter().enumerate().skip(v_start) {
+                let vy = py_idx * sub_m1 + vi;
+                let v_uv = 1.0 - (py_idx as f32 + v_norm) / span;
+                for (ui, &(u_norm, bu)) in basis.iter().enumerate().skip(u_start) {
+                    let vx = px_idx * sub_m1 + ui;
+                    let [px, py] = patch(corners, bu, bv);
+                    let u_uv = (px_idx as f32 + u_norm) / span;
+                    let dst = (vy * vert_side + vx) * 7;
+                    vertices[dst] = px;
+                    vertices[dst + 1] = py;
+                    vertices[dst + 2] = 1.0;
+                    vertices[dst + 3] = 1.0;
+                    vertices[dst + 4] = 1.0;
+                    vertices[dst + 5] = u_uv;
+                    vertices[dst + 6] = v_uv;
+                }
+            }
+        }
+    }
+
+    let mut indices = Vec::with_capacity((vert_side - 1) * (vert_side - 1) * 6);
+    for y in 0..vert_side - 1 {
+        for x in 0..vert_side - 1 {
+            let i00 = (y * vert_side + x) as u16;
+            let i10 = i00 + 1;
+            let i01 = i00 + vert_side as u16;
+            let i11 = i01 + 1;
+            indices.extend_from_slice(&[i00, i10, i01, i10, i11, i01]);
+        }
+    }
+
+    GpuMeshGeometry { vertices, indices }
 }
 
 fn rasterize(side: usize, grid: &[Knot]) -> Vec<[f32; 2]> {
