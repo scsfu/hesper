@@ -9,8 +9,19 @@ use gtk4::{gdk, glib};
 
 use crate::mesh::{self, Mesh};
 
-/// 离屏流体纹理尺寸（64×64 RGBA8 = 16 KiB）。
-pub const FLUID_TEXTURE_SIZE: usize = 64;
+/// 离屏流体纹理尺寸（128×128 RGBA8 = 64 KiB，较 64×64 提升 4× 像素密度消除放大阶梯）。
+pub const FLUID_TEXTURE_SIZE: usize = 128;
+
+/// 将目标帧率（`None` 表示原生每帧无节流）换算为微秒间隔。
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub(crate) fn target_interval_us(fps: Option<u32>) -> i64 {
+    match fps {
+        None => 0,
+        Some(rate) => 1_000_000 / i64::from(rate.max(1)),
+    }
+}
 
 /// 两个引擎共用 SPlayer-Next 的默认 flowSpeed。
 const FLOW_SPEED: f64 = 4.0;
@@ -384,17 +395,28 @@ impl FluidBackground {
             self.mesh_fade_secs += dt;
         }
         let interval = self.settings.frame_rate.frame_interval_us();
-        let (elapsed, periods) = if interval <= 0 {
-            (0, 1)
+        let final_frame = (transitioning || was_moving) && !self.needs_tick(playing);
+        // 选离目标时刻最近的显示帧，保留余数，避免 60/120/240 Hz 下因微秒取整跳帧。
+        // interval == 0 表示原生刷新率，不节流。
+        let should_render = if interval <= 0 {
+            if self.needs_tick(playing) || self.buffer_dirty || final_frame {
+                self.last_regen_us = Some(now_us);
+                true
+            } else {
+                false
+            }
         } else {
-            // 选离目标时刻最近的显示帧，保留余数，避免 60/120/240 Hz 下因微秒取整跳帧。
             let elapsed = self.last_regen_us.map_or(interval, |prev| now_us - prev);
             let tolerance = ((dt * 500_000.0) as i64).min(interval / 2);
-            (elapsed, (elapsed + tolerance) / interval)
+            let periods = (elapsed + tolerance) / interval;
+            if periods > 0 && (self.needs_tick(playing) || self.buffer_dirty) {
+                self.last_regen_us = Some(now_us - elapsed + periods * interval);
+                true
+            } else {
+                final_frame
+            }
         };
-        let final_frame = (transitioning || was_moving) && !self.needs_tick(playing);
-        if (periods > 0 && (self.needs_tick(playing) || self.buffer_dirty)) || final_frame {
-            self.last_regen_us = Some(now_us - elapsed + periods * interval);
+        if should_render {
             self.render_rgba_buffer();
             self.buffer_dirty = false;
             self.cached_texture = None;
@@ -469,7 +491,9 @@ impl FluidBackground {
             }
             if self.mesh_fade_secs >= MESH_FADE_SECS {
                 self.previous_frame = None;
-            } else if let Some(previous) = &self.previous_frame {
+            } else if let Some(previous) = &self.previous_frame
+                && previous.len() == self.pixel_buf.len()
+            {
                 let progress = (self.mesh_fade_secs / MESH_FADE_SECS) as f32;
                 let weight = 0.5 - 0.5 * (PI * progress).cos();
                 for (new, old) in self.pixel_buf.iter_mut().zip(previous) {
@@ -581,7 +605,7 @@ mod tests {
                 .filter(|i| bg.step(1.0 / 240.0, i * 1_000_000 / 240, true))
                 .count();
             assert_eq!(frames, 60);
-            assert_eq!(size(&mut bg), (128, 80));
+            assert_eq!(size(&mut bg), (mesh::WIDTH as i32, mesh::HEIGHT as i32));
             assert!(bg.step(0.01, 1_000_000, false));
             let previous = bg.pixel_buf.clone();
             bg.set_mesh(Some(Mesh::from_cover(&[0; 4096], 2)));
@@ -601,11 +625,17 @@ mod tests {
                 .filter(|i| bg.step(1.0 / 240.0, 2_000_000 + i * 1_000_000 / 240, false))
                 .count();
             assert_eq!(frames, 30);
-            assert_eq!(size(&mut bg), (64, 64));
+            assert_eq!(
+                size(&mut bg),
+                (FLUID_TEXTURE_SIZE as i32, FLUID_TEXTURE_SIZE as i32)
+            );
             bg.set_settings(FluidSettings::default());
-            assert_eq!(size(&mut bg), (128, 80));
+            assert_eq!(size(&mut bg), (mesh::WIDTH as i32, mesh::HEIGHT as i32));
             bg.set_mesh(None);
-            assert_eq!(size(&mut bg), (64, 64));
+            assert_eq!(
+                size(&mut bg),
+                (FLUID_TEXTURE_SIZE as i32, FLUID_TEXTURE_SIZE as i32)
+            );
         });
     }
 
@@ -652,7 +682,83 @@ mod tests {
     }
 
     #[test]
-    fn renders_64x64_opaque_oklab_fluid_and_converges_in_1000ms() {
+    fn target_interval_us_covers_all_five_frame_rate_tiers() {
+        assert_eq!(target_interval_us(Some(30)), 33_333);
+        assert_eq!(target_interval_us(Some(60)), 16_666);
+        assert_eq!(target_interval_us(Some(90)), 11_111);
+        assert_eq!(target_interval_us(Some(120)), 8_333);
+        assert_eq!(target_interval_us(None), 0);
+        // 防御 0 FPS 输入，避免除零 panic
+        assert_eq!(target_interval_us(Some(0)), 1_000_000);
+    }
+
+    #[test]
+    fn engine_switching_and_isolation_gradients_are_smooth_headless() {
+        let mut bg = FluidBackground::default();
+        let mut palette = DynamicPalette::default_dark();
+        palette.seed_argb = 0x55AA_11CC;
+        palette.fluid_stops = [
+            RgbaColor::rgb(0.95, 0.25, 0.10),
+            RgbaColor::rgb(0.10, 0.35, 0.95),
+            RgbaColor::rgb(0.15, 0.85, 0.45),
+            RgbaColor::rgb(0.85, 0.20, 0.75),
+        ];
+        bg.set_palette(&palette);
+        bg.set_settings(FluidSettings {
+            engine: FluidEngine::Isolation,
+            frame_rate: FluidFrameRate::Fps60,
+            freeze_on_pause: true,
+        });
+        let iso = bg.advance_and_render_rgba(1.25).to_vec();
+        assert_eq!(iso.len(), FLUID_TEXTURE_SIZE * FLUID_TEXTURE_SIZE * 4);
+        let mut max_delta = 0i32;
+        for y in 0..FLUID_TEXTURE_SIZE {
+            for x in 0..FLUID_TEXTURE_SIZE {
+                let i0 = (y * FLUID_TEXTURE_SIZE + x) * 4;
+                if x + 1 < FLUID_TEXTURE_SIZE {
+                    let i1 = i0 + 4;
+                    for c in 0..3 {
+                        max_delta =
+                            max_delta.max((i32::from(iso[i1 + c]) - i32::from(iso[i0 + c])).abs());
+                    }
+                }
+                if y + 1 < FLUID_TEXTURE_SIZE {
+                    let i1 = i0 + FLUID_TEXTURE_SIZE * 4;
+                    for c in 0..3 {
+                        max_delta =
+                            max_delta.max((i32::from(iso[i1 + c]) - i32::from(iso[i0 + c])).abs());
+                    }
+                }
+            }
+        }
+        assert!(
+            max_delta <= 16,
+            "Isolation gradient jump too sharp: Δ={max_delta}"
+        );
+
+        // 在无 GL/显示环境下安全切换 Mesh 与 Isolation，无 panic
+        let mut cover = [0u8; 32 * 32 * 4];
+        for (i, px) in cover.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [
+                (i * 7) as u8,
+                (i * 3) as u8,
+                255u8.wrapping_sub(i as u8),
+                255,
+            ];
+        }
+        bg.set_mesh(Some(Mesh::from_cover(&cover, 42)));
+        bg.set_settings(FluidSettings {
+            engine: FluidEngine::Mesh,
+            frame_rate: FluidFrameRate::Fps30,
+            freeze_on_pause: false,
+        });
+        let mesh_frame = bg.advance_and_render_rgba(2.5).to_vec();
+        assert_eq!(mesh_frame.len(), mesh::WIDTH * mesh::HEIGHT * 4);
+        assert!(mesh_frame.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn renders_opaque_oklab_fluid_and_converges_in_1000ms() {
         let mut bg = FluidBackground::default();
         assert!(!bg.light_wave);
         assert!(bg.dithering);

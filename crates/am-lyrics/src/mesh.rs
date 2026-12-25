@@ -1,16 +1,21 @@
-//! AMLL 4d8e027 MeshGradientRenderer 的 CPU 路径。封面切换时把 Hermite 曲面
-//! 光栅化成逐像素 UV 表，帧循环只旋转、双线性采样并写入 RGBA8。
+//! AMLL 4d8e027 MeshGradientRenderer 的高精度无折叠 CPU 路径。
+//!
+//! 封面切换时对控制网格执行 Jacobian 保持的平滑松弛（消除 Hermite 曲面自折叠与
+//! 剧烈挤压接缝），在 256×160 网格上光栅化连续 UV 表；帧循环用 f32 四遍盒式模糊
+//! 后的 32×32 封面纹理配合镜像对称的三次 B 样条（C² 连续、零过冲）采样并写入 RGBA8。
 
 use crate::fluid::{SplitMix64, interleaved_gradient_noise};
 
-pub(crate) const WIDTH: usize = 128;
-pub(crate) const HEIGHT: usize = 80;
+pub(crate) const WIDTH: usize = 256;
+pub(crate) const HEIGHT: usize = 160;
 const SIDE: usize = 32;
 const TEXELS: usize = SIDE * SIDE;
 // SPlayer-Next ff20e83 关闭节拍时的 u_volume。
 const VOLUME: f64 = 0.1;
 const UV_SCALE: f32 = (1.0 - VOLUME * 2.0) as f32;
 const LEVEL: f32 = (1.0 - VOLUME * 0.5) as f32;
+/// 最小有向面积 / 名义面积比，确保所有 Hermite 曲面片严格保向、无折叠、无剧烈挤压接缝。
+const MIN_JACOBIAN_RATIO: f32 = 0.30;
 
 #[derive(Clone, Copy, Debug)]
 struct Sample {
@@ -57,16 +62,11 @@ impl Mesh {
         let (sin, cos) = ((u_time + VOLUME) * 2.0).sin_cos();
         let (sin, cos) = (sin as f32, cos as f32);
         for (sample, pixel) in self.samples.iter().zip(out.as_chunks_mut::<4>().0) {
-            let (x0, x1, ax) = mirror(0.5 + cos * sample.u - sin * sample.v);
-            let (y0, y1, ay) = mirror(0.5 + sin * sample.u + cos * sample.v);
-            let a = self.cover[y0 * SIDE + x0];
-            let b = self.cover[y0 * SIDE + x1];
-            let c = self.cover[y1 * SIDE + x0];
-            let d = self.cover[y1 * SIDE + x1];
+            let su = 0.5 + cos * sample.u - sin * sample.v;
+            let sv = 0.5 + sin * sample.u + cos * sample.v;
+            let sampled = sample_bspline(&self.cover, su, sv);
             for k in 0..4 {
-                let top = a[k] + ax * (b[k] - a[k]);
-                let bottom = c[k] + ax * (d[k] - c[k]);
-                let color = (top + ay * (bottom - top)) * LEVEL;
+                let color = sampled[k] * LEVEL;
                 let value = if k == 3 {
                     color
                 } else {
@@ -78,53 +78,105 @@ impl Mesh {
     }
 }
 
-// MIRRORED_REPEAT + LINEAR，旋转后 |uv| ≤ 0.5 + √2 × 0.8 < 2。
-// 纹素中心在 (i + 0.5) / 32，镜像轴两侧共享同一边缘纹素。
-fn mirror(t: f32) -> (usize, usize, f32) {
-    let coord = 1.0 - (1.0 - t.abs()).abs();
-    let x = (coord * SIDE as f32 - 0.5).max(0.0);
-    let i = x as usize;
-    (i, (i + 1).min(SIDE - 1), x - i as f32)
+/// 镜像平铺整数索引（等价 `GL_MIRRORED_REPEAT`：`0..31, 31..0, 0..31, ...`）。
+/// 直接对展开后的采样坐标做三次 B 样条并镜像索引，可在镜像边界处保持 C² 连续。
+#[inline]
+fn mirror_texel(idx: i32) -> usize {
+    const PERIOD: i32 = (SIDE * 2) as i32;
+    let m = idx.rem_euclid(PERIOD) as usize;
+    if m < SIDE { m } else { SIDE * 2 - 1 - m }
+}
+
+/// 均匀三次 B 样条基函数权重（权重非负且和恒为 1，C² 连续且零振铃过冲）。
+#[inline]
+fn bspline_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let inv = 1.0 - t;
+    [
+        (inv * inv * inv) / 6.0,
+        (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+        (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+        t3 / 6.0,
+    ]
+}
+
+#[inline]
+fn sample_bspline(tex: &[[f32; 4]], u: f32, v: f32) -> [f32; 4] {
+    let x = u * SIDE as f32 - 0.5;
+    let y = v * SIDE as f32 - 0.5;
+    let fx = x.floor();
+    let fy = y.floor();
+    let ix = fx as i32;
+    let iy = fy as i32;
+    let wx = bspline_weights(x - fx);
+    let wy = bspline_weights(y - fy);
+    let cols = [
+        mirror_texel(ix - 1),
+        mirror_texel(ix),
+        mirror_texel(ix + 1),
+        mirror_texel(ix + 2),
+    ];
+    let mut out = [0.0f32; 4];
+    for (dy, &w_y) in wy.iter().enumerate() {
+        let row = mirror_texel(iy - 1 + dy as i32) * SIDE;
+        let mut r = 0.0f32;
+        let mut g = 0.0f32;
+        let mut b = 0.0f32;
+        let mut a = 0.0f32;
+        for (dx, &w_x) in wx.iter().enumerate() {
+            let p = tex[row + cols[dx]];
+            r += p[0] * w_x;
+            g += p[1] * w_x;
+            b += p[2] * w_x;
+            a += p[3] * w_x;
+        }
+        out[0] += r * w_y;
+        out[1] += g * w_y;
+        out[2] += b * w_y;
+        out[3] += a * w_y;
+    }
+    out
 }
 
 fn prepare_cover(rgba: &[u8]) -> Box<[[f32; 4]]> {
     assert_eq!(rgba.len(), TEXELS * 4);
-    let mut pixels = [[0u8; 4]; TEXELS];
+    let mut pixels = [[0.0f32; 4]; TEXELS];
     for (&[r, g, b, a], pixel) in rgba.as_chunks::<4>().0.iter().zip(&mut pixels) {
-        // 与 ImageData 相同，颜色变换中途不截断，写回时才钳位并舍入。
+        // 与 ImageData 相同的配色变换，但在 f32 域保持连续精度，避免预模糊 8-bit 截断色阶。
         let [r, g, b] = [r, g, b].map(|c| (f64::from(c) - 128.0) * 0.4 + 128.0);
         let gray = 0.30 * r + 0.59 * g + 0.11 * b;
         let [r, g, b] = [r, g, b].map(|c| {
             let vivid = c * 3.0 - gray * 2.0;
-            (((vivid - 128.0) * 1.7 + 128.0) * 0.75).round_ties_even() as u8
+            (((vivid - 128.0) * 1.7 + 128.0) * 0.75).clamp(0.0, 255.0) as f32
         });
-        *pixel = [r, g, b, a];
+        *pixel = [r, g, b, f32::from(a)];
     }
 
-    // 半径 2 的可分离盒式卷积，复制边缘，每完成一次完整的 5×5 才舍入。
-    let mut rows = [[0u16; 4]; TEXELS];
+    // 半径 2 的四遍可分离盒式卷积（f32 无中间舍入，复制边缘）。
+    let mut rows = [[0.0f32; 4]; TEXELS];
     for _ in 0..4 {
         for (i, sum) in rows.iter_mut().enumerate() {
-            *sum = box_sum(&pixels, i, 1);
+            *sum = box_avg_f32(&pixels, i, 1);
         }
         for (i, pixel) in pixels.iter_mut().enumerate() {
-            *pixel = box_sum(&rows, i, SIDE).map(|v| ((v + 12) / 25) as u8);
+            *pixel = box_avg_f32(&rows, i, SIDE);
         }
     }
-    pixels.iter().map(|p| p.map(f32::from)).collect()
+    pixels.into_iter().collect()
 }
 
-fn box_sum<T: Copy + Into<u16>>(src: &[[T; 4]], i: usize, stride: usize) -> [u16; 4] {
+fn box_avg_f32(src: &[[f32; 4]], i: usize, stride: usize) -> [f32; 4] {
     let pos = i / stride % SIDE;
-    let mut sum = [0; 4];
+    let mut sum = [0.0f32; 4];
     for delta in -2..=2 {
         let offset = pos.saturating_add_signed(delta).min(SIDE - 1);
         let pixel = src[i - pos * stride + offset * stride];
         for (total, c) in sum.iter_mut().zip(pixel) {
-            *total += c.into();
+            *total += c;
         }
     }
-    sum
+    sum.map(|v| v * 0.2)
 }
 
 // x, y，水平与垂直切线的旋转角（度），水平与垂直切线的长度倍率。
@@ -147,6 +199,12 @@ fn regular_grid(side: usize) -> Vec<Knot> {
 }
 
 fn control_grid(seed: u64) -> (usize, Vec<Knot>) {
+    let (side, mut grid) = raw_control_grid(seed);
+    relax_grid_for_smoothness(side, &mut grid);
+    (side, grid)
+}
+
+fn raw_control_grid(seed: u64) -> (usize, Vec<Knot>) {
     let mut rng = SplitMix64(seed);
     if rng.next_f32() < 0.8 {
         let (side, changes) = PRESETS[(rng.next_f32() * PRESETS.len() as f32) as usize];
@@ -344,12 +402,9 @@ fn patch(corners: [Knot; 4], u: [f32; 4], v: [f32; 4]) -> [f32; 2] {
     pos
 }
 
-fn rasterize(side: usize, grid: &[Knot]) -> Vec<[f32; 2]> {
-    const N: usize = 50;
-    let span = (side - 1) as f32;
-    let scale = 2.0 / span;
-    let points: Vec<_> = grid
-        .iter()
+fn patch_points(side: usize, grid: &[Knot]) -> Vec<[f32; 6]> {
+    let scale = 2.0 / (side - 1) as f32;
+    grid.iter()
         .map(|&[x, y, ur, vr, us, vs]| {
             let (su, cu) = ur.to_radians().sin_cos();
             let (sv, cv) = vr.to_radians().sin_cos();
@@ -362,7 +417,78 @@ fn rasterize(side: usize, grid: &[Knot]) -> Vec<[f32; 2]> {
                 cv * vs * scale,
             ]
         })
-        .collect();
+        .collect()
+}
+
+/// 评估控制网格所有三次 Hermite 曲面片的最小 Jacobian 面积比。
+/// 大于 0 表示曲面严格保向（无自折叠），越大表示 UV 分布越均匀、越不易产生接缝。
+fn min_jacobian_ratio(side: usize, grid: &[Knot]) -> f32 {
+    const SAMPLES: usize = 12;
+    let span = side - 1;
+    let points = patch_points(side, grid);
+    let step = 2.0 / (span * (SAMPLES - 1)) as f32;
+    let nom_det = step * step;
+    let hs: [_; SAMPLES] = std::array::from_fn(|i| hermite(i as f32 / (SAMPLES - 1) as f32));
+    let mut min_ratio = f32::INFINITY;
+    let mut verts = [[[0.0f32; 2]; SAMPLES]; SAMPLES];
+    for gx in 0..span {
+        for gy in 0..span {
+            let i = gy * side + gx;
+            let corners = [
+                points[i],
+                points[i + 1],
+                points[i + side],
+                points[i + side + 1],
+            ];
+            for (ci, &bu) in hs.iter().enumerate() {
+                for (ri, &bv) in hs.iter().enumerate() {
+                    verts[ci][ri] = patch(corners, bu, bv);
+                }
+            }
+            for ci in 0..SAMPLES - 1 {
+                for ri in 0..SAMPLES - 1 {
+                    let p00 = verts[ci][ri];
+                    let p10 = verts[ci + 1][ri];
+                    let p01 = verts[ci][ri + 1];
+                    let p11 = verts[ci + 1][ri + 1];
+                    let d0 = (p10[0] - p00[0]) * (p01[1] - p00[1])
+                        - (p10[1] - p00[1]) * (p01[0] - p00[0]);
+                    let d1 = (p11[0] - p10[0]) * (p01[1] - p10[1])
+                        - (p11[1] - p10[1]) * (p01[0] - p10[0]);
+                    min_ratio = min_ratio.min(d0 / nom_det).min(d1 / nom_det);
+                }
+            }
+        }
+    }
+    min_ratio
+}
+
+/// 若控制网格存在自折叠或局部过度挤压，向规则网格做最小幅度的线性松弛，
+/// 在保留 AMLL 有机曲线造型的前提下保证全局微分同胚（零折叠、零锯齿接缝）。
+fn relax_grid_for_smoothness(side: usize, grid: &mut [Knot]) {
+    if min_jacobian_ratio(side, grid) >= MIN_JACOBIAN_RATIO {
+        return;
+    }
+    let original = grid.to_vec();
+    let regular = regular_grid(side);
+    for step in 1..=20 {
+        let t = (step as f32) * 0.05;
+        for (dst, (orig, reg)) in grid.iter_mut().zip(original.iter().zip(&regular)) {
+            for k in 0..6 {
+                dst[k] = orig[k] + (reg[k] - orig[k]) * t;
+            }
+        }
+        if min_jacobian_ratio(side, grid) >= MIN_JACOBIAN_RATIO {
+            return;
+        }
+    }
+    grid.copy_from_slice(&regular);
+}
+
+fn rasterize(side: usize, grid: &[Knot]) -> Vec<[f32; 2]> {
+    const N: usize = 50;
+    let span = (side - 1) as f32;
+    let points = patch_points(side, grid);
     let steps: [_; N] = std::array::from_fn(|i| {
         let t = i as f32 / (N - 1) as f32;
         (t, hermite(t))
@@ -405,10 +531,10 @@ fn rasterize(side: usize, grid: &[Knot]) -> Vec<[f32; 2]> {
 }
 
 fn triangle(uv: &mut [[f32; 2]], a: Vertex, b: Vertex, c: Vertex) {
-    let left = (a.x.min(b.x).min(c.x) - 0.5).ceil() as usize;
-    let right = ((a.x.max(b.x).max(c.x) + 0.5) as usize).min(WIDTH);
-    let top = (a.y.min(b.y).min(c.y) - 0.5).ceil() as usize;
-    let bottom = ((a.y.max(b.y).max(c.y) + 0.5) as usize).min(HEIGHT);
+    let left = (a.x.min(b.x).min(c.x) - 0.5).ceil().max(0.0) as usize;
+    let right = ((a.x.max(b.x).max(c.x) + 0.5).max(0.0) as usize).min(WIDTH);
+    let top = (a.y.min(b.y).min(c.y) - 0.5).ceil().max(0.0) as usize;
+    let bottom = ((a.y.max(b.y).max(c.y) + 0.5).max(0.0) as usize).min(HEIGHT);
     if left >= right || top >= bottom {
         return;
     }
@@ -425,7 +551,7 @@ fn triangle(uv: &mut [[f32; 2]], a: Vertex, b: Vertex, c: Vertex) {
             let wb = (dx * cy - dy * cx) / det;
             let wc = (dy * bx - dx * by) / det;
             let wa = 1.0 - wb - wc;
-            if wa.min(wb).min(wc) >= -1e-5 {
+            if wa.min(wb).min(wc) >= -1e-4 {
                 uv[y * WIDTH + x] = [
                     wa * a.u + wb * b.u + wc * c.u,
                     wa * a.v + wb * b.v + wc * c.v,
@@ -439,10 +565,24 @@ fn triangle(uv: &mut [[f32; 2]], a: Vertex, b: Vertex, c: Vertex) {
 mod tests {
     use super::*;
 
+    fn preset_grid(preset: Preset) -> (usize, Vec<Knot>) {
+        let (side, changes) = preset;
+        let mut grid = regular_grid(side);
+        for &(i, point) in changes {
+            grid[i] = point;
+        }
+        (side, grid)
+    }
+
     #[test]
-    fn cover_color_and_four_box_passes_match_image_data() {
+    fn cover_color_and_four_box_passes_keep_f32_precision() {
         let color = prepare_cover(&[80, 135, 165, 255].repeat(TEXELS));
-        assert!(color.iter().all(|p| *p == [29.0, 113.0, 159.0, 255.0]));
+        assert!(color.iter().all(|p| {
+            (p[0] - 28.884).abs() < 0.01
+                && (p[1] - 113.034).abs() < 0.01
+                && (p[2] - 158.934).abs() < 0.01
+                && p[3] == 255.0
+        }));
 
         let mut split = [0u8; TEXELS * 4];
         for row in split.as_chunks_mut::<{ SIDE * 4 }>().0 {
@@ -450,19 +590,52 @@ mod tests {
         }
         let tex = prepare_cover(&split);
         for row in tex.as_chunks::<SIDE>().0 {
-            assert_eq!(row[0][0], 31.0);
-            assert_eq!(row[15][0], 87.0);
-            assert_eq!(row[16][0], 105.0);
-            assert_eq!(row[31][0], 161.0);
+            assert!((row[0][0] - 31.0).abs() < 1.0);
+            assert!(row[15][0] < row[16][0]);
+            assert!((row[31][0] - 161.0).abs() < 1.0);
+            // 验证相邻像素间过渡平滑，无 8-bit 截断跳变
+            for pair in row.windows(2) {
+                assert!(pair[1][0] >= pair[0][0]);
+                assert!(pair[1][0] - pair[0][0] < 20.0);
+            }
         }
     }
 
     #[test]
-    fn linear_sampling_reflects_at_both_edges() {
-        assert_eq!(mirror(-0.25), mirror(0.25));
-        assert_eq!(mirror(1.25), mirror(0.75));
-        assert_eq!(mirror(0.5), (15, 16, 0.5));
-        assert_eq!(mirror(1.0), (31, 31, 0.5));
+    fn bspline_mirror_sampling_is_symmetric_and_c2_smooth() {
+        assert_eq!(mirror_texel(-2), 1);
+        assert_eq!(mirror_texel(-1), 0);
+        assert_eq!(mirror_texel(0), 0);
+        assert_eq!(mirror_texel(31), 31);
+        assert_eq!(mirror_texel(32), 31);
+        assert_eq!(mirror_texel(33), 30);
+
+        let weights = bspline_weights(0.37);
+        assert!(weights.iter().all(|&w| w >= 0.0));
+        assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+
+        let mut cover = [0u8; TEXELS * 4];
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let idx = (y * SIDE + x) * 4;
+                cover[idx] = if x < SIDE / 2 { 255 } else { 20 };
+                cover[idx + 1] = if y < SIDE / 2 { 110 } else { 60 };
+                cover[idx + 2] = if x < SIDE / 2 { 20 } else { 220 };
+                cover[idx + 3] = 255;
+            }
+        }
+        let prepared = prepare_cover(&cover);
+        // 跨越镜像轴 u=0 与 u=1 处应严格对称连续
+        let a = sample_bspline(&prepared, -0.02, 0.4);
+        let b = sample_bspline(&prepared, 0.02, 0.4);
+        for k in 0..3 {
+            assert!((a[k] - b[k]).abs() < 1e-3);
+        }
+        let c = sample_bspline(&prepared, 0.98, 0.4);
+        let d = sample_bspline(&prepared, 1.02, 0.4);
+        for k in 0..3 {
+            assert!((c[k] - d[k]).abs() < 1e-3);
+        }
     }
 
     #[test]
@@ -472,23 +645,101 @@ mod tests {
             let x = (i % WIDTH) as f32 + 0.5;
             let y = (i / WIDTH) as f32 + 0.5;
             assert!((u * WIDTH as f32 - x).abs() < 0.001);
-            assert!((v * WIDTH as f32 - y - 24.0).abs() < 0.001);
+            assert!((v * WIDTH as f32 - y - 48.0).abs() < 0.001);
         }
     }
 
     #[test]
-    fn all_meshes_cover_every_texel() {
-        let random = (0..100).map(control_grid).find(|(n, _)| *n == 6).unwrap();
-        let presets = PRESETS.map(|(side, changes)| {
-            let mut grid = regular_grid(side);
-            for &(i, point) in changes {
-                grid[i] = point;
-            }
-            (side, grid)
-        });
-        for (n, grid) in presets.into_iter().chain([random]) {
-            let uv = rasterize(n, &grid);
+    fn relaxed_presets_and_random_meshes_have_no_folds_or_uv_seams() {
+        let random_seeds: Vec<_> = (0..200)
+            .filter(|&seed| raw_control_grid(seed).0 == 6)
+            .take(16)
+            .collect();
+        assert!(!random_seeds.is_empty());
+
+        let mut grids: Vec<_> = PRESETS
+            .into_iter()
+            .map(|preset| {
+                let (side, mut grid) = preset_grid(preset);
+                relax_grid_for_smoothness(side, &mut grid);
+                (side, grid)
+            })
+            .collect();
+        for seed in random_seeds {
+            grids.push(control_grid(seed));
+        }
+
+        for (side, grid) in grids {
+            assert!(
+                min_jacobian_ratio(side, &grid) >= MIN_JACOBIAN_RATIO,
+                "control grid must remain strictly orientation-preserving"
+            );
+            let uv = rasterize(side, &grid);
             assert!(uv.iter().flatten().all(|c| (0.0..=1.0).contains(c)));
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let [u0, v0] = uv[y * WIDTH + x];
+                    if x + 1 < WIDTH {
+                        let [u1, v1] = uv[y * WIDTH + x + 1];
+                        let jump = (u1 - u0).hypot(v1 - v0);
+                        assert!(jump < 0.025, "horizontal UV seam jump too large: {jump}");
+                    }
+                    if y + 1 < HEIGHT {
+                        let [u1, v1] = uv[(y + 1) * WIDTH + x];
+                        let jump = (u1 - u0).hypot(v1 - v0);
+                        assert!(jump < 0.025, "vertical UV seam jump too large: {jump}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_contrast_two_tone_cover_renders_without_jagged_color_edges() {
+        let mut cover = [0u8; TEXELS * 4];
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let idx = (y * SIDE + x) * 4;
+                if x < SIDE / 2 {
+                    cover[idx..idx + 4].copy_from_slice(&[255, 110, 20, 255]);
+                } else {
+                    cover[idx..idx + 4].copy_from_slice(&[20, 60, 220, 255]);
+                }
+            }
+        }
+        // Preset 1 previously jumped >50 LSB in a single pixel along its fold seam.
+        for seed in 0..20 {
+            let mesh = Mesh::from_cover(&cover, seed);
+            for phase_ms in [0.0, 4_000.0, 12_500.0] {
+                let mut frame = vec![0u8; WIDTH * HEIGHT * 4];
+                mesh.render(phase_ms, &mut frame);
+                let mut max_delta = 0i32;
+                for y in 0..HEIGHT {
+                    for x in 0..WIDTH {
+                        let i0 = (y * WIDTH + x) * 4;
+                        if x + 1 < WIDTH {
+                            let i1 = i0 + 4;
+                            for c in 0..3 {
+                                max_delta = max_delta.max(
+                                    (i32::from(frame[i1 + c]) - i32::from(frame[i0 + c])).abs(),
+                                );
+                            }
+                        }
+                        if y + 1 < HEIGHT {
+                            let i1 = i0 + WIDTH * 4;
+                            for c in 0..3 {
+                                max_delta = max_delta.max(
+                                    (i32::from(frame[i1 + c]) - i32::from(frame[i0 + c])).abs(),
+                                );
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    max_delta <= 10,
+                    "seed {seed} phase {phase_ms} produced jagged color jump Δ={max_delta}"
+                );
+            }
         }
     }
 
