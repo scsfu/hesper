@@ -72,11 +72,11 @@ const ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX: f64 = 262.0;
 const SIDEBAR_WIDTH_PX: i32 = 256;
 /// A 220px pitch gives six regular or five artist covers at 1600px.
 const COVER_CARD_PX: i32 = 192;
-// Keep the natural width in the 800px thumbnail bucket for HiDPI displays.
-// The responsive column threshold is independent of the image request.
-const WIDE_ARTWORK_WIDTH: i32 = 336;
-const WIDE_ARTWORK_HEIGHT: i32 = 192;
-const WIDE_ARTWORK_ASPECT: f64 = WIDE_ARTWORK_WIDTH as f64 / WIDE_ARTWORK_HEIGHT as f64;
+// Apple Music web uses different crops of the same 4:1 subscriptionHero artwork.
+const CATEGORY_ARTWORK_ASPECT: f64 = 16.0 / 9.0;
+const WIDE_ARTWORK_ASPECT: f64 = 68.0 / 39.0;
+const WIDE_ARTWORK_HEIGHT: i32 = COVER_CARD_PX;
+const WIDE_ARTWORK_WIDTH: i32 = (WIDE_ARTWORK_HEIGHT as f64 * WIDE_ARTWORK_ASPECT).round() as i32;
 const COVER_MIN_SIDE: i32 = 100;
 const COVER_CARD_SPACING: i32 = 16;
 const COLLECTION_INITIAL_BATCH: usize = 36;
@@ -1787,7 +1787,7 @@ mod imp {
         #[template_child]
         pub search_categories_heading: TemplateChild<gtk::Label>,
         #[template_child]
-        pub search_categories_grid: TemplateChild<CoverGrid>,
+        pub search_categories_grid: TemplateChild<gtk::FlowBox>,
         #[template_child]
         pub search_library: TemplateChild<gtk::ToggleButton>,
         #[template_child]
@@ -1828,8 +1828,6 @@ mod imp {
         pub new_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
         pub new_refresh_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub new_open_search_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub new_status_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -2354,7 +2352,6 @@ mod imp {
                 new_stack: Default::default(),
                 new_scroll: Default::default(),
                 new_refresh_btn: Default::default(),
-                new_open_search_btn: Default::default(),
                 new_status_label: Default::default(),
                 new_content_refresh_btn: Default::default(),
                 new_genres_section: Default::default(),
@@ -3219,7 +3216,6 @@ impl HesperWindow {
         wire_jump_btn(&imp.home_jump_search_btn, SidebarPage::Search);
         wire_jump_btn(&imp.home_open_recent_btn, SidebarPage::LibraryRecentlyAdded);
         wire_jump_btn(&imp.home_open_search_btn, SidebarPage::Search);
-        wire_jump_btn(&imp.new_open_search_btn, SidebarPage::Search);
         wire_jump_btn(&imp.radio_open_search_btn, SidebarPage::Search);
         wire_jump_btn(&imp.library_jump_new_btn, SidebarPage::New);
         wire_jump_btn(&imp.library_jump_search_btn, SidebarPage::Search);
@@ -3690,7 +3686,7 @@ impl HesperWindow {
         self.apply_lyrics_palette(&playback);
     }
 
-    /// 设置高清封面纹理（底栏自动锁死 56×56 裁剪，全屏沉浸歌词页高清展示）。
+    /// 设置高清封面纹理（底栏自动锁死 52×52 裁剪，全屏沉浸歌词页高清展示）。
     pub fn set_artwork_texture(&self, texture: Option<&gdk::Texture>) {
         let imp = self.imp();
         imp.player_bar.set_artwork_texture(texture);
@@ -4100,7 +4096,7 @@ impl HesperWindow {
             .set_visible_child_name(if is_empty { "empty" } else { "content" });
     }
 
-    /// 分类宽卡以新发现宽卡的目标高度为基准，按 1.75:1 自适应排列。
+    /// 搜索页独立的类别浏览网格，按可用宽度排列，最多五列。
     pub fn set_search_landing(&self, vm: &SearchLandingViewModel) {
         let imp = self.imp();
         self.prune_dead_thumb_slots();
@@ -4109,14 +4105,19 @@ impl HesperWindow {
         imp.search_landing_status_label
             .set_visible(vm.categories.is_empty());
 
-        clear_box_children(imp.search_categories_grid.upcast_ref());
+        clear_flow_box(&imp.search_categories_grid);
         imp.search_categories_grid
             .add_css_class("hesper-cover-grid");
         imp.search_categories_section
             .set_visible(!vm.categories.is_empty());
         for cat in &vm.categories {
-            imp.search_categories_grid
-                .append(&self.build_category_card_button(cat));
+            let btn = self.build_category_card_button(cat);
+            imp.search_categories_grid.insert(&btn, -1);
+            if let Some(fb_child) = btn.parent().and_downcast::<gtk::FlowBoxChild>() {
+                fb_child.set_focusable(false);
+                fb_child.set_halign(gtk::Align::Fill);
+                fb_child.set_hexpand(true);
+            }
         }
 
         if imp.search_entry.text().trim().is_empty() {
@@ -8823,13 +8824,7 @@ impl HesperWindow {
 
     fn build_category_card_button(&self, cat: &BrowseCategoryViewModel) -> gtk::Button {
         let frame = HesperArtworkFrame::new();
-        frame.set_responsive_dimensions(
-            COVER_MIN_SIDE,
-            WIDE_ARTWORK_WIDTH,
-            1,
-            WIDE_ARTWORK_HEIGHT,
-            Some(WIDE_ARTWORK_ASPECT),
-        );
+        frame.set_responsive_dimensions(132, 208, 74, 117, Some(CATEGORY_ARTWORK_ASPECT));
         frame.add_css_class("hesper-category-card-frame");
         frame.set_hexpand(true);
         frame.set_halign(gtk::Align::Fill);
@@ -8919,8 +8914,8 @@ impl HesperWindow {
             175,
             "hesper-wide-composite-art",
         );
-        // The artwork slot must shrink with the 1.75:1 banner. A fixed
-        // 175px thumbnail overflows a four-column tile on smaller screens.
+        // The artwork slot must shrink with the 68:39 banner. A fixed
+        // 175px thumbnail overflows the banner on smaller screens.
         thumb.set_responsive_size(COVER_MIN_SIDE, 175);
         thumb.set_halign(gtk::Align::Fill);
         thumb.set_valign(gtk::Align::Fill);
@@ -12166,9 +12161,9 @@ mod tests {
                 let track_button = player_bar.open_lyrics_button();
                 player_bar.track_title_label().set_label("Short Track");
                 player_bar.track_subtitle_label().set_label("Artist");
-                win.imp().player_bar_bin.allocate(width, 87, -1, None);
+                win.imp().player_bar_bin.allocate(width, 85, -1, None);
                 // The breakpoint bin defers allocating its updated child until the next frame.
-                player_bar.allocate(width, 87, -1, None);
+                player_bar.allocate(width, 85, -1, None);
 
                 let short_width = track_button.width();
                 let short_bounds = track_button.compute_bounds(player_bar).unwrap();
@@ -12181,7 +12176,7 @@ mod tests {
                     .track_title_label()
                     .set_label(&"Long Track Name ".repeat(12));
 
-                player_bar.allocate(width, 87, -1, None);
+                player_bar.allocate(width, 85, -1, None);
 
                 let (_, long_natural, _, _) =
                     track_button.measure(gtk::Orientation::Horizontal, -1);
@@ -12216,7 +12211,7 @@ mod tests {
                 let meta_center_y = meta_bounds.y() + meta_bounds.height() / 2.0;
                 let play_center_y = bounds.y() + bounds.height() / 2.0;
                 // Visible opaque player bar begins at y = 7px (below the 1px border / 2px seek trough)
-                // and ends at y = height (87px), so its true center is (7 + 87) / 2 = 47px.
+                // and ends at y = height (85px), so its true center is (7 + 85) / 2 = 46px.
                 let bar_visible_top_y = 7.0_f32;
                 let controls_center_y = (bar_visible_top_y + player_bar.height() as f32) / 2.0;
                 let top_margin = short_bounds.y() - bar_visible_top_y;
@@ -12264,15 +12259,11 @@ mod tests {
                         quality_bounds.center().y()
                     );
                 }
-                let art_bounds = player_bar
-                    .artwork_frame()
-                    .compute_bounds(player_bar)
-                    .unwrap();
-                let left_margin = art_bounds.x();
+                let left_margin = short_bounds.x();
                 let right_margin = width as f32 - queue_bounds.bottom_right().x();
                 assert!(
-                    (left_margin - 12.0).abs() <= 0.5 && (right_margin - 12.0).abs() <= 0.5,
-                    "expected 12px cover and queue button margins at {width}px, got {left_margin}/{right_margin}"
+                    (left_margin - 24.0).abs() <= 0.5 && (right_margin - 24.0).abs() <= 0.5,
+                    "expected 24px track and queue button margins at {width}px, got {left_margin}/{right_margin}"
                 );
             }
         });
@@ -12405,7 +12396,7 @@ mod tests {
             assert!(!win.is_lyrics_open());
             assert!(!win.is_queue_drawer_open());
 
-            // 验证 600x600 高清纹理注入后，底栏封面框严格锁定在 56x56，绝不撑高底栏
+            // 验证 600x600 高清纹理注入后，底栏封面框严格锁定在 52x52，绝不撑高底栏
             let big_pixels = vec![120u8; 600 * 600 * 4];
             let big_tex: gdk::Texture = gdk::MemoryTexture::new(
                 600,
@@ -12424,8 +12415,8 @@ mod tests {
                 .player_bar()
                 .artwork_frame()
                 .measure(gtk::Orientation::Vertical, -1);
-            assert_eq!((art_min_w, art_nat_w), (56, 56));
-            assert_eq!((art_min_h, art_nat_h), (56, 56));
+            assert_eq!((art_min_w, art_nat_w), (52, 52));
+            assert_eq!((art_min_h, art_nat_h), (52, 52));
             let (_, bar_nat_h, _, _) = win.player_bar().measure(gtk::Orientation::Vertical, 1100);
             assert!(
                 bar_nat_h <= 96,
@@ -13363,6 +13354,23 @@ mod tests {
             assert!(!plain_toast.uses_markup());
             assert_eq!(plain_toast.title().as_deref(), Some(raw_toast));
             win.show_toast(raw_toast);
+
+            let empty_action = |stack: &gtk::Stack| {
+                stack
+                    .child_by_name("empty")
+                    .and_downcast::<adw::StatusPage>()
+                    .and_then(|page| page.child())
+                    .expect("empty page action")
+            };
+            let new_action = empty_action(&win.imp().new_stack);
+            assert_eq!(new_action, *win.imp().new_refresh_btn);
+            assert_eq!(new_action.halign(), gtk::Align::Center);
+            let radio_actions = empty_action(&win.imp().radio_stack)
+                .downcast::<gtk::FlowBox>()
+                .unwrap();
+            assert!(radio_actions.is_homogeneous());
+            assert!(win.imp().radio_refresh_btn.is_ancestor(&radio_actions));
+            assert!(win.imp().radio_open_search_btn.is_ancestor(&radio_actions));
 
             // 验证双态未登录默认启动页为 New，且窄屏平铺预算 <= 500px，冷启动未触碰用户导航标记
             assert!(!win.has_user_navigated());
@@ -15039,7 +15047,7 @@ mod tests {
             });
             assert!(win.imp().radio_guest_banner.property::<bool>("visible"));
 
-            // Search 空态（动态列宽的类别浏览网格 1.75:1 HeightForWidth，无 Trending Songs） -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
+            // Search 空态（最多五列的类别浏览网格 16:9 HeightForWidth，无 Trending Songs） -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
             win.imp().search_entry.set_text("");
             win.set_search_landing(&SearchLandingViewModel {
                 categories: vec![BrowseCategoryViewModel {
@@ -15055,7 +15063,8 @@ mod tests {
             let cat_btn = win
                 .imp()
                 .search_categories_grid
-                .first_child()
+                .child_at_index(0)
+                .and_then(|child| child.child())
                 .and_downcast::<gtk::Button>()
                 .expect("category card button");
             assert!(cat_btn.has_css_class("hesper-category-card"));
@@ -15069,7 +15078,7 @@ mod tests {
                 .and_downcast::<HesperArtworkFrame>()
                 .expect("category artwork frame");
             assert_eq!(cat_frame.request_mode(), gtk::SizeRequestMode::HeightForWidth);
-            assert_eq!(cat_frame.measure(gtk::Orientation::Vertical, 210).0, 120);
+            assert_eq!(cat_frame.measure(gtk::Orientation::Vertical, 216).0, 122);
             assert_eq!(
                 win.imp().search_results_stack.visible_child_name().as_deref(),
                 Some("landing")
@@ -15833,7 +15842,7 @@ mod tests {
 
             // Collapse split view as in 750-789px Hyprland narrow tile and measure every page.
             imp.split_view.set_collapsed(true);
-            imp.player_bar_bin.allocate(780, 87, -1, None);
+            imp.player_bar_bin.allocate(780, 85, -1, None);
             let mut max_toast_min = 0;
             for (name, page) in [
                 ("Search", SidebarPage::Search),
@@ -15886,8 +15895,8 @@ mod tests {
             assert!(art_uncol_min <= 750);
 
             // Check narrow player_bar (< 800px) hides quality badge & time, keeps volume + queue visible.
-            imp.player_bar_bin.allocate(780, 87, -1, None);
-            imp.player_bar.allocate(780, 87, -1, None);
+            imp.player_bar_bin.allocate(780, 85, -1, None);
+            imp.player_bar.allocate(780, 85, -1, None);
             assert!(!imp.player_bar.quality_menu_button().get_visible());
             assert!(imp.player_bar.queue_drawer_button().get_visible());
             assert!(imp.player_bar.imp().volume_menu_button.get_visible());
@@ -18584,38 +18593,35 @@ mod tests {
                 win.navigate_to(SidebarPage::Search);
                 allocate_content(content_w);
                 let grid = &*imp.search_categories_grid;
+                assert!(grid.is_homogeneous());
+                assert_eq!(grid.max_children_per_line(), 5);
                 let first = grid.first_child().unwrap().compute_bounds(grid).unwrap();
                 let row: Vec<_> =
                     std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
-                        .take_while(|card| card.compute_bounds(grid).unwrap().y() == first.y())
-                        .map(|card| {
-                            card.first_child()
+                        .take_while(|cell| cell.compute_bounds(grid).unwrap().y() == first.y())
+                        .map(|cell| {
+                            let button = cell
+                                .downcast::<gtk::FlowBoxChild>()
                                 .unwrap()
-                                .first_child()
-                                .unwrap()
-                                .compute_bounds(&*imp.content_stack)
-                                .unwrap()
+                                .child()
+                                .unwrap();
+                            let overlay = button.first_child().unwrap();
+                            overlay.compute_bounds(&*imp.content_stack).unwrap()
                         })
                         .collect();
                 assert_eq!(row[0].x(), TRACK_TABLE_CONTENT_MARGIN as f32);
                 let last = row.last().unwrap();
                 assert_eq!(last.x() + last.width(), content_w as f32 - row[0].x());
-                assert!((row[0].width() / 1.75 - row[0].height()).abs() <= 0.5);
-                let square_gap = albums_metrics.3 - albums_metrics.0;
+                // Homogeneous FlowBox measures the row from the smaller cells,
+                // then distributes any leftover pixels to its leading columns.
+                assert_eq!(last.height(), (last.width() * 9.0 / 16.0).round());
+                assert!(row.iter().all(|art| art.height() == last.height()
+                    && (art.width() - last.width()).abs() <= 1.0));
                 for pair in row.windows(2) {
-                    let gap = pair[1].x() - pair[0].bottom_right().x();
-                    assert!(
-                        (gap - square_gap).abs() <= 1.0,
-                        "content={content_w}: category gap={gap}, square gap={square_gap}"
-                    );
+                    assert_eq!(pair[1].x() - pair[0].bottom_right().x(), 28.0);
                 }
-                if (TILED..=DOCKED).contains(&content_w) {
-                    assert_eq!(row.len(), 4, "content={content_w}");
-                    assert!((154.0..=191.0).contains(&row[0].height()));
-                    assert!(row[0].height() <= albums_metrics.1);
-                }
-                if content_w == 1707 {
-                    assert_eq!(row.len(), 5, "content width excludes the sidebar");
+                if content_w >= TILED {
+                    assert_eq!(row.len(), 5, "content={content_w}");
                 }
                 assert!(
                     (albums_metrics.0 - albums_metrics.1).abs() <= 0.5,
@@ -18744,37 +18750,48 @@ mod tests {
             let host = gtk::Window::builder().child(&card).build();
             host.add_css_class("hesper-dark");
             host.present();
-            card.allocate(296, 176, -1, None);
-            assert_eq!((overlay.width(), overlay.height()), (280, 160));
+            card.allocate(272, 160, -1, None);
+            assert_eq!((overlay.width(), overlay.height()), (256, 144));
             let snap = gtk::Snapshot::new();
             snap.scale(1.5, 1.5);
             card.snapshot_child(&overlay, &snap);
             let renderer = host.renderer().unwrap();
             let texture = renderer.render_texture(
                 snap.to_node().unwrap(),
-                Some(&gtk::graphene::Rect::new(0.0, 0.0, 420.0, 240.0)),
+                Some(&gtk::graphene::Rect::new(0.0, 0.0, 384.0, 216.0)),
             );
-            let mut buf = vec![0; 420 * 240 * 4];
-            texture.download(&mut buf, 420 * 4);
-            let pixel = |x: usize, y: usize| buf[(y * 420 + x) * 4];
+            let mut buf = vec![0; 384 * 216 * 4];
+            texture.download(&mut buf, 384 * 4);
+            let pixel = |x: usize, y: usize| buf[(y * 384 + x) * 4];
             // 8% white over black yields 20/255. Allow for antialiasing on
             // the 18px device-radius arcs. The third pixel must be black.
             let edges = [
-                pixel(210, 0),
-                pixel(210, 239),
-                pixel(0, 120),
-                pixel(419, 120),
+                pixel(192, 0),
+                pixel(192, 215),
+                pixel(0, 108),
+                pixel(383, 108),
             ];
-            let corners = [pixel(5, 5), pixel(414, 5), pixel(5, 234), pixel(414, 234)];
+            let corners = [pixel(5, 5), pixel(378, 5), pixel(5, 210), pixel(378, 210)];
             let inside = [
-                pixel(210, 2),
-                pixel(210, 237),
-                pixel(2, 120),
-                pixel(417, 120),
+                pixel(192, 2),
+                pixel(192, 213),
+                pixel(2, 108),
+                pixel(381, 108),
             ];
             assert!(edges.iter().all(|c| (18..=22).contains(c)), "{edges:?}");
             assert!(corners.iter().all(|c| (14..=22).contains(c)), "{corners:?}");
             assert_eq!(inside, [0; 4]);
+
+            // Hover must leave the 8px gutter outside the artwork transparent.
+            card.set_state_flags(gtk::StateFlags::PRELIGHT, false);
+            let hover = gtk::Snapshot::new();
+            host.snapshot_child(&card, &hover);
+            let hovered = renderer.render_texture(
+                hover.to_node().unwrap(),
+                Some(&gtk::graphene::Rect::new(0.0, 0.0, 272.0, 160.0)),
+            );
+            hovered.download(&mut buf, 272 * 4);
+            assert_eq!(buf[(80 * 272 + 4) * 4 + 3], 0);
             host.close();
             win.close();
         });
@@ -18984,7 +19001,7 @@ mod tests {
     }
 
     #[test]
-    fn new_wide_hero_rail_aligns_flush_with_square_grid_without_clipping() {
+    fn new_wide_hero_scrolls_with_square_artwork_height_and_gaps() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let app = adw::Application::builder()
@@ -19061,83 +19078,47 @@ mod tests {
                 content.allocate(content_w, 800, -1, None);
                 content.allocate(content_w, 800, -1, None);
 
-                let wide_cards: Vec<_> =
-                    std::iter::successors(wide_rail.first_child(), WidgetExt::next_sibling)
-                        .map(|c| c.compute_bounds(content).unwrap())
-                        .collect();
-                let sq_cards: Vec<_> =
-                    std::iter::successors(sq_rail.first_child(), WidgetExt::next_sibling)
-                        .map(|c| c.compute_bounds(content).unwrap())
-                        .collect();
-                let right_limit = content_w as f32 - (TRACK_TABLE_CONTENT_MARGIN as f32 - 8.0);
-                let left_limit = TRACK_TABLE_CONTENT_MARGIN as f32 - 8.0;
-
-                // Left edge must align flush with the square rail below.
-                assert!(
-                    (wide_cards[0].x() - sq_cards[0].x()).abs() <= 0.5
-                        && (wide_cards[0].x() - left_limit).abs() <= 0.5,
-                    "content_w={content_w}: wide left ({}) must match square left ({})",
-                    wide_cards[0].x(),
-                    sq_cards[0].x()
-                );
-
-                // Every card starting inside the viewport must end cleanly inside it (zero mid-card clipping),
-                // and the last visible card must align flush with the square rail's right edge.
-                let mut last_visible_right = 0.0_f32;
-                for (idx, b) in wide_cards.iter().enumerate() {
-                    if b.x() < right_limit - 1.0 {
-                        assert!(
-                            b.x() + b.width() <= right_limit + 0.5,
-                            "content_w={content_w}, card {idx}: half-clipped wide card ({} > {right_limit})",
-                            b.x() + b.width()
-                        );
-                        last_visible_right = last_visible_right.max(b.x() + b.width());
-                    }
+                let artwork = |rail: &CoverRail| {
+                    std::iter::successors(rail.first_child(), WidgetExt::next_sibling)
+                        .map(|card| {
+                            assert!(card.has_css_class("hesper-cover-card"));
+                            card.first_child().unwrap().first_child().unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let wide = artwork(&wide_rail);
+                let square = artwork(sq_rail);
+                let bounds = |w: &gtk::Widget| w.compute_bounds(content).unwrap();
+                let gap = |pair: &[gtk::Widget]| {
+                    bounds(&pair[1]).x() - bounds(&pair[0]).bottom_right().x()
+                };
+                let side = square[0].height();
+                assert_eq!(bounds(&wide[0]).x(), TRACK_TABLE_CONTENT_MARGIN as f32);
+                assert_eq!(bounds(&wide[0]).x(), bounds(&square[0]).x());
+                for art in &wide {
+                    assert_eq!(art.height(), side, "content={content_w}");
+                    assert_eq!(art.width(), (side * 68 + 19) / 39);
                 }
-                assert!(
-                    (last_visible_right - right_limit).abs() <= 1.0,
-                    "content_w={content_w}: wide right ({last_visible_right}) must align flush with square grid ({right_limit})"
-                );
-                if (TILED..=DOCKED).contains(&content_w) {
-                    assert_eq!(wide_cards.iter().filter(|b| b.x() < right_limit).count(), 4);
-                    let artwork =
-                        |card: gtk::Widget| card.first_child().unwrap().first_child().unwrap();
-                    let first = wide_rail.first_child().unwrap();
-                    let second = first.next_sibling().unwrap();
-                    let wide = artwork(first);
-                    let square = artwork(sq_rail.first_child().unwrap());
-                    assert!(
-                        (f64::from(wide.width()) / 1.75 - f64::from(wide.height())).abs() <= 0.5
-                    );
-                    assert!((154..=191).contains(&wide.height()));
-                    assert!(wide.height() <= square.height());
-
-                    let composite = artwork(second);
-                    let gap_after = |widget: &gtk::Widget, next: &gtk::Widget| {
-                        next.compute_bounds(content).unwrap().x()
-                            - widget.compute_bounds(content).unwrap().bottom_right().x()
-                    };
-                    let square_next =
-                        artwork(sq_rail.first_child().unwrap().next_sibling().unwrap());
-                    let square_gap = gap_after(&square, &square_next);
-                    let wide_gap = gap_after(&wide, &composite);
-                    assert!(
-                        (wide_gap - square_gap).abs() <= 1.0,
-                        "content={content_w}: featured gap={wide_gap}, square gap={square_gap}"
-                    );
-                    assert_eq!(composite.height(), wide.height());
-                    let banner = composite.first_child().unwrap();
-                    let thumb = banner.first_child().unwrap().first_child().unwrap();
-                    assert_eq!(thumb.width(), thumb.height());
-                    assert!(thumb.height() <= banner.height());
+                for (a, b) in wide.windows(2).zip(square.windows(2)) {
+                    assert_eq!(gap(a), gap(b), "content={content_w}");
                 }
-                // Adjacent wide card and wide composite card must share identical height.
-                if wide_cards.len() >= 2 {
-                    assert!(
-                        (wide_cards[0].height() - wide_cards[1].height()).abs() <= 1.0,
-                        "content_w={content_w}: mixed wide hero cards must share height ({} vs {})",
-                        wide_cards[0].height(),
-                        wide_cards[1].height()
+                let banner = wide[1].first_child().unwrap();
+                let thumb = banner.first_child().unwrap().first_child().unwrap();
+                assert_eq!(thumb.width(), thumb.height());
+                assert!(thumb.height() <= banner.height());
+
+                let viewport = wide_rail.parent().and_downcast::<gtk::Viewport>().unwrap();
+                let adj = viewport.hadjustment().unwrap();
+                assert!(adj.upper() > adj.page_size());
+                if content_w == DOCKED {
+                    let right = bounds(viewport.upcast_ref()).bottom_right().x();
+                    assert!(wide.iter().any(|art| {
+                        let b = bounds(art);
+                        b.x() < right && b.bottom_right().x() > right
+                    }));
+                    assert_eq!(
+                        f64::from(bounds(wide.last().unwrap()).bottom_right().x() + 8.0 - right),
+                        adj.upper() - adj.page_size()
                     );
                 }
             }

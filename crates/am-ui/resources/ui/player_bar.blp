@@ -16,12 +16,11 @@ template $HesperPlayerBar: Gtk.Box {
       vexpand: true;
       valign: fill;
       margin-top: 7;
-      // 8px + 4px inside the track button / after the toolbar = 12px at each end.
-      margin-start: 8;
-      margin-end: 8;
+      margin-start: 24;
+      margin-end: 24;
       styles ["hesper-player-bar-row"]
 
-      // 左栏：56×56 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
+      // 左栏：52×52 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
       [start]
       Gtk.Box track_trigger_slot {
         hexpand: true;
@@ -43,6 +42,8 @@ template $HesperPlayerBar: Gtk.Box {
             valign: center;
 
             $HesperArtworkFrame artwork_frame {
+              width-request: 52;
+              height-request: 52;
               valign: center;
               styles ["hesper-artwork-frame"]
             }
@@ -149,8 +150,7 @@ template $HesperPlayerBar: Gtk.Box {
         orientation: horizontal;
         halign: end;
         valign: center;
-        spacing: 4;
-        margin-end: 4;
+        spacing: 6;
 
         Gtk.Box time_display_box {
           orientation: horizontal;
@@ -315,6 +315,8 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Volume 100% (scroll to adjust)";
           focus-on-click: false;
           valign: center;
+          width-request: 34;
+          height-request: 34;
           styles ["flat", "circular", "hesper-icon-button", "hesper-volume-trigger"]
 
           popover: Gtk.Popover volume_popover {
@@ -373,6 +375,8 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Up Next & Playback History";
           focus-on-click: false;
           valign: center;
+          width-request: 34;
+          height-request: 34;
           styles ["flat", "circular", "hesper-icon-button", "hesper-drawer-toggle"]
         }
       }

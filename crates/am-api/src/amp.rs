@@ -4501,7 +4501,7 @@ fn extract_category_artwork_url(attrs: &Value) -> Option<String> {
         .or_else(|| non_empty_str(attrs.pointer("/editorialArtwork/subscriptionCover/url")))
         .or_else(|| non_empty_str(attrs.pointer("/artwork/url")))
         .or_else(|| extract_editorial_artwork_template(attrs))?;
-    format_artwork_url_crop(candidate, 640, 366, "sr")
+    format_artwork_url_crop(candidate, 640, 360, "sr")
 }
 
 fn artwork_obj_aspect_ratio(art: &Value) -> Option<f32> {
@@ -4662,7 +4662,7 @@ fn extract_wide_hero_item_artwork_url(root: &Value, item: &Value) -> (Option<Str
         if let Some(tpl) = non_empty_str(cand.get("url"))
             && artwork_obj_is_wide(cand)
         {
-            return (format_artwork_url_crop(tpl, 800, 458, "sr"), true);
+            return (format_artwork_url_crop(tpl, 800, 459, "sr"), true);
         }
     }
     // 无专属横幅编辑图时保留完整 1:1 方图并标记 has_wide_artwork=false，禁止将方形封面硬裁成宽幅横图
@@ -8774,7 +8774,7 @@ track_gr128.m3u8
         assert_eq!(shelves[0].items[0].subtitle, "正在巡演中");
         assert_eq!(
             shelves[0].items[0].artwork_url.as_deref(),
-            Some("https://cdn.example.com/wide/800x458sr.jpg")
+            Some("https://cdn.example.com/wide/800x459sr.jpg")
         );
         assert_eq!(shelves[1].title, "2026 热门歌曲");
         assert!(!shelves[1].is_wide_hero);
@@ -9089,7 +9089,7 @@ track_gr128.m3u8
         assert_eq!(categories[0].bg_color.as_deref(), Some("e46689"));
         assert_eq!(
             categories[0].artwork_url.as_deref(),
-            Some("https://cdn.example.com/hero/640x366sr.jpg")
+            Some("https://cdn.example.com/hero/640x360sr.jpg")
         );
         assert_eq!(categories[1].name, "嘻哈/说唱");
         assert_eq!(categories[1].bg_color.as_deref(), Some("6b8ce9"));

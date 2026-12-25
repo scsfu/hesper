@@ -614,9 +614,14 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       styles ["hesper-shelf-title"]
                                     }
 
-                                    $HesperCoverGrid search_categories_grid {
+                                    Gtk.FlowBox search_categories_grid {
+                                      selection-mode: none;
+                                      homogeneous: true;
+                                      row-spacing: 12;
+                                      column-spacing: 12;
+                                      min-children-per-line: 1;
+                                      max-children-per-line: 5;
                                       valign: start;
-                                      wide: true;
                                     }
                                   }
                                 }
@@ -858,25 +863,11 @@ template $HesperWindow: Adw.ApplicationWindow {
                               title: "Nothing to Browse Yet";
                               description: "Charts, Genres, and Editorial Picks could not be loaded right now.";
 
-                              child: Gtk.FlowBox {
-                                selection-mode: none;
-                                min-children-per-line: 1;
-                                max-children-per-line: 2;
-                                column-spacing: 8;
-                                row-spacing: 8;
+                              child: Gtk.Button new_refresh_btn {
                                 halign: center;
-
-                                Gtk.Button new_refresh_btn {
-                                  label: "Refresh";
-                                  focus-on-click: false;
-                                  styles ["suggested-action", "pill"]
-                                }
-
-                                Gtk.Button new_open_search_btn {
-                                  label: "Search Catalog";
-                                  focus-on-click: false;
-                                  styles ["pill"]
-                                }
+                                label: "Refresh";
+                                focus-on-click: false;
+                                styles ["suggested-action", "pill"]
                               };
                             };
                           }
@@ -1041,6 +1032,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                               child: Gtk.FlowBox {
                                 selection-mode: none;
+                                homogeneous: true;
                                 min-children-per-line: 1;
                                 max-children-per-line: 2;
                                 column-spacing: 8;
@@ -2422,7 +2414,7 @@ template $HesperWindow: Adw.ApplicationWindow {
             [bottom]
             Adw.BreakpointBin player_bar_bin {
               width-request: 320;
-              height-request: 87;
+              height-request: 85;
 
               Adw.Breakpoint hide_time_player_bar_breakpoint {
                 condition ("max-width: 899px")

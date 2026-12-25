@@ -29,6 +29,16 @@ struct Columns {
 }
 
 impl Columns {
+    // Keep the square rail's gap distribution, including its rounding pattern.
+    // Only the image widens. Any partial card can scroll into view.
+    fn wide(self) -> Self {
+        let height = self.card - 16; // 8px button padding on each side
+        Self {
+            card: (f64::from(height) * WIDE_ARTWORK_ASPECT).round() as i32 + 16,
+            ..self
+        }
+    }
+
     // Round positions rather than widths. Grid and rail then have identical
     // covers, with at most one pixel of rounding between adjacent gaps.
     fn x(self, index: usize) -> i32 {
@@ -101,29 +111,6 @@ fn cover_column_geometry(width: i32, gap: i32, max_columns: i32, artist: bool) -
     }
 }
 
-/// Search categories and featured releases share a 276px artwork threshold.
-/// Keep the column breakpoint independent of how much space the square
-/// grid gives its gutters. Both button types inset artwork by 8px per side.
-fn wide_column_geometry(width: i32, gap: i32, max_columns: i32) -> Columns {
-    const MIN_CARD: i32 = 276 + 16;
-    let minimum_gap = gap / 2;
-    let count = ((width + minimum_gap) / (MIN_CARD + minimum_gap)).clamp(1, max_columns);
-    // Match the square grid's actual gap after artist-pane alignment, then
-    // round card widths to the nearest pixel and distribute the remainder.
-    let square = cover_column_geometry(width, gap, max_columns, false);
-    let square_gap = square.x(1) - square.card;
-    let card = ((width - (count - 1) * square_gap + count / 2) / count).max(1);
-    Columns {
-        count: count as usize,
-        card,
-        gap_space: if count == 1 {
-            square_gap
-        } else {
-            width - count * card
-        },
-    }
-}
-
 mod imp {
     use super::*;
 
@@ -137,8 +124,6 @@ mod imp {
         #[property(get, construct_only)]
         min_column_width: Cell<i32>,
         #[property(get, construct_only)]
-        wide: Cell<bool>,
-        #[property(get, construct_only)]
         artist_pane: Cell<bool>,
     }
 
@@ -148,7 +133,6 @@ mod imp {
                 column_spacing: Cell::new(COVER_CARD_COLUMN_SPACING),
                 max_columns: Cell::new(COVER_CARD_MAX_COLUMNS),
                 min_column_width: Cell::new(0),
-                wide: Cell::new(false),
                 artist_pane: Cell::new(false),
             }
         }
@@ -384,8 +368,7 @@ glib::wrapper! {
 }
 
 glib::wrapper! {
-    /// 与 `CoverGrid` 共用同一列宽与间距算法的横向滚动方形卡片货架，
-    /// 使主页、新发现、广播与资料库网格页的方形封面卡片保持完全一致的视觉尺寸。
+    /// 与 `CoverGrid` 共用封面高度与间距的横向滚动货架，支持方形封面和精选宽卡。
     pub struct CoverRail(ObjectSubclass<rail_imp::CoverRail>)
         @extends gtk::Widget, gtk::Box,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
@@ -403,9 +386,6 @@ impl CoverGrid {
     }
 
     fn column_geometry(&self, width: i32) -> Columns {
-        if self.wide() {
-            return wide_column_geometry(width, self.column_spacing(), self.max_columns());
-        }
         if self.min_column_width() > 0 {
             // Horizontal search cards and grouped song lists have a hard minimum.
             let gap = self.column_spacing();
@@ -477,25 +457,16 @@ impl CoverRail {
         } else {
             self.viewport_width()
         };
-        if viewport_w >= 100 {
-            if self.wide() {
-                wide_column_geometry(viewport_w, self.column_spacing(), self.max_columns())
-            } else {
-                cover_column_geometry(viewport_w, self.column_spacing(), self.max_columns(), false)
-            }
-        } else if self.wide() {
-            Columns {
-                count: 1,
-                card: WIDE_ARTWORK_WIDTH + 16,
-                gap_space: self.column_spacing(),
-            }
+        let square = if viewport_w >= 100 {
+            cover_column_geometry(viewport_w, self.column_spacing(), self.max_columns(), false)
         } else {
             Columns {
                 count: 1,
                 card: COVER_GRID_TARGET_CARD_WIDTH,
                 gap_space: self.column_spacing(),
             }
-        }
+        };
+        if self.wide() { square.wide() } else { square }
     }
 }
 
@@ -637,53 +608,28 @@ mod tests {
     }
 
     #[test]
-    fn wide_column_geometry_fits_four_across_tiled_and_full_desktops() {
-        for content in 500..=2560 {
+    fn wide_rail_matches_square_artwork_height_and_each_gap() {
+        for content in 500..=4096 {
             let full = content - 2 * (36 - 8);
-            let sq = cover_column_geometry(
+            let square = cover_column_geometry(
                 full,
                 COVER_CARD_COLUMN_SPACING,
                 COVER_CARD_MAX_COLUMNS,
                 false,
             );
-            let wide =
-                wide_column_geometry(full, COVER_CARD_COLUMN_SPACING, COVER_CARD_MAX_COLUMNS);
-            assert_eq!(wide.x(0), 0, "content={content}");
+            let wide = square.wide();
+            let height = square.card - 16;
+            assert_eq!(wide.card - 16, (height * 68 + 19) / 39, "content={content}");
             assert_eq!(
-                wide.x(wide.count - 1) + wide.card,
-                full,
-                "content={content}: wide row must end flush with viewport right edge"
+                (f64::from(wide.card - 16) / WIDE_ARTWORK_ASPECT).round() as i32,
+                height
             );
-            let window = content + SIDEBAR_WIDTH_PX;
-            if (1500..=1707).contains(&window) {
-                assert_eq!(wide.count, 4, "window={window}");
-                let height = (f64::from(wide.card - 16) / 1.75).round() as i32;
-                assert!(
-                    (154..=191).contains(&height),
-                    "window={window} height={height}"
-                );
-                assert!(height <= sq.card - 16, "window={window}");
-            }
-            match window {
-                1497 => assert_eq!(wide.count, 3),
-                1498 | 1795 => assert_eq!(wide.count, 4),
-                1796 => assert_eq!(wide.count, 5),
-                _ => {}
-            }
-            if wide.count > 1 {
-                // Both button types inset their artwork by 8px per edge.
-                let square_gap = sq.x(1) - sq.card + 16;
-                for i in 1..wide.count {
-                    let wide_gap = wide.x(i) - wide.x(i - 1) - wide.card + 16;
-                    assert!(
-                        (wide_gap - square_gap).abs() <= 1,
-                        "window={window}: wide gap={wide_gap}, square gap={square_gap}"
-                    );
-                }
-                let next_x = wide.x(wide.count);
-                assert!(
-                    next_x > full,
-                    "content={content}: trailing card must start past viewport ({next_x} <= {full})"
+            // Include gaps past the viewport, where paging reveals more cards.
+            for i in 1..=2 * square.count {
+                assert_eq!(
+                    wide.x(i) - wide.x(i - 1) - wide.card,
+                    square.x(i) - square.x(i - 1) - square.card,
+                    "content={content}, gap={i}"
                 );
             }
         }

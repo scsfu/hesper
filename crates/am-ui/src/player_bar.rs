@@ -524,7 +524,7 @@ mod imp {
     impl ObjectImpl for HesperPlayerBar {
         fn constructed(&self) {
             self.parent_constructed();
-            self.artwork_frame.set_fixed_size(56);
+            self.artwork_frame.set_fixed_size(52);
             self.track_trigger_slot
                 .set_layout_manager(Some(glib::Object::new::<TrackTriggerLayout>()));
             self.badge_label_slot
@@ -544,7 +544,6 @@ mod imp {
     impl WidgetImpl for HesperPlayerBar {
         fn map(&self) {
             self.parent_map();
-            self.obj().sync_time_gap();
             self.clock_sampler.borrow_mut().reset();
             self.has_valid_clock_sample.set(false);
             self.obj().sync_seek_tick_state();
@@ -654,13 +653,6 @@ impl HesperPlayerBar {
 
     fn wire_signals(&self) {
         let imp = self.imp();
-
-        let bar_weak = self.downgrade();
-        imp.duration_label.connect_label_notify(move |_| {
-            if let Some(bar) = bar_weak.upgrade() {
-                bar.sync_time_gap();
-            }
-        });
 
         let bar_weak = self.downgrade();
         imp.open_lyrics_button.connect_clicked(move |_| {
@@ -1208,7 +1200,7 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 更新锁死 56×56 封面缩略图预览。
+    /// 更新锁死 52×52 封面缩略图预览。
     pub fn set_artwork_texture(&self, texture: Option<&gdk::Texture>) {
         self.imp().artwork_frame.set_texture(texture);
     }
@@ -1226,17 +1218,6 @@ impl HesperPlayerBar {
         self.set_layout(compact, !compact, !compact);
     }
 
-    fn sync_time_gap(&self) {
-        let imp = self.imp();
-        // The last digit's right bearing depends on the typeface and duration.
-        // Measure only when that label or the layout changes, never on a tick.
-        let (ink, logical) = imp.duration_label.layout().pixel_extents();
-        let trailing = (logical.width() - ink.x() - ink.width()).max(0);
-        // SPlayer's 6px time inset and 8px group gap include the toolbar spacing.
-        let gap = 6 + 8 - imp.controls_right_box.spacing();
-        imp.time_display_box.set_margin_end((gap - trailing).max(0));
-    }
-
     pub(crate) fn set_layout(&self, compact: bool, show_quality: bool, show_time: bool) {
         let imp = self.imp();
         if compact {
@@ -1252,15 +1233,23 @@ impl HesperPlayerBar {
         imp.shuffle_button.set_visible(!compact);
         imp.repeat_button.set_visible(!compact);
 
-        let side_btn_px = if compact { 32 } else { 34 };
-        let play_btn_px = if compact { 38 } else { 42 };
+        let margin = 24;
+        imp.main_row_box.set_margin_start(margin);
+        imp.main_row_box.set_margin_end(margin);
         imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
         imp.transport_buttons_box
             .set_spacing(if compact { 4 } else { 10 });
-        self.sync_time_gap();
+        imp.controls_right_box
+            .set_spacing(if compact { 4 } else { 6 });
 
+        let side_btn_px = if compact { 32 } else { 34 };
+        let play_btn_px = if compact { 38 } else { 42 };
         imp.prev_button.set_size_request(side_btn_px, side_btn_px);
         imp.next_button.set_size_request(side_btn_px, side_btn_px);
+        imp.volume_menu_button
+            .set_size_request(side_btn_px, side_btn_px);
+        imp.queue_drawer_button
+            .set_size_request(side_btn_px, side_btn_px);
         imp.play_pause_button
             .set_size_request(play_btn_px, play_btn_px);
     }
@@ -1612,7 +1601,7 @@ mod tests {
                 drain();
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, 960);
-                bar.allocate(960, 87, -1, None);
+                bar.allocate(960, 85, -1, None);
             };
 
             let assert_centered = |case: &str| {
@@ -1624,8 +1613,8 @@ mod tests {
 
                 let btn_b = btn.compute_bounds(&bar).unwrap();
                 assert!(
-                    (btn_b.height() - 22.0).abs() <= 0.5,
-                    "{case}: expected 22px capsule height, got {}px",
+                    (btn_b.height() - 24.0).abs() <= 0.5,
+                    "{case}: expected 24px capsule height, got {}px",
                     btn_b.height()
                 );
 
@@ -1656,7 +1645,7 @@ mod tests {
                 }
                 assert!(
                     (ink_center_in_btn - capsule_center).abs() <= 0.5,
-                    "{case}: ink center ({ink_center_in_btn}) must match 22px capsule center ({capsule_center})"
+                    "{case}: ink center ({ink_center_in_btn}) must match 24px capsule center ({capsule_center})"
                 );
             };
 
@@ -1762,24 +1751,32 @@ mod tests {
             win.add_css_class("hesper-dark");
             let bar = HesperPlayerBar::new();
             win.set_child(Some(&bar));
-            win.set_default_size(1200, 87);
+            win.set_default_size(1200, 85);
             win.present();
             let ctx = glib::MainContext::default();
             while ctx.pending() {
                 ctx.iteration(false);
             }
             let imp = bar.imp();
+            assert_eq!(
+                imp.queue_drawer_button.icon_name().as_deref(),
+                Some("view-list-symbolic")
+            );
             let volume = imp.volume_menu_button.first_child().unwrap();
             for (width, compact, size) in [(1200, false, 34), (500, true, 32)] {
                 bar.set_compact(compact);
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, width);
-                bar.allocate(width, 87, -1, None);
-                check(imp.queue_drawer_button.upcast_ref(), 40);
-                check(&volume, 40);
-                let buttons: [&gtk::Widget; 4] = [
+                bar.allocate(width, 85, -1, None);
+                assert_eq!(
+                    imp.controls_right_box.spacing(),
+                    if compact { 4 } else { 6 }
+                );
+                let buttons: [&gtk::Widget; 6] = [
                     imp.prev_button.upcast_ref(),
                     imp.next_button.upcast_ref(),
+                    imp.queue_drawer_button.upcast_ref(),
+                    &volume,
                     imp.shuffle_button.upcast_ref(),
                     imp.repeat_button.upcast_ref(),
                 ];
@@ -1812,7 +1809,7 @@ mod tests {
                 .set_label("周杰伦 — 十一月的萧邦");
             bar.set_position_ms(45_000, 226_000);
             win.set_child(Some(&bar));
-            win.set_default_size(1200, 87);
+            win.set_default_size(1200, 85);
             win.present();
 
             let ctx = glib::MainContext::default();
@@ -1824,7 +1821,7 @@ mod tests {
             drain();
 
             let imp = bar.imp();
-            for bar_height in [87, 96] {
+            for bar_height in [85, 96] {
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, 1200);
                 bar.allocate(1200, bar_height, -1, None);
@@ -1876,120 +1873,6 @@ mod tests {
                         && (left_cy - right_cy).abs() <= 1.0,
                     "h={bar_height}: three zones must be strictly collinear (left={left_cy}, center={center_cy}, right={right_cy})"
                 );
-            }
-            win.close();
-        });
-    }
-
-    #[test]
-    fn player_bar_matches_docked_control_gaps_and_content_insets() {
-        crate::run_gtk_test(|| {
-            crate::load_base_stylesheet();
-            let win = gtk::Window::new();
-            win.add_css_class("hesper-window");
-            win.add_css_class("hesper-dark");
-            let bar = HesperPlayerBar::new();
-            bar.set_position_ms(45_000, 226_000);
-            win.set_child(Some(&bar));
-            win.set_default_size(1200, 87);
-            win.present();
-
-            let ctx = glib::MainContext::default();
-            let drain = || {
-                while ctx.pending() {
-                    ctx.iteration(false);
-                }
-            };
-            drain();
-
-            let imp = bar.imp();
-            let find_image = |root: &gtk::Widget| {
-                let mut stack = vec![root.clone()];
-                while let Some(node) = stack.pop() {
-                    if node.is::<gtk::Image>() {
-                        return Some(node);
-                    }
-                    let mut child = node.first_child();
-                    while let Some(c) = child {
-                        stack.push(c.clone());
-                        child = c.next_sibling();
-                    }
-                }
-                None
-            };
-
-            for (width, compact, show_quality, show_time) in [
-                (1707, false, true, true),
-                (900, false, true, true),
-                (800, false, true, false),
-                (640, false, false, false),
-                (500, true, false, false),
-            ] {
-                bar.set_layout(compact, show_quality, show_time);
-                drain();
-                let _ = bar.measure(gtk::Orientation::Horizontal, -1);
-                let _ = bar.measure(gtk::Orientation::Vertical, width);
-                bar.allocate(width, 87, -1, None);
-
-                let glyph_rect = |img: &gtk::Widget| {
-                    let b = img.compute_bounds(&bar).unwrap();
-                    let size = img.measure(gtk::Orientation::Horizontal, -1).0 as f32;
-                    assert_eq!(size, 20.0);
-                    assert_eq!(img.measure(gtk::Orientation::Vertical, -1).0, 20);
-                    let cx = b.center().x();
-                    let cy = b.center().y();
-                    gtk::graphene::Rect::new(cx - size * 0.5, cy - size * 0.5, size, size)
-                };
-                let art_b = imp.artwork_frame.compute_bounds(&bar).unwrap();
-                let duration = &*imp.duration_label;
-                let duration_b = duration.compute_bounds(&bar).unwrap();
-                let (ink, _) = duration.layout().pixel_extents();
-                let time_b = gtk::graphene::Rect::new(
-                    duration_b.x() + (duration.layout_offsets().0 + ink.x()) as f32,
-                    duration_b.y(),
-                    ink.width() as f32,
-                    duration_b.height(),
-                );
-                let quality_b = imp.quality_menu_button.compute_bounds(&bar).unwrap();
-                let vol_btn = imp.volume_menu_button.first_child().expect("vol button");
-                let vol_icon = find_image(&vol_btn).expect("vol icon");
-                let vol_icon_b = glyph_rect(&vol_icon);
-                let queue_icon =
-                    find_image(imp.queue_drawer_button.upcast_ref()).expect("queue icon");
-                let queue_b = glyph_rect(&queue_icon);
-                assert_eq!(
-                    imp.queue_drawer_button.icon_name().as_deref(),
-                    Some("view-list-symbolic")
-                );
-                // The idle button must paint only the icon, leaving the hit padding clear.
-                let snap = gtk::Snapshot::new();
-                imp.controls_right_box
-                    .snapshot_child(&*imp.queue_drawer_button, &snap);
-                let paint = snap.to_node().unwrap().bounds();
-                assert!(paint.width() <= 20.0 && paint.height() <= 20.0, "{paint:?}");
-                let mut previous = queue_b;
-                for (bounds, expected_gap) in [
-                    Some((vol_icon_b, 24.0)),
-                    show_quality.then_some((quality_b, 14.0)),
-                    show_time.then_some((time_b, 14.0)),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let gap = previous.x() - (bounds.x() + bounds.width());
-                    assert!(
-                        (gap - expected_gap).abs() <= 0.5,
-                        "w={width}: gap={gap}, {bounds:?} -> {previous:?}"
-                    );
-                    previous = bounds;
-                }
-
-                assert_eq!(art_b.width(), 56.0);
-                assert_eq!(art_b.height(), 56.0);
-                assert_eq!(art_b.x(), 12.0);
-                assert_eq!(art_b.y() - 7.0, 12.0);
-                // The 20px queue image is centered inside its 40px button.
-                assert_eq!(width as f32 - queue_b.bottom_right().x(), 22.0);
             }
             win.close();
         });
