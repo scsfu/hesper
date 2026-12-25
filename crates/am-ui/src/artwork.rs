@@ -1,7 +1,7 @@
 //! 严格锁定正方形测量尺寸与圆角裁剪的专辑封面控件 (`$HesperArtworkFrame`)。
 //!
 //! 根治 `600×600` 高清 `gdk::Texture` 注入 `GtkPicture` 时因自然尺寸传递撑爆底栏的问题：
-//! 通过自管 `measure()` 强制上报 `[min_size_px, target_size_px]`，底栏锁定 `52×52`，
+//! 通过自管 `measure()` 强制上报 `[min_size_px, target_size_px]`，底栏锁定 `56×56`，
 //! 同时允许全屏沉浸歌词页传入同一张原始 `600×600` 高清纹理并以响应式大尺寸展示。
 
 use std::cell::{Cell, OnceCell};

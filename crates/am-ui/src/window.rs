@@ -3397,7 +3397,10 @@ impl HesperWindow {
 
     /// 更新底部音质/直通徽章展示。
     pub fn set_badge(&self, badge: &BitPerfectBadge) {
-        self.imp().player_bar.set_badge(badge);
+        let imp = self.imp();
+        imp.player_bar.set_badge(badge);
+        imp.settings_page
+            .set_output_status(&imp.player_bar.output_status());
     }
 
     /// 将完整 [`PlaybackSnapshot`] 绑定到播放栏与全屏歌词页。
@@ -3405,6 +3408,12 @@ impl HesperWindow {
         let imp = self.imp();
         imp.player_bar.bind_snapshot(snapshot);
         imp.lyrics_page.bind_snapshot(snapshot);
+        imp.settings_page
+            .set_current_stream(&imp.player_bar.current_stream_description());
+        imp.settings_page
+            .set_output_status(&imp.player_bar.output_status());
+        imp.settings_page
+            .set_output_device(&snapshot.active_sink_name, snapshot.route_mode);
 
         let indicator = match snapshot.state {
             PlaybackState::Playing => Some(("media-playback-pause-symbolic", true)),
@@ -3686,7 +3695,7 @@ impl HesperWindow {
         self.apply_lyrics_palette(&playback);
     }
 
-    /// 设置高清封面纹理（底栏自动锁死 52×52 裁剪，全屏沉浸歌词页高清展示）。
+    /// 设置高清封面纹理（底栏自动锁死 56×56 裁剪，全屏沉浸歌词页高清展示）。
     pub fn set_artwork_texture(&self, texture: Option<&gdk::Texture>) {
         let imp = self.imp();
         imp.player_bar.set_artwork_texture(texture);
@@ -7238,8 +7247,11 @@ impl HesperWindow {
 
     /// 更新底部音质弹窗中的当前曲目临时音质切换器状态（不影响设置页全局音质优先级）。
     pub fn set_track_quality_state(&self, state: Option<&crate::TrackQualityState>) {
-        self.imp().player_bar.set_track_quality_state(state);
-        self.imp().lyrics_page.set_track_quality_state(state);
+        let imp = self.imp();
+        imp.player_bar.set_track_quality_state(state);
+        imp.lyrics_page.set_track_quality_state(state);
+        imp.settings_page
+            .set_current_stream(&imp.player_bar.current_stream_description());
     }
 
     /// 同步设置页杜比全景声输出模式、自定义 `.sofa` HRTF 与自定义 `.yaml` 扬声器布局状态。
@@ -7293,6 +7305,8 @@ impl HesperWindow {
             }
             imp.settings_page.refresh_dynamic_translations();
             imp.player_bar.refresh_dynamic_translations();
+            imp.settings_page
+                .set_output_status(&imp.player_bar.output_status());
             imp.lyrics_page.refresh_dynamic_translations();
             self.sync_settings_account_summary();
             self.sync_drawer_subtitle();
@@ -7331,7 +7345,7 @@ impl HesperWindow {
     /// 切换主窗口顶层 `GtkStack` 的全屏沉浸歌词页（彻底避免弹窗遮罩掉帧与高度塌陷）。
     pub fn set_lyrics_open(&self, open: bool) {
         let imp = self.imp();
-        // 两页共用同一个弹窗及其音质选项、设备信息和严格模式信号。
+        // 两页共用同一个弹窗及其音质选项、输出诊断和严格模式信号。
         let bar = imp.player_bar.quality_menu_button();
         let page = imp.lyrics_page.quality_badge_button();
         let (from, to) = if open { (bar, page) } else { (page, bar) };
@@ -12155,15 +12169,24 @@ mod tests {
                 .build();
             app.register(None::<&gio::Cancellable>).unwrap();
 
-            for width in [500, 639, 640, 800, 899, 900] {
+            for width in [500, 639, 640, 799, 800, 899, 900, 1200] {
                 let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
                 let player_bar = win.player_bar();
                 let track_button = player_bar.open_lyrics_button();
+                player_bar.set_position_ms(3_681_000, 7_323_000);
+                player_bar.imp().badge_label.set_label("Lossless");
+                player_bar.imp().quality_icon.set_visible(true);
                 player_bar.track_title_label().set_label("Short Track");
                 player_bar.track_subtitle_label().set_label("Artist");
-                win.imp().player_bar_bin.allocate(width, 85, -1, None);
+                let height = win
+                    .imp()
+                    .player_bar_bin
+                    .measure(gtk::Orientation::Vertical, width)
+                    .1;
+                assert_eq!(height, 86);
+                win.imp().player_bar_bin.allocate(width, height, -1, None);
                 // The breakpoint bin defers allocating its updated child until the next frame.
-                player_bar.allocate(width, 85, -1, None);
+                player_bar.allocate(width, height, -1, None);
 
                 let short_width = track_button.width();
                 let short_bounds = track_button.compute_bounds(player_bar).unwrap();
@@ -12176,7 +12199,7 @@ mod tests {
                     .track_title_label()
                     .set_label(&"Long Track Name ".repeat(12));
 
-                player_bar.allocate(width, 85, -1, None);
+                player_bar.allocate(width, height, -1, None);
 
                 let (_, long_natural, _, _) =
                     track_button.measure(gtk::Orientation::Horizontal, -1);
@@ -12187,6 +12210,7 @@ mod tests {
                     player_bar.position_label().parent().unwrap().get_visible(),
                     width >= 900
                 );
+                assert_eq!(player_bar.quality_menu_button().get_visible(), width >= 800);
                 assert_eq!(player_bar.shuffle_button().get_visible(), width >= 640);
                 assert_eq!(player_bar.repeat_button().get_visible(), width >= 640);
                 let bounds = player_bar
@@ -12210,9 +12234,16 @@ mod tests {
                 let artwork_center_y = artwork_bounds.y() + artwork_bounds.height() / 2.0;
                 let meta_center_y = meta_bounds.y() + meta_bounds.height() / 2.0;
                 let play_center_y = bounds.y() + bounds.height() / 2.0;
-                // Visible opaque player bar begins at y = 7px (below the 1px border / 2px seek trough)
-                // and ends at y = height (85px), so its true center is (7 + 85) / 2 = 46px.
-                let bar_visible_top_y = 7.0_f32;
+                // The divider is the first opaque pixel of the 80px body.
+                let bar_visible_top_y = 6.0;
+                assert_eq!(player_bar.height() as f32 - bar_visible_top_y, 80.0);
+                assert_eq!(
+                    (artwork_bounds.width(), artwork_bounds.height()),
+                    (56.0, 56.0)
+                );
+                assert_eq!(artwork_bounds.x(), 12.0);
+                assert_eq!(artwork_bounds.y() - bar_visible_top_y, 12.0);
+                assert_eq!(height as f32 - artwork_bounds.bottom_right().y(), 12.0);
                 let controls_center_y = (bar_visible_top_y + player_bar.height() as f32) / 2.0;
                 let top_margin = short_bounds.y() - bar_visible_top_y;
                 let bottom_margin =
@@ -12235,6 +12266,12 @@ mod tests {
                     .queue_drawer_button()
                     .compute_bounds(player_bar)
                     .unwrap();
+                let icon = player_bar.queue_drawer_button().child().unwrap();
+                let icon_size = icon.measure(gtk::Orientation::Horizontal, -1).0;
+                assert_eq!(icon_size, 20);
+                let icon_right =
+                    icon.compute_bounds(player_bar).unwrap().center().x() + icon_size as f32 * 0.5;
+                assert_eq!(width as f32 - icon_right, 22.0);
                 let right_center_y = queue_bounds.y() + queue_bounds.height() / 2.0;
                 assert!(
                     (right_center_y - controls_center_y).abs() <= 0.5,
@@ -12262,8 +12299,8 @@ mod tests {
                 let left_margin = short_bounds.x();
                 let right_margin = width as f32 - queue_bounds.bottom_right().x();
                 assert!(
-                    (left_margin - 24.0).abs() <= 0.5 && (right_margin - 24.0).abs() <= 0.5,
-                    "expected 24px track and queue button margins at {width}px, got {left_margin}/{right_margin}"
+                    (left_margin - 12.0).abs() <= 0.5 && (right_margin - 12.0).abs() <= 0.5,
+                    "expected 12px track and queue button margins at {width}px, got {left_margin}/{right_margin}"
                 );
             }
         });
@@ -12396,7 +12433,7 @@ mod tests {
             assert!(!win.is_lyrics_open());
             assert!(!win.is_queue_drawer_open());
 
-            // 验证 600x600 高清纹理注入后，底栏封面框严格锁定在 52x52，绝不撑高底栏
+            // 验证 600x600 高清纹理注入后，底栏封面框严格锁定在 56x56，绝不撑高底栏
             let big_pixels = vec![120u8; 600 * 600 * 4];
             let big_tex: gdk::Texture = gdk::MemoryTexture::new(
                 600,
@@ -12415,11 +12452,11 @@ mod tests {
                 .player_bar()
                 .artwork_frame()
                 .measure(gtk::Orientation::Vertical, -1);
-            assert_eq!((art_min_w, art_nat_w), (52, 52));
-            assert_eq!((art_min_h, art_nat_h), (52, 52));
+            assert_eq!((art_min_w, art_nat_w), (56, 56));
+            assert_eq!((art_min_h, art_nat_h), (56, 56));
             let (_, bar_nat_h, _, _) = win.player_bar().measure(gtk::Orientation::Vertical, 1100);
             assert!(
-                bar_nat_h <= 96,
+                bar_nat_h == 86,
                 "player_bar height {bar_nat_h}px blown up by 600x600 artwork"
             );
             let (lyrics_cov_min, lyrics_cov_nat, _, _) = win
@@ -12446,6 +12483,10 @@ mod tests {
             };
             win.bind_playback_snapshot(&playing_snap);
             win.set_has_lyrics(true);
+            assert_eq!(
+                win.player_bar().track_subtitle_label().label(),
+                "Berliner Philharmoniker & Herbert von Karajan · Beethoven: Complete Symphonies"
+            );
             assert!(
                 !win.player_bar()
                     .play_pause_button()
@@ -12554,6 +12595,8 @@ mod tests {
             );
             assert!(!win.lyrics_page().quality_badge_button().hexpands());
             assert_eq!(win.lyrics_page().quality_badge_text(), "Hi-Res");
+            assert!(win.lyrics_page().quality_badge_button().has_css_class("hesper-strict-active"));
+            assert!(win.player_bar().quality_menu_button().has_css_class("hesper-strict-active"));
             assert_eq!(win.player_bar().compact_badge_text(), "Hi-Res");
             assert!(
                 win.player_bar()
@@ -15842,7 +15885,7 @@ mod tests {
 
             // Collapse split view as in 750-789px Hyprland narrow tile and measure every page.
             imp.split_view.set_collapsed(true);
-            imp.player_bar_bin.allocate(780, 85, -1, None);
+            imp.player_bar_bin.allocate(780, 86, -1, None);
             let mut max_toast_min = 0;
             for (name, page) in [
                 ("Search", SidebarPage::Search),
@@ -15895,8 +15938,8 @@ mod tests {
             assert!(art_uncol_min <= 750);
 
             // Check narrow player_bar (< 800px) hides quality badge & time, keeps volume + queue visible.
-            imp.player_bar_bin.allocate(780, 85, -1, None);
-            imp.player_bar.allocate(780, 85, -1, None);
+            imp.player_bar_bin.allocate(780, 86, -1, None);
+            imp.player_bar.allocate(780, 86, -1, None);
             assert!(!imp.player_bar.quality_menu_button().get_visible());
             assert!(imp.player_bar.queue_drawer_button().get_visible());
             assert!(imp.player_bar.imp().volume_menu_button.get_visible());
@@ -15915,9 +15958,14 @@ mod tests {
                 imp.player_bar.imp().quality_headline_label.label(),
                 "音频输出空闲"
             );
+            assert!(!imp.player_bar.imp().quality_explanation_label.get_visible());
             assert_eq!(
-                imp.player_bar.imp().quality_explanation_label.label(),
-                "当前没有正在播放的 PipeWire 音频流。"
+                imp.settings_page
+                    .imp()
+                    .current_output_status_row
+                    .subtitle()
+                    .as_deref(),
+                Some("音频输出空闲\n当前没有正在播放的 PipeWire 音频流。")
             );
             assert_eq!(imp.player_bar.compact_badge_text(), "音频");
 
@@ -19122,6 +19170,83 @@ mod tests {
                     );
                 }
             }
+            win.close();
+        });
+    }
+
+    #[test]
+    fn settings_follow_resolved_stream_decoder_device_and_output_changes() {
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperOutputDetailsTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let rows = win.imp().settings_page.imp();
+            let mut snapshot = PlaybackSnapshot {
+                state: PlaybackState::Playing,
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: "song".into(),
+                    title: "Title".into(),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    codec: "alac".into(),
+                    sample_rate_hz: 96_000,
+                    bit_depth: 24,
+                    channels: 2,
+                    duration_ms: 180_000,
+                }),
+                badge: BitPerfectBadge::BitPerfect {
+                    rate_hz: 96_000,
+                    bit_depth: 24,
+                },
+                route_mode: OutputRouteMode::PcmBitPerfect,
+                active_sink_name: "USB DAC & Headphones".into(),
+                ..Default::default()
+            };
+            win.bind_playback_snapshot(&snapshot);
+            let stream = || rows.current_stream_row.subtitle().unwrap();
+            let status = || rows.current_output_status_row.subtitle().unwrap();
+            assert_eq!(stream(), "ALAC 24-bit / 96 kHz");
+            assert_eq!(
+                rows.current_output_device_row.subtitle().unwrap(),
+                crate::format_offset_sink_subtitle(
+                    "USB DAC & Headphones",
+                    OutputRouteMode::PcmBitPerfect
+                )
+            );
+            let details = crate::describe_badge(&snapshot.badge);
+            assert!(status().contains(&details.headline));
+            assert!(status().contains(&details.explanation));
+
+            win.set_track_quality_state(Some(&crate::TrackQualityState {
+                track_id: "song".into(),
+                stream_description: "Hi-Res ALAC 24-bit / 96 kHz".into(),
+                ..Default::default()
+            }));
+            assert_eq!(stream(), "Hi-Res ALAC 24-bit / 96 kHz");
+            let track = snapshot.current_track.as_mut().unwrap();
+            track.track_id = "local".into();
+            track.codec = "flac".into();
+            snapshot.active_sink_name.clear();
+            snapshot.route_mode = OutputRouteMode::PcmStandard;
+            win.bind_playback_snapshot(&snapshot);
+            assert_eq!(stream(), "FLAC 24-bit / 96 kHz");
+            assert_eq!(
+                rows.current_output_device_row.subtitle().unwrap(),
+                crate::format_offset_sink_subtitle("", OutputRouteMode::PcmStandard)
+            );
+
+            let error = am_core::PlaybackError::AudioFailure("DAC <unavailable> & offline".into());
+            snapshot.state = PlaybackState::Error(error.clone());
+            win.bind_playback_snapshot(&snapshot);
+            let details = crate::describe_playback_error(&error);
+            assert!(status().contains(&details.headline));
+            assert!(status().contains(&details.explanation));
+            win.bind_playback_snapshot(&PlaybackSnapshot::default());
+            assert_eq!(stream(), "—");
+            assert!(status().contains(am_core::tr("Audio Output Idle")));
             win.close();
         });
     }

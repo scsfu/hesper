@@ -25,8 +25,8 @@
   --hesper-sidebar-bg: rgba(0, 0, 0, 0.24);
   --hesper-sidebar-border: rgba(255, 255, 255, 0.06);
   --hesper-drawer-bg: rgb(11, 18, 31);
-  --hesper-playerbar-bg: rgba(255, 255, 255, 0.04);
-  --hesper-playerbar-border: rgba(255, 255, 255, 0.08);
+  --hesper-playerbar-bg: var(--hesper-surface-container);
+  --hesper-playerbar-border: rgb(40, 51, 72);
   --hesper-chrome-bg: rgb(21, 33, 56);
   background-image: radial-gradient(ellipse 160% 125% at 85% -25%, var(--hesper-page-glow) 0%, transparent 80%);
   transition: background-color 380ms ease-in-out, background-image 380ms ease-in-out;
@@ -57,14 +57,14 @@
   --hesper-sidebar-bg: rgba(0, 0, 0, 0.045);
   --hesper-sidebar-border: rgba(0, 0, 0, 0.07);
   --hesper-drawer-bg: rgb(232, 236, 242);
-  --hesper-playerbar-bg: rgba(255, 255, 255, 0.56);
-  --hesper-playerbar-border: rgba(0, 0, 0, 0.09);
+  --hesper-playerbar-bg: var(--hesper-surface-container);
+  --hesper-playerbar-border: rgb(215, 220, 228);
   --hesper-chrome-bg: rgb(250, 252, 255);
 }
 
 .hesper-navigation-split {
   --sidebar-bg-color: transparent;
-  /* Extend the sidebar through the transparent top half of the 12px seek scale. */
+  /* Extend the sidebar through the 6px transparent seek headroom. */
   margin-bottom: -6px;
 }
 
@@ -1304,24 +1304,25 @@ button.hesper-search-btn {
 }
 
 .hesper-player-bar-row {
-  /* main_row_box starts cleanly at y=7 below the overlaid seek trough/border,
-   * so equal top & bottom padding keeps Left/Center/Right strictly collinear at any height. */
-  padding-top: 9px;
-  padding-bottom: 9px;
+  /* The 1px divider sits inside the top inset, directly under the seek track. */
+  padding: 12px 0px;
 }
 
 .hesper-bar-title {
-  font-size: 14.5px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 700;
 }
 
 .hesper-bar-subtitle {
-  font-size: 12.5px;
+  font-size: 13.5px;
+  font-weight: 400;
+  opacity: 0.78;
 }
 
 .hesper-time-display {
   padding: 0px 6px;
-  border-radius: 6px;
+  opacity: 0.80;
+  font-feature-settings: "tnum";
 }
 
 .hesper-tonal-card {
@@ -1349,26 +1350,39 @@ button.hesper-search-btn {
   box-shadow: 0px 0px 0px 1px rgba(20, 20, 28, 0.08), 0px 2px 8px rgba(0, 0, 0, 0.12);
 }
 
-/* 克制高对比度正圆主播放键（宽屏 42×42px / 紧凑 38×38px）+ 辅助播控键 */
 button.hesper-play-button {
-  min-width: 42px;
-  min-height: 42px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0px;
-  border-radius: 9999px;
+  border-radius: 50%;
   border: none;
-  background-color: var(--hesper-on-surface);
-  color: var(--hesper-surface-container);
-  box-shadow: 0px 2px 6px rgba(0, 0, 0, 0.22);
-  transition: background-color 120ms ease, transform 120ms ease;
+  box-shadow: none;
+  transition: background-color 120ms ease;
 }
 
-.hesper-player-bar.is-compact button.hesper-play-button {
-  min-width: 38px;
-  min-height: 38px;
+.hesper-player-bar button.hesper-play-button {
+  -gtk-icon-size: 22px;
+  color: var(--accent-bg-color);
+  background-color: alpha(var(--accent-bg-color), 0.16);
 }
 
-button.hesper-play-button:hover {
-  background-color: alpha(var(--hesper-on-surface), 0.90);
+.hesper-player-bar button.hesper-play-button:hover {
+  background-color: alpha(var(--accent-bg-color), 0.22);
+}
+
+.hesper-player-bar button.hesper-play-button:active {
+  background-color: alpha(var(--accent-bg-color), 0.28);
+  opacity: 1;
+}
+
+.hesper-player-bar button.hesper-transport-btn,
+.hesper-player-bar button.hesper-mode-btn {
+  -gtk-icon-size: 19px;
+}
+
+.hesper-player-bar menubutton.hesper-volume-trigger > button,
+.hesper-player-bar button.hesper-drawer-toggle {
+  -gtk-icon-size: 20px;
 }
 
 button.hesper-play-button image {
@@ -1385,7 +1399,7 @@ menubutton.hesper-quality-button {
   padding: 0px;
 }
 
-/* 32px 基准，常规底栏和全屏前后曲键由模板分别扩至 34、36px。 */
+/* 32px 基准，底栏和全屏前后曲键由模板分别扩至 38、36px。 */
 button.hesper-utility-btn,
 button.hesper-transport-btn,
 button.hesper-icon-button,
@@ -1397,6 +1411,12 @@ menubutton.hesper-lyrics-top-btn > button {
   padding: 0;
   border: none;
   border-radius: 50%;
+}
+
+/* Adwaita's view-list-symbolic draws in the inner 14 of 16 units.
+ * Fill the 20px icon box without moving the centre of the 40px target. */
+.hesper-player-bar button.hesper-drawer-toggle > image {
+  transform: scale(1.142857);
 }
 
 /* 纤细统一的进度条与弹出音量滑块：统一 4px 圆角细条，悬停浮现 10px 圆点 */
@@ -1470,7 +1490,7 @@ scale.hesper-volume-scale:active trough slider {
   opacity: 1;
 }
 
-/* 上下各预留 5px 透明绘制空间，使 10px 悬停圆形滑块垂直居中叠在 2px 进度线上且不被底栏上沿裁切。 */
+/* 轨道中心与分割线重合。滑块绘制在透明预留区内，不参与主行测量。 */
 scale.hesper-top-seek-scale {
   min-height: 0px;
   padding: 5px 0px 5px 0px;
@@ -1485,8 +1505,8 @@ scale.hesper-top-seek-scale > contents {
 }
 
 scale.hesper-top-seek-scale trough {
-  min-height: 2px;
-  border-radius: 0px;
+  min-height: 3px;
+  border-radius: 9999px;
   background-color: rgba(255, 255, 255, 0.12);
   transition: none;
 }
@@ -1496,35 +1516,42 @@ scale.hesper-top-seek-scale trough {
 }
 
 scale.hesper-top-seek-scale trough highlight {
-  min-height: 2px;
-  border-radius: 0px 9999px 9999px 0px;
+  min-height: 3px;
+  border-radius: 9999px;
   background-color: var(--accent-bg-color);
   transition: none;
 }
 
 scale.hesper-top-seek-scale trough slider {
-  /* 滑块保持 10px，负的垂直边距使它居中叠在 2px 的进度线上。 */
-  margin: -4px 0px;
+  min-width: 12px;
+  min-height: 12px;
+  margin: -5px 0px -4px;
   padding: 0px;
-  transition: opacity 140ms ease;
+  background-color: var(--accent-bg-color);
+  box-shadow: none;
+  transform: scale(0.5);
+  transition: opacity 150ms ease-out, transform 150ms ease-out;
 }
 
+scale.hesper-top-seek-scale:hover trough slider,
+scale.hesper-top-seek-scale:active trough slider,
 scale.hesper-top-seek-scale.dragging trough slider {
   opacity: 1;
+  transform: scale(1);
 }
 
 /* The tier follows the source stream. Colour alone indicates output status. */
 menubutton.hesper-quality-button > button,
 menubutton.hesper-lyrics-quality-badge > button {
-  border-radius: 6px;
+  border-radius: 9999px;
   padding: 0px 7px;
   min-height: 22px;
-  font-weight: 600;
+  font-weight: 500;
   font-size: 12px;
   line-height: 1;
-  border: 1px solid alpha(currentColor, 0.24);
+  border: 1px solid alpha(currentColor, 0.10);
   box-shadow: none;
-  background-color: alpha(currentColor, 0.045);
+  background-color: alpha(currentColor, 0.06);
   transition: background-color 120ms ease, color 120ms ease;
 }
 
@@ -1567,8 +1594,8 @@ menubutton.hesper-quality-error > button {
   color: #a40e26;
 }
 
-.hesper-quality-button.hesper-strict-active > button {
-  border-color: alpha(currentColor, 0.50);
+menubutton.hesper-strict-active > button {
+  border-color: alpha(currentColor, 0.32);
 }
 
 .hesper-lyrics-toggle:checked {
@@ -1580,12 +1607,22 @@ button.hesper-track-trigger-btn {
   min-height: 0px;
   margin: 0px;
   border: none;
-  padding: 4px;
-  border-radius: 12px;
+  padding: 0px;
+  border-radius: 8px;
+  background: transparent;
 }
 
-button.hesper-track-trigger-btn:hover {
-  background-color: alpha(currentColor, 0.07);
+.hesper-artwork-expand {
+  border-radius: 8px;
+  background-color: rgba(0, 0, 0, 0.40);
+  color: white;
+  opacity: 0;
+  transition: opacity 150ms ease-out;
+}
+
+button.hesper-track-trigger-btn:hover .hesper-artwork-expand,
+button.hesper-track-trigger-btn:focus-visible .hesper-artwork-expand {
+  opacity: 1;
 }
 
 .hesper-window button:focus:not(:focus-visible),

@@ -2414,7 +2414,8 @@ template $HesperWindow: Adw.ApplicationWindow {
             [bottom]
             Adw.BreakpointBin player_bar_bin {
               width-request: 320;
-              height-request: 85;
+              // 6px transparent seek headroom + 80px opaque bar (including its divider).
+              height-request: 86;
 
               Adw.Breakpoint hide_time_player_bar_breakpoint {
                 condition ("max-width: 899px")

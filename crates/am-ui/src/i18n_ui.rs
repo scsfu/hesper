@@ -263,6 +263,21 @@ mod tests {
                 account_page.imp().wrapper_restore_btn.label().as_deref(),
                 Some("恢复缓存会话")
             );
+            assert_eq!(imp.current_stream_row.title(), "当前音质流");
+            assert_eq!(imp.current_output_device_row.title(), "当前输出设备");
+            assert_eq!(imp.current_output_status_row.title(), "当前输出状态");
+            for row in [
+                &*imp.current_stream_row,
+                &*imp.current_output_device_row,
+                &*imp.current_output_status_row,
+            ] {
+                assert!(!row.is_activatable());
+                assert!(!row.uses_markup());
+            }
+            assert_eq!(
+                imp.current_output_device_row.subtitle(),
+                imp.offset_sink_row.subtitle()
+            );
             assert_eq!(imp.audio_quality_row.title().as_str(), "音质优先级");
             assert_eq!(imp.fluid_scale_row.title().as_str(), "流光渲染比例");
             assert_eq!(imp.fluid_scale_row.selected(), 1);
@@ -367,6 +382,15 @@ mod tests {
                 apply_widget_tree_translations(&account_page, ResolvedLanguage::En);
                 page.refresh_dynamic_translations();
             });
+            assert_eq!(imp.current_stream_row.title(), "Current Audio Stream");
+            assert_eq!(
+                imp.current_output_status_row.title(),
+                "Current Output Status"
+            );
+            assert_eq!(
+                imp.current_output_device_row.subtitle(),
+                imp.offset_sink_row.subtitle()
+            );
             assert_eq!(
                 imp.offset_sink_row.subtitle().as_deref(),
                 Some("Default PipeWire Sink · PCM Standard")

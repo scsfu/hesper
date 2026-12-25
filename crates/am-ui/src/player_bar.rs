@@ -395,8 +395,6 @@ mod imp {
         #[template_child]
         pub quality_explanation_label: TemplateChild<gtk::Label>,
         #[template_child]
-        pub quality_route_label: TemplateChild<gtk::Label>,
-        #[template_child]
         pub quality_switcher_section: TemplateChild<gtk::Box>,
         #[template_child]
         pub quality_switcher_heading: TemplateChild<gtk::Label>,
@@ -437,7 +435,6 @@ mod imp {
         pub(super) decoded_source: RefCell<Option<SourceQuality>>,
         pub resolved_tier: Cell<Option<AudioQualityPriority>>,
         pub decoded_stream: RefCell<Option<String>>,
-        pub active_sink_name: RefCell<String>,
     }
 
     impl Default for HesperPlayerBar {
@@ -470,7 +467,6 @@ mod imp {
                 badge_label: Default::default(),
                 quality_headline_label: Default::default(),
                 quality_explanation_label: Default::default(),
-                quality_route_label: Default::default(),
                 quality_switcher_section: Default::default(),
                 quality_switcher_heading: Default::default(),
                 quality_options_box: Default::default(),
@@ -500,7 +496,6 @@ mod imp {
                 decoded_source: RefCell::new(None),
                 resolved_tier: Cell::new(None),
                 decoded_stream: RefCell::default(),
-                active_sink_name: RefCell::default(),
             }
         }
     }
@@ -524,7 +519,7 @@ mod imp {
     impl ObjectImpl for HesperPlayerBar {
         fn constructed(&self) {
             self.parent_constructed();
-            self.artwork_frame.set_fixed_size(52);
+            self.artwork_frame.set_fixed_size(56);
             self.track_trigger_slot
                 .set_layout_manager(Some(glib::Object::new::<TrackTriggerLayout>()));
             self.badge_label_slot
@@ -848,27 +843,26 @@ impl HesperPlayerBar {
     pub fn set_badge(&self, badge: &BitPerfectBadge) {
         *self.imp().last_badge.borrow_mut() = badge.clone();
         *self.imp().last_error.borrow_mut() = None;
-        let details = describe_badge(badge);
-        self.apply_badge_details(&details);
+        self.refresh_badge();
     }
 
     /// 在 `PlaybackState::Error` 时展示红色错误徽章（包括 `ClockMismatch`）。
     pub fn set_playback_error_badge(&self, err: &PlaybackError) {
         *self.imp().last_error.borrow_mut() = Some(err.clone());
-        let details = describe_playback_error(err);
-        self.apply_badge_details(&details);
+        self.refresh_badge();
+    }
+
+    pub(crate) fn output_status(&self) -> BadgeDetails {
+        let imp = self.imp();
+        if let Some(err) = imp.last_error.borrow().as_ref() {
+            describe_playback_error(err)
+        } else {
+            describe_badge(&imp.last_badge.borrow())
+        }
     }
 
     fn refresh_badge(&self) {
-        let imp = self.imp();
-        if let Some(err) = imp.last_error.borrow().clone() {
-            let details = describe_playback_error(&err);
-            self.apply_badge_details(&details);
-        } else {
-            let badge = imp.last_badge.borrow().clone();
-            let details = describe_badge(&badge);
-            self.apply_badge_details(&details);
-        }
+        self.apply_badge_details(&self.output_status());
     }
 
     /// 语言切换后刷新底栏动态音频状态、未播占位与悬浮提示。
@@ -911,33 +905,22 @@ impl HesperPlayerBar {
         self.render_track_quality_switcher();
     }
 
-    fn render_quality_route(&self) {
+    /// Show the resolved online stream for this track, falling back to verified decoder data.
+    pub(crate) fn current_stream_description(&self) -> String {
         let imp = self.imp();
         let state = imp.track_quality_state.borrow();
         let decoded = imp.decoded_stream.borrow();
-        let stream = state
+        state
             .as_ref()
             .filter(|s| imp.current_track_id.borrow().as_ref() == Some(&s.track_id))
             .map(|s| s.stream_description.as_str())
+            .filter(|stream| !stream.is_empty())
             .or(decoded.as_deref())
-            .unwrap_or("—");
-        let sink_name = imp.active_sink_name.borrow();
-        let sink = if sink_name.is_empty() {
-            am_core::tr("Default PipeWire Sink")
-        } else {
-            sink_name.as_str()
-        };
-        let route = match am_core::active_language() {
-            am_core::ResolvedLanguage::ZhCn => format!("音质流：{stream}\n输出设备：{sink}"),
-            am_core::ResolvedLanguage::En => {
-                format!("Audio stream: {stream}\nOutput device: {sink}")
-            }
-        };
-        imp.quality_route_label.set_label(&route);
+            .unwrap_or("—")
+            .to_owned()
     }
 
     fn render_track_quality_switcher(&self) {
-        self.render_quality_route();
         let imp = self.imp();
         while let Some(child) = imp.quality_options_box.first_child() {
             imp.quality_options_box.remove(&child);
@@ -1038,9 +1021,24 @@ impl HesperPlayerBar {
             apply_quality_badge(&imp.quality_menu_button, &imp.quality_icon, source, details);
         imp.badge_label.set_label(label);
         imp.badge_label_slot.queue_allocate();
-        imp.quality_headline_label.set_label(&details.headline);
+        let headline = match imp.last_error.borrow().as_ref() {
+            Some(PlaybackError::ClockMismatch { .. }) => am_core::tr("Strict Bit-Perfect Halted"),
+            Some(_) => &details.pill_text,
+            None => match &*imp.last_badge.borrow() {
+                BitPerfectBadge::BitPerfect { .. } => am_core::tr("Bit-Perfect Direct Output"),
+                BitPerfectBadge::NonBitPerfect { .. } => am_core::tr("Non-Bit-Perfect Output"),
+                BitPerfectBadge::PassthroughIec61937 { .. } => {
+                    am_core::tr("HDMI IEC 61937 Passthrough")
+                }
+                BitPerfectBadge::AtmosRendered { .. } => am_core::tr("Dolby Atmos"),
+                BitPerfectBadge::Inactive => &details.headline,
+            },
+        };
+        imp.quality_headline_label.set_label(headline);
+        let diagnostic = matches!(details.tone, BadgeTone::Yellow | BadgeTone::Error);
+        imp.quality_explanation_label.set_visible(diagnostic);
         imp.quality_explanation_label
-            .set_label(&details.explanation);
+            .set_label(if diagnostic { &details.explanation } else { "" });
     }
 
     /// 将 `PlaybackSnapshot` 绑定到播放栏控件（Strict 模式自动锁音量至 100%）。
@@ -1058,7 +1056,6 @@ impl HesperPlayerBar {
             imp.has_valid_clock_sample.set(false);
         }
 
-        imp.active_sink_name.replace(snap.active_sink_name.clone());
         // Restored sessions have estimated metadata until the decoder reports real channels.
         let decoded_stream = snap
             .current_track
@@ -1077,14 +1074,13 @@ impl HesperPlayerBar {
         if track_changed || decoded_stream.is_some() {
             imp.decoded_stream.replace(decoded_stream);
         }
-        self.render_quality_route();
 
         if let Some(track) = &snap.current_track {
             imp.track_title_label.set_label(&track.title);
             let subtitle = if track.album.is_empty() {
                 track.artist.clone()
             } else {
-                format!("{} — {}", track.artist, track.album)
+                format!("{} · {}", track.artist, track.album)
             };
             imp.track_subtitle_label.set_label(&subtitle);
             imp.duration_ms.set(track.duration_ms);
@@ -1200,7 +1196,7 @@ impl HesperPlayerBar {
         imp.suppress_signals.set(prev);
     }
 
-    /// 更新锁死 52×52 封面缩略图预览。
+    /// 更新锁死 56×56 封面缩略图预览。
     pub fn set_artwork_texture(&self, texture: Option<&gdk::Texture>) {
         self.imp().artwork_frame.set_texture(texture);
     }
@@ -1220,12 +1216,7 @@ impl HesperPlayerBar {
 
     pub(crate) fn set_layout(&self, compact: bool, show_quality: bool, show_time: bool) {
         let imp = self.imp();
-        if compact {
-            self.add_css_class("is-compact");
-        } else {
-            self.remove_css_class("is-compact");
-        }
-        // 音量按钮与队列按钮在所有窗口宽度下均保持可见；窄窗（< 800px）优先折叠 `• Audio` 徽标与时长。
+        // 依次收起时长、音质、随机与循环，保留主控和两侧工具的点击尺寸。
         imp.volume_scale.set_visible(true);
         imp.volume_menu_button.set_visible(true);
         imp.time_display_box.set_visible(show_time);
@@ -1233,25 +1224,9 @@ impl HesperPlayerBar {
         imp.shuffle_button.set_visible(!compact);
         imp.repeat_button.set_visible(!compact);
 
-        let margin = 24;
-        imp.main_row_box.set_margin_start(margin);
-        imp.main_row_box.set_margin_end(margin);
         imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
-        imp.transport_buttons_box
-            .set_spacing(if compact { 4 } else { 10 });
         imp.controls_right_box
             .set_spacing(if compact { 4 } else { 6 });
-
-        let side_btn_px = if compact { 32 } else { 34 };
-        let play_btn_px = if compact { 38 } else { 42 };
-        imp.prev_button.set_size_request(side_btn_px, side_btn_px);
-        imp.next_button.set_size_request(side_btn_px, side_btn_px);
-        imp.volume_menu_button
-            .set_size_request(side_btn_px, side_btn_px);
-        imp.queue_drawer_button
-            .set_size_request(side_btn_px, side_btn_px);
-        imp.play_pause_button
-            .set_size_request(play_btn_px, play_btn_px);
     }
 
     pub fn quality_options_box(&self) -> &gtk::Box {
@@ -1445,55 +1420,65 @@ mod tests {
     }
 
     #[test]
-    fn quality_popover_tracks_resolved_stream_device_and_decoder_fallback() {
+    fn quality_popover_shows_diagnostics_only_for_warnings_and_errors() {
         crate::run_gtk_test(|| {
             let bar = HesperPlayerBar::new();
             let imp = bar.imp();
-            let mut snapshot = PlaybackSnapshot {
-                state: PlaybackState::Playing,
-                current_track: Some(am_core::TrackMetadata {
-                    track_id: "song".into(),
-                    title: "Title".into(),
-                    artist: "Artist".into(),
-                    album: "Album".into(),
-                    codec: "alac".into(),
-                    sample_rate_hz: 96_000,
-                    bit_depth: 24,
-                    channels: 2,
-                    duration_ms: 180_000,
-                }),
-                badge: BitPerfectBadge::BitPerfect {
-                    rate_hz: 96_000,
-                    bit_depth: 24,
-                },
-                active_sink_name: "USB DAC & Headphones".into(),
-                ..Default::default()
+            for (badge, title) in [
+                (BitPerfectBadge::Inactive, "Audio Output Idle"),
+                (
+                    BitPerfectBadge::BitPerfect {
+                        rate_hz: 96_000,
+                        bit_depth: 24,
+                    },
+                    "Bit-Perfect Direct Output",
+                ),
+                (
+                    BitPerfectBadge::PassthroughIec61937 {
+                        carrier_hz: 192_000,
+                    },
+                    "HDMI IEC 61937 Passthrough",
+                ),
+                (
+                    BitPerfectBadge::AtmosRendered {
+                        renderer: "orender".into(),
+                    },
+                    "Dolby Atmos",
+                ),
+            ] {
+                bar.set_badge(&badge);
+                assert_eq!(imp.quality_headline_label.label(), am_core::tr(title));
+                assert!(imp.quality_headline_label.is_single_line_mode());
+                assert!(!imp.quality_explanation_label.get_visible());
+            }
+            let warning = BitPerfectBadge::NonBitPerfect {
+                track_hz: 96_000,
+                output_hz: 48_000,
+                reason: am_core::NonBitPerfectReason::AllowedRatesNotConfigured,
             };
-            bar.bind_snapshot(&snapshot);
-            bar.set_track_quality_state(Some(&TrackQualityState {
-                track_id: "song".into(),
-                stream_description: "Hi-Res ALAC 24-bit / 96 kHz".into(),
-                ..Default::default()
-            }));
-            let route = imp.quality_route_label.label();
-            assert!(route.contains("Hi-Res ALAC 24-bit / 96 kHz"));
-            assert!(route.contains("USB DAC & Headphones"));
+            bar.set_badge(&warning);
+            assert!(imp.quality_explanation_label.get_visible());
+            assert_eq!(
+                imp.quality_explanation_label.label(),
+                describe_badge(&warning).explanation
+            );
+            let error = PlaybackError::ClockMismatch {
+                requested_hz: 96_000,
+                actual_hz: 48_000,
+                reason: am_core::NonBitPerfectReason::ClockLockedByOtherStream,
+            };
+            bar.set_playback_error_badge(&error);
             assert_eq!(
                 imp.quality_headline_label.label(),
-                describe_badge(&snapshot.badge).headline
+                am_core::tr("Strict Bit-Perfect Halted")
             );
-
-            let track = snapshot.current_track.as_mut().unwrap();
-            track.track_id = "local".into();
-            track.codec = "flac".into();
-            snapshot.active_sink_name.clear();
-            bar.bind_snapshot(&snapshot);
-            let route = imp.quality_route_label.label();
-            assert!(!route.contains("ALAC"));
-            assert!(route.contains("FLAC 24-bit / 96 kHz"));
-            assert!(route.contains(am_core::tr("Default PipeWire Sink")));
-            bar.bind_snapshot(&PlaybackSnapshot::default());
-            assert!(!imp.quality_route_label.label().contains("FLAC"));
+            assert!(imp.quality_explanation_label.get_visible());
+            assert_eq!(
+                imp.quality_explanation_label.label(),
+                describe_playback_error(&error).explanation
+            );
+            bar.set_badge(&BitPerfectBadge::Inactive);
+            assert!(!imp.quality_explanation_label.get_visible());
         });
     }
 
@@ -1512,11 +1497,7 @@ mod tests {
                 ..Default::default()
             }));
             let imp = bar.imp();
-            bar.bind_snapshot(&PlaybackSnapshot {
-                active_sink_name: "y".repeat(120),
-                ..Default::default()
-            });
-            imp.quality_explanation_label.set_label(&"x".repeat(210));
+            bar.set_playback_error_badge(&PlaybackError::AudioFailure("x".repeat(210)));
             let surface = imp.quality_popover.first_child().unwrap();
             let (_, width, _, _) = surface.measure(gtk::Orientation::Horizontal, -1);
             assert!((300..=320).contains(&width), "popover width is {width}px");
@@ -1536,35 +1517,40 @@ mod tests {
             assert_eq!(title.xalign(), 0.0);
             assert_eq!(detail.label(), "24-bit / 192 kHz");
 
-            let route = &*imp.quality_route_label;
             for class in ["caption", "dim-label"] {
-                assert!(route.has_css_class(class));
                 assert!(imp.quality_explanation_label.has_css_class(class));
             }
             let content = imp.quality_popover.child().unwrap();
             let summary = imp.quality_headline_label.parent().unwrap();
             let strict = imp.strict_switch.parent().unwrap();
+            let strict_hint = strict
+                .first_child()
+                .unwrap()
+                .last_child()
+                .and_downcast::<gtk::Label>()
+                .unwrap();
+            assert!(strict_hint.is_single_line_mode());
             let assert_spacing = |with_options: bool| {
                 let height = content.measure(gtk::Orientation::Vertical, 300).1;
                 content.allocate(300, height, -1, None);
                 let summary = summary.compute_bounds(&content).unwrap();
-                let route = route.compute_bounds(&content).unwrap();
                 let strict = strict.compute_bounds(&content).unwrap();
-                assert_eq!(summary.x(), route.x());
-                assert_eq!(route.y() - summary.y() - summary.height(), 10.0);
+                assert_eq!(summary.x(), strict.x());
                 assert_eq!(imp.quality_switcher_section.get_visible(), with_options);
                 let last = if with_options {
                     let quality = imp
                         .quality_switcher_section
                         .compute_bounds(&content)
                         .unwrap();
-                    assert_eq!(quality.y() - route.y() - route.height(), 10.0);
+                    assert_eq!(quality.y() - summary.y() - summary.height(), 10.0);
                     quality
                 } else {
-                    route
+                    summary
                 };
                 assert_eq!(strict.y() - last.y() - last.height(), 10.0);
             };
+            assert_spacing(true);
+            bar.set_badge(&BitPerfectBadge::Inactive);
             assert_spacing(true);
             bar.set_track_quality_state(None);
             assert_spacing(false);
@@ -1601,7 +1587,7 @@ mod tests {
                 drain();
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, 960);
-                bar.allocate(960, 85, -1, None);
+                bar.allocate(960, 86, -1, None);
             };
 
             let assert_centered = |case: &str| {
@@ -1751,7 +1737,7 @@ mod tests {
             win.add_css_class("hesper-dark");
             let bar = HesperPlayerBar::new();
             win.set_child(Some(&bar));
-            win.set_default_size(1200, 85);
+            win.set_default_size(1200, 86);
             win.present();
             let ctx = glib::MainContext::default();
             while ctx.pending() {
@@ -1763,26 +1749,37 @@ mod tests {
                 Some("view-list-symbolic")
             );
             let volume = imp.volume_menu_button.first_child().unwrap();
-            for (width, compact, size) in [(1200, false, 34), (500, true, 32)] {
+            for (width, compact) in [(1200, false), (500, true)] {
                 bar.set_compact(compact);
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, width);
-                bar.allocate(width, 85, -1, None);
+                bar.allocate(width, 86, -1, None);
                 assert_eq!(
                     imp.controls_right_box.spacing(),
                     if compact { 4 } else { 6 }
                 );
-                let buttons: [&gtk::Widget; 6] = [
+                let icon_size = |button: &gtk::Widget| {
+                    let mut image = button.first_child().unwrap();
+                    while !image.is::<gtk::Image>() {
+                        image = image.first_child().unwrap();
+                    }
+                    image.measure(gtk::Orientation::Horizontal, -1).0
+                };
+                assert_eq!(icon_size(imp.play_pause_button.upcast_ref()), 22);
+                assert_eq!(icon_size(imp.queue_drawer_button.upcast_ref()), 20);
+                assert_eq!(icon_size(&volume), 20);
+                let buttons: [&gtk::Widget; 4] = [
                     imp.prev_button.upcast_ref(),
                     imp.next_button.upcast_ref(),
-                    imp.queue_drawer_button.upcast_ref(),
-                    &volume,
                     imp.shuffle_button.upcast_ref(),
                     imp.repeat_button.upcast_ref(),
                 ];
                 for button in buttons.into_iter().filter(|b| b.get_visible()) {
-                    check(button, size);
+                    assert_eq!(icon_size(button), 19);
+                    check(button, 38);
                 }
+                check(imp.queue_drawer_button.upcast_ref(), 40);
+                check(&volume, 40);
             }
 
             let page = crate::HesperLyricsPage::new();
@@ -1799,6 +1796,73 @@ mod tests {
     }
 
     #[test]
+    fn docked_bar_opaque_body_starts_at_the_seek_divider() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let settings = gtk::Settings::default().unwrap();
+            let original_theme = settings.gtk_icon_theme_name();
+            settings.set_gtk_icon_theme_name(Some("Adwaita"));
+            let parent = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            parent.add_css_class("hesper-window");
+            parent.add_css_class("hesper-dark");
+            let bar = HesperPlayerBar::new();
+            parent.append(&bar);
+            let win = gtk::Window::new();
+            win.set_child(Some(&parent));
+            win.present();
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            let width = 1200;
+            let height = bar.measure(gtk::Orientation::Vertical, width).1;
+            parent.allocate(width, height, -1, None);
+
+            // Sample the unplayed end of the track so the progress colour
+            // cannot mask where the opaque background actually starts.
+            let snapshot = gtk::Snapshot::new();
+            parent.snapshot_child(&bar, &snapshot);
+            let mut mask =
+                gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, width, height).unwrap();
+            snapshot
+                .to_node()
+                .unwrap()
+                .draw(&gtk::cairo::Context::new(&mask).unwrap());
+            let stride = mask.stride() as usize;
+            let pixels = mask.data().unwrap();
+            let top = pixels
+                .chunks(stride)
+                .position(|row| row[width as usize - 8] == 255)
+                .unwrap() as i32;
+            let imp = bar.imp();
+            let art = imp.artwork_frame.compute_bounds(&bar).unwrap();
+            let overlay = imp
+                .artwork_frame
+                .next_sibling()
+                .and_downcast::<gtk::Image>()
+                .unwrap();
+            assert_eq!(overlay.compute_bounds(&bar).unwrap(), art);
+            assert!(!overlay.can_target());
+            assert_eq!(overlay.pixel_size(), 22);
+            assert_eq!(overlay.icon_name().as_deref(), Some("go-up-symbolic"));
+            let queue = gtk::Snapshot::new();
+            imp.controls_right_box
+                .snapshot_child(&*imp.queue_drawer_button, &queue);
+            let paint = queue.to_node().unwrap().bounds();
+            let tools = imp.controls_right_box.compute_bounds(&bar).unwrap();
+            let right = width as f32 - tools.x() - paint.bottom_right().x();
+            settings.set_gtk_icon_theme_name(original_theme.as_deref());
+            win.close();
+            assert_eq!(height - top, 80);
+            assert_eq!(art.y() - top as f32, 12.0);
+            assert_eq!(height as f32 - art.bottom_right().y(), 12.0);
+            assert_eq!(art.x(), 12.0);
+            assert!((paint.width() - 20.0).abs() < 0.01);
+            assert!((right - 22.0).abs() < 0.01, "queue inset={right}");
+        });
+    }
+
+    #[test]
     fn player_bar_three_zones_share_vertical_center_without_seek_displacement() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -1806,10 +1870,10 @@ mod tests {
             let bar = HesperPlayerBar::new();
             bar.track_title_label().set_label("夜曲 Nocturne");
             bar.track_subtitle_label()
-                .set_label("周杰伦 — 十一月的萧邦");
+                .set_label("周杰伦 · 十一月的萧邦");
             bar.set_position_ms(45_000, 226_000);
             win.set_child(Some(&bar));
-            win.set_default_size(1200, 85);
+            win.set_default_size(1200, 86);
             win.present();
 
             let ctx = glib::MainContext::default();
@@ -1821,7 +1885,7 @@ mod tests {
             drain();
 
             let imp = bar.imp();
-            for bar_height in [85, 96] {
+            for bar_height in [86, 96] {
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
                 let _ = bar.measure(gtk::Orientation::Vertical, 1200);
                 bar.allocate(1200, bar_height, -1, None);
@@ -1829,8 +1893,8 @@ mod tests {
 
                 let row_b = imp.main_row_box.compute_bounds(&bar).unwrap();
                 assert!(
-                    (row_b.y() - 7.0).abs() <= 0.5,
-                    "main_row_box must start cleanly below 7px top border/seek bar, got y={}",
+                    (row_b.y() - 6.0).abs() <= 0.5,
+                    "main_row_box must start at the divider, got y={}",
                     row_b.y()
                 );
 
@@ -1845,7 +1909,12 @@ mod tests {
                 let vol_b = imp.volume_menu_button.compute_bounds(&bar).unwrap();
                 let queue_b = imp.queue_drawer_button.compute_bounds(&bar).unwrap();
 
-                let expected_cy = (7.0 + bar_height as f32) * 0.5;
+                assert_eq!((play_b.width(), play_b.height()), (44.0, 44.0));
+                let prev_b = imp.prev_button.compute_bounds(&bar).unwrap();
+                let next_b = imp.next_button.compute_bounds(&bar).unwrap();
+                assert_eq!(play_b.x() - prev_b.bottom_right().x(), 14.0);
+                assert_eq!(next_b.x() - play_b.bottom_right().x(), 14.0);
+                let expected_cy = (6.0 + bar_height as f32) * 0.5;
                 let centers = [
                     ("left_btn", left_btn_b.center().y()),
                     ("left_art", left_art_b.center().y()),

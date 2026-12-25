@@ -46,6 +46,25 @@ template $HesperSettingsPage: Adw.Bin {
       title: "Audio &amp; Bit-Perfect";
       description: "PipeWire clock verification and Strict hardware rate matching.";
 
+      Adw.ActionRow current_stream_row {
+        title: "Current Audio Stream";
+        subtitle: "—";
+        use-markup: false;
+        activatable: false;
+      }
+
+      Adw.ActionRow current_output_device_row {
+        title: "Active Output Sink";
+        use-markup: false;
+        activatable: false;
+      }
+
+      Adw.ActionRow current_output_status_row {
+        title: "Current Output Status";
+        use-markup: false;
+        activatable: false;
+      }
+
       Adw.SwitchRow strict_bit_perfect_row {
         title: "Strict Bit-Perfect Mode";
         subtitle: "Lock software volume to 100% and stop immediately on clock mismatch";

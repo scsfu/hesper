@@ -3159,9 +3159,13 @@ impl HesperLyricsPage {
         imp.volume_scale.set_sensitive(!snap.strict_bit_perfect);
         imp.mute_button.set_sensitive(!snap.strict_bit_perfect);
         if snap.strict_bit_perfect {
+            imp.quality_badge_button
+                .add_css_class("hesper-strict-active");
             imp.volume_adjustment.set_value(1.0);
             self.update_volume_visuals(1.0, true);
         } else {
+            imp.quality_badge_button
+                .remove_css_class("hesper-strict-active");
             let clamped = snap.volume.clamp(0.0, 1.0);
             if clamped > 0.01 {
                 imp.last_nonzero_volume.set(clamped);

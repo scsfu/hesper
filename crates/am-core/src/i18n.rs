@@ -598,9 +598,12 @@ pub const CATALOG: &[(&str, &str)] = &[
     ),
     ("Strict Bit-Perfect", "严格位精确"),
     (
-        "Lock 100% volume & halt on clock mismatch",
-        "锁定 100% 软件音量，时钟不匹配时立即停止",
+        "100% volume, stop on mismatch",
+        "音量锁定 100%，时钟不符即停",
     ),
+    ("Bit-Perfect Direct Output", "位精确直出"),
+    ("Non-Bit-Perfect Output", "非位精确输出"),
+    ("Strict Bit-Perfect Halted", "严格位精确已停止"),
     (
         "PipeWire Clock & Hi-Res Guide…",
         "PipeWire 时钟与 Hi-Res 配置指南…",
@@ -787,6 +790,8 @@ pub const CATALOG: &[(&str, &str)] = &[
         "PipeWire clock verification and Strict hardware rate matching.",
         "PipeWire 时钟校验与严格硬件采样率匹配。",
     ),
+    ("Current Audio Stream", "当前音质流"),
+    ("Current Output Status", "当前输出状态"),
     ("Strict Bit-Perfect Mode", "严格位精确模式"),
     (
         "Lock software volume to 100% and stop immediately on clock mismatch",

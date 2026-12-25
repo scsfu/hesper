@@ -869,6 +869,12 @@ pub(crate) mod settings_imp {
         #[template_child]
         pub account_wrapper_row: TemplateChild<adw::ActionRow>,
         #[template_child]
+        pub current_stream_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub current_output_device_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub current_output_status_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
         pub strict_bit_perfect_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub audio_quality_row: TemplateChild<adw::ComboRow>,
@@ -938,6 +944,8 @@ pub(crate) mod settings_imp {
         pub account_page: OnceCell<HesperAccountPage>,
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub offset_state: RefCell<OffsetState>,
+        // Playback and per-device calibration updates arrive independently.
+        pub playback_device: RefCell<Option<(String, OutputRouteMode)>>,
         pub suppress_signals: Cell<bool>,
         pub hdmi_passthrough_supported: Cell<bool>,
         pub orender_ready: Cell<Option<bool>>,
@@ -978,6 +986,10 @@ pub(crate) mod settings_imp {
                 clamp.set_tightening_threshold(560);
             }
             self.obj().wire_signals();
+            self.obj().refresh_device_rows();
+            self.obj().set_output_status(&crate::badges::describe_badge(
+                &am_core::BitPerfectBadge::Inactive,
+            ));
         }
     }
 
@@ -1409,6 +1421,57 @@ impl HesperSettingsPage {
         });
     }
 
+    pub(crate) fn set_current_stream(&self, description: &str) {
+        let row = &self.imp().current_stream_row;
+        if row.subtitle().as_deref() != Some(description) {
+            row.set_subtitle(description);
+        }
+    }
+
+    pub(crate) fn set_output_status(&self, details: &BadgeDetails) {
+        let status = format!("{}\n{}", details.headline, details.explanation);
+        let row = &self.imp().current_output_status_row;
+        if row.subtitle().as_deref() != Some(status.as_str()) {
+            row.set_subtitle(&status);
+        }
+    }
+
+    pub(crate) fn set_output_device(&self, sink_name: &str, mode: OutputRouteMode) {
+        let imp = self.imp();
+        if imp
+            .playback_device
+            .borrow()
+            .as_ref()
+            .is_some_and(|(name, route)| name == sink_name && *route == mode)
+        {
+            return;
+        }
+        imp.playback_device
+            .replace(Some((sink_name.to_owned(), mode)));
+        self.refresh_device_rows();
+    }
+
+    fn refresh_device_rows(&self) {
+        let imp = self.imp();
+        let state = imp.offset_state.borrow();
+        let offset = format_offset_sink_subtitle(&state.sink_node_name, state.route_mode);
+        let playback = imp.playback_device.borrow();
+        let current = playback
+            .as_ref()
+            .map(|(name, mode)| format_offset_sink_subtitle(name, *mode));
+        for (row, subtitle) in [
+            (&*imp.offset_sink_row, offset.as_str()),
+            (
+                &*imp.current_output_device_row,
+                current.as_deref().unwrap_or(&offset),
+            ),
+        ] {
+            if row.subtitle().as_deref() != Some(subtitle) {
+                row.set_subtitle(subtitle);
+            }
+        }
+    }
+
     pub fn set_strict_bit_perfect(&self, strict: bool) {
         let imp = self.imp();
         if imp.strict_bit_perfect_row.is_active() == strict {
@@ -1569,14 +1632,7 @@ impl HesperSettingsPage {
     /// 语言热切换后刷新包含动态拼接文案的设置行（当前输出设备 + 自动识别路由、HDMI 直通提示、Atmos 渲染器提示）。
     pub fn refresh_dynamic_translations(&self) {
         let imp = self.imp();
-        let (sink_name, mode) = {
-            let st = imp.offset_state.borrow();
-            (st.sink_node_name.clone(), st.route_mode)
-        };
-        let sink_subtitle = format_offset_sink_subtitle(&sink_name, mode);
-        if imp.offset_sink_row.subtitle().as_deref() != Some(sink_subtitle.as_str()) {
-            imp.offset_sink_row.set_subtitle(&sink_subtitle);
-        }
+        self.refresh_device_rows();
         self.set_hdmi_passthrough_supported(imp.hdmi_passthrough_supported.get());
         self.sync_atmos_customization_rows();
     }
@@ -1676,12 +1732,9 @@ impl HesperSettingsPage {
     pub fn apply_offset_state(&self, state: &OffsetState) {
         let imp = self.imp();
         *imp.offset_state.borrow_mut() = state.clone();
+        self.refresh_device_rows();
 
         let prev = imp.suppress_signals.replace(true);
-        let sink_label = format_offset_sink_subtitle(&state.sink_node_name, state.route_mode);
-        if imp.offset_sink_row.subtitle().as_deref() != Some(sink_label.as_str()) {
-            imp.offset_sink_row.set_subtitle(&sink_label);
-        }
         let target_val = f64::from(clamp_offset_ms(state.offset_ms));
         if (imp.offset_spin_row.value() - target_val).abs() > f64::EPSILON {
             imp.offset_spin_row.set_value(target_val);
