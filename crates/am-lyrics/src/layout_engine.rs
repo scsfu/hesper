@@ -118,9 +118,16 @@ pub struct CachedLineVisuals {
     pub main_height: f32,
     pub main_ink_y: (f32, f32),
     /// Visual top of the first wrapped line and visual bottom of the last
-    /// wrapped line.  Unlike the logical layout box this excludes inter-line
-    /// leading, which is the geometry used by the hover background.
+    /// wrapped line. Unlike the logical layout box this excludes inter-line
+    /// leading, which is the geometry used by the hover background for stacked lines.
     pub(crate) main_visual_ink_y: (f32, f32),
+    /// Lazily measured optical ink centroid for single-line main text.
+    pub(crate) main_optical_center: std::cell::OnceCell<f32>,
+    /// Line-group-relative horizontal glyph ink bounds `(min_x, max_x)` for the
+    /// base block (`main` + shown `trans` + shown `roman`), excluding halo padding.
+    pub(crate) visual_ink_x: (f32, f32),
+    /// Line-group-relative horizontal glyph ink bounds for the background vocal line.
+    pub(crate) bg_ink_x: Option<(f32, f32)>,
     pub main_words: Vec<WordUnit>,
     pub main_wave_spans: Vec<WaveWordSpan>,
     pub main_words_built: bool,
@@ -570,23 +577,23 @@ impl LyricsLayoutEngine {
         } else {
             (h_f * 0.036).clamp(18.0, 28.0)
         };
+        let min_wide_pad = (self.main_font_px * LINE_PAD_EM + 4.0).max(20.0);
         self.horizontal_padding = if self.calculator.narrow_fullscreen_layout {
             NARROW_FULLSCREEN_LYRICS_INSET_PX as f32
         } else if immersive_style {
-            (w_f * 0.04).clamp(20.0, 48.0)
+            // `lyrics_slot` already carries the 80px trailing margin in wide mode,
+            // so keep symmetric left/right padding inside the allocated viewport.
+            (w_f * 0.04).clamp(20.0, 48.0).max(min_wide_pad)
         } else if width <= 500 {
             20.0
         } else {
             self.main_font_px.clamp(24.0, 48.0)
         };
-        self.content_width = if immersive_style && !self.calculator.narrow_fullscreen_layout {
-            // ClassicLayout gives the lyric column an 80px trailing inset.
-            // AMLL adds 1em wrapper padding plus 0.2em line padding on both
-            // sides, so the Pango wrap width includes the full 1.2em inset.
-            (w_f - 80.0 - 2.4 * self.main_font_px).max(80.0)
-        } else {
-            (w_f - self.horizontal_padding * 2.0).max(80.0)
-        };
+        let max_pad = ((w_f - 80.0) * 0.5).max(0.0);
+        if !self.calculator.narrow_fullscreen_layout && self.horizontal_padding > max_pad {
+            self.horizontal_padding = max_pad;
+        }
+        self.content_width = (w_f - self.horizontal_padding * 2.0).max(1.0);
 
         if lyrics_changed || self.processed.is_none() {
             self.processed = lyrics.map(|p| ProcessedLyrics::from_parsed(p));
@@ -669,7 +676,7 @@ impl LyricsLayoutEngine {
             main_layout.set_attributes(main_attrs.as_ref());
             main_layout.set_alignment(align);
             main_layout.set_wrap(pango::WrapMode::WordChar);
-            main_layout.set_width((max_w * (pango::SCALE as f32)).round() as i32);
+            main_layout.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
             main_layout.set_text(&line.main_text);
             let (mx0, mx1, main_h, main_ink_y) =
                 measure_layout_bounds(&main_layout, self.main_font_px * 1.15);
@@ -685,6 +692,8 @@ impl LyricsLayoutEngine {
                 };
             let mut raw_min_x = mx0 + main_ink_offset_x;
             let mut raw_max_x = mx1 + main_ink_offset_x;
+            let mut base_ink_x: Option<(f32, f32)> = measure_layout_ink_x(&main_layout)
+                .map(|(x0, x1)| (x0 + main_ink_offset_x, x1 + main_ink_offset_x));
 
             let (trans_layout, trans_h, trans_ink_y) =
                 if show_translations && let Some(ref tr) = line.translation {
@@ -693,11 +702,12 @@ impl LyricsLayoutEngine {
                     l.set_attributes(sub_attrs.as_ref());
                     l.set_alignment(align);
                     l.set_wrap(pango::WrapMode::WordChar);
-                    l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
+                    l.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
                     l.set_text(tr);
                     let (tx0, tx1, th, ty) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
                     raw_min_x = raw_min_x.min(tx0);
                     raw_max_x = raw_max_x.max(tx1);
+                    base_ink_x = union_span(base_ink_x, measure_layout_ink_x(&l));
                     (Some(l), th, Some(ty))
                 } else {
                     (None, 0.0, None)
@@ -710,29 +720,31 @@ impl LyricsLayoutEngine {
                     l.set_attributes(sub_attrs.as_ref());
                     l.set_alignment(align);
                     l.set_wrap(pango::WrapMode::WordChar);
-                    l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
+                    l.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
                     l.set_text(rm);
                     let (rx0, rx1, rh, ry) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
                     raw_min_x = raw_min_x.min(rx0);
                     raw_max_x = raw_max_x.max(rx1);
+                    base_ink_x = union_span(base_ink_x, measure_layout_ink_x(&l));
                     (Some(l), rh, Some(ry))
                 } else {
                     (None, 0.0, None)
                 };
 
-            let (bg_layout, bg_h, bg_ink_y) = if let Some(ref bt) = line.bg_text {
+            let (bg_layout, bg_h, bg_ink_y, bg_local_ink_x) = if let Some(ref bt) = line.bg_text {
                 let l = pango::Layout::new(pango_ctx);
                 l.set_font_description(Some(&bg_desc));
                 l.set_alignment(align);
                 l.set_wrap(pango::WrapMode::WordChar);
-                l.set_width((max_w * (pango::SCALE as f32)).round() as i32);
+                l.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
                 l.set_text(bt);
                 let (bx0, bx1, bh, by) = measure_layout_bounds(&l, self.bg_font_px * 1.15);
                 raw_min_x = raw_min_x.min(bx0);
                 raw_max_x = raw_max_x.max(bx1);
-                (Some(l), bh, Some(by))
+                let bx = measure_layout_ink_x(&l);
+                (Some(l), bh, Some(by), bx)
             } else {
-                (None, 0.0, None)
+                (None, 0.0, None, None)
             };
 
             let base_h = main_h + trans_h + roman_h + line_spacing_pad * 2.0;
@@ -748,12 +760,18 @@ impl LyricsLayoutEngine {
             } else {
                 0.0
             };
+            let visual_ink_x = base_ink_x
+                .map(|(x0, x1)| (x_off + x0, x_off + x1))
+                .unwrap_or((x_off, x_off + max_w));
+            let bg_ink_x = bg_local_ink_x.map(|(x0, x1)| (x_off + x0, x_off + x1));
             let min_x = x_off + raw_min_x.max(-16.0);
             let max_x = x_off + raw_max_x.min(max_w + 16.0);
+            let raw_w = (max_x - min_x).max(0.0);
+            let extra = (40.0 - raw_w).max(0.0) * 0.5;
             let ink_bounds = graphene::Rect::new(
-                min_x - 12.0,
+                min_x - extra - 12.0,
                 -10.0,
-                (max_x - min_x).max(40.0) + 24.0,
+                raw_w + extra * 2.0 + 24.0,
                 base_h + bg_extra_height + 20.0,
             );
 
@@ -763,6 +781,9 @@ impl LyricsLayoutEngine {
                 main_height: main_h,
                 main_ink_y,
                 main_visual_ink_y,
+                main_optical_center: std::cell::OnceCell::new(),
+                visual_ink_x,
+                bg_ink_x,
                 main_words: Vec::new(),
                 main_wave_spans: Vec::new(),
                 main_words_built: false,
@@ -921,6 +942,33 @@ fn glyph_ink_y(ink: &pango::Rectangle) -> (f32, f32) {
         ink.y() as f32 / scale,
         (ink.y() + ink.height()) as f32 / scale,
     )
+}
+
+fn union_span(a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    match (a, b) {
+        (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn measure_layout_ink_x(layout: &pango::Layout) -> Option<(f32, f32)> {
+    let scale = pango::SCALE as f32;
+    let (ink, log) = layout.extents();
+    if ink.width() > 0 {
+        Some((
+            (ink.x() as f32) / scale,
+            ((ink.x() + ink.width()) as f32) / scale,
+        ))
+    } else if log.width() > 0 {
+        Some((
+            (log.x() as f32) / scale,
+            ((log.x() + log.width()) as f32) / scale,
+        ))
+    } else {
+        None
+    }
 }
 
 fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32, (f32, f32)) {
@@ -1498,5 +1546,28 @@ mod tests {
             assert!(engine.ensure_measured(&context, 800, 600, Some(&lyrics), true, true));
             assert_eq!(engine.cached_lines.len(), engine.anims.len());
         });
+    }
+
+    #[test]
+    fn wide_content_width_uses_symmetric_padding_without_double_margin() {
+        let context = pango::Context::new();
+        let mut engine = LyricsLayoutEngine::default();
+        for (col_w, page_w, page_h) in [(404, 880, 800), (624, 1280, 800), (976, 1920, 1080)] {
+            engine.set_narrow_fullscreen_layout(false);
+            engine.set_fullscreen_size(page_w, page_h);
+            engine.ensure_measured(&context, col_w, page_h - 136, None, true, true);
+            let h_pad = engine.horizontal_padding;
+            let right_edge = h_pad + engine.content_width;
+            let right_margin = col_w as f32 - right_edge;
+            assert!(
+                (h_pad - right_margin).abs() < 0.01,
+                "col_w={col_w}: left_pad={h_pad} must equal right_margin={right_margin}"
+            );
+            let min_pill_pad = engine.main_font_px * LINE_PAD_EM;
+            assert!(
+                h_pad >= min_pill_pad + 3.9,
+                "col_w={col_w}: h_pad={h_pad} must fit hover pill pad {min_pill_pad}"
+            );
+        }
     }
 }

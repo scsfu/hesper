@@ -782,6 +782,150 @@ mod controls_box_imp {
     }
 }
 
+mod meta_row_layout_imp {
+    use super::*;
+
+    const META_ROW_SPACING: i32 = 6;
+
+    /// Horizontally lays out `[icon, label]` with spacing `6`, shifting the icon
+    /// vertically to match the label's visible Pango `ink_rect` center (same optical
+    /// formula as `player_bar::OpticalCenterLayout`).
+    #[derive(Default)]
+    pub struct MetaRowLayout {
+        pub last_dy: Cell<f32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for MetaRowLayout {
+        const NAME: &'static str = "HesperMetaRowLayout";
+        type Type = super::MetaRowLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for MetaRowLayout {}
+
+    impl LayoutManagerImpl for MetaRowLayout {
+        fn measure(
+            &self,
+            widget: &gtk::Widget,
+            orientation: gtk::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let mut min_sum = 0;
+            let mut nat_sum = 0;
+            let mut count = 0;
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                if c.should_layout() {
+                    let (mn, nt, _, _) = c.measure(orientation, for_size);
+                    if orientation == gtk::Orientation::Horizontal {
+                        if count > 0 {
+                            min_sum += META_ROW_SPACING;
+                            nat_sum += META_ROW_SPACING;
+                        }
+                        min_sum += mn;
+                        nat_sum += nt;
+                    } else {
+                        min_sum = min_sum.max(mn);
+                        nat_sum = nat_sum.max(nt);
+                    }
+                    count += 1;
+                }
+                child = c.next_sibling();
+            }
+            (min_sum, nat_sum, -1, -1)
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let Some(first) = widget.first_child() else {
+                return;
+            };
+            let icon = first
+                .downcast_ref::<gtk::Image>()
+                .filter(|img| img.should_layout());
+            let label_widget = if first.is::<gtk::Image>() {
+                first.next_sibling()
+            } else {
+                Some(first.clone())
+            };
+            let Some(label_widget) = label_widget.filter(WidgetExt::should_layout) else {
+                if let Some(icon) = icon {
+                    let (_, iw, _, _) = icon.measure(gtk::Orientation::Horizontal, height);
+                    let (_, ih, _, _) = icon.measure(gtk::Orientation::Vertical, iw);
+                    let y = (height - ih) as f32 * 0.5;
+                    let tr = gsk::Transform::new().translate(&graphene::Point::new(0.0, y));
+                    icon.allocate(iw, ih, -1, Some(tr));
+                }
+                return;
+            };
+
+            let (icon_w, icon_h) = if let Some(icon) = icon {
+                let (_, iw, _, _) = icon.measure(gtk::Orientation::Horizontal, height);
+                let (_, ih, _, _) = icon.measure(gtk::Orientation::Vertical, iw);
+                (iw.max(0), ih.max(0))
+            } else {
+                (0, 0)
+            };
+            let label_x = if icon.is_some() {
+                icon_w + META_ROW_SPACING
+            } else {
+                0
+            };
+            let label_w = (width - label_x).max(0);
+            let label_h = height;
+
+            // Allocate the label first so `layout_offsets()` and extents reflect
+            // the final allocated size before vertically centering the icon.
+            if label_x > 0 {
+                let tr =
+                    gsk::Transform::new().translate(&graphene::Point::new(label_x as f32, 0.0));
+                label_widget.allocate(label_w, label_h, -1, Some(tr));
+            } else {
+                label_widget.allocate(label_w, label_h, -1, None);
+            }
+
+            let dy = label_widget
+                .downcast_ref::<gtk::Label>()
+                .map_or(0.0, crate::player_bar::compute_pango_optical_dy);
+            self.last_dy.set(dy);
+
+            if let Some(icon) = icon {
+                let icon_cy = if let Some(label) = label_widget.downcast_ref::<gtk::Label>() {
+                    let (_, off_y) = label.layout_offsets();
+                    let (ink, _) = label.layout().extents();
+                    if ink.height() > 0 {
+                        off_y as f32
+                            + (ink.y() as f32 + ink.height() as f32 * 0.5)
+                                / gtk::pango::SCALE as f32
+                    } else {
+                        height as f32 * 0.5
+                    }
+                } else {
+                    height as f32 * 0.5
+                };
+                let y = icon_cy - icon_h as f32 * 0.5;
+                let tr = gsk::Transform::new().translate(&graphene::Point::new(0.0, y));
+                icon.allocate(icon_w, icon_h, -1, Some(tr));
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct MetaRowLayout(ObjectSubclass<meta_row_layout_imp::MetaRowLayout>)
+        @extends gtk::LayoutManager;
+}
+
+impl MetaRowLayout {
+    #[cfg(test)]
+    pub(super) fn last_dy(&self) -> f32 {
+        self.imp().last_dy.get()
+    }
+}
+
 glib::wrapper! {
     pub struct HesperControlsBox(ObjectSubclass<controls_box_imp::HesperControlsBox>)
         @extends gtk::Box, gtk::Widget,
@@ -1164,6 +1308,9 @@ mod imp {
                     >()));
                 }
             }
+            for row in [&*self.artist_row, &*self.album_row] {
+                row.set_layout_manager(Some(glib::Object::new::<MetaRowLayout>()));
+            }
             let body = self.body_box.imp();
             body.cover.set(Some(&*self.cover_frame));
             body.metadata.set(Some(&*self.meta_text_box));
@@ -1446,6 +1593,16 @@ impl HesperLyricsPage {
         lv.set_narrow_fullscreen_layout(self.is_narrow());
         self.imp().lyrics_slot.append(lv);
         self.apply_offset();
+    }
+
+    #[allow(dead_code)] // Wired by HesperWindow::set_long_title_scroll on integration.
+    pub(crate) fn set_long_title_scroll(&self, enabled: bool) {
+        self.imp().title_badge_row.set_scroll_enabled(enabled);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn long_title_scroll(&self) -> bool {
+        self.imp().title_badge_row.is_scroll_enabled()
     }
 
     pub fn set_action_sender(&self, tx: async_channel::Sender<UiAction>) {
@@ -4790,5 +4947,70 @@ mod tests {
             RevealTimerAction::Arm(CONTROLS_IDLE_HIDE_DELAY_MS)
         );
         assert!(st.is_revealed());
+    }
+
+    #[test]
+    fn meta_icons_optically_center_with_label_ink_and_title_scroll_toggles() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let page = HesperLyricsPage::new();
+            let imp = page.imp();
+            assert!(page.long_title_scroll());
+
+            let mut snap = playing_snapshot("optical-meta");
+            snap.current_track.as_mut().unwrap().title =
+                "Very Long Symphony Title For Scroll Toggle ".repeat(6);
+            page.bind_snapshot(&snap);
+            page.set_has_lyrics(true);
+            page.prepare_for_window_size(1280, 800);
+            let host = gtk::Window::builder().child(&page).build();
+            host.present();
+
+            for (artist, album) in [
+                ("Artist Name", "Album Title"),
+                ("gyjpq Melody", "Symphony gjpqy"),
+                ("周杰伦", "十一月的萧邦"),
+            ] {
+                snap.current_track.as_mut().unwrap().artist = artist.to_string();
+                snap.current_track.as_mut().unwrap().album = album.to_string();
+                page.bind_snapshot(&snap);
+                page.allocate(1280, 800, -1, None);
+
+                for (row, icon, label) in [
+                    (&*imp.artist_row, &*imp.artist_icon, &*imp.subtitle_label),
+                    (&*imp.album_row, &*imp.album_icon, &*imp.album_label),
+                ] {
+                    let lm = row
+                        .layout_manager()
+                        .and_downcast::<MetaRowLayout>()
+                        .expect("MetaRowLayout on meta row");
+                    let expected_dy = crate::player_bar::compute_pango_optical_dy(label);
+                    assert!((lm.last_dy() - expected_dy).abs() <= 0.05);
+
+                    let icon_b = icon.compute_bounds(row).unwrap();
+                    let label_b = label.compute_bounds(row).unwrap();
+                    let (ink, _) = label.layout().extents();
+                    let (_, off_y) = label.layout_offsets();
+                    let ink_mid = label_b.y()
+                        + off_y as f32
+                        + (ink.y() as f32 + ink.height() as f32 * 0.5) / gtk::pango::SCALE as f32;
+                    assert!(
+                        (icon_b.center().y() - ink_mid).abs() <= 0.6,
+                        "artist={artist} album={album}: icon_cy={} ink_mid={ink_mid}",
+                        icon_b.center().y()
+                    );
+                    assert_eq!(label_b.x() - icon_b.x() - icon_b.width(), 6.0);
+                }
+            }
+
+            page.set_long_title_scroll(false);
+            assert!(!page.long_title_scroll());
+            assert!(!imp.title_badge_row.is_scrolling());
+            assert_eq!(imp.title_badge_row.distance(), 0.0);
+
+            page.set_long_title_scroll(true);
+            assert!(page.long_title_scroll());
+            host.close();
+        });
     }
 }

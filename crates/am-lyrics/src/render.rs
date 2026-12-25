@@ -716,6 +716,7 @@ pub(crate) fn capture_lyrics_foreground(
                 anim,
                 h_pad,
                 content_w,
+                viewport_bounds.width(),
                 engine.main_font_px,
                 has_duet,
                 hover_intensity,
@@ -844,6 +845,7 @@ fn capture_single_line_group(
     anim: &LineAnimEntry,
     h_pad: f32,
     content_w: f32,
+    viewport_w: f32,
     main_font_px: f32,
     has_duet: bool,
     hover_intensity: f32,
@@ -964,28 +966,22 @@ fn capture_single_line_group(
         colors,
         track_ink,
     );
-    // Preserve the full extent of stacked groups. A short second row
-    // must not disappear into the padding of a heavier first one.
-    // Keep the capsule anchored to the layout's first/last visual rows. Word
-    // sweep and floating emphasis change glyph opacity/position every frame,
-    // but must not make the hit target wobble with an individual word.
+    // Preserve the full extent of stacked groups. For single-line lyrics use
+    // the lazily cached optical ink centroid so Latin, descenders (g/j/p/q/y),
+    // and CJK/Japanese glyphs center symmetrically inside the capsule without
+    // per-frame readback or word-lift wobble.
+    let stacked = bg_visible
+        || (show_translations && (cached.trans_layout.is_some() || cached.roman_layout.is_some()));
     let (top, bottom) = cached.main_visual_ink_y;
-    // Use the first line's cap-height top and the last line's visual bottom as
-    // the optical span. A small, fixed descender allowance keeps `g/y/p/q/j`
-    // from making the lower pill edge look tighter than the upper edge without
-    // letting animated word motion move the entire capsule.
-    let has_descender = line.main_text.chars().any(|ch| {
-        matches!(
-            ch,
-            'g' | 'j' | 'p' | 'q' | 'y' | 'G' | 'J' | 'P' | 'Q' | 'Y'
-        )
-    });
-    let descender_allowance = if has_descender {
-        (main_font_px * 0.005).clamp(0.25, 0.5)
+    let main_y_correction = if track_ink && !stacked && cached.main_layout.line_count() == 1 {
+        let center = *cached
+            .main_optical_center
+            .get_or_init(|| optical_center(cached).unwrap_or((top + bottom) * 0.5));
+        center - (top + bottom) * 0.5
     } else {
         0.0
     };
-    ink.include(cur_y, (top, bottom + descender_allowance));
+    ink.include(cur_y + main_y_correction, (top, bottom));
     cur_y += cached.main_height;
 
     // 翻译与音译副行（位于同一 Screen 混合通道内，保持柔和次要层次）
@@ -1048,17 +1044,17 @@ fn capture_single_line_group(
             anchor_y,
             main_scale,
         );
-        let visual_x = scaled_ink_x(
-            (
-                cached.ink_bounds.x() + 12.0,
-                cached.ink_bounds.x() + cached.ink_bounds.width() - 12.0,
-            ),
-            anchor_x,
-            main_scale,
-        );
+        let (base_x0, base_x1) = cached.visual_ink_x;
+        let (raw_x0, raw_x1) = if bg_visible && let Some((bx0, bx1)) = cached.bg_ink_x {
+            (base_x0.min(bx0), base_x1.max(bx1))
+        } else {
+            (base_x0, base_x1)
+        };
+        let visual_x = scaled_ink_x((raw_x0, raw_x1), anchor_x, main_scale);
         let hover_rect = compute_hover_pill_rect(
             h_pad,
             content_w,
+            viewport_w,
             draw_y,
             anim.current_height,
             main_font_px,
@@ -1134,10 +1130,43 @@ fn scaled_ink_x((left, right): (f32, f32), anchor: f32, scale: f32) -> (f32, f32
     )
 }
 
+/// Measure uniform glyph coverage once per hovered layout, before applying
+/// karaoke opacity or shadows. A short descender should carry only its share
+/// of the visual weight. No renderer round trip or per-frame pixel readback.
+fn optical_center(cached: &CachedLineVisuals) -> Option<f32> {
+    let snapshot = gtk::Snapshot::new();
+    snapshot.append_layout(&cached.main_layout, &gdk::RGBA::WHITE);
+    let node = snapshot.to_node()?;
+    let bounds = node.bounds();
+    let x = bounds.x().floor();
+    let y = bounds.y().floor();
+    let w = (bounds.x() + bounds.width() - x).ceil() as i32;
+    let h = (bounds.y() + bounds.height() - y).ceil() as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, w, h).ok()?;
+    let cr = gtk::cairo::Context::new(&surface).ok()?;
+    cr.translate(f64::from(-x), f64::from(-y));
+    node.draw(&cr);
+    drop(cr);
+    let stride = surface.stride() as usize;
+    let pixels = surface.data().ok()?;
+    let mut weight = 0.0_f64;
+    let mut moment = 0.0_f64;
+    for (row_idx, row) in pixels.chunks_exact(stride).enumerate() {
+        let sum: f64 = row.iter().take(w as usize).map(|&a| f64::from(a)).sum();
+        weight += sum;
+        moment += sum * (row_idx as f64 + 0.5);
+    }
+    (weight > 0.0).then_some(y + (moment / weight) as f32)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_hover_pill_rect(
     viewport_x: f32,
     content_w: f32,
+    viewport_w: f32,
     draw_y: f32,
     current_height: f32,
     main_font_px: f32,
@@ -1146,25 +1175,29 @@ fn compute_hover_pill_rect(
     ink_left: f32,
     ink_right: f32,
 ) -> graphene::Rect {
-    // Match AMLL's symmetric 0.4em vertical padding. The horizontal extent is
-    // fit-content based on the widest rendered line and is capped to the lyric
-    // viewport, instead of painting a full-width capsule for short lyrics.
+    // Match AMLL's symmetric 0.4em vertical padding. Expand horizontally and
+    // symmetrically around the actual visual ink [ink_left, ink_right], capped
+    // safely inside the viewport edges so neither left-aligned nor right-aligned
+    // duet lines collapse padding on one side or clip against the viewport.
     let desired_v_pad = main_font_px * LINE_PAD_EM;
     let avail_top = (ink_top - draw_y).max(4.0);
     let avail_bot = (draw_y + current_height - ink_bottom).max(4.0);
     let v_pad = desired_v_pad.min(avail_top).min(avail_bot);
     let pad_x = desired_v_pad.max(8.0);
-    let visual_width = (ink_right - ink_left).max(1.0);
-    let width = (visual_width + 2.0 * pad_x).min(content_w);
-    let x = if width >= content_w {
-        viewport_x
-    } else {
-        (viewport_x + ink_left - pad_x).clamp(viewport_x, viewport_x + content_w - width)
-    };
+    let edge_guard = (viewport_x * 0.15).clamp(4.0, 12.0).min(viewport_w * 0.05);
+    let safe_left = edge_guard;
+    let safe_right = (viewport_w - edge_guard).max(safe_left + 1.0);
+    let text_left = viewport_x + ink_left;
+    let text_right = viewport_x + ink_right;
+    let max_sym_pad = ((text_left - safe_left).min(safe_right - text_right)).max(0.0);
+    let eff_pad_x = pad_x.min(max_sym_pad);
+    let x = (text_left - eff_pad_x).max(safe_left);
+    let right = (text_right + eff_pad_x).min(safe_right);
+    let _ = content_w;
     graphene::Rect::new(
         x,
         ink_top - v_pad,
-        width,
+        (right - x).max(1.0),
         ink_bottom - ink_top + 2.0 * v_pad,
     )
 }
@@ -1850,6 +1883,7 @@ mod tests {
             let rect = compute_hover_pill_rect(
                 36.0,
                 500.0,
+                572.0,
                 draw_y,
                 current_height,
                 main_font_px,
@@ -1863,6 +1897,12 @@ mod tests {
             assert!(
                 (top_pad - bot_pad).abs() <= 0.5,
                 "CJK hover pill top pad ({top_pad}) must equal bottom pad ({bot_pad}) at scale {main_scale}"
+            );
+            let left_pad = 36.0 - rect.x();
+            let right_pad = (rect.x() + rect.width()) - (36.0 + 120.0);
+            assert!(
+                (left_pad - right_pad).abs() <= 0.5,
+                "hover pill left pad ({left_pad}) must equal right pad ({right_pad}) at scale {main_scale}"
             );
             assert!(
                 rect.y() >= draw_y - 0.01
@@ -1887,6 +1927,7 @@ mod tests {
         let rect = compute_hover_pill_rect(
             36.0,
             500.0,
+            572.0,
             draw_y,
             total_h,
             main_font_px,
@@ -1981,6 +2022,7 @@ mod tests {
                             anim,
                             engine.horizontal_padding,
                             engine.content_width,
+                            width as f32,
                             engine.main_font_px,
                             false,
                             1.0,
@@ -1994,12 +2036,13 @@ mod tests {
                         )
                         .unwrap();
                         let rect = group.hover_pill.unwrap().bounds();
+                        // Capsule must stay strictly inside the viewport (never clipped).
+                        assert!(
+                            rect.x() >= 4.0 - 0.01
+                                && rect.x() + rect.width() <= width as f32 - 3.99,
+                            "width {width} idx {idx} active {active}: pill {rect:?} clipped viewport"
+                        );
                         if narrow {
-                            assert!(rect.x() >= engine.horizontal_padding - 0.01);
-                            assert!(
-                                rect.x() + rect.width()
-                                    <= width as f32 - engine.horizontal_padding + 0.01
-                            );
                             if idx == 0 {
                                 assert!(rect.width() < engine.content_width - 1.0);
                             }
@@ -2029,13 +2072,189 @@ mod tests {
                                 });
                         let top = rows.next().unwrap() as f32;
                         let bottom = rows.next_back().unwrap() as f32 + 1.0;
-                        // The capsule follows the first/last visual row edges,
-                        // while word sweep may move individual glyphs. Verify
-                        // the rasterized group remains inside that symmetric
-                        // geometry without reverting to a per-frame ink
-                        // centroid correction.
-                        assert!(top >= rect.y() - 1.0);
-                        assert!(bottom <= rect.y() + rect.height() + 1.0);
+                        let mut min_col = width;
+                        let mut max_col = 0i32;
+                        for row in pixels.chunks_exact(stride) {
+                            for (x, &alpha) in row.iter().take(width as usize).enumerate() {
+                                if alpha >= 12 {
+                                    min_col = min_col.min(x as i32);
+                                    max_col = max_col.max(x as i32 + 1);
+                                }
+                            }
+                        }
+                        // Symmetric horizontal padding around visible ink (exact at rest;
+                        // active emphasize word scale may expand the first/last glyph by a few px).
+                        let left_pad = min_col as f32 - rect.x();
+                        let right_pad = (rect.x() + rect.width()) - max_col as f32;
+                        let h_tol = if active { 4.5 } else { 2.5 };
+                        assert!(
+                            (left_pad - right_pad).abs() <= h_tol,
+                            "width {width} idx {idx} active {active}: asymmetric hover pill horizontal pad left={left_pad} right={right_pad} (tol={h_tol}) rect={rect:?} ink_x=({min_col},{max_col})"
+                        );
+                        // Verify optical vertical centroid stays centered on resting lines
+                        // and within the word-float lift allowance while actively singing.
+                        if [5, 6, 0, 7].contains(&idx) {
+                            assert_eq!(cached.main_layout.line_count(), 1);
+                            let mut weight = 0.0_f64;
+                            let mut moment = 0.0_f64;
+                            for (y, row) in pixels.chunks_exact(stride).enumerate() {
+                                let alpha: f64 =
+                                    row.iter().take(width as usize).map(|&a| f64::from(a)).sum();
+                                weight += alpha;
+                                moment += alpha * (y as f64 + 0.5);
+                            }
+                            let offset = (moment / weight) as f32 - rect.center().y();
+                            let tol = if active {
+                                engine.main_font_px * 0.12
+                            } else {
+                                1.0
+                            };
+                            assert!(
+                                offset.abs() <= tol,
+                                "width {width} idx {idx} active {active}: optical vertical offset {offset} (tol={tol})"
+                            );
+                        }
+                        assert!(top >= rect.y() - 1.5);
+                        assert!(bottom <= rect.y() + rect.height() + 1.5);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn duet_right_aligned_lines_keep_symmetric_margin_and_never_clip() {
+        crate::run_gtk_test(|| {
+            let mut engine = LyricsLayoutEngine::default();
+            let context =
+                crate::LyricsView::new(Arc::new(am_core::AtomicClockStore::new())).pango_context();
+            let lyrics = Arc::new(
+                crate::parse_ttml(
+                    "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'>\
+                     <head><metadata>\
+                       <ttm:agent type='person' xml:id='v1'/>\
+                       <ttm:agent type='person' xml:id='v2'/>\
+                     </metadata></head>\
+                     <body><div>\
+                       <p begin='0s' end='4s' ttm:agent='v1'>Left singer opening phrase</p>\
+                       <p begin='4s' end='8s' ttm:agent='v2'>Oh</p>\
+                       <p begin='8s' end='14s' ttm:agent='v2'>Right singer long line that definitely must wrap before reaching the right viewport edge safely</p>\
+                       <p begin='14s' end='18s' ttm:agent='v2'>中文对唱右对齐测试</p>\
+                     </div></body></tt>",
+                )
+                .unwrap(),
+            );
+            let mut colors = build_lyrics_color_set(&DynamicPalette::default_dark(), true);
+            colors.glow_strength = 0.0;
+
+            for (width, height, narrow) in [
+                (500, 800, true),
+                (740, 900, true),
+                (880, 800, false),
+                (1280, 800, false),
+                (1920, 1080, false),
+            ] {
+                let col_w = if narrow {
+                    width
+                } else {
+                    width - (width as f32 * 0.45).round() as i32 - 80
+                };
+                engine.set_narrow_fullscreen_layout(narrow);
+                engine.set_fullscreen_size(if narrow { width } else { col_w + 80 }, height);
+                engine.ensure_measured(
+                    &context,
+                    col_w,
+                    height - if narrow { 154 } else { 136 },
+                    Some(&lyrics),
+                    true,
+                    true,
+                );
+                let proc_lyrics = engine.processed.as_ref().unwrap();
+                assert!(proc_lyrics.has_duet_line);
+                assert!(!proc_lyrics.lines[0].is_duet_right);
+                assert!(proc_lyrics.lines[1].is_duet_right);
+                assert!(proc_lyrics.lines[2].is_duet_right);
+                assert!(proc_lyrics.lines[3].is_duet_right);
+
+                // Symmetric left/right horizontal margin inside the lyric viewport.
+                let h_pad = engine.horizontal_padding;
+                assert!(
+                    (h_pad + engine.content_width - (col_w as f32 - h_pad)).abs() < 0.01,
+                    "col_w={col_w} h_pad={h_pad} content_w={}",
+                    engine.content_width
+                );
+
+                for idx in [0, 1, 2, 3] {
+                    let line = &proc_lyrics.lines[idx];
+                    let cached = &engine.cached_lines[idx];
+                    for active in [false, true] {
+                        let anim = &mut engine.anims[idx];
+                        anim.is_active = active;
+                        anim.hover_alpha = 1.0;
+                        anim.pos_y.set_position(40.0);
+                        anim.main_scale
+                            .set_position(if active { 100.0 } else { 97.0 });
+                        anim.current_height = cached.base_height;
+                        let group = capture_single_line_group(
+                            line,
+                            cached,
+                            anim,
+                            h_pad,
+                            engine.content_width,
+                            col_w as f32,
+                            engine.main_font_px,
+                            true,
+                            1.0,
+                            true,
+                            true,
+                            true,
+                            false,
+                            false,
+                            true,
+                            &colors,
+                        )
+                        .unwrap();
+                        let rect = group.hover_pill.unwrap().bounds();
+                        assert!(
+                            rect.x() >= 4.0 - 0.01
+                                && rect.x() + rect.width() <= col_w as f32 - 3.99,
+                            "col_w={col_w} narrow={narrow} idx={idx} active={active}: hover pill {rect:?} out of bounds"
+                        );
+                        let mut surface =
+                            gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, col_w, 500)
+                                .unwrap();
+                        group
+                            .sharp
+                            .draw(&gtk::cairo::Context::new(&surface).unwrap());
+                        let stride = surface.stride() as usize;
+                        let pixels = surface.data().unwrap();
+                        let mut min_col = col_w;
+                        let mut max_col = 0i32;
+                        for row in pixels.chunks_exact(stride) {
+                            for (x, &alpha) in row.iter().take(col_w as usize).enumerate() {
+                                if alpha >= 12 {
+                                    min_col = min_col.min(x as i32);
+                                    max_col = max_col.max(x as i32 + 1);
+                                }
+                            }
+                        }
+                        assert!(
+                            min_col >= (h_pad - 2.5).floor() as i32,
+                            "col_w={col_w} idx={idx} active={active}: min_col={min_col} < h_pad={h_pad}"
+                        );
+                        assert!(
+                            max_col <= (col_w as f32 - h_pad + 2.5).ceil() as i32,
+                            "col_w={col_w} idx={idx} active={active}: max_col={max_col} > right_edge={}",
+                            col_w as f32 - h_pad
+                        );
+                        if line.is_duet_right {
+                            let left_pad = min_col as f32 - rect.x();
+                            let right_pad = (rect.x() + rect.width()) - max_col as f32;
+                            assert!(
+                                (left_pad - right_pad).abs() <= 2.5,
+                                "col_w={col_w} idx={idx} active={active}: duet hover pill asymmetric left={left_pad} right={right_pad}"
+                            );
+                        }
                     }
                 }
             }

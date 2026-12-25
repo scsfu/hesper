@@ -1763,13 +1763,12 @@ button.hesper-lyrics-bottom-side > image {
 
 .hesper-lyrics-track-title {
   font-size: 22px;
-  font-weight: 600;
+  font-weight: 700;
   color: var(--hesper-lyric-active, white);
 }
 
 .hesper-lyrics-meta-icon {
   color: alpha(var(--hesper-lyric-active, white), 0.40);
-  transform: translateY(1px);
 }
 
 .hesper-lyrics-track-subtitle {
