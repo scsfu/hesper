@@ -2057,7 +2057,14 @@ mod tests {
                         }
                         let left_pad = min_col as f32 - rect.x();
                         let right_pad = (rect.x() + rect.width()) - max_col as f32;
-                        let h_tol = if active { 4.5 } else { 2.5 };
+                        // At rest horizontal padding is strictly symmetric; while active,
+                        // AMLL's 1.12x emphasize word scale can expand one side past the
+                        // resting ink bounds by a fraction of the font size.
+                        let h_tol = if active {
+                            (engine.main_font_px * 0.14).max(4.5)
+                        } else {
+                            2.5
+                        };
                         assert!(
                             (left_pad - right_pad).abs() <= h_tol,
                             "width {width} idx {idx} active {active}: asymmetric hover pill horizontal pad left={left_pad} right={right_pad} (tol={h_tol}) rect={rect:?} ink_x=({min_col},{max_col})"
