@@ -61,7 +61,6 @@ pub struct GlyphTexture {
 pub struct CharUnit {
     pub layout: pango::Layout,
     pub glyph_tex: Option<GlyphTexture>,
-    pub(crate) ink_y: (f32, f32),
     pub x_left: f32,
     pub y_top: f32,
     pub width: f32,
@@ -77,7 +76,6 @@ pub struct CharUnit {
 pub struct WordUnit {
     pub layout: pango::Layout,
     pub glyph_tex: Option<GlyphTexture>,
-    pub(crate) ink_y: (f32, f32),
     pub x_left: f32,
     pub y_top: f32,
     pub width: f32,
@@ -117,12 +115,6 @@ pub struct CachedLineVisuals {
     pub(crate) main_ink_offset_x: f32,
     pub main_height: f32,
     pub main_ink_y: (f32, f32),
-    /// Visual top of the first wrapped line and visual bottom of the last
-    /// wrapped line. Unlike the logical layout box this excludes inter-line
-    /// leading, which is the geometry used by the hover background for stacked lines.
-    pub(crate) main_visual_ink_y: (f32, f32),
-    /// Lazily measured optical ink centroid for single-line main text.
-    pub(crate) main_optical_center: std::cell::OnceCell<f32>,
     /// Line-group-relative horizontal glyph ink bounds `(min_x, max_x)` for the
     /// base block (`main` + shown `trans` + shown `roman`), excluding halo padding.
     pub(crate) visual_ink_x: (f32, f32),
@@ -581,9 +573,10 @@ impl LyricsLayoutEngine {
         self.horizontal_padding = if self.calculator.narrow_fullscreen_layout {
             NARROW_FULLSCREEN_LYRICS_INSET_PX as f32
         } else if immersive_style {
-            // `lyrics_slot` already carries the 80px trailing margin in wide mode,
-            // so keep symmetric left/right padding inside the allocated viewport.
-            (w_f * 0.04).clamp(20.0, 48.0).max(min_wide_pad)
+            // Match AMLL's `--lyric-line-padding-x: 1em` (`lyric-player.module.css:296`)
+            // inside `lyrics_slot` (`SPlayer-Next` `ClassicLayout.vue:76` `pr-20` = 80px),
+            // giving total right outer margin = `80px + 1em`.
+            self.main_font_px.max(min_wide_pad)
         } else if width <= 500 {
             20.0
         } else {
@@ -680,7 +673,6 @@ impl LyricsLayoutEngine {
             main_layout.set_text(&line.main_text);
             let (mx0, mx1, main_h, main_ink_y) =
                 measure_layout_bounds(&main_layout, self.main_font_px * 1.15);
-            let main_visual_ink_y = measure_first_last_ink_y(&main_layout, main_ink_y);
             let main_ink_offset_x =
                 if self.calculator.narrow_fullscreen_layout && align == pango::Alignment::Left {
                     // Align the visible glyph edge with the cover, accounting for
@@ -780,8 +772,6 @@ impl LyricsLayoutEngine {
                 main_ink_offset_x,
                 main_height: main_h,
                 main_ink_y,
-                main_visual_ink_y,
-                main_optical_center: std::cell::OnceCell::new(),
                 visual_ink_x,
                 bg_ink_x,
                 main_words: Vec::new(),
@@ -991,29 +981,6 @@ fn measure_layout_bounds(layout: &pango::Layout, min_h: f32) -> (f32, f32, f32, 
     (min_x, max_x, h, ink_y)
 }
 
-fn measure_first_last_ink_y(layout: &pango::Layout, fallback: (f32, f32)) -> (f32, f32) {
-    let mut iter = layout.iter();
-    let mut first_top = None;
-    let mut last_bottom = None;
-    loop {
-        let Some(_) = iter.line_readonly() else {
-            break;
-        };
-        let (ink, logical) = iter.line_extents();
-        let rect = if ink.height() > 0 { ink } else { logical };
-        let (top, bottom) = glyph_ink_y(&rect);
-        first_top.get_or_insert(top);
-        last_bottom = Some(bottom);
-        if !iter.next_line() {
-            break;
-        }
-    }
-    match (first_top, last_bottom) {
-        (Some(top), Some(bottom)) if bottom > top => (top, bottom),
-        _ => fallback,
-    }
-}
-
 fn extract_visual_lines(layout: &pango::Layout) -> Vec<VisualLineMetrics> {
     let mut out = Vec::new();
     let mut iter = layout.iter();
@@ -1163,7 +1130,7 @@ fn build_word_units(
             word_layout.set_font_description(Some(font_desc));
             word_layout.set_width(-1);
             word_layout.set_text(&full_text[c_start..c_end]);
-            let (w_ink, w_log) = word_layout.extents();
+            let (_w_ink, w_log) = word_layout.extents();
             let word_baseline = (word_layout.iter().baseline() as f32) / scale;
             let word_height = ((w_log.height() as f32) / scale).max(1.0);
             let word_y_top = vline.baseline_y - word_baseline;
@@ -1203,7 +1170,7 @@ fn build_word_units(
                     char_layout.set_font_description(Some(font_desc));
                     char_layout.set_width(-1);
                     char_layout.set_text(&full_text[abs_s..abs_e]);
-                    let (c_ink, c_log) = char_layout.extents();
+                    let (_c_ink, c_log) = char_layout.extents();
                     let char_baseline = (char_layout.iter().baseline() as f32) / scale;
                     let char_height = ((c_log.height() as f32) / scale).max(1.0);
                     let char_y_top = vline.baseline_y - char_baseline;
@@ -1228,7 +1195,6 @@ fn build_word_units(
 
                     unit_emp_chars.push(CharUnit {
                         layout: char_layout,
-                        ink_y: glyph_ink_y(&c_ink),
                         glyph_tex: None,
                         x_left: cx_left,
                         y_top: char_y_top,
@@ -1255,7 +1221,6 @@ fn build_word_units(
 
             words.push(WordUnit {
                 layout: word_layout,
-                ink_y: glyph_ink_y(&w_ink),
                 glyph_tex: None,
                 x_left,
                 y_top: word_y_top,
@@ -1473,7 +1438,9 @@ mod tests {
         }
         engine.set_narrow_fullscreen_layout(false);
         assert!(engine.ensure_measured(&context, 879, 600, None, true, true));
-        assert!((engine.horizontal_padding - 35.16).abs() < 0.001);
+        // Wide immersive mode uses AMLL's `1em` horizontal padding (`48 * 600 / 1080`).
+        let expected_em = 48.0 * 600.0 / 1080.0;
+        assert!((engine.horizontal_padding - expected_em).abs() < 0.001);
     }
 
     #[test]
@@ -1564,6 +1531,11 @@ mod tests {
                 "col_w={col_w}: left_pad={h_pad} must equal right_margin={right_margin}"
             );
             let min_pill_pad = engine.main_font_px * LINE_PAD_EM;
+            assert!(
+                (h_pad - engine.main_font_px).abs() < 0.001,
+                "col_w={col_w}: h_pad={h_pad} must match AMLL 1em={}",
+                engine.main_font_px
+            );
             assert!(
                 h_pad >= min_pill_pad + 3.9,
                 "col_w={col_w}: h_pad={h_pad} must fit hover pill pad {min_pill_pad}"

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use am_core::{
-    AudioClockReader, BitPerfectBadge, DynamicPalette, NonBitPerfectReason, PlaybackControlState,
-    PlaybackError, PlaybackSnapshot, PlaybackState, RepeatMode,
+    AudioClockReader, AudioQualityPriority, BitPerfectBadge, DynamicPalette, NonBitPerfectReason,
+    PlaybackControlState, PlaybackError, PlaybackSnapshot, PlaybackState, RepeatMode,
 };
 use am_lyrics::layout_engine::FULLSCREEN_SPLIT_WIDTH as NARROW_LYRICS_WIDTH;
 use am_lyrics::view::LyricsRenderLayer;
@@ -22,10 +22,10 @@ use libadwaita as adw;
 use libadwaita::prelude::AnimationExt;
 
 use crate::artwork::HesperArtworkFrame;
-use crate::badges::{describe_badge, describe_playback_error};
+use crate::badges::{BadgeDetails, describe_badge, describe_playback_error};
 use crate::player_bar::{
-    SourceQuality, apply_quality_badge, repeat_mode_icon_name, repeat_mode_tooltip,
-    shuffle_tooltip, volume_icon_name,
+    SourceQuality, TrackQualityState, apply_quality_badge, repeat_mode_icon_name,
+    repeat_mode_tooltip, shuffle_tooltip, volume_icon_name,
 };
 use crate::seek::{SeekScaleController, SmoothClockSampler};
 use crate::window::UiAction;
@@ -1119,7 +1119,10 @@ mod imp {
         pub menu_capabilities: Cell<TrackMenuCapabilities>,
         pub quality_label_slot_a: Cell<bool>,
         pub last_quality_text: RefCell<String>,
+        pub track_quality_state: RefCell<Option<TrackQualityState>>,
         pub(super) decoded_source: RefCell<Option<SourceQuality>>,
+        pub resolved_tier: Cell<Option<AudioQualityPriority>>,
+        pub last_badge_details: RefCell<Option<BadgeDetails>>,
         pub last_nonzero_volume: Cell<f32>,
         pub narrow: Cell<bool>,
         pub user_wants_lyrics: Cell<bool>,
@@ -1248,7 +1251,10 @@ mod imp {
                 menu_capabilities: Cell::new(TrackMenuCapabilities::none()),
                 quality_label_slot_a: Cell::new(true),
                 last_quality_text: RefCell::new("Idle".to_string()),
+                track_quality_state: RefCell::new(None),
                 decoded_source: RefCell::new(None),
+                resolved_tier: Cell::new(None),
+                last_badge_details: RefCell::new(None),
                 last_nonzero_volume: Cell::new(1.0),
                 narrow: Cell::new(false),
                 user_wants_lyrics: Cell::new(true),
@@ -2334,6 +2340,51 @@ impl HesperLyricsPage {
         imp.quality_label_stack.queue_allocate();
     }
 
+    /// 更新全屏歌词页当前曲目临时音质档位状态，与 `HesperPlayerBar::set_track_quality_state` 保持一致。
+    pub fn set_track_quality_state(&self, state: Option<&TrackQualityState>) {
+        let imp = self.imp();
+        let previous = imp.track_quality_state.replace(state.cloned());
+        // While switching, the active option describes the request, not the stream.
+        imp.resolved_tier.set(state.and_then(|next| {
+            if next.switching {
+                previous
+                    .filter(|old| old.track_id == next.track_id)
+                    .and(imp.resolved_tier.get())
+            } else {
+                next.options
+                    .iter()
+                    .find(|option| option.active)
+                    .map(|option| option.tier)
+            }
+        }));
+        self.refresh_quality_badge();
+    }
+
+    fn refresh_quality_badge(&self) {
+        let imp = self.imp();
+        let details = imp
+            .last_badge_details
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| describe_badge(&BitPerfectBadge::Inactive));
+        let resolved = imp
+            .track_quality_state
+            .borrow()
+            .as_ref()
+            .filter(|s| imp.current_track_id.borrow().as_ref() == Some(&s.track_id))
+            .and(imp.resolved_tier.get())
+            .map(SourceQuality::Tier);
+        let decoded = imp.decoded_source.borrow();
+        let source = decoded.as_ref().or(resolved.as_ref());
+        let label = apply_quality_badge(
+            &imp.quality_badge_button,
+            &imp.quality_icon,
+            source,
+            &details,
+        );
+        self.update_quality_badge_text_smooth(label);
+    }
+
     /// 配置 `⋮` 更多菜单已接通的能力集合（未接通项自动隐藏，绝不展示空壳按钮）。
     pub fn set_track_menu_capabilities(&self, capabilities: TrackMenuCapabilities) {
         self.imp().menu_capabilities.set(capabilities);
@@ -2970,14 +3021,8 @@ impl HesperLyricsPage {
         } else {
             describe_badge(&snap.badge)
         };
-        let decoded = imp.decoded_source.borrow();
-        let label = apply_quality_badge(
-            &imp.quality_badge_button,
-            &imp.quality_icon,
-            decoded.as_ref(),
-            &details,
-        );
-        self.update_quality_badge_text_smooth(label);
+        imp.last_badge_details.replace(Some(details));
+        self.refresh_quality_badge();
 
         imp.suppress_signals.set(prev);
     }
@@ -5010,6 +5055,130 @@ mod tests {
             page.set_long_title_scroll(true);
             assert!(page.long_title_scroll());
             host.close();
+        });
+    }
+
+    #[test]
+    fn quality_badge_falls_back_to_resolved_atmos_tier_in_lockstep_with_player_bar() {
+        use crate::player_bar::{HesperPlayerBar, TrackQualityOption};
+
+        crate::run_gtk_test(|| {
+            let page = HesperLyricsPage::new();
+            let bar = HesperPlayerBar::new();
+
+            // Incomplete snapshot (no decoded channels, neutral badge) for an Atmos track.
+            let mut snap = PlaybackSnapshot {
+                state: PlaybackState::Playing,
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: "atmos-track".into(),
+                    title: "Spatial Song".into(),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    codec: "UNKNOWN".into(),
+                    sample_rate_hz: 0,
+                    bit_depth: 0,
+                    channels: 0,
+                    duration_ms: 200_000,
+                }),
+                badge: BitPerfectBadge::Inactive,
+                ..Default::default()
+            };
+            let mut state = TrackQualityState {
+                track_id: "other-track".into(),
+                options: vec![TrackQualityOption {
+                    tier: AudioQualityPriority::DolbyAtmos,
+                    available: true,
+                    active: true,
+                    detail: Some("Dolby Atmos".into()),
+                }],
+                ..Default::default()
+            };
+
+            // Track ID mismatch: neither bar nor lyrics page may borrow another track's tier.
+            page.bind_snapshot(&snap);
+            bar.bind_snapshot(&snap);
+            page.set_track_quality_state(Some(&state));
+            bar.set_track_quality_state(Some(&state));
+            assert_eq!(page.quality_badge_text(), am_core::tr("Audio"));
+            assert_eq!(page.quality_badge_text(), bar.compact_badge_text());
+
+            // Matching TrackQualityState resolves Atmos immediately without decoded details.
+            state.track_id = "atmos-track".into();
+            page.set_track_quality_state(Some(&state));
+            bar.set_track_quality_state(Some(&state));
+            assert_eq!(page.quality_badge_text(), "Atmos");
+            assert_eq!(page.quality_badge_text(), bar.compact_badge_text());
+            assert!(page.imp().quality_icon.is_visible());
+            assert_eq!(
+                page.imp().quality_icon.icon_name().as_deref(),
+                Some("hesper-dolby-atmos-symbolic")
+            );
+            assert_eq!(page.imp().quality_icon.pixel_size(), 14);
+
+            // While switching, the requested option must not overwrite the resolved Atmos tier.
+            state.switching = true;
+            state.options[0].tier = AudioQualityPriority::Lossless48k;
+            page.set_track_quality_state(Some(&state));
+            bar.set_track_quality_state(Some(&state));
+            assert_eq!(page.quality_badge_text(), "Atmos");
+            assert_eq!(page.quality_badge_text(), bar.compact_badge_text());
+
+            // Repeated incomplete snapshot without decoded metadata keeps Atmos (never regresses to Audio).
+            page.bind_snapshot(&snap);
+            bar.bind_snapshot(&snap);
+            assert_eq!(page.quality_badge_text(), "Atmos");
+            assert_eq!(page.quality_badge_text(), bar.compact_badge_text());
+
+            // Decoded stream metadata takes precedence over resolved_tier.
+            let track = snap.current_track.as_mut().unwrap();
+            track.codec = "ALAC".into();
+            track.sample_rate_hz = 96_000;
+            track.channels = 2;
+            page.bind_snapshot(&snap);
+            bar.bind_snapshot(&snap);
+            assert_eq!(page.quality_badge_text(), "Hi-Res");
+            assert_eq!(page.quality_badge_text(), bar.compact_badge_text());
+
+            // Track switch clears decoded_source and ignores the previous track's resolved tier.
+            let next_snap = PlaybackSnapshot {
+                state: PlaybackState::Playing,
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: "next-track".into(),
+                    title: "Next".into(),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    codec: "UNKNOWN".into(),
+                    sample_rate_hz: 0,
+                    bit_depth: 0,
+                    channels: 0,
+                    duration_ms: 180_000,
+                }),
+                badge: BitPerfectBadge::Inactive,
+                ..Default::default()
+            };
+            page.bind_snapshot(&next_snap);
+            bar.bind_snapshot(&next_snap);
+            assert_eq!(page.quality_badge_text(), am_core::tr("Audio"));
+            assert_eq!(page.quality_badge_text(), bar.compact_badge_text());
+
+            // Atmos fallback works even if set_track_quality_state arrived before bind_snapshot.
+            let next_state = TrackQualityState {
+                track_id: "next-track".into(),
+                options: vec![TrackQualityOption {
+                    tier: AudioQualityPriority::DolbyAtmos,
+                    available: true,
+                    active: true,
+                    detail: None,
+                }],
+                ..Default::default()
+            };
+            page.set_active_track_id(Some("next-track"));
+            page.set_track_quality_state(Some(&next_state));
+            bar.set_track_quality_state(Some(&next_state));
+            page.bind_snapshot(&next_snap);
+            bar.bind_snapshot(&next_snap);
+            assert_eq!(page.quality_badge_text(), "Atmos");
+            assert_eq!(page.quality_badge_text(), bar.compact_badge_text());
         });
     }
 }
