@@ -1571,6 +1571,9 @@ mod tests {
                     <p begin='8s' end='12s' ttm:agent='{singer}'>一二三四五六七八九十一二三四五六七八九十</p>\
                     </div></body></tt>"
                 )).unwrap());
+                // Match LyricsView::set_lyrics. A new fixture can reuse the
+                // previous allocation, which is also the layout cache key.
+                engine.invalidate_lyrics();
                 for (width, height, column, solo_w, duet_w) in [
                     (1600, 1000, 800, 693.333, 595.556),
                     (1280, 800, 624, 538.667, 462.844),

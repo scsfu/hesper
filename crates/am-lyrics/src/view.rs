@@ -37,11 +37,24 @@ use crate::timeline::{
 };
 use crate::ttml::ParsedLyrics;
 
-// AMLL base/scroll.ts ends a wheel burst after 150 ms, then allows
-// auto-alignment after another 500 ms. One frame-clock deadline covers both.
+// AMLL base/scroll.ts ends a wheel burst after 150 ms. An explicit
+// pointer exit ends browsing immediately and only needs the alignment delay.
 const WHEEL_IDLE_TIMEOUT_US: i64 = 150_000;
 const AUTO_ALIGN_RESUME_DELAY_US: i64 = 500_000;
 const BRIGHTNESS_WINDOW_LINES: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LyricFollow {
+    Playback,
+    Browsing,
+    ReturningAt(i64),
+}
+
+impl LyricFollow {
+    fn awaiting_return(self) -> bool {
+        matches!(self, Self::ReturningAt(_))
+    }
+}
 
 fn scroll_pixels(unit: gdk::ScrollUnit, dy: f64) -> f64 {
     // Chromium on Linux delivers one detent as 120 DOM_DELTA_PIXEL units
@@ -177,10 +190,9 @@ mod imp {
         pub(super) max_scroll: Cell<f64>,
         pub(super) focal_top_y: Cell<f64>,
         pub(super) focal_anchor_offset: Cell<f64>,
-        pub(super) resume_follow_at_us: Cell<Option<i64>>,
+        pub(super) follow: Cell<LyricFollow>,
 
         pub(super) pointer_y: Cell<Option<f64>>,
-        pub(super) hover_idle: Cell<bool>,
         pub(super) hover_intensity: Cell<f32>,
         pub(super) hovered_line: Cell<Option<usize>>,
         pub(super) transition_until_us: Cell<i64>,
@@ -225,10 +237,9 @@ mod imp {
                 max_scroll: Cell::new(0.0),
                 focal_top_y: Cell::new(0.0),
                 focal_anchor_offset: Cell::new(0.0),
-                resume_follow_at_us: Cell::new(None),
+                follow: Cell::new(LyricFollow::Playback),
 
                 pointer_y: Cell::new(None),
-                hover_idle: Cell::new(false),
                 hover_intensity: Cell::new(0.0),
                 hovered_line: Cell::new(None),
                 transition_until_us: Cell::new(0),
@@ -339,8 +350,7 @@ mod imp {
             // Hiding the slot can remove it from hit testing without a leave
             // event. Clear pointer feedback before the next map.
             self.pointer_y.set(None);
-            self.hover_idle.set(false);
-            if self.resume_follow_at_us.take().is_some() {
+            if self.follow.replace(LyricFollow::Playback) != LyricFollow::Playback {
                 self.scroll_offset.set(0.0);
             }
             self.hover_intensity.set(0.0);
@@ -744,7 +754,7 @@ impl LyricsView {
         imp.interlude_dots.borrow_mut().clear_interlude(true);
         imp.clock_tracker.borrow_mut().reset();
         imp.scroll_offset.set(0.0);
-        imp.resume_follow_at_us.set(None);
+        imp.follow.set(LyricFollow::Playback);
         imp.hovered_line.set(None);
         imp.last_effective_ms.set(0.0);
         imp.last_tick_mono_us.set(None);
@@ -856,7 +866,7 @@ impl LyricsView {
             // frame its active line, surrounding blur, and intro dots.
             timeline.sync(now_ms.max(0.0) as u64, true);
         }
-        if imp.resume_follow_at_us.get().is_none() {
+        if imp.follow.get() == LyricFollow::Playback {
             imp.focus_ctrl.borrow_mut().reset();
         }
         imp.interlude_dots.borrow_mut().clear_interlude(true);
@@ -1102,8 +1112,14 @@ impl LyricsView {
         let hit = viewport_y.and_then(|y| imp.engine.borrow().hit_test(y).map(|(idx, _)| idx));
         let hovering = viewport_y.is_some();
         let entered_or_left = imp.pointer_y.replace(viewport_y).is_some() != hovering;
-        let was_idle = imp.hover_idle.replace(false);
-        if imp.hovered_line.replace(hit) != hit || entered_or_left || was_idle {
+        if entered_or_left && imp.follow.get() != LyricFollow::Playback {
+            imp.follow.set(if hovering {
+                LyricFollow::Browsing
+            } else {
+                LyricFollow::ReturningAt(glib::monotonic_time() + AUTO_ALIGN_RESUME_DELAY_US)
+            });
+        }
+        if imp.hovered_line.replace(hit) != hit || entered_or_left {
             self.sync_tick_state();
             self.queue_foreground();
         }
@@ -1112,8 +1128,7 @@ impl LyricsView {
     fn reading_target(&self) -> f32 {
         // The manual scroll anchor may outlive the pointer. Only actual
         // hover keeps lyrics clear, so leaving starts the fade immediately.
-        let imp = self.imp();
-        f32::from(imp.pointer_y.get().is_some() && !imp.hover_idle.get())
+        f32::from(self.imp().pointer_y.get().is_some())
     }
 
     fn handle_scroll_delta(&self, unit: gdk::ScrollUnit, dy: f64) {
@@ -1126,10 +1141,13 @@ impl LyricsView {
             return;
         };
         if !lyrics.is_unsynced {
-            imp.hover_idle.set(false);
-            imp.resume_follow_at_us.set(Some(
-                glib::monotonic_time() + WHEEL_IDLE_TIMEOUT_US + AUTO_ALIGN_RESUME_DELAY_US,
-            ));
+            imp.follow.set(if imp.pointer_y.get().is_some() {
+                LyricFollow::Browsing
+            } else {
+                LyricFollow::ReturningAt(
+                    glib::monotonic_time() + WHEEL_IDLE_TIMEOUT_US + AUTO_ALIGN_RESUME_DELAY_US,
+                )
+            });
         }
         drop(engine);
 
@@ -1152,7 +1170,7 @@ impl LyricsView {
         let hit = imp.engine.borrow().hit_test(viewport_y);
         if let Some((_idx, target_ms)) = hit {
             imp.scroll_offset.set(0.0);
-            imp.resume_follow_at_us.set(None);
+            imp.follow.set(LyricFollow::Playback);
             // The line carries lyric time. The player expects audio time.
             self.emit_seek_requested(
                 target_ms.saturating_add_signed(-i64::from(imp.offset_ms.get())),
@@ -1192,7 +1210,7 @@ impl LyricsView {
                     && (anims_moving
                         || hover_moving
                         || interlude_moving
-                        || imp.resume_follow_at_us.get().is_some()
+                        || imp.follow.get().awaiting_return()
                         || in_transition))
                 || bg_animating);
 
@@ -1252,18 +1270,13 @@ impl LyricsView {
         let bg_changed = imp.render_background.get()
             && imp.fluid_bg.borrow_mut().step(dt_secs, now_us, is_playing);
 
-        // A stationary pointer (or a missed leave) must not hold the manual
-        // anchor or a fully sharp foreground forever. Keep its coordinates
-        // so another wheel burst can re-arm hover without a motion event.
-        let resume_follow = imp
-            .resume_follow_at_us
-            .get()
-            .is_some_and(|deadline| now_us >= deadline);
+        // Browsing has no deadline. The frame clock only needs to stay
+        // awake for a pending return or unfinished animations when paused.
+        let resume_follow =
+            matches!(imp.follow.get(), LyricFollow::ReturningAt(deadline) if now_us >= deadline);
         if resume_follow {
-            imp.resume_follow_at_us.set(None);
+            imp.follow.set(LyricFollow::Playback);
             imp.scroll_offset.set(0.0);
-            imp.hover_idle.set(imp.pointer_y.get().is_some());
-            imp.hovered_line.set(None);
         }
 
         // 4. 推进时间线并在状态变化或长间隔恢复时刷新排版目标
@@ -1326,10 +1339,7 @@ impl LyricsView {
 
         let hover_moved = imp.hover_intensity.get() != prev_hover;
         // Rows move under a stationary pointer during scrolling and follow.
-        if !is_unsynced
-            && !imp.hover_idle.get()
-            && let Some(y) = imp.pointer_y.get()
-        {
+        if !is_unsynced && let Some(y) = imp.pointer_y.get() {
             let hit = imp.engine.borrow().hit_test(y).map(|(idx, _)| idx);
             imp.hovered_line.set(hit);
         }
@@ -1410,7 +1420,7 @@ impl LyricsView {
             || hover_moved
             || hover_pending
             || bg_still_animating
-            || imp.resume_follow_at_us.get().is_some()
+            || imp.follow.get().awaiting_return()
             || glib::monotonic_time() < imp.transition_until_us.get()
         {
             glib::ControlFlow::Continue
@@ -1528,7 +1538,7 @@ impl LyricsView {
             &snap,
             line_count,
             FocusResolveFlags {
-                is_auto_align_suspended: imp.resume_follow_at_us.get().is_some(),
+                is_auto_align_suspended: imp.follow.get() != LyricFollow::Playback,
                 has_bottom_content: false,
                 can_display_interlude,
             },
@@ -1830,7 +1840,7 @@ mod tests {
             let received = Rc::clone(&requested);
             view.connect_seek_requested(move |ms| received.set(Some(ms)));
             view.handle_pointer_motion(Some(320.0));
-            assert_eq!(imp.resume_follow_at_us.get(), None);
+            assert_eq!(imp.follow.get(), LyricFollow::Playback);
             view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 1.0);
             let scroll = imp.scroll_offset.get();
             assert!(scroll > 0.0);
@@ -1843,7 +1853,7 @@ mod tests {
             drop(engine);
             view.handle_click(click_y);
             assert_eq!(requested.get(), Some(8000));
-            assert_eq!(imp.resume_follow_at_us.get(), None);
+            assert_eq!(imp.follow.get(), LyricFollow::Playback);
             assert_eq!(imp.scroll_offset.get(), 0.0);
             imp.timeline.borrow_mut().sync(8000, true);
             view.sync_timeline_and_layout(LayoutReason::Seek, true, 8000.0);
@@ -1892,8 +1902,26 @@ mod tests {
             wait_for_frame(&|| imp.hover_intensity.get() == 1.0);
             view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 1.0);
             assert_eq!(imp.scroll_offset.get(), 120.0);
+            let hold_until = glib::monotonic_time() + 1_050_000;
+            wait_for_frame(&|| {
+                glib::monotonic_time() >= hold_until && imp.tick_id.borrow().is_none()
+            });
+            assert_eq!(imp.follow.get(), LyricFollow::Browsing);
+            assert_eq!(
+                imp.scroll_offset.get(),
+                120.0,
+                "hover must hold the manual anchor"
+            );
+            assert_eq!(imp.hover_intensity.get(), 1.0);
             assert_eq!(depth(&view), Depth::default());
+            let before_leave = glib::monotonic_time();
             view.clear_pointer_hover();
+            let LyricFollow::ReturningAt(deadline) = imp.follow.get() else {
+                panic!("leaving must schedule a return");
+            };
+            assert!(
+                (before_leave + 500_000..=glib::monotonic_time() + 500_000).contains(&deadline)
+            );
             assert_eq!(
                 view.reading_target(),
                 0.0,
@@ -1902,9 +1930,10 @@ mod tests {
             wait_for_frame(&|| imp.hover_intensity.get() < 0.8);
             assert!(imp.hover_intensity.get() > 0.0);
             assert!(!depth(&view).radii.is_empty());
-            assert!(imp.resume_follow_at_us.get().is_some());
+            view.clear_pointer_hover();
+            assert_eq!(imp.follow.get(), LyricFollow::ReturningAt(deadline));
             assert_eq!(imp.scroll_offset.get(), 120.0);
-            wait_for_frame(&|| imp.resume_follow_at_us.get().is_none());
+            wait_for_frame(&|| imp.follow.get() == LyricFollow::Playback);
             wait_for_frame(&|| imp.tick_id.borrow().is_none());
             assert_eq!(imp.scroll_offset.get(), 0.0);
             assert_eq!(imp.hover_intensity.get(), 0.0);
@@ -1915,43 +1944,62 @@ mod tests {
     }
 
     #[test]
-    fn inactive_depth_settles_after_paused_scroll_and_rapid_hover_reversal() {
+    fn non_hover_scroll_waits_for_wheel_idle_and_alignment_delay() {
         crate::run_gtk_test(|| {
             let (window, view) = mapped_paused_view();
             let imp = view.imp();
-            view.handle_pointer_motion(Some(0.0));
             view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 1.0);
-            let first_deadline = imp.resume_follow_at_us.get().unwrap();
-            wait_for_frame(&|| imp.hover_intensity.get() == 1.0);
+            let LyricFollow::ReturningAt(first_deadline) = imp.follow.get() else {
+                panic!("a scroll without hover must schedule a return");
+            };
+            wait_for_frame(&|| imp.engine.borrow().anims[0].pos_y.position() < 240.0);
             let before_scroll = glib::monotonic_time();
             view.handle_scroll_delta(gdk::ScrollUnit::Surface, -0.5);
             assert_eq!(imp.scroll_offset.get(), 119.5);
-            let deadline = imp.resume_follow_at_us.get().unwrap();
-            assert!(deadline > first_deadline && deadline >= before_scroll + 650_000);
+            let LyricFollow::ReturningAt(deadline) = imp.follow.get() else {
+                panic!("the last scroll must update the return deadline");
+            };
+            assert!(deadline > first_deadline);
+            assert!(
+                (before_scroll + 650_000..=glib::monotonic_time() + 650_000).contains(&deadline)
+            );
             view.handle_scroll_delta(gdk::ScrollUnit::Surface, 0.0);
-            assert_eq!(imp.resume_follow_at_us.get(), Some(deadline));
-            // Even without leave, the last wheel input starts a bounded
-            // cooldown. Paused views must keep ticking through the return.
+            assert_eq!(imp.follow.get(), LyricFollow::ReturningAt(deadline));
             let previous = imp.engine.borrow().anims[0].pos_y.position();
-            wait_for_frame(&|| imp.resume_follow_at_us.get().is_none());
+            wait_for_frame(&|| imp.follow.get() == LyricFollow::Playback);
             let engine = imp.engine.borrow();
             assert!(engine.anims[0].pos_y.is_moving());
             assert!(engine.anims[0].pos_y.target() > previous);
             drop(engine);
             assert_eq!(imp.scroll_offset.get(), 0.0);
-            wait_for_frame(&|| imp.hover_intensity.get() < 0.8);
+            assert_eq!(imp.hover_intensity.get(), 0.0);
+            window.close();
+        });
+    }
+
+    #[test]
+    fn reentering_before_return_preserves_scroll_and_reverses_the_depth_fade() {
+        crate::run_gtk_test(|| {
+            let (window, view) = mapped_paused_view();
+            let imp = view.imp();
+            view.handle_pointer_motion(Some(0.0));
             view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 0.25);
-            assert_eq!(view.reading_target(), 1.0);
             wait_for_frame(&|| imp.hover_intensity.get() > 0.9);
             view.clear_pointer_hover();
+            let LyricFollow::ReturningAt(deadline) = imp.follow.get() else {
+                panic!("missing return delay");
+            };
             wait_for_frame(&|| imp.hover_intensity.get() < 0.6);
-            wait_for_frame(&|| imp.resume_follow_at_us.get().is_none());
             view.handle_pointer_motion(Some(0.0));
-            wait_for_frame(&|| imp.tick_id.borrow().is_none());
+            assert_eq!(imp.follow.get(), LyricFollow::Browsing);
+            wait_for_frame(&|| glib::monotonic_time() > deadline && imp.tick_id.borrow().is_none());
+            assert_eq!(imp.scroll_offset.get(), 30.0);
             assert_eq!(imp.hover_intensity.get(), 1.0);
             view.clear_pointer_hover();
+            wait_for_frame(&|| imp.follow.get() == LyricFollow::Playback);
             wait_for_frame(&|| imp.tick_id.borrow().is_none());
             assert_eq!(imp.hover_intensity.get(), 0.0);
+            assert_eq!(imp.scroll_offset.get(), 0.0);
             assert_eq!(imp.last_effective_ms.get(), 2000.0);
             window.close();
         });
@@ -2148,7 +2196,7 @@ mod tests {
             assert_eq!(depth(&view), Depth::default());
             view.handle_pointer_motion(Some(48.0));
             view.handle_scroll_delta(gdk::ScrollUnit::Wheel, 1.0);
-            assert_eq!(view.imp().resume_follow_at_us.get(), None);
+            assert_eq!(view.imp().follow.get(), LyricFollow::Playback);
             assert_eq!(depth(&view), Depth::default());
         });
     }
