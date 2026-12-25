@@ -16,8 +16,8 @@ template $HesperPlayerBar: Gtk.Box {
       vexpand: true;
       valign: fill;
       margin-top: 7;
-      margin-start: 24;
-      margin-end: 24;
+      margin-start: 15;
+      margin-end: 15;
       styles ["hesper-player-bar-row"]
 
       // 左栏：52×52 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
@@ -25,6 +25,7 @@ template $HesperPlayerBar: Gtk.Box {
       Gtk.Box track_trigger_slot {
         hexpand: true;
         valign: center;
+        margin-start: 5;
 
         Gtk.Button open_lyrics_button {
           tooltip-text: "Open / Close Fullscreen Lyrics";
@@ -150,12 +151,13 @@ template $HesperPlayerBar: Gtk.Box {
         orientation: horizontal;
         halign: end;
         valign: center;
-        spacing: 6;
+        spacing: 0;
 
         Gtk.Box time_display_box {
           orientation: horizontal;
           spacing: 3;
           valign: center;
+          margin-end: 18;
           styles ["hesper-time-display"]
 
           Gtk.Label position_label {
@@ -181,6 +183,7 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Audio Quality & Bit-Perfect Controls";
           focus-on-click: false;
           valign: center;
+          margin-end: 9;
           styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
           child: Gtk.Box {

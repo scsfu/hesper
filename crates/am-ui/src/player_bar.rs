@@ -1233,17 +1233,22 @@ impl HesperPlayerBar {
         imp.shuffle_button.set_visible(!compact);
         imp.repeat_button.set_visible(!compact);
 
-        let margin = 24;
-        imp.main_row_box.set_margin_start(margin);
-        imp.main_row_box.set_margin_end(margin);
+        let side_btn_px = if compact { 32 } else { 34 };
+        let play_btn_px = if compact { 38 } else { 42 };
+        let icon_pad = (side_btn_px - 16) / 2;
+        let visual_gap = icon_pad * 2;
+        let outer_margin = 24 - icon_pad;
+        imp.main_row_box.set_margin_start(outer_margin);
+        imp.main_row_box.set_margin_end(outer_margin);
+        imp.track_trigger_slot.set_margin_start(icon_pad - 4);
         imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
         imp.transport_buttons_box
             .set_spacing(if compact { 4 } else { 10 });
-        imp.controls_right_box
-            .set_spacing(if compact { 4 } else { 6 });
+        imp.controls_right_box.set_spacing(0);
+        imp.time_display_box
+            .set_margin_end(if show_quality { visual_gap } else { icon_pad });
+        imp.quality_menu_button.set_margin_end(icon_pad);
 
-        let side_btn_px = if compact { 32 } else { 34 };
-        let play_btn_px = if compact { 38 } else { 42 };
         imp.prev_button.set_size_request(side_btn_px, side_btn_px);
         imp.next_button.set_size_request(side_btn_px, side_btn_px);
         imp.volume_menu_button
@@ -1613,8 +1618,8 @@ mod tests {
 
                 let btn_b = btn.compute_bounds(&bar).unwrap();
                 assert!(
-                    (btn_b.height() - 24.0).abs() <= 0.5,
-                    "{case}: expected 24px capsule height, got {}px",
+                    (btn_b.height() - 22.0).abs() <= 0.5,
+                    "{case}: expected 22px capsule height, got {}px",
                     btn_b.height()
                 );
 
@@ -1645,7 +1650,7 @@ mod tests {
                 }
                 assert!(
                     (ink_center_in_btn - capsule_center).abs() <= 0.5,
-                    "{case}: ink center ({ink_center_in_btn}) must match 24px capsule center ({capsule_center})"
+                    "{case}: ink center ({ink_center_in_btn}) must match 22px capsule center ({capsule_center})"
                 );
             };
 
@@ -1864,6 +1869,106 @@ mod tests {
                         && (right_cy - center_cy).abs() <= 1.0
                         && (left_cy - right_cy).abs() <= 1.0,
                     "h={bar_height}: three zones must be strictly collinear (left={left_cy}, center={center_cy}, right={right_cy})"
+                );
+            }
+            win.close();
+        });
+    }
+
+    #[test]
+    fn player_bar_has_equal_right_visual_gaps_and_symmetric_end_margins() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let win = gtk::Window::new();
+            let bar = HesperPlayerBar::new();
+            bar.set_position_ms(45_000, 226_000);
+            win.set_child(Some(&bar));
+            win.set_default_size(1200, 85);
+            win.present();
+
+            let ctx = glib::MainContext::default();
+            let drain = || {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            };
+            drain();
+
+            let imp = bar.imp();
+            let find_image = |root: &gtk::Widget| {
+                let mut stack = vec![root.clone()];
+                while let Some(node) = stack.pop() {
+                    if node.is::<gtk::Image>() {
+                        return Some(node);
+                    }
+                    let mut child = node.first_child();
+                    while let Some(c) = child {
+                        stack.push(c.clone());
+                        child = c.next_sibling();
+                    }
+                }
+                None
+            };
+
+            for (width, compact, show_extras, expected_gap) in [
+                (1200, false, true, 18.0_f32),
+                (1000, true, true, 16.0_f32),
+                (500, true, false, 16.0_f32),
+            ] {
+                bar.set_layout(compact, show_extras, show_extras);
+                drain();
+                let _ = bar.measure(gtk::Orientation::Horizontal, -1);
+                let _ = bar.measure(gtk::Orientation::Vertical, width);
+                bar.allocate(width, 85, -1, None);
+
+                let glyph_rect = |img: &gtk::Widget| {
+                    let b = img.compute_bounds(&bar).unwrap();
+                    let size = 16.0_f32;
+                    let cx = b.center().x();
+                    let cy = b.center().y();
+                    gtk::graphene::Rect::new(cx - size * 0.5, cy - size * 0.5, size, size)
+                };
+                let art_b = imp.artwork_frame.compute_bounds(&bar).unwrap();
+                let time_b = imp.time_display_box.compute_bounds(&bar).unwrap();
+                let quality_b = imp.quality_menu_button.compute_bounds(&bar).unwrap();
+                let vol_btn = imp.volume_menu_button.first_child().expect("vol button");
+                let vol_icon = find_image(&vol_btn).expect("vol icon");
+                let vol_icon_b = glyph_rect(&vol_icon);
+                let queue_b = imp.queue_drawer_button.compute_bounds(&bar).unwrap();
+                let queue_icon =
+                    find_image(imp.queue_drawer_button.upcast_ref()).expect("queue icon");
+                let queue_icon_b = glyph_rect(&queue_icon);
+
+                let gap_vol_queue = queue_icon_b.x() - (vol_icon_b.x() + vol_icon_b.width());
+                if show_extras {
+                    let gap_time_quality = quality_b.x() - (time_b.x() + time_b.width());
+                    let gap_quality_vol = vol_icon_b.x() - (quality_b.x() + quality_b.width());
+                    assert!(
+                        (gap_time_quality - expected_gap).abs() <= 0.5
+                            && (gap_quality_vol - expected_gap).abs() <= 0.5
+                            && (gap_vol_queue - expected_gap).abs() <= 0.5,
+                        "w={width} compact={compact}: visual gaps must all equal {expected_gap}px (got time->qual={gap_time_quality}, qual->vol={gap_quality_vol}, vol->queue={gap_vol_queue})"
+                    );
+                } else {
+                    assert!(
+                        (gap_vol_queue - expected_gap).abs() <= 0.5,
+                        "w={width} compact={compact}: vol->queue gap must equal {expected_gap}px (got {gap_vol_queue})"
+                    );
+                }
+
+                let left_margin = art_b.x();
+                let right_margin = width as f32 - (queue_icon_b.x() + queue_icon_b.width());
+                assert!(
+                    (left_margin - right_margin).abs() <= 0.5,
+                    "w={width} compact={compact}: left cover margin ({left_margin}) must match right queue icon margin ({right_margin})"
+                );
+                let art_top = art_b.y() - 7.0;
+                let art_bottom = 85.0 - (art_b.y() + art_b.height());
+                let queue_top = queue_b.y() - 7.0;
+                let queue_bottom = 85.0 - (queue_b.y() + queue_b.height());
+                assert!(
+                    (art_top - art_bottom).abs() <= 0.5 && (queue_top - queue_bottom).abs() <= 0.5,
+                    "w={width}: top/bottom margins must be symmetric (art={art_top}/{art_bottom}, queue={queue_top}/{queue_bottom})"
                 );
             }
             win.close();

@@ -722,6 +722,69 @@ mod tests {
             let first = songs.first_child().and_downcast::<gtk::ListBox>().unwrap();
             assert!(first.row_at_index(2).is_some() && first.row_at_index(3).is_none());
             assert!(first.next_sibling().is_some());
+            // Verify song rows enforce single-line ellipsis, zero blank star indent,
+            // and no redundant standalone trailing play button.
+            let song_row = first.row_at_index(0).unwrap();
+            let header = song_row.first_child().unwrap();
+            let prefix_box = header.first_child().unwrap();
+            let first_prefix = prefix_box.first_child().unwrap();
+            assert!(
+                !first_prefix.has_css_class("hesper-track-star"),
+                "search song row must not prepend a blank star indent"
+            );
+            let mut title_box = prefix_box.next_sibling();
+            while let Some(node) = title_box {
+                if node.has_css_class("title") {
+                    title_box = Some(node);
+                    break;
+                }
+                title_box = node.next_sibling();
+            }
+            let title_label = title_box
+                .and_then(|b| b.first_child())
+                .and_downcast::<gtk::Label>()
+                .expect("song row title label");
+            assert!(title_label.is_single_line_mode());
+            assert!(!title_label.wraps());
+            assert_eq!(title_label.lines(), 1);
+            assert_eq!(title_label.ellipsize(), gtk::pango::EllipsizeMode::End);
+            let mut suffix_stack = vec![header.last_child().unwrap()];
+            while let Some(node) = suffix_stack.pop() {
+                if let Ok(btn) = node.clone().downcast::<gtk::Button>() {
+                    assert_ne!(
+                        btn.icon_name().as_deref(),
+                        Some("media-playback-start-symbolic"),
+                        "search song row must not have redundant trailing play button"
+                    );
+                }
+                let mut child = node.first_child();
+                while let Some(c) = child {
+                    suffix_stack.push(c.clone());
+                    child = c.next_sibling();
+                }
+            }
+            // Long titles in search song rows must never wrap to 2 lines and distort row height.
+            let long_items = vec![
+                SearchResultItem {
+                    title: "Very Long Song Title That Must Ellipsize On One Single Line Without Wrapping Across Left And Right Columns".into(),
+                    ..item(Song, "long-0")
+                },
+                SearchResultItem {
+                    title: "Short".into(),
+                    ..item(Song, "short-1")
+                },
+            ];
+            let test_list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .css_classes(["hesper-search-results"])
+                .build();
+            win.append_catalog_result_rows(&test_list, &long_items, UiAction::OpenLibraryItem);
+            test_list.allocate(400, 300, -1, None);
+            assert_eq!(
+                test_list.row_at_index(0).unwrap().height(),
+                test_list.row_at_index(1).unwrap().height(),
+                "long and short song rows must share exact height"
+            );
             while rx.try_recv().is_ok() {}
             first.row_at_index(0).unwrap().activate();
             assert!(matches!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(hit)) if hit.id == "0"));

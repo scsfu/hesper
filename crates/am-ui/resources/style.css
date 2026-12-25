@@ -285,20 +285,28 @@ preferencespage.hesper-settings-preferences-page list.boxed-list > row.expander 
   margin: 0;
 }
 
+.hesper-window row.combo popover > arrow,
 .hesper-window row.combo popover > contents {
-  padding: 6px;
-  border-radius: 14px;
   background-color: var(--hesper-menu-bg, rgb(28, 30, 38));
-  color: rgb(248, 248, 250);
   border: 1px solid rgba(255, 255, 255, 0.10);
-  box-shadow: 0px 12px 32px rgba(0, 0, 0, 0.36), 0px 2px 8px rgba(0, 0, 0, 0.18);
+}
+
+.hesper-window row.combo popover > contents {
+  padding: 4px;
+  border-radius: 12px;
+  color: rgb(248, 248, 250);
+  box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.34), 0px 2px 8px rgba(0, 0, 0, 0.18);
+}
+
+.hesper-light row.combo popover > arrow,
+.hesper-light row.combo popover > contents {
+  background-color: var(--hesper-chrome-bg, rgb(250, 252, 255));
+  border: 1px solid rgba(15, 26, 46, 0.10);
 }
 
 .hesper-light row.combo popover > contents {
-  background-color: var(--hesper-chrome-bg, rgb(250, 252, 255));
   color: rgba(15, 26, 46, 0.94);
-  border: 1px solid rgba(15, 26, 46, 0.10);
-  box-shadow: 0px 12px 32px rgba(0, 0, 0, 0.14), 0px 2px 8px rgba(0, 0, 0, 0.08);
+  box-shadow: 0px 10px 28px rgba(0, 0, 0, 0.14), 0px 2px 8px rgba(0, 0, 0, 0.08);
 }
 
 .hesper-window row.combo popover listview {
@@ -306,15 +314,19 @@ preferencespage.hesper-settings-preferences-page list.boxed-list > row.expander 
 }
 
 .hesper-window row.combo popover listview > row {
-  min-height: 36px;
-  padding: 6px 12px;
-  margin-top: 1px;
+  min-height: 28px;
+  padding: 4px 10px;
+  margin-top: 0px;
   margin-bottom: 1px;
   margin-left: 0px;
   margin-right: 0px;
-  border-radius: 9px;
+  border-radius: 8px;
   background-color: transparent;
   transition: background-color 120ms ease, color 120ms ease;
+}
+
+.hesper-window row.combo popover listview > row:last-child {
+  margin-bottom: 0px;
 }
 
 .hesper-window row.combo popover listview > row:hover {
@@ -1110,17 +1122,17 @@ button.hesper-artist-top-songs-heading:hover {
 }
 
 box.hesper-search-bar {
-  min-height: 44px;
+  min-height: 34px;
   border-radius: 9999px;
-  padding: 4px 5px 4px 0px;
+  padding: 5px 5px 5px 0px;
   background-color: rgba(255, 255, 255, 0.06);
-  box-shadow: inset 0px 0px 0px 1px rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0px 0px 0px 1px rgba(255, 255, 255, 0.12);
   transition: background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .hesper-light box.hesper-search-bar {
-  background-color: rgba(255, 255, 255, 0.78);
-  box-shadow: inset 0px 0px 0px 1px rgba(20, 20, 28, 0.10), 0px 1px 3px rgba(0, 0, 0, 0.04);
+  background-color: rgba(255, 255, 255, 0.82);
+  box-shadow: inset 0px 0px 0px 1px rgba(20, 20, 28, 0.12), 0px 1px 3px rgba(0, 0, 0, 0.04);
 }
 
 box.hesper-search-bar:focus-within {
@@ -1129,12 +1141,12 @@ box.hesper-search-bar:focus-within {
 }
 
 .hesper-light box.hesper-search-bar:focus-within {
-  background-color: rgba(255, 255, 255, 0.94);
+  background-color: rgba(255, 255, 255, 0.96);
   box-shadow: inset 0px 0px 0px 2px alpha(var(--accent-bg-color), 0.68), 0px 2px 8px rgba(0, 0, 0, 0.06);
 }
 
 entry.hesper-search-entry {
-  min-height: 36px;
+  min-height: 34px;
   border-radius: 9999px;
   padding: 0px 8px 0px 16px;
   background-color: transparent;
@@ -1166,22 +1178,24 @@ entry.hesper-search-entry > text {
 }
 
 box.hesper-search-scope {
-  padding: 2px;
+  padding: 0px;
+  margin: 0px;
+  border: none;
   border-radius: 9999px;
   background-color: rgba(255, 255, 255, 0.06);
-  box-shadow: inset 0px 0px 0px 1px rgba(255, 255, 255, 0.06);
+  box-shadow: none;
 }
 
 .hesper-light box.hesper-search-scope {
   background-color: rgba(20, 20, 28, 0.06);
-  box-shadow: inset 0px 0px 0px 1px rgba(20, 20, 28, 0.05);
+  box-shadow: none;
 }
 
-box.hesper-search-scope.linked > button,
-box.hesper-search-scope.linked > button:first-child,
-box.hesper-search-scope.linked > button:last-child {
-  min-height: 30px;
-  padding: 0px 12px;
+.hesper-window box.hesper-search-scope > button,
+.hesper-window box.hesper-search-scope > button:first-child,
+.hesper-window box.hesper-search-scope > button:last-child {
+  min-height: 34px;
+  padding: 0px 13px;
   margin: 0px;
   border: none;
   border-radius: 9999px;
@@ -1191,29 +1205,33 @@ box.hesper-search-scope.linked > button:last-child {
   font-size: 12px;
   font-weight: 600;
   color: var(--hesper-on-surface-muted);
-  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
-box.hesper-search-scope.linked > button:hover:not(:checked) {
-  background-color: rgba(255, 255, 255, 0.06);
+.hesper-window box.hesper-search-scope > button label {
+  color: inherit;
+}
+
+.hesper-window box.hesper-search-scope > button:hover:not(:checked) {
+  background-color: rgba(255, 255, 255, 0.07);
   color: var(--hesper-on-surface);
 }
 
-.hesper-light box.hesper-search-scope.linked > button:hover:not(:checked) {
-  background-color: rgba(20, 20, 28, 0.05);
+.hesper-light box.hesper-search-scope > button:hover:not(:checked) {
+  background-color: rgba(20, 20, 28, 0.06);
   color: var(--hesper-on-surface);
 }
 
-box.hesper-search-scope.linked > button:checked {
-  background-color: rgba(255, 255, 255, 0.16);
-  color: var(--hesper-on-surface);
-  box-shadow: 0px 1px 3px rgba(0, 0, 0, 0.24), inset 0px 0px 0px 1px rgba(255, 255, 255, 0.10);
+.hesper-window box.hesper-search-scope > button:checked,
+.hesper-window box.hesper-search-scope > button:checked:hover {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+  box-shadow: none;
+  border: none;
 }
 
-.hesper-light box.hesper-search-scope.linked > button:checked {
-  background-color: rgba(255, 255, 255, 0.96);
-  color: var(--hesper-on-surface);
-  box-shadow: 0px 1px 3px rgba(0, 0, 0, 0.12), inset 0px 0px 0px 1px rgba(20, 20, 28, 0.06);
+.hesper-window box.hesper-search-scope > button:checked label {
+  color: var(--accent-fg-color);
 }
 
 button.hesper-search-btn {
@@ -1256,7 +1274,8 @@ button.hesper-search-btn {
 }
 
 .hesper-time-display {
-  padding: 0px 6px;
+  padding: 0px;
+  margin-left: 0px;
   border-radius: 6px;
 }
 
@@ -1464,6 +1483,14 @@ menubutton.hesper-lyrics-quality-badge > button {
   transition: background-color 120ms ease, color 120ms ease;
 }
 
+menubutton.hesper-quality-button > button {
+  min-height: 20px;
+  padding: 0px 6px;
+  font-size: 11px;
+  border: 1px solid alpha(currentColor, 0.16);
+  background-color: alpha(currentColor, 0.04);
+}
+
 menubutton.hesper-quality-button > button:hover,
 menubutton.hesper-lyrics-quality-badge > button:hover {
   background-color: alpha(currentColor, 0.11);
@@ -1504,7 +1531,7 @@ menubutton.hesper-quality-error > button {
 }
 
 .hesper-quality-button.hesper-strict-active > button {
-  border-color: alpha(currentColor, 0.50);
+  border-color: alpha(currentColor, 0.34);
 }
 
 .hesper-lyrics-toggle:checked {

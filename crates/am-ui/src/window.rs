@@ -70,8 +70,8 @@ const ARTIST_HERO_MAX_HEIGHT: i32 = 702;
 const ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX: f64 = 262.0;
 /// Navigation (docked or overlaid) and the library artist list use the same logical width.
 const SIDEBAR_WIDTH_PX: i32 = 256;
-/// Target a 252px pitch, close to the space taken by the library artist pane.
-const COVER_CARD_PX: i32 = 224;
+/// A 220px pitch gives six regular or five artist covers at 1600px.
+const COVER_CARD_PX: i32 = 192;
 const COVER_MIN_SIDE: i32 = 100;
 const COVER_CARD_SPACING: i32 = 16;
 const COLLECTION_INITIAL_BATCH: usize = 36;
@@ -4095,7 +4095,7 @@ impl HesperWindow {
             .set_visible_child_name(if is_empty { "empty" } else { "content" });
     }
 
-    /// 搜索分类与搜索结果共用列宽，分类封面保留 1.5:1 的比例。
+    /// 搜索分类与搜索结果共用列宽，分类封面保留 1.75:1 的比例。
     pub fn set_search_landing(&self, vm: &SearchLandingViewModel) {
         let imp = self.imp();
         self.prune_dead_thumb_slots();
@@ -8552,9 +8552,30 @@ impl HesperWindow {
 
             if item.kind == SearchResultKind::Song {
                 row.add_css_class("hesper-song-action-row");
+                row.set_title_lines(1);
+                row.set_subtitle_lines(1);
+                if let Some(header) = row.first_child() {
+                    let mut sibling = header.first_child();
+                    while let Some(part) = sibling {
+                        sibling = part.next_sibling();
+                        if part.has_css_class("title") {
+                            let mut child = part.first_child();
+                            while let Some(node) = child {
+                                child = node.next_sibling();
+                                if let Some(label) = node.downcast_ref::<gtk::Label>() {
+                                    label.set_single_line_mode(true);
+                                    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                                    label.set_wrap(false);
+                                    label.set_lines(1);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
                 self.register_track_row_widget(&item.id, row.upcast_ref());
                 let thumb = self.create_track_row_thumb(&item.id, item.artwork_url.as_deref());
-                row.add_prefix(&self.build_track_star_lead(&item.id, &thumb));
+                row.add_prefix(&thumb);
             } else if item.artwork_url.is_some() {
                 let thumb =
                     self.create_bound_thumb(item.artwork_url.as_deref(), 40, "hesper-drawer-thumb");
@@ -8620,19 +8641,23 @@ impl HesperWindow {
                 });
             }
 
-            let action_btn = gtk::Button::builder()
-                .icon_name(if item.kind == SearchResultKind::Song {
-                    "media-playback-start-symbolic"
-                } else {
-                    "go-next-symbolic"
-                })
-                .valign(gtk::Align::Center)
-                .focus_on_click(false)
-                .build();
-            action_btn.add_css_class("flat");
-            action_btn.add_css_class("circular");
-            action_btn.add_css_class("hesper-utility-btn");
-            row.add_suffix(&action_btn);
+            if item.kind != SearchResultKind::Song {
+                let action_btn = gtk::Button::builder()
+                    .icon_name("go-next-symbolic")
+                    .valign(gtk::Align::Center)
+                    .focus_on_click(false)
+                    .build();
+                action_btn.add_css_class("flat");
+                action_btn.add_css_class("circular");
+                action_btn.add_css_class("hesper-utility-btn");
+                row.add_suffix(&action_btn);
+
+                let tx_btn = tx.clone();
+                let item_btn = item.clone();
+                action_btn.connect_clicked(move |_| {
+                    let _ = tx_btn.try_send(make_action(item_btn.clone()));
+                });
+            }
 
             if let Some(prefetch) = detail_prefetch_for_open(make_action(item.clone())) {
                 self.wire_detail_prefetch(&row, move || Some(prefetch.clone()));
@@ -8641,12 +8666,6 @@ impl HesperWindow {
             let item_row = item.clone();
             row.connect_activated(move |_| {
                 let _ = tx_row.try_send(make_action(item_row.clone()));
-            });
-
-            let tx_btn = tx.clone();
-            let item_btn = item.clone();
-            action_btn.connect_clicked(move |_| {
-                let _ = tx_btn.try_send(make_action(item_btn.clone()));
             });
 
             list.append(&row);
@@ -8687,9 +8706,11 @@ impl HesperWindow {
         };
 
         let is_grid = geometry == CardGeometry::GridSquare;
+        let is_wide_hero = geometry == CardGeometry::WideHero;
+        let is_flexible = is_grid || is_wide_hero;
         let is_composite = geometry == CardGeometry::HeroSquareComposite;
         let card_box = gtk::Box::new(gtk::Orientation::Vertical, if is_composite { 0 } else { 8 });
-        if !is_grid {
+        if !is_flexible {
             card_box.set_size_request(art_w, -1);
             card_box.set_halign(gtk::Align::Start);
             card_box.set_hexpand(false);
@@ -8709,6 +8730,10 @@ impl HesperWindow {
             );
             thumb.set_halign(gtk::Align::Fill);
             thumb.set_valign(gtk::Align::Start);
+        } else if is_wide_hero {
+            thumb.set_responsive_dimensions(160, art_w, 1, art_h, Some(340.0 / 195.0));
+            thumb.set_halign(gtk::Align::Fill);
+            thumb.set_valign(gtk::Align::Start);
         } else {
             thumb.set_halign(gtk::Align::Start);
         }
@@ -8725,7 +8750,7 @@ impl HesperWindow {
         title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title_lbl.set_single_line_mode(true);
         title_lbl.set_width_chars(1);
-        title_lbl.set_max_width_chars(if is_grid { 1 } else { max_chars });
+        title_lbl.set_max_width_chars(if is_flexible { 1 } else { max_chars });
         title_lbl.add_css_class("hesper-card-title");
         text_box.append(&title_lbl);
 
@@ -8738,7 +8763,7 @@ impl HesperWindow {
             sub_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             sub_lbl.set_single_line_mode(true);
             sub_lbl.set_width_chars(1);
-            sub_lbl.set_max_width_chars(if is_grid { 1 } else { max_chars });
+            sub_lbl.set_max_width_chars(if is_flexible { 1 } else { max_chars });
             sub_lbl.add_css_class("hesper-card-subtitle");
             text_box.append(&sub_lbl);
         }
@@ -8749,7 +8774,7 @@ impl HesperWindow {
             .focus_on_click(false)
             .valign(gtk::Align::Start)
             .build();
-        if is_grid {
+        if is_flexible {
             btn.set_child(Some(&card_box));
         } else {
             let clamped = adw::Clamp::builder()
@@ -8787,7 +8812,13 @@ impl HesperWindow {
 
     fn build_category_card_button(&self, cat: &BrowseCategoryViewModel) -> gtk::Button {
         let frame = HesperArtworkFrame::new();
-        frame.set_responsive_dimensions(COVER_MIN_SIDE, COVER_CARD_PX, 1, 150, Some(1.5));
+        frame.set_responsive_dimensions(
+            COVER_MIN_SIDE,
+            COVER_CARD_PX,
+            1,
+            (COVER_CARD_PX as f32 / 1.75).round() as i32,
+            Some(1.75),
+        );
         frame.add_css_class("hesper-category-card-frame");
         frame.set_hexpand(true);
         frame.set_halign(gtk::Align::Fill);
@@ -8850,12 +8881,20 @@ impl HesperWindow {
 
     fn build_wide_square_composite_card(&self, item: &DiscoveryCardItem) -> gtk::Button {
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        outer.set_size_request(340, -1);
-        outer.set_halign(gtk::Align::Start);
-        outer.set_hexpand(false);
+        outer.set_halign(gtk::Align::Fill);
+        outer.set_hexpand(true);
+
+        let banner_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        banner_wrap.set_layout_manager(Some(glib::Object::new::<cover_grid::WideBannerLayout>()));
+        banner_wrap.set_halign(gtk::Align::Fill);
+        banner_wrap.set_hexpand(true);
+        banner_wrap.set_valign(gtk::Align::Start);
 
         let banner = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-        banner.set_size_request(340, 195);
+        banner.set_halign(gtk::Align::Fill);
+        banner.set_hexpand(true);
+        banner.set_valign(gtk::Align::Fill);
+        banner.set_vexpand(true);
         banner.add_css_class("hesper-wide-composite-banner");
 
         let thumb = self.create_bound_thumb_dimensions(
@@ -8879,6 +8918,7 @@ impl HesperWindow {
             badge_lbl.set_xalign(0.0);
             badge_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             badge_lbl.set_single_line_mode(true);
+            badge_lbl.set_width_chars(1);
             badge_lbl.add_css_class("hesper-wide-composite-badge");
             meta_box.append(&badge_lbl);
         }
@@ -8887,12 +8927,14 @@ impl HesperWindow {
         inner_title.set_xalign(0.0);
         inner_title.set_wrap(true);
         inner_title.set_lines(2);
+        inner_title.set_width_chars(1);
         inner_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         inner_title.add_css_class("hesper-card-title");
         meta_box.append(&inner_title);
 
         banner.append(&meta_box);
-        outer.append(&banner);
+        banner_wrap.append(&banner);
+        outer.append(&banner_wrap);
 
         let caption_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let caption_title = gtk::Label::new(Some(&item.title));
@@ -8901,7 +8943,7 @@ impl HesperWindow {
         caption_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         caption_title.set_single_line_mode(true);
         caption_title.set_width_chars(1);
-        caption_title.set_max_width_chars(32);
+        caption_title.set_max_width_chars(1);
         caption_title.add_css_class("hesper-card-title");
         caption_box.append(&caption_title);
 
@@ -8912,26 +8954,18 @@ impl HesperWindow {
             caption_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
             caption_sub.set_single_line_mode(true);
             caption_sub.set_width_chars(1);
-            caption_sub.set_max_width_chars(32);
+            caption_sub.set_max_width_chars(1);
             caption_sub.add_css_class("hesper-card-subtitle");
             caption_box.append(&caption_sub);
         }
         outer.append(&caption_box);
 
-        let clamped = adw::Clamp::builder()
-            .maximum_size(340)
-            .tightening_threshold(340)
-            .halign(gtk::Align::Start)
-            .hexpand(false)
-            .child(&outer)
-            .build();
-
         let btn = gtk::Button::builder()
-            .child(&clamped)
+            .child(&outer)
             .focus_on_click(false)
-            .halign(gtk::Align::Start)
+            .halign(gtk::Align::Fill)
             .valign(gtk::Align::Start)
-            .hexpand(false)
+            .hexpand(true)
             .build();
         btn.add_css_class("flat");
         btn.add_css_class("hesper-cover-card");
@@ -9007,7 +9041,24 @@ impl HesperWindow {
             title_lbl.add_css_class("hesper-shelf-title");
             section.append(&title_lbl);
 
-            let scroll = if shelf.is_hero || shelf.is_wide_hero {
+            let scroll = if shelf.is_wide_hero {
+                let rail = CoverRail::new();
+                rail.set_wide(true);
+                self.append_horizontal_discovery_cards(
+                    rail.upcast_ref(),
+                    &shelf.items,
+                    shelf.is_hero,
+                    true,
+                );
+                let scroll = gtk::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk::PolicyType::External)
+                    .vscrollbar_policy(gtk::PolicyType::Never)
+                    .propagate_natural_height(true)
+                    .child(&rail)
+                    .build();
+                rail.bind_scrolled_window(&scroll);
+                scroll
+            } else if shelf.is_hero {
                 let row_box = gtk::Box::new(
                     gtk::Orientation::Horizontal,
                     cover_grid::COVER_CARD_COLUMN_SPACING,
@@ -9016,7 +9067,7 @@ impl HesperWindow {
                     &row_box,
                     &shelf.items,
                     shelf.is_hero,
-                    shelf.is_wide_hero,
+                    false,
                 );
                 gtk::ScrolledWindow::builder()
                     .hscrollbar_policy(gtk::PolicyType::External)
@@ -12156,11 +12207,15 @@ mod tests {
                         quality_bounds.center().y()
                     );
                 }
-                let left_margin = short_bounds.x();
-                let right_margin = width as f32 - (queue_bounds.x() + queue_bounds.width());
+                let art_bounds = player_bar
+                    .artwork_frame()
+                    .compute_bounds(player_bar)
+                    .unwrap();
+                let left_margin = art_bounds.x();
+                let right_margin = width as f32 - (queue_bounds.center().x() + 8.0);
                 assert!(
                     (left_margin - right_margin).abs() <= 0.5,
-                    "left margin ({left_margin}px) != right margin ({right_margin}px) at {width}px"
+                    "visual left cover margin ({left_margin}px) != right queue icon margin ({right_margin}px) at {width}px"
                 );
             }
         });
@@ -14756,7 +14811,7 @@ mod tests {
                     status_message: "Loaded 7".to_string(),
                 });
                 // The grid's two -8px CSS margins add 16px inside each allocation.
-                for (width, columns) in [(540, 2), (541, 3), (820, 3), (1060, 4)] {
+                for (width, columns) in [(540, 2), (541, 3), (820, 4), (1060, 5)] {
                     let (_, height, _, _) = grid.measure(gtk::Orientation::Vertical, width);
                     grid.allocate(width, height, -1, None);
                     let card = |index| grid.observe_children().item(index).and_downcast::<gtk::Button>().unwrap();
@@ -14891,9 +14946,8 @@ mod tests {
             assert!(
                 new_second_btn
                     .child()
-                    .and_downcast::<adw::Clamp>()
-                    .and_then(|c| c.child())
                     .and_then(|b| b.first_child())
+                    .and_then(|w| w.first_child())
                     .is_some_and(|w| w.has_css_class("hesper-wide-composite-banner"))
             );
             assert!(shelf_click_step_px(1200.0) <= 440.0);
@@ -14928,7 +14982,7 @@ mod tests {
             });
             assert!(win.imp().radio_guest_banner.property::<bool>("visible"));
 
-            // Search 空态（动态列宽的类别浏览网格 1.5:1 HeightForWidth，无 Trending Songs） -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
+            // Search 空态（动态列宽的类别浏览网格 1.75:1 HeightForWidth，无 Trending Songs） -> 结果 -> 清空回退空态，以及 BrowseDrilldown 与 Hyprland 500px 窄宽验证
             win.imp().search_entry.set_text("");
             win.set_search_landing(&SearchLandingViewModel {
                 categories: vec![BrowseCategoryViewModel {
@@ -14958,7 +15012,7 @@ mod tests {
                 .and_downcast::<HesperArtworkFrame>()
                 .expect("category artwork frame");
             assert_eq!(cat_frame.request_mode(), gtk::SizeRequestMode::HeightForWidth);
-            assert_eq!(cat_frame.measure(gtk::Orientation::Vertical, 210).0, 140);
+            assert_eq!(cat_frame.measure(gtk::Orientation::Vertical, 210).0, 120);
             assert_eq!(
                 win.imp().search_results_stack.visible_child_name().as_deref(),
                 Some("landing")
@@ -18450,7 +18504,7 @@ mod tests {
                     imp.library_albums_grid.upcast_ref(),
                     imp.library_albums_scroll.upcast_ref(),
                 );
-                if matches!(content_w, 1177 | 1178) {
+                if matches!(content_w, 1033 | 1034) {
                     let grid = &*imp.library_albums_grid;
                     let fifth = std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
                         .nth(4)
@@ -18458,7 +18512,7 @@ mod tests {
                     let first = grid.first_child().unwrap().compute_bounds(grid).unwrap();
                     assert_eq!(
                         fifth.compute_bounds(grid).unwrap().y() == first.y(),
-                        content_w == 1178
+                        content_w == 1034
                     );
                 }
                 win.navigate_to(SidebarPage::LibraryRecentlyAdded);
@@ -18476,7 +18530,7 @@ mod tests {
                 );
                 assert_eq!(category.0, albums_metrics.0);
                 assert_eq!(category.3, albums_metrics.3);
-                assert!((category.0 / 1.5 - category.1).abs() <= 0.5);
+                assert!((category.0 / 1.75 - category.1).abs() <= 0.5);
                 assert!(
                     (albums_metrics.0 - albums_metrics.1).abs() <= 0.5,
                     "albums artwork must remain square at {content_w}px: {albums_metrics:?}"
@@ -18635,6 +18689,7 @@ mod tests {
             for check_w in [1120, 500] {
                 imp.content_stack.allocate(check_w, 760, -1, None);
                 drain();
+                let bar_bounds = search_bar.compute_bounds(&search_bar).unwrap();
                 let entry_bounds = imp.search_entry.compute_bounds(&search_bar).unwrap();
                 let scope_bounds = scope_box.compute_bounds(&search_bar).unwrap();
                 assert!(
@@ -18647,6 +18702,24 @@ mod tests {
                     "search_entry right edge ({}) must stay strictly left of scope switch ({}) at {check_w}px",
                     entry_bounds.x() + entry_bounds.width(),
                     scope_bounds.x()
+                );
+                let top_inset = scope_bounds.y() - bar_bounds.y();
+                let bottom_inset = (bar_bounds.y() + bar_bounds.height())
+                    - (scope_bounds.y() + scope_bounds.height());
+                let right_inset = (bar_bounds.x() + bar_bounds.width())
+                    - (scope_bounds.x() + scope_bounds.width());
+                assert!(
+                    (top_inset - bottom_inset).abs() <= 0.5
+                        && (top_inset - right_inset).abs() <= 0.5,
+                    "search scope switch insets at {check_w}px must be equal: top={top_inset} right={right_inset} bottom={bottom_inset}"
+                );
+                assert!(
+                    (scope_bounds.center().y() - bar_bounds.center().y()).abs() <= 0.5,
+                    "search scope switch must be vertically centered in search bar at {check_w}px"
+                );
+                assert!(
+                    !scope_box.has_css_class("linked"),
+                    "search_scope_switch must not carry linked class (avoids nested borders)"
                 );
             }
             imp.content_stack.allocate(1120, 760, -1, None);
@@ -18750,6 +18823,133 @@ mod tests {
                 lib_card_b.width()
             );
 
+            win.close();
+        });
+    }
+
+    #[test]
+    fn new_wide_hero_rail_aligns_flush_with_square_grid_without_clipping() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperWideHeroAlignTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            let drain = || {
+                while glib::MainContext::default().pending() {
+                    glib::MainContext::default().iteration(false);
+                }
+            };
+
+            let make_wide = |idx: usize, has_wide: bool| DiscoveryCardItem {
+                id: format!("w-{idx}"),
+                kind: DiscoveryCardKind::Album,
+                title: format!("Featured Release {idx} With A Long Title To Exercise Ellipsis"),
+                subtitle: "Editorial Spotlight".into(),
+                artwork_url: None,
+                is_library: false,
+                has_portrait_artwork: false,
+                has_wide_artwork: has_wide,
+            };
+            let make_sq = |idx: usize| DiscoveryCardItem {
+                id: format!("a-{idx}"),
+                kind: DiscoveryCardKind::Album,
+                title: format!("Top Album {idx}"),
+                subtitle: "Artist".into(),
+                artwork_url: None,
+                is_library: false,
+                has_portrait_artwork: false,
+                has_wide_artwork: false,
+            };
+            win.set_new_data(&NewPageViewModel {
+                selected_genre_id: None,
+                genres: Vec::new(),
+                shelves: vec![DiscoveryShelfViewModel {
+                    id: "ed-1".into(),
+                    title: "Featured".into(),
+                    is_hero: true,
+                    is_wide_hero: true,
+                    items: (0..6).map(|i| make_wide(i, i % 2 == 0)).collect(),
+                }],
+                top_songs: Vec::new(),
+                top_albums: (0..12).map(make_sq).collect(),
+                top_playlists: Vec::new(),
+                status_message: "ok".into(),
+            });
+            win.navigate_to(SidebarPage::New);
+            win.present();
+
+            let wide_rail = imp
+                .new_shelves_box
+                .first_child()
+                .and_downcast::<gtk::Box>()
+                .and_then(|s| s.last_child())
+                .and_downcast::<gtk::Overlay>()
+                .and_then(|ov| ov.child())
+                .and_downcast::<gtk::ScrolledWindow>()
+                .and_then(|sc| sc.child().and_downcast::<gtk::Viewport>())
+                .and_then(|vp| vp.child())
+                .and_downcast::<CoverRail>()
+                .expect("wide hero CoverRail");
+            let sq_rail = &*imp.new_top_albums_box;
+            let content = &*imp.content_stack;
+
+            for content_w in [500, 760, 864, 1024, 1344, 1664] {
+                drain();
+                imp.new_scroll.hadjustment().set_value(0.0);
+                content.allocate(content_w, 800, -1, None);
+                content.allocate(content_w, 800, -1, None);
+
+                let wide_cards: Vec<_> =
+                    std::iter::successors(wide_rail.first_child(), WidgetExt::next_sibling)
+                        .map(|c| c.compute_bounds(content).unwrap())
+                        .collect();
+                let sq_cards: Vec<_> =
+                    std::iter::successors(sq_rail.first_child(), WidgetExt::next_sibling)
+                        .map(|c| c.compute_bounds(content).unwrap())
+                        .collect();
+                let right_limit = content_w as f32 - (TRACK_TABLE_CONTENT_MARGIN as f32 - 8.0);
+                let left_limit = TRACK_TABLE_CONTENT_MARGIN as f32 - 8.0;
+
+                // Left edge must align flush with the square rail below.
+                assert!(
+                    (wide_cards[0].x() - sq_cards[0].x()).abs() <= 0.5
+                        && (wide_cards[0].x() - left_limit).abs() <= 0.5,
+                    "content_w={content_w}: wide left ({}) must match square left ({})",
+                    wide_cards[0].x(),
+                    sq_cards[0].x()
+                );
+
+                // Every card starting inside the viewport must end cleanly inside it (zero mid-card clipping),
+                // and the last visible card must align flush with the square rail's right edge.
+                let mut last_visible_right = 0.0_f32;
+                for (idx, b) in wide_cards.iter().enumerate() {
+                    if b.x() < right_limit - 1.0 {
+                        assert!(
+                            b.x() + b.width() <= right_limit + 0.5,
+                            "content_w={content_w}, card {idx}: half-clipped wide card ({} > {right_limit})",
+                            b.x() + b.width()
+                        );
+                        last_visible_right = last_visible_right.max(b.x() + b.width());
+                    }
+                }
+                assert!(
+                    (last_visible_right - right_limit).abs() <= 1.0,
+                    "content_w={content_w}: wide right ({last_visible_right}) must align flush with square grid ({right_limit})"
+                );
+                // Adjacent wide card and wide composite card must share identical height.
+                if wide_cards.len() >= 2 {
+                    assert!(
+                        (wide_cards[0].height() - wide_cards[1].height()).abs() <= 1.0,
+                        "content_w={content_w}: mixed wide hero cards must share height ({} vs {})",
+                        wide_cards[0].height(),
+                        wide_cards[1].height()
+                    );
+                }
+            }
             win.close();
         });
     }

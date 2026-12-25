@@ -99,6 +99,37 @@ fn cover_column_geometry(width: i32, gap: i32, max_columns: i32, artist: bool) -
     }
 }
 
+/// Computes wide hero card columns aligned to the square grid below.
+/// When the square grid has an even column count, each wide card spans
+/// exactly two square columns; otherwise `(count + 1) / 2` equal cards
+/// span the full viewport width with flush edges and matching gap rhythm.
+fn wide_column_geometry(width: i32, gap: i32, max_columns: i32) -> Columns {
+    let square = cover_column_geometry(width, gap, max_columns, false);
+    if square.count <= 2 {
+        return Columns {
+            count: 1,
+            card: width.max(1),
+            gap_space: gap,
+        };
+    }
+    let count = square.count.div_ceil(2);
+    if square.count.is_multiple_of(2) {
+        let card = square.x(1) + square.card;
+        return Columns {
+            count,
+            card,
+            gap_space: width - count as i32 * card,
+        };
+    }
+    let sq_gap = square.x(1) - square.card;
+    let card = ((width - (count as i32 - 1) * sq_gap) / count as i32).max(1);
+    Columns {
+        count,
+        card,
+        gap_space: width - count as i32 * card,
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -232,6 +263,8 @@ mod rail_imp {
         max_columns: Cell<i32>,
         #[property(get, set = Self::set_viewport_width, minimum = 0, default = 0)]
         viewport_width: Cell<i32>,
+        #[property(get, set = Self::set_wide, default = false)]
+        wide: Cell<bool>,
     }
 
     impl Default for CoverRail {
@@ -240,6 +273,7 @@ mod rail_imp {
                 column_spacing: Cell::new(COVER_CARD_COLUMN_SPACING),
                 max_columns: Cell::new(COVER_CARD_MAX_COLUMNS),
                 viewport_width: Cell::new(0),
+                wide: Cell::new(false),
             }
         }
     }
@@ -259,6 +293,12 @@ mod rail_imp {
 
         fn set_viewport_width(&self, width: i32) {
             if self.viewport_width.replace(width) != width {
+                self.obj().queue_resize();
+            }
+        }
+
+        fn set_wide(&self, wide: bool) {
+            if self.wide.replace(wide) != wide {
                 self.obj().queue_resize();
             }
         }
@@ -439,7 +479,17 @@ impl CoverRail {
             self.viewport_width()
         };
         if viewport_w >= 100 {
-            cover_column_geometry(viewport_w, self.column_spacing(), self.max_columns(), false)
+            if self.wide() {
+                wide_column_geometry(viewport_w, self.column_spacing(), self.max_columns())
+            } else {
+                cover_column_geometry(viewport_w, self.column_spacing(), self.max_columns(), false)
+            }
+        } else if self.wide() {
+            Columns {
+                count: 1,
+                card: 356,
+                gap_space: self.column_spacing(),
+            }
         } else {
             Columns {
                 count: 1,
@@ -454,6 +504,56 @@ impl Default for CoverRail {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Height-for-width container keeping wide composite banners locked to `ratio_wh`
+/// so mixed `WideHero` and `WideSquareComposite` rails share identical height.
+mod wide_banner_layout_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct WideBannerLayout;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for WideBannerLayout {
+        const NAME: &'static str = "HesperWideBannerLayout";
+        type Type = super::WideBannerLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for WideBannerLayout {}
+
+    impl LayoutManagerImpl for WideBannerLayout {
+        fn request_mode(&self, _widget: &gtk::Widget) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(
+            &self,
+            _widget: &gtk::Widget,
+            orientation: gtk::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            if orientation == gtk::Orientation::Horizontal {
+                (160, 340, -1, -1)
+            } else {
+                let w = if for_size > 0 { for_size } else { 340 };
+                let h = (f64::from(w) / (340.0 / 195.0)).round().max(1.0) as i32;
+                (h, h, -1, -1)
+            }
+        }
+
+        fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
+            if let Some(child) = widget.first_child().filter(WidgetExt::should_layout) {
+                child.allocate(width, height, -1, None);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct WideBannerLayout(ObjectSubclass<wide_banner_layout_imp::WideBannerLayout>)
+        @extends gtk::LayoutManager;
 }
 
 fn allocate_card(
@@ -529,6 +629,47 @@ mod tests {
                     );
                     assert!((gap - (row.x(1) - row.card)).abs() <= 1);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_column_geometry_aligns_flush_and_matches_even_square_pairs() {
+        for content in 500..=2560 {
+            let full = content - 2 * (36 - 8);
+            let sq = cover_column_geometry(
+                full,
+                COVER_CARD_COLUMN_SPACING,
+                COVER_CARD_MAX_COLUMNS,
+                false,
+            );
+            let wide =
+                wide_column_geometry(full, COVER_CARD_COLUMN_SPACING, COVER_CARD_MAX_COLUMNS);
+            assert_eq!(wide.x(0), 0, "content={content}");
+            assert_eq!(
+                wide.x(wide.count - 1) + wide.card,
+                full,
+                "content={content}: wide row must end flush with viewport right edge"
+            );
+            if sq.count.is_multiple_of(2) && sq.count >= 4 {
+                assert_eq!(wide.count, sq.count / 2, "content={content}");
+                for i in 0..wide.count {
+                    let sq_left = sq.x(i * 2);
+                    let sq_right = sq.x(i * 2 + 1) + sq.card;
+                    let w_left = wide.x(i);
+                    let w_right = w_left + wide.card;
+                    assert!(
+                        (w_left - sq_left).abs() <= 1 && (w_right - sq_right).abs() <= 1,
+                        "content={content}, i={i}: wide=[{w_left},{w_right}] vs sq=[{sq_left},{sq_right}]"
+                    );
+                }
+            }
+            if wide.count > 1 {
+                let next_x = wide.x(wide.count);
+                assert!(
+                    next_x > full,
+                    "content={content}: trailing card must start past viewport ({next_x} <= {full})"
+                );
             }
         }
     }

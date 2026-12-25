@@ -550,17 +550,19 @@ template $HesperWindow: Adw.ApplicationWindow {
                               halign: end;
                               valign: center;
                               hexpand: false;
-                              styles ["linked", "hesper-search-scope"]
+                              styles ["hesper-search-scope"]
 
                               Gtk.ToggleButton search_catalog {
                                 label: "Apple Music";
                                 active: true;
                                 focus-on-click: false;
+                                valign: center;
                               }
                               Gtk.ToggleButton search_library {
                                 label: "Your Library";
                                 group: search_catalog;
                                 focus-on-click: false;
+                                valign: center;
                               }
                             }
 
