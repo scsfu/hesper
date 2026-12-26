@@ -41,6 +41,7 @@ mod credits;
 pub use credits::{TrackCreditGroup, TrackCredits, TrackCreditsUpdate};
 mod library_artists;
 mod library_pagination;
+mod nav_row;
 mod queue_row;
 mod search;
 use queue_row::QueueRow;
@@ -2638,6 +2639,7 @@ mod imp {
             HesperArtworkFrame::ensure_type();
             CoverGrid::ensure_type();
             CoverRail::ensure_type();
+            nav_row::NavRowBox::ensure_type();
             HesperPlayerBar::ensure_type();
             HesperLyricsPage::ensure_type();
             HesperSettingsPage::ensure_type();
@@ -8540,7 +8542,8 @@ fn build_sidebar_user_playlist_row(item: &SidebarPlaylistItem, is_pinned: bool) 
     let row = gtk::ListBoxRow::new();
     row.set_widget_name(&format!("user_playlist:{}", item.id));
 
-    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let hbox = glib::Object::new::<nav_row::NavRowBox>();
+    hbox.set_spacing(10);
     hbox.set_valign(gtk::Align::Center);
 
     let icon = gtk::Image::from_icon_name("folder-music-symbolic");

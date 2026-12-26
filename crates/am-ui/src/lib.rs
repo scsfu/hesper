@@ -6,6 +6,7 @@ pub mod badges;
 pub mod dialogs;
 pub mod eq_indicator;
 pub mod i18n_ui;
+mod ink;
 pub mod lyrics_page;
 pub mod palette;
 pub mod player_bar;
@@ -208,6 +209,7 @@ mod tests {
             "/io/github/scsfu/Hesper/ui/settings_page.ui",
             "/io/github/scsfu/Hesper/icons/scalable/apps/io.github.scsfu.Hesper.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-radio-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-autoplay-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
@@ -243,6 +245,7 @@ mod tests {
         for path in [
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-explicit-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lossless-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-radio-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-link-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-station-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-play-next-symbolic.svg",

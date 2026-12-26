@@ -150,20 +150,16 @@ mod slot {
                 return;
             };
             // Let GTK render fallback fonts (e.g. localized statuses) normally.
-            if !label.text().is_ascii() {
-                return self.parent_snapshot(snapshot);
+            if !label.text().is_ascii()
+                || !crate::ink::paint_centered_label(
+                    snapshot,
+                    &label,
+                    0.0,
+                    slot.height() as f32 * 0.5,
+                )
+            {
+                self.parent_snapshot(snapshot);
             }
-            let builder = gsk::PathBuilder::new();
-            builder.add_layout(&label.layout());
-            let path = builder.to_path();
-            let Some(bounds) = path.bounds() else {
-                return self.parent_snapshot(snapshot);
-            };
-            let y = slot.height() as f32 * 0.5 - bounds.center().y();
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(label.layout_offsets().0 as f32, y));
-            snapshot.append_fill(&path, gsk::FillRule::Winding, &label.color());
-            snapshot.restore();
         }
     }
 }

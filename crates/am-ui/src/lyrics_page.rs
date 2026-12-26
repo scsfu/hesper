@@ -5273,6 +5273,16 @@ mod tests {
         const SCALE: i32 = 8;
         let row = button.child().unwrap();
         let parent = row.parent().unwrap();
+        // SPlayer-Next 4f6dab8e uses px-2 in QualityControl and px-1.5 in
+        // PlayerData. Measure the layout padding separately from ink bearings.
+        let fullscreen = button.has_css_class("hesper-lyrics-quality-badge");
+        let padding = if fullscreen { 6.0 } else { 8.0 };
+        let content = row.compute_bounds(button).unwrap();
+        assert_eq!(content.x() - 1.0, padding);
+        assert_eq!(
+            button.width() as f32 - content.bottom_right().x() - 1.0,
+            padding
+        );
         let origin = parent.compute_bounds(button).unwrap();
         let snapshot = gtk::Snapshot::new();
         parent.snapshot_child(&row, &snapshot);
