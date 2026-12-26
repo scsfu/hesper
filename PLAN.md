@@ -471,6 +471,11 @@ pub struct DynamicPalette {
 - `QueueEngine::move_at(from_idx, to_idx)` 允许调整当前曲目之后的手动待播项。保持当前曲目、播放位置和自动推荐边界不变，随机播放时拒绝重排，返回值表示是否实际变更。
 - 保持既有音频、时钟、解密及歌词渲染契约不变。上述扩展以离线单元测试和完整 workspace 门禁验收。
 
+## Issue #9 动态封面契约
+
+- `HesperConfig.motion_artwork` 默认为 `true`，旧配置通过 `serde(default)` 兼容。关闭开关、系统减少动画或省电模式下仅展示静态封面。
+- 专辑详情和艺人 Hero 共用一个可取消的 H.264 软解槽位，底栏保留静态图。动态视频磁盘 LRU 上限为 128 MiB，计入封面缓存统计与清理。视频时钟独立于音频播放时钟。
+
 ## 5. 审批门禁
 
 > [!IMPORTANT]

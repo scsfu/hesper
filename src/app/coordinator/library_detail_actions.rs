@@ -210,9 +210,7 @@ impl BackendCoordinator {
                                             start_index: progress.start_index,
                                             tracks,
                                             extras: Arc::clone(&detail.extras),
-                                            album_library_state: collection.album.as_ref().map(
-                                                |album| (collection.id.clone(), album.in_library),
-                                            ),
+                                            album: types::AlbumUpdate::from_collection(collection),
                                         })
                                         .await;
                                 }
@@ -264,19 +262,17 @@ impl BackendCoordinator {
                                         catalog_song_to_track_list_item(index, track, current)
                                     })
                                     .collect();
-                                let _ =
-                                    self.ui_tx
-                                        .send(UiUpdate::CollectionTracksAppended {
-                                            request: *request,
-                                            collection_id: collection.id.clone(),
-                                            start_index: start,
-                                            tracks,
-                                            extras: Arc::clone(&detail.extras),
-                                            album_library_state: collection.album.as_ref().map(
-                                                |album| (collection.id.clone(), album.in_library),
-                                            ),
-                                        })
-                                        .await;
+                                let _ = self
+                                    .ui_tx
+                                    .send(UiUpdate::CollectionTracksAppended {
+                                        request: *request,
+                                        collection_id: collection.id.clone(),
+                                        start_index: start,
+                                        tracks,
+                                        extras: Arc::clone(&detail.extras),
+                                        album: types::AlbumUpdate::from_collection(collection),
+                                    })
+                                    .await;
                             }
                         } else {
                             publish_detail(

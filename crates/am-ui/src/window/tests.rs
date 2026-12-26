@@ -3154,6 +3154,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
             name: "Artist & Co".to_string(),
             genre: "Electronic".to_string(),
             artwork_url: None,
+            motion_artwork_url: None,
             artwork_focal_y_permille: None,
             biography: Some("Artist biography".into()),
             latest_release: Some(ArtistLatestReleaseViewModel {
@@ -3430,6 +3431,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                     complete_album_id: Some("402".into()),
                     genre: Some("Electronic".into()),
                     year: Some("2024".into()),
+                    motion_artwork_url: None,
                     artwork_color: Some("af5322".into()),
                     in_library: true,
                     release_date: Some("2024-05-31".into()),
@@ -4653,6 +4655,7 @@ fn ui_polish_header_alignment_card_spacing_hero_fold_and_explicit_badge() {
             name: "Test Artist".into(),
             genre: "Pop".into(),
             artwork_url: None,
+            motion_artwork_url: None,
             artwork_focal_y_permille: None,
             biography: Some("Bio".into()),
             latest_release: Some(ArtistLatestReleaseViewModel {
@@ -5391,6 +5394,7 @@ fn regression_audit_narrow_width_menus_i18n_and_visual_layout() {
             name: "Baekhyun".into(),
             genre: "K-Pop".into(),
             artwork_url: None,
+            motion_artwork_url: None,
             artwork_focal_y_permille: None,
             biography: None,
             latest_release: Some(ArtistLatestReleaseViewModel {
@@ -6757,6 +6761,7 @@ fn content_header_buttons_keep_8px_spacing_across_states() {
                 name: "Artist".into(),
                 genre: "Pop".into(),
                 artwork_url: None,
+                motion_artwork_url: None,
                 artwork_focal_y_permille: None,
                 biography: None,
                 latest_release: None,

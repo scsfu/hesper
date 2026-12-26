@@ -445,8 +445,11 @@ pub(super) enum BackendAction {
     PersistLastPage(String),
     SetLyricsBlendPlusLighter(bool),
     SetFluidSettings(am_core::FluidSettings),
+    SetMotionArtwork(bool),
     SetLongTitleScroll(bool),
     SetLyricsShowTranslations(bool),
+    #[cfg(feature = "online")]
+    LoadMotion(am_ui::window::MotionRequest),
     RequestArtworkThumbnail {
         url: String,
         target_px: u32,
@@ -647,6 +650,25 @@ pub(super) fn open_detail(
     });
 }
 
+/// 资料库专辑的目录元数据可能在曲目首屏之后才到达。
+pub(super) struct AlbumUpdate {
+    pub(super) in_library: bool,
+    pub(super) artwork_url: Option<String>,
+    pub(super) motion_artwork_url: Option<String>,
+}
+
+#[cfg(feature = "online")]
+impl AlbumUpdate {
+    pub(super) fn from_collection(collection: &am_api::amp::CatalogCollection) -> Option<Self> {
+        let album = collection.album.as_ref()?;
+        Some(Self {
+            in_library: album.in_library,
+            artwork_url: collection.artwork_url.clone(),
+            motion_artwork_url: album.motion_artwork_url.clone(),
+        })
+    }
+}
+
 /// Tokio 后台发往 GLib UI 主线程的状态更新消息。
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
 pub(super) enum UiUpdate {
@@ -683,7 +705,7 @@ pub(super) enum UiUpdate {
         start_index: usize,
         tracks: Vec<TrackListItem>,
         extras: Arc<DetailExtras>,
-        album_library_state: Option<(String, bool)>,
+        album: Option<AlbumUpdate>,
     },
     PlaylistEditCompleted {
         playlist_id: String,
@@ -760,6 +782,7 @@ pub(super) enum UiUpdate {
         controls: PlaybackControlState,
         lyrics_blend_plus_lighter: bool,
         fluid: am_core::FluidSettings,
+        motion_artwork: bool,
         long_title_scroll: bool,
         lyrics_show_translations: bool,
         audio_quality_priority: am_core::AudioQualityPriority,

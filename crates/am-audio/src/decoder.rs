@@ -192,7 +192,7 @@ impl FfmpegDecoder {
         if cancel.load(Ordering::Acquire) {
             return Err(DecoderError::Cancelled);
         }
-        ffmpeg_next::init()?;
+        (*crate::FFMPEG_INIT)?;
 
         // 探测底层流是否支持已知总长随机寻址：
         // - 本地文件 / 内存试听流支持 `SeekFrom::End(0)` -> 走 `StreamIo::from_read_seek`（O(1) 全文件寻址）；

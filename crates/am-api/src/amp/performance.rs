@@ -18,18 +18,8 @@ impl<S: SecretStorage> AmpClient<S> {
         F: FnMut(&CatalogCollection, usize, bool),
     {
         let sf = normalize_storefront(storefront);
-        let resource = match kind {
-            CatalogCollectionKind::Album => "albums",
-            CatalogCollectionKind::Playlist => "playlists",
-        };
-        let include = match kind {
-            CatalogCollectionKind::Album => "tracks,artists",
-            CatalogCollectionKind::Playlist => "tracks",
-        };
-        let url = format!(
-            "{}/v1/catalog/{sf}/{resource}/{collection_id}?include={include}&include[songs]=artists,albums&limit[tracks]=100&extend=extendedAssetUrls",
-            self.base_url
-        );
+        let mut url = self.catalog_collection_url(sf, kind, collection_id);
+        url.push_str("&limit[tracks]=100");
         let json = self.get_json_with_auth(&url, false).await?;
         let mut collection = parse_catalog_collection_json(&json, kind, collection_id)?;
         on_page(&collection, 0, false);
@@ -86,18 +76,8 @@ impl<S: SecretStorage> AmpClient<S> {
     where
         F: FnMut(&CatalogCollection, usize, bool),
     {
-        let resource = match kind {
-            CatalogCollectionKind::Album => "albums",
-            CatalogCollectionKind::Playlist => "playlists",
-        };
-        let include = match kind {
-            CatalogCollectionKind::Album => "tracks,artists,catalog",
-            CatalogCollectionKind::Playlist => "tracks,catalog",
-        };
-        let url = format!(
-            "{}/v1/me/library/{resource}/{collection_id}?include={include}&include[albums]=artists&include[library-artists]=catalog&include[library-songs]=artists,catalog&include[songs]=artists,albums&limit[tracks]=100&extend=extendedAssetUrls",
-            self.base_url
-        );
+        let mut url = self.library_collection_url(kind, collection_id);
+        url.push_str("&limit[tracks]=100");
         let json = self.get_json_with_auth(&url, true).await?;
         let mut collection = parse_library_collection_json(&json, kind, collection_id)?;
         let raw_tracks = json
@@ -148,7 +128,7 @@ impl<S: SecretStorage> AmpClient<S> {
             && let Some(catalog_id) = album.catalog_id.as_deref()
         {
             let url = format!(
-                "{}/v1/catalog/{}/albums/{catalog_id}?include=artists",
+                "{}/v1/catalog/{}/albums/{catalog_id}?include=artists&extend=editorialVideo",
                 self.base_url,
                 normalize_storefront(storefront)
             );
@@ -170,6 +150,9 @@ impl<S: SecretStorage> AmpClient<S> {
                 album.year = parsed.year.or_else(|| album.year.take());
                 album.genre = parsed.genre.or_else(|| album.genre.take());
                 album.artwork_color = parsed.artwork_color.or_else(|| album.artwork_color.take());
+                if album.motion_artwork_url.is_none() {
+                    album.motion_artwork_url = parsed.motion_artwork_url;
+                }
             }
         }
         on_page(&collection, collection.tracks.len(), true);
@@ -207,7 +190,7 @@ impl<S: SecretStorage> AmpClient<S> {
         let id = catalog_id
             .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
         let catalog_url = format!(
-            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,artistBio&l={lang}",
+            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,editorialVideo,artistBio&l={lang}",
             self.base_url
         );
         let library_future = async {
@@ -356,6 +339,7 @@ mod tests {
                     .unwrap();
                 if index == 0 {
                     assert!(target.starts_with("/v1/catalog/us/playlists/pl.1?"));
+                    assert!(!target.contains("editorialVideo"));
                     assert!(
                         target.contains("limit[tracks]=100")
                             || target.contains("limit%5Btracks%5D=100")
@@ -443,6 +427,7 @@ mod tests {
                 .position(|(_, target)| {
                     target.starts_with("/v1/catalog/us/artists/123?")
                         && target.contains("views=latest-release")
+                        && target.contains("editorialVideo")
                         && !target.contains("top-songs")
                 })
                 .unwrap();

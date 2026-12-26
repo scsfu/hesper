@@ -462,3 +462,58 @@ pub(super) fn spawn_artwork_task(
         }
     });
 }
+
+/// 解码许可由阻塞线程持有直到 FFmpeg 已释放；快速切页也不会同时打开两个解码器。
+#[cfg(feature = "online")]
+pub(super) fn spawn_motion_task(
+    request: am_ui::window::MotionRequest,
+    store: Option<Arc<XdgCacheStore>>,
+    ui_tx: async_channel::Sender<UiUpdate>,
+) {
+    static DECODER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    tokio::spawn(async move {
+        let am_ui::window::MotionRequest {
+            url,
+            artist,
+            cancel,
+            frames,
+        } = request;
+        let data = tokio::select! {
+            biased;
+            _ = frames.closed() => return,
+            result = am_api::motion::load_motion_video(&url) => match result {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    tracing::debug!("动态封面回退至静态图: {err}");
+                    return;
+                }
+            }
+        };
+        let permit = tokio::select! {
+            biased;
+            _ = frames.closed() => return,
+            Ok(permit) = DECODER.acquire() => permit,
+        };
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            am_audio::decode_motion(data, cancel, |frame| {
+                frames
+                    .send_blocking(am_ui::window::MotionVideoFrame::new(
+                        frame.pts,
+                        frame.width,
+                        frame.height,
+                        frame.stride,
+                        frame.rgba,
+                        artist,
+                    ))
+                    .is_ok()
+            })
+        });
+        push_cache_summary(store.as_ref(), &ui_tx).await;
+        if let Ok(Err(err)) = worker.await {
+            tracing::debug!("动态封面解码失败，回退至静态图: {err}");
+            am_api::motion::evict_motion_video(&url).await;
+            push_cache_summary(store.as_ref(), &ui_tx).await;
+        }
+    });
+}

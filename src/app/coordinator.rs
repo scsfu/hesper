@@ -280,6 +280,7 @@ pub(super) async fn run_backend_coordinator(
             controls,
             lyrics_blend_plus_lighter: config.lyrics_blend_plus_lighter,
             fluid: config.fluid,
+            motion_artwork: config.motion_artwork,
             long_title_scroll: config.long_title_scroll,
             lyrics_show_translations: config.lyrics_show_translations,
             audio_quality_priority: config.audio_quality_priority,
@@ -1226,12 +1227,20 @@ impl BackendCoordinator {
             BackendAction::ClearDiskCache => self.clear_disk_cache().await,
             BackendAction::PersistLastPage(page) => self.persist_last_page(page).await,
             BackendAction::SetFluidSettings(settings) => self.set_fluid_settings(settings).await,
+            BackendAction::SetMotionArtwork(enabled) => {
+                self.config.motion_artwork = enabled;
+                persist_config_async(&self.config, &self.config_path);
+            }
             BackendAction::SetLongTitleScroll(enabled) => self.set_long_title_scroll(enabled).await,
             BackendAction::SetLyricsBlendPlusLighter(enabled) => {
                 self.set_lyrics_blend_plus_lighter(enabled).await
             }
             BackendAction::SetLyricsShowTranslations(show) => {
                 self.set_lyrics_show_translations(show).await
+            }
+            #[cfg(feature = "online")]
+            BackendAction::LoadMotion(request) => {
+                artwork::spawn_motion_task(request, self.cache_store.clone(), self.ui_tx.clone());
             }
             BackendAction::RequestArtworkThumbnail { url, target_px } => {
                 return self.request_artwork_thumbnail(url, target_px).await;

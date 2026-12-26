@@ -196,7 +196,9 @@ pub fn parse_hls_media_playlist(
             next_seg_duration_ms = Some((secs * 1_000.0).round().max(0.0) as u64);
         } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             if let Some(parsed) = parse_byterange(rest.trim(), running_offset) {
-                running_offset = parsed.offset + parsed.length;
+                running_offset = parsed.offset.checked_add(parsed.length).ok_or_else(|| {
+                    StreamError::InvalidPlaylist("HLS byte range overflow".into())
+                })?;
                 next_byte_range = Some(parsed);
             }
         } else if line.starts_with('#') {

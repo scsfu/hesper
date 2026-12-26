@@ -981,6 +981,7 @@ mod queue_drag_tests {
                     copyright: Some("℗ 2025 Example Records".into()),
                     year: Some("2025".into()),
                     genre: Some("Pop".into()),
+                    motion_artwork_url: None,
                     artwork_color: Some("204070".into()),
                     audio_traits: vec!["atmos".into(), "hi-res-lossless".into()],
                     in_library: true,

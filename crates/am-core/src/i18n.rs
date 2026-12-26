@@ -642,6 +642,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Flow Render Scale", "流光渲染比例"),
     ("Follow Display", "跟随刷新率"),
     ("Freeze Background When Paused", "暂停时冻结流光背景"),
+    ("Animated Album and Artist Artwork", "动态专辑与艺人封面"),
     ("Scroll Long Track Titles", "过长歌名横向滚动"),
     (
         "Horizontally scroll track titles that exceed the display width",
@@ -1135,6 +1136,7 @@ mod tests {
             "HDMI Passthrough",
             "Follow System",
             "Follow Display",
+            "Animated Album and Artist Artwork",
             "Scroll Long Track Titles",
             "Horizontally scroll track titles that exceed the display width",
             "Restore Cached Session",

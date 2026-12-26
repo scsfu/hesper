@@ -4,7 +4,7 @@
 //! 通过自管 `measure()` 强制上报 `[min_size_px, target_size_px]`，底栏锁定 `56×56`，
 //! 同时允许全屏沉浸歌词页传入同一张原始 `600×600` 高清纹理并以响应式大尺寸展示。
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
@@ -16,6 +16,7 @@ mod imp {
     pub struct HesperArtworkFrame {
         pub stack: OnceCell<gtk::Stack>,
         pub fallback_image: OnceCell<gtk::Image>,
+        pub motion_fallback: RefCell<Option<Option<gdk::Texture>>>,
         pub picture: OnceCell<gtk::Picture>,
         pub min_width_px: Cell<i32>,
         pub target_width_px: Cell<i32>,
@@ -34,6 +35,7 @@ mod imp {
             Self {
                 stack: OnceCell::new(),
                 fallback_image: OnceCell::new(),
+                motion_fallback: RefCell::default(),
                 picture: OnceCell::new(),
                 min_width_px: Cell::new(52),
                 target_width_px: Cell::new(52),
@@ -475,8 +477,31 @@ impl HesperArtworkFrame {
     /// 注入高分辨率或缩略封面纹理（传入 `None` 回落至占位图标）。
     pub fn set_texture(&self, texture: Option<&gdk::Texture>) {
         let imp = self.imp();
+        if let Some(fallback) = imp.motion_fallback.borrow_mut().as_mut() {
+            *fallback = texture.cloned();
+            return;
+        }
+        self.show_paintable(texture.map(|t| t.upcast_ref()));
+    }
+
+    pub(crate) fn set_motion(&self, paintable: Option<&gdk::Paintable>) {
+        let imp = self.imp();
+        if let Some(video) = paintable {
+            let poster = self
+                .picture()
+                .and_then(|pic| pic.paintable())
+                .and_downcast::<gdk::Texture>();
+            imp.motion_fallback.replace(Some(poster));
+            self.show_paintable(Some(video));
+        } else if let Some(poster) = imp.motion_fallback.take() {
+            self.show_paintable(poster.as_ref().map(|t| t.upcast_ref()));
+        }
+    }
+
+    fn show_paintable(&self, image: Option<&gdk::Paintable>) {
+        let imp = self.imp();
         if let (Some(pic), Some(stack)) = (imp.picture.get(), imp.stack.get()) {
-            if let Some(tex) = texture {
+            if let Some(tex) = image {
                 pic.set_paintable(Some(tex));
                 stack.set_visible_child_name("image");
             } else {

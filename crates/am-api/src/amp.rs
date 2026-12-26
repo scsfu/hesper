@@ -15,6 +15,7 @@ use crate::auth::{
     AuthCallError, AuthError, AuthRecoveryError, AuthSessionManager, BoundAuthSession,
     SecretStorage,
 };
+use crate::editorial_video::{MotionArtworkSlot, extract_editorial_video};
 
 mod credits;
 #[path = "amp/performance.rs"]
@@ -137,6 +138,7 @@ pub struct ArtistDetail {
     pub name: String,
     pub genre: String,
     pub artwork_url: Option<String>,
+    pub motion_artwork_url: Option<String>,
     /// 艺人 Hero 图竖向裁剪焦点（千分比 `0..=1000`；元数据未提供时 UI 默认采用偏上焦点防切头）。
     pub artwork_focal_y_permille: Option<u16>,
     pub biography: Option<String>,
@@ -163,6 +165,7 @@ pub struct AlbumDetail {
     pub genre: Option<String>,
     pub year: Option<String>,
     pub artwork_color: Option<String>,
+    pub motion_artwork_url: Option<String>,
     pub in_library: bool,
     pub release_date: Option<String>,
     pub track_count: Option<u32>,
@@ -1049,6 +1052,26 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(parse_editorial_groupings_map_json(&json, false))
     }
 
+    fn catalog_collection_url(
+        &self,
+        sf: &str,
+        kind: CatalogCollectionKind,
+        collection_id: &str,
+    ) -> String {
+        let (resource, include, extend) = match kind {
+            CatalogCollectionKind::Album => (
+                "albums",
+                "tracks,artists",
+                "extendedAssetUrls,editorialVideo",
+            ),
+            CatalogCollectionKind::Playlist => ("playlists", "tracks", "extendedAssetUrls"),
+        };
+        format!(
+            "{}/v1/catalog/{sf}/{resource}/{collection_id}?include={include}&include[songs]=artists,albums&extend={extend}",
+            self.base_url
+        )
+    }
+
     /// 获取专辑或歌单详情及其曲目列表。
     pub async fn fetch_catalog_collection(
         &self,
@@ -1057,18 +1080,7 @@ impl<S: SecretStorage> AmpClient<S> {
         collection_id: &str,
     ) -> Result<CatalogCollection, AmpError> {
         let sf = normalize_storefront(storefront);
-        let resource = match kind {
-            CatalogCollectionKind::Album => "albums",
-            CatalogCollectionKind::Playlist => "playlists",
-        };
-        let include = match kind {
-            CatalogCollectionKind::Album => "tracks,artists",
-            CatalogCollectionKind::Playlist => "tracks",
-        };
-        let url = format!(
-            "{}/v1/catalog/{sf}/{resource}/{collection_id}?include={include}&include[songs]=artists,albums&extend=extendedAssetUrls",
-            self.base_url
-        );
+        let url = self.catalog_collection_url(sf, kind, collection_id);
         let json = self.get_json_with_auth(&url, false).await?;
         let mut collection = parse_catalog_collection_json(&json, kind, collection_id)?;
         let mut next = collection_tracks_next(&json).map(ToOwned::to_owned);
@@ -1357,7 +1369,7 @@ impl<S: SecretStorage> AmpClient<S> {
         let cid = cat_id
             .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
         let cat_url = format!(
-            "{}/v1/catalog/{sf}/artists/{cid}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,artistBio&l={lang}",
+            "{}/v1/catalog/{sf}/artists/{cid}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,editorialVideo,artistBio&l={lang}",
             self.base_url
         );
         let (cat_json, library_albums) =
@@ -1473,6 +1485,21 @@ impl<S: SecretStorage> AmpClient<S> {
         ))
     }
 
+    fn library_collection_url(&self, kind: CatalogCollectionKind, collection_id: &str) -> String {
+        let (resource, include, video) = match kind {
+            CatalogCollectionKind::Album => (
+                "albums",
+                "tracks,artists,catalog",
+                "&extend[albums]=editorialVideo",
+            ),
+            CatalogCollectionKind::Playlist => ("playlists", "tracks,catalog", ""),
+        };
+        format!(
+            "{}/v1/me/library/{resource}/{collection_id}?include={include}&include[albums]=artists&include[library-artists]=catalog&include[library-songs]=artists,catalog&include[songs]=artists,albums&extend=extendedAssetUrls{video}",
+            self.base_url
+        )
+    }
+
     /// 获取个人资料库专辑或歌单详情及曲目列表。
     pub async fn fetch_library_collection(
         &self,
@@ -1480,18 +1507,7 @@ impl<S: SecretStorage> AmpClient<S> {
         kind: CatalogCollectionKind,
         collection_id: &str,
     ) -> Result<CatalogCollection, AmpError> {
-        let resource = match kind {
-            CatalogCollectionKind::Album => "albums",
-            CatalogCollectionKind::Playlist => "playlists",
-        };
-        let include = match kind {
-            CatalogCollectionKind::Album => "tracks,artists,catalog",
-            CatalogCollectionKind::Playlist => "tracks,catalog",
-        };
-        let url = format!(
-            "{}/v1/me/library/{resource}/{collection_id}?include={include}&include[albums]=artists&include[library-artists]=catalog&include[library-songs]=artists,catalog&include[songs]=artists,albums&extend=extendedAssetUrls",
-            self.base_url
-        );
+        let url = self.library_collection_url(kind, collection_id);
         let json = self.get_json_with_auth(&url, true).await?;
         let mut col = parse_library_collection_json(&json, kind, collection_id)?;
         let raw_tracks = json
@@ -1532,7 +1548,7 @@ impl<S: SecretStorage> AmpClient<S> {
             && let Some(catalog_id) = album.catalog_id.as_deref()
         {
             let url = format!(
-                "{}/v1/catalog/{}/albums/{catalog_id}?include=artists",
+                "{}/v1/catalog/{}/albums/{catalog_id}?include=artists&extend=editorialVideo",
                 self.base_url,
                 normalize_storefront(storefront)
             );
@@ -1558,6 +1574,9 @@ impl<S: SecretStorage> AmpClient<S> {
                 album.year = catalog.year.or_else(|| album.year.take());
                 album.genre = catalog.genre.or_else(|| album.genre.take());
                 album.artwork_color = catalog.artwork_color.or_else(|| album.artwork_color.take());
+                if album.motion_artwork_url.is_none() {
+                    album.motion_artwork_url = catalog.motion_artwork_url;
+                }
                 if !catalog.audio_traits.is_empty() {
                     album.audio_traits = catalog.audio_traits;
                 }
@@ -3841,6 +3860,12 @@ fn parse_album_detail(root: &Value, item: &Value, in_library: bool) -> AlbumDeta
     };
     let release_date = non_empty_str(attribute("/releaseDate"));
     AlbumDetail {
+        motion_artwork_url: catalog
+            .into_iter()
+            .chain([item])
+            .filter_map(|node| node.pointer("/attributes/editorialVideo"))
+            .find_map(|video| extract_editorial_video(video, MotionArtworkSlot::AlbumSquare))
+            .map(|asset| asset.video_hls_url),
         artists: artist_relationships(root, item, catalog, non_empty_str(attribute("/artistName"))),
         catalog_id: catalog_relationship_id(item).map(ToOwned::to_owned),
         genre: non_empty_str(attribute("/genreNames/0")).map(ToOwned::to_owned),
@@ -4434,6 +4459,10 @@ pub fn parse_catalog_artist_detail_json(
         name,
         genre,
         artwork_url,
+        motion_artwork_url: attrs
+            .and_then(|attrs| attrs.get("editorialVideo"))
+            .and_then(|video| extract_editorial_video(video, MotionArtworkSlot::ArtistTall))
+            .map(|asset| asset.video_hls_url),
         artwork_focal_y_permille,
         biography,
         latest_release,
@@ -6696,6 +6725,41 @@ track_gr128.m3u8
     }
 
     #[test]
+    fn motion_artwork_preserves_static_album_and_artist_detail_urls() {
+        let payload = serde_json::json!({
+            "data": [{"id": "123", "attributes": {
+                "artwork": {"url": "https://example.com/{w}x{h}.jpg"},
+                "editorialArtwork": {
+                    "staticDetailHero": {"url": "https://example.com/hero/{w}x{h}.jpg"}
+                },
+                "editorialVideo": {
+                    "motionArtistWide16x9": {"video": "https://example.com/wide.m3u8"},
+                    "motionDetailSquare": {"video": "https://example.com/square.m3u8"}
+                }
+            }}]
+        });
+        let album =
+            parse_catalog_collection_json(&payload, CatalogCollectionKind::Album, "123").unwrap();
+        assert_eq!(
+            album.artwork_url.as_deref(),
+            Some("https://example.com/600x600.jpg")
+        );
+        assert_eq!(
+            album.album.unwrap().motion_artwork_url.as_deref(),
+            Some("https://example.com/square.m3u8")
+        );
+        let artist = parse_catalog_artist_detail_json(&payload, "123", vec![]).unwrap();
+        assert_eq!(
+            artist.artwork_url.as_deref(),
+            Some("https://example.com/hero/1440x720.jpg")
+        );
+        assert_eq!(
+            artist.motion_artwork_url.as_deref(),
+            Some("https://example.com/wide.m3u8")
+        );
+    }
+
+    #[test]
     fn library_album_preserves_its_catalog_link_and_track_relationships() {
         let payload = serde_json::json!({
             "data": [{
@@ -6709,7 +6773,10 @@ track_gr128.m3u8
                             "releaseDate": "2024-02-01",
                             "trackCount": 12,
                             "copyright": "℗ Example Records",
-                            "artwork": {"bgColor": "1050a0"}
+                            "artwork": {"bgColor": "1050a0"},
+                            "editorialVideo": {
+                                "motionTallVideo3x4": {"video": "https://example.com/tall.m3u8"}
+                            }
                         },
                         "relationships": {"artists": {"data": [{"id": "303"}]}}
                     }]},
@@ -6742,6 +6809,10 @@ track_gr128.m3u8
         assert_eq!(album.catalog_track_count, Some(12));
         assert_eq!(album.copyright.as_deref(), Some("℗ Example Records"));
         assert_eq!(album.artwork_color.as_deref(), Some("1050a0"));
+        assert_eq!(
+            album.motion_artwork_url.as_deref(),
+            Some("https://example.com/tall.m3u8")
+        );
         let track = &collection.tracks[0];
         assert_eq!(track.id, "101");
         assert_eq!(track.library_id.as_deref(), Some("i.saved"));

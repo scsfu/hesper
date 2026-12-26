@@ -407,6 +407,8 @@ pub struct HesperConfig {
     pub fluid: FluidSettings,
     /// 全屏歌词页是否显示翻译/音译行（默认开启）。
     pub lyrics_show_translations: bool,
+    /// 专辑与艺人详情页动态封面（默认开启）。
+    pub motion_artwork: bool,
     /// 过长歌名超出显示宽度时自动横向滚动（默认开启）。
     pub long_title_scroll: bool,
     /// 在线流媒体音质优先级（默认 Hi-Res Lossless，选 `DolbyAtmos` 时启用 E-AC-3 JOC）。
@@ -453,6 +455,7 @@ impl std::fmt::Debug for HesperConfig {
             .field("fluid", &self.fluid)
             .field("lyrics_blend_plus_lighter", &self.lyrics_blend_plus_lighter)
             .field("lyrics_show_translations", &self.lyrics_show_translations)
+            .field("motion_artwork", &self.motion_artwork)
             .field("long_title_scroll", &self.long_title_scroll)
             .field("audio_quality_priority", &self.audio_quality_priority)
             .field("hdmi_passthrough_enabled", &self.hdmi_passthrough_enabled)
@@ -493,6 +496,7 @@ impl Default for HesperConfig {
             lyrics_blend_plus_lighter: default_true(),
             fluid: FluidSettings::default(),
             lyrics_show_translations: default_true(),
+            motion_artwork: true,
             long_title_scroll: default_true(),
             audio_quality_priority: AudioQualityPriority::HiResLossless,
             hdmi_passthrough_enabled: false,
@@ -835,6 +839,7 @@ mod tests {
         assert!(legacy.lyrics_blend_plus_lighter);
         assert_eq!(legacy.fluid, FluidSettings::default());
         assert!(legacy.lyrics_show_translations);
+        assert!(legacy.motion_artwork);
         assert!(legacy.long_title_scroll);
 
         // 兼容历史 `last_page = "library"` 配置（自动映射至 `library_songs`）
@@ -862,6 +867,7 @@ mod tests {
             freeze_on_pause: true,
         };
         cfg.lyrics_show_translations = false;
+        cfg.motion_artwork = false;
         cfg.long_title_scroll = false;
         cfg.save_at(&path).expect("save b2 fields");
         let reloaded_mode = HesperConfig::load_or_init_at(&path).expect("reload b2 fields");
@@ -879,6 +885,7 @@ mod tests {
         assert!(!reloaded_mode.lyrics_blend_plus_lighter);
         assert_eq!(reloaded_mode.fluid, cfg.fluid);
         assert!(!reloaded_mode.lyrics_show_translations);
+        assert!(!reloaded_mode.motion_artwork);
         assert!(!reloaded_mode.long_title_scroll);
 
         let _ = fs::remove_dir_all(&dir);

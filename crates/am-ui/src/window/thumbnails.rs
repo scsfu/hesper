@@ -143,6 +143,10 @@ fn scroll_parents(frame: &HesperArtworkFrame) -> impl Iterator<Item = gtk::Scrol
 }
 
 fn near_viewport(frame: &HesperArtworkFrame) -> bool {
+    in_viewport(frame, 128.0)
+}
+
+pub(super) fn in_viewport(frame: &HesperArtworkFrame, margin: f32) -> bool {
     if !frame.is_mapped() || frame.width() <= 0 || frame.height() <= 0 {
         return false;
     }
@@ -151,11 +155,10 @@ fn near_viewport(frame: &HesperArtworkFrame) -> bool {
         let Some(bounds) = frame.compute_bounds(&scroll) else {
             return false;
         };
-        const MARGIN: f32 = 128.0;
-        if bounds.x() > scroll.width() as f32 + MARGIN
-            || bounds.y() > scroll.height() as f32 + MARGIN
-            || bounds.x() + bounds.width() < -MARGIN
-            || bounds.y() + bounds.height() < -MARGIN
+        if bounds.x() > scroll.width() as f32 + margin
+            || bounds.y() > scroll.height() as f32 + margin
+            || bounds.x() + bounds.width() < -margin
+            || bounds.y() + bounds.height() < -margin
         {
             return false;
         }
@@ -227,6 +230,7 @@ impl HesperWindow {
     }
 
     pub(super) fn refresh_thumbnails(&self) {
+        self.sync_motion_artwork();
         self.imp()
             .thumbnails
             .slots
