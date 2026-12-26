@@ -1572,6 +1572,13 @@ menubutton.hesper-lyrics-quality-badge > button {
   color: var(--hesper-lyric-active, white);
 }
 
+/* GTK disables the inner button while the bar owns the shared quality_popover
+ * during the 360ms exit or in standalone tests without it, so prevent
+ * libadwaita's filter: opacity(30%) from dimming 60% ink to 18%. */
+menubutton.hesper-lyrics-quality-badge > button:disabled:not(:checked) {
+  filter: none;
+}
+
 /* All badges draw their outline from the opaque foreground. Keep
  * the fullscreen content's 60% alpha out of the border and hover fill. */
 menubutton.hesper-quality-neutral > button,

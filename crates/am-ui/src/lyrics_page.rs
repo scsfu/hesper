@@ -396,7 +396,7 @@ pub fn format_lyrics_badge_label(
             format!("IEC · {} kHz", format_khz_short(*carrier_hz))
         }
         BitPerfectBadge::AtmosRendered { .. } => "Atmos".to_string(),
-        BitPerfectBadge::Inactive => "Idle".to_string(),
+        BitPerfectBadge::Inactive => "Audio".to_string(),
     }
 }
 
@@ -1401,7 +1401,7 @@ mod imp {
                 track_library_id: RefCell::new(None),
                 menu_capabilities: Cell::new(TrackMenuCapabilities::none()),
                 quality_label_slot_a: Cell::new(true),
-                last_quality_text: RefCell::new("Idle".to_string()),
+                last_quality_text: RefCell::new("Audio".to_string()),
                 track_quality_state: RefCell::new(None),
                 decoded_source: RefCell::new(None),
                 resolved_tier: Cell::new(None),
@@ -5091,7 +5091,7 @@ mod tests {
         );
         assert_eq!(
             format_lyrics_badge_label(&BitPerfectBadge::Inactive, None),
-            "Idle"
+            "Audio"
         );
 
         assert!((280..=480).contains(&compute_lyrics_cover_side(1280, 800)));
