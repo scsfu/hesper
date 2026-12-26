@@ -987,8 +987,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                             name: "empty";
                             child: Adw.StatusPage radio_empty_status {
                               icon-name: "hesper-radio-symbolic";
-                              title: "On-Demand Radio Unavailable";
-                              description: "No on-demand track stations were returned right now.";
+                              title: "Radio Unavailable";
+                              description: "No radio stations were returned right now.";
 
                               child: Gtk.Button radio_refresh_btn {
                                 halign: center;
@@ -1033,7 +1033,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     ellipsize: end;
                                     width-chars: 1;
                                     max-width-chars: 40;
-                                    label: "Loading on-demand stations...";
+                                    label: "Loading radio stations...";
                                     styles ["caption", "dim-label"]
                                   }
 
@@ -1057,7 +1057,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     hexpand: true;
                                     wrap: true;
                                     xalign: 0.0;
-                                    label: "Browse public on-demand stations below. Sign in via Account & Wrapper to stream radio tracks.";
+                                    label: "Browse public radio stations below. Sign in via Account & Wrapper to listen.";
                                     styles ["caption"]
                                   }
 

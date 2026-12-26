@@ -122,7 +122,7 @@ impl HesperWindow {
             .set_visible_child_name(if is_empty { "empty" } else { "content" });
     }
 
-    /// 绑定并渲染「广播（Radio — 仅点播）」热门电台与风格电台货架。
+    /// 绑定并渲染「广播（Radio — 直播与点播）」热门电台与风格电台货架。
     pub fn set_radio_data(&self, vm: &RadioPageViewModel) {
         let imp = self.imp();
         self.prune_dead_thumb_slots();

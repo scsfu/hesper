@@ -69,6 +69,10 @@ pub(super) fn maybe_spawn_autoplay_prefill(
         *play_flag_slot = false;
         return false;
     };
+    if am_core::is_live_track_id(&seed.id) {
+        *play_flag_slot = false;
+        return false;
+    }
     if !play_when_ready && last_empty_seed.as_deref() == Some(seed.id.as_str()) {
         return false;
     }
@@ -359,10 +363,14 @@ fn discovery_item_to_ui(
             DiscoveryCardKind::Playlist
         }
         DiscoveryItemKind::Artist => DiscoveryCardKind::Artist,
-        DiscoveryItemKind::Station => DiscoveryCardKind::Station,
+        DiscoveryItemKind::Station | DiscoveryItemKind::LiveStation => DiscoveryCardKind::Station,
     };
     DiscoveryCardItem {
-        id: item.id.clone(),
+        id: if item.kind == DiscoveryItemKind::LiveStation {
+            am_core::live_track_id(&item.id)
+        } else {
+            item.id.clone()
+        },
         kind,
         title: item.title.clone(),
         subtitle: item.subtitle.clone(),
@@ -706,7 +714,11 @@ pub(super) fn search_results_to_ui(
             items
                 .into_iter()
                 .map(|m| SearchMedia {
-                    id: m.id,
+                    id: if m.is_live {
+                        am_core::live_track_id(&m.id)
+                    } else {
+                        m.id
+                    },
                     title: m.title,
                     subtitle: m.subtitle,
                     artwork_url: m.artwork_url,

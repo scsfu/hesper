@@ -7,6 +7,14 @@ impl BackendCoordinator {
         self.autoplay_play_when_ready = false;
 
         #[cfg(feature = "online")]
+        if self
+            .queue_engine
+            .current_track()
+            .is_some_and(|t| am_core::is_live_track_id(&t.id))
+        {
+            return;
+        }
+        #[cfg(feature = "online")]
         match ap_outcome.result {
             Ok(songs) => {
                 let existing: HashSet<String> = self
@@ -107,6 +115,11 @@ impl BackendCoordinator {
     }
 
     pub(super) async fn station_fetched(&mut self, station_res: StationResult) {
+        // A slow next-tracks response must not replace a newer live session.
+        let (session, station_res) = station_res;
+        if session != self.active_session_id {
+            return;
+        }
         #[cfg(feature = "online")]
         match station_res {
             Ok((station_id, station_name, tracks)) => {
@@ -908,12 +921,20 @@ impl BackendCoordinator {
                 DiscoveryCardKind::Album
                 | DiscoveryCardKind::Playlist
                 | DiscoveryCardKind::Artist => {}
+                DiscoveryCardKind::Station
+                    if self.library_signed_in && am_core::is_live_track_id(&item.id) =>
+                {
+                    let track = QueueTrack::live(item.id, item.title, item.artwork_url);
+                    self.queue_engine
+                        .replace_single_track(track, QueueSource::SearchSingle);
+                    self.play_queue_index(0).await;
+                }
                 DiscoveryCardKind::Station => {
                     if !self.library_signed_in {
                         let _ = self
                             .ui_tx
                             .send(UiUpdate::Toast(
-                                "Sign in via Account & Wrapper to stream on-demand Radio stations."
+                                "Sign in via Account & Wrapper to listen to radio stations."
                                     .to_string(),
                             ))
                             .await;
@@ -923,6 +944,7 @@ impl BackendCoordinator {
                         let sid = item.id.clone();
                         let sname = item.title.clone();
                         let tx = self.station_tx.clone();
+                        let session = self.active_session_id;
                         let _ = self
                             .ui_tx
                             .send(UiUpdate::Status(format!(
@@ -939,7 +961,7 @@ impl BackendCoordinator {
                                 }
                                 Err(e) => Err(e.user_toast_message()),
                             };
-                            let _ = tx.send(res).await;
+                            let _ = tx.send((session, res)).await;
                         });
                     }
                 }
@@ -1116,7 +1138,9 @@ impl BackendCoordinator {
     pub(super) async fn copy_station_link(&mut self, station_id: String) {
         #[cfg(feature = "online")]
         {
-            let id = station_id.trim();
+            let id = am_core::live_station_id(&station_id)
+                .unwrap_or(&station_id)
+                .trim();
             if id.is_empty() {
                 let _ = self
                     .ui_tx
@@ -1146,6 +1170,7 @@ impl BackendCoordinator {
             let amp = Arc::clone(amp);
             let sf = self.storefront.clone();
             let tx = self.station_tx.clone();
+            let session = self.active_session_id;
             let cached_catalog = if artist_id.starts_with("r.") {
                 self.lib_cache
                     .artist_catalog_ids
@@ -1177,7 +1202,7 @@ impl BackendCoordinator {
                     }
                     Err(e) => Err(e.user_toast_message()),
                 };
-                let _ = tx.send(res).await;
+                let _ = tx.send((session, res)).await;
             });
         } else {
             let _ = artist_id;
@@ -1254,6 +1279,7 @@ impl BackendCoordinator {
             let amp = Arc::clone(amp);
             let sf = self.storefront.clone();
             let tx = self.station_tx.clone();
+            let session = self.active_session_id;
             let _ = self
                 .ui_tx
                 .send(UiUpdate::Status("正在创建类似歌曲电台…".to_string()))
@@ -1280,7 +1306,7 @@ impl BackendCoordinator {
                     }
                     Err(e) => Err(e.user_toast_message()),
                 };
-                let _ = tx.send(res).await;
+                let _ = tx.send((session, res)).await;
             });
         } else {
             let _ = track_id;

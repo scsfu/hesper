@@ -172,6 +172,14 @@ impl BackendCoordinator {
                     }
                 }
             }
+            PlaybackCommand::SeekMs(_)
+                if self
+                    .engine
+                    .controller()
+                    .snapshot()
+                    .current_track
+                    .as_ref()
+                    .is_some_and(am_core::TrackMetadata::is_live) => {}
             PlaybackCommand::SeekMs(ms) => {
                 #[cfg(feature = "online")]
                 let handled_online_seek = if self.active_ctrl.is_some()
@@ -1738,7 +1746,12 @@ impl BackendCoordinator {
         tier: am_core::AudioQualityPriority,
     ) {
         #[cfg(feature = "online")]
-        if let Some(track) = self.queue_engine.current_track().cloned() {
+        if let Some(track) = self
+            .queue_engine
+            .current_track()
+            .filter(|t| !am_core::is_live_track_id(&t.id))
+            .cloned()
+        {
             let snap = self.engine.controller().snapshot();
             let resume_ms = seekable_position(
                 clock_position_ms(self.engine.clock_reader().as_ref()),

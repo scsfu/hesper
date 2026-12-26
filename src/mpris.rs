@@ -368,7 +368,7 @@ impl MprisPlayer {
     #[zbus(property)]
     async fn can_seek(&self) -> bool {
         let guard = self.shared.read().unwrap_or_else(|e| e.into_inner());
-        guard.can_seek && guard.track.is_some()
+        guard.can_seek && guard.track.as_ref().is_some_and(|t| !t.is_live())
     }
 
     #[zbus(property)]
@@ -666,7 +666,9 @@ pub fn build_mpris_metadata(
     }
 
     let length_us = (t.duration_ms.saturating_mul(1_000)).min(i64::MAX as u64) as i64;
-    if let Ok(v) = OwnedVariant::try_from(Variant::I64(length_us)) {
+    if !t.is_live()
+        && let Ok(v) = OwnedVariant::try_from(Variant::I64(length_us))
+    {
         map.insert("mpris:length".to_string(), v);
     }
 
@@ -725,6 +727,11 @@ mod tests {
         assert!(meta.contains_key("xesam:artist"));
         assert!(meta.contains_key("xesam:album"));
         assert!(meta.contains_key("mpris:artUrl"));
+        let live = TrackMetadata {
+            track_id: am_core::live_track_id("ra.1"),
+            ..track
+        };
+        assert!(!build_mpris_metadata(Some(&live), None).contains_key("mpris:length"));
 
         assert_eq!(RepeatMode::Off.mpris_loop_status(), "None");
         assert_eq!(RepeatMode::All.mpris_loop_status(), "Playlist");

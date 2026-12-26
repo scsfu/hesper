@@ -317,13 +317,41 @@ impl SeekScaleController {
 
     pub fn reset(&self) {
         self.cancel_pending_timer();
+        if self.state.borrow().is_dragging()
+            && let Some(cb) = self.drag_cb.borrow().as_ref()
+        {
+            cb(false);
+        }
         self.state.borrow_mut().reset();
         self.last_pos_sec.set(None);
         self.last_dur_sec.set(None);
     }
 
-    pub fn set_duration_ms(&self, duration_ms: u64) {
+    /// Live stations have no timeline. Clear any old position, including a previous
+    /// drag preview, before the next on-demand track makes the labels visible.
+    pub fn bind_track(
+        &self,
+        track: Option<&am_core::TrackMetadata>,
+        scale: &gtk::Scale,
+        position: &gtk::Label,
+        duration: &gtk::Label,
+    ) -> u64 {
+        let live = track.is_some_and(am_core::TrackMetadata::is_live);
+        let duration_ms = track.filter(|_| !live).map_or(0, |t| t.duration_ms);
         self.state.borrow_mut().set_duration_ms(duration_ms);
+        scale.set_sensitive(!live);
+        let adjustment = scale.adjustment();
+        adjustment.set_upper(if track.is_none() {
+            100.0
+        } else {
+            duration_ms.max(1) as f64
+        });
+        if live || track.is_none() {
+            adjustment.set_value(0.0);
+            self.sync_position_label_if_changed(position, 0);
+        }
+        self.sync_duration_label_if_changed(duration, duration_ms);
+        duration_ms
     }
 
     pub fn set_drag_state_callback<F: Fn(bool) + 'static>(&self, cb: F) {
@@ -428,7 +456,10 @@ impl SeekScaleController {
         let commit_chg = Rc::clone(&on_commit);
         let pos_lbl_weak = position_label.downgrade();
         let last_pos_sec_chg = Rc::clone(&self.last_pos_sec);
-        scale.connect_change_value(move |_, _scroll, value| {
+        scale.connect_change_value(move |scale, _scroll, value| {
+            if !scale.get_sensitive() {
+                return glib::Propagation::Stop;
+            }
             if is_suppressed() {
                 return glib::Propagation::Proceed;
             }

@@ -1567,7 +1567,7 @@ impl LocalPlaybackEngine {
         let mut logical_base_pts_ns = base_pts_ms.saturating_mul(1_000_000);
 
         let info = decoder.info().clone();
-        let track = TrackMetadata {
+        let mut track = TrackMetadata {
             track_id: source.track_id,
             title: source.title,
             artist: source.artist,
@@ -1865,7 +1865,7 @@ impl LocalPlaybackEngine {
                         if ctrl.is_cancelled() || !self.is_active_owner(my_owner) {
                             return Ok(TrackEndReason::Cancelled);
                         }
-                        let err = PlaybackError::AudioFailure(e.to_string());
+                        let err = PlaybackError::from(e);
                         self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
                         return Err(err);
                     }
@@ -1880,6 +1880,16 @@ impl LocalPlaybackEngine {
 
         let start_paused = ctrl.is_paused();
         if !self.update_snapshot_if_owner(my_owner, |s| {
+            // The first live segment may have published ID3 during FFmpeg probing.
+            if track.is_live()
+                && let Some(current) = s
+                    .current_track
+                    .as_ref()
+                    .filter(|t| t.track_id == track.track_id)
+            {
+                track.title.clone_from(&current.title);
+                track.artist.clone_from(&current.artist);
+            }
             s.current_track = Some(track.clone());
             s.state = if start_paused {
                 PlaybackState::Paused
@@ -2102,7 +2112,7 @@ impl LocalPlaybackEngine {
                                         return Ok(TrackEndReason::Cancelled);
                                     }
                                     Err(e) => {
-                                        let err = PlaybackError::AudioFailure(e.to_string());
+                                        let err = PlaybackError::from(e);
                                         self.finish_owned_stream_on_stop(
                                             my_owner,
                                             Some(err.clone()),
@@ -2386,7 +2396,7 @@ impl LocalPlaybackEngine {
                         return Ok(TrackEndReason::Cancelled);
                     }
                     Err(e) => {
-                        let err = PlaybackError::AudioFailure(e.to_string());
+                        let err = PlaybackError::from(e);
                         self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
                         return Err(err);
                     }
@@ -2735,7 +2745,7 @@ impl LocalPlaybackEngine {
                     if ctrl.is_cancelled() || !self.is_active_owner(my_owner) {
                         return Ok(TrackEndReason::Cancelled);
                     }
-                    let err = PlaybackError::AudioFailure(e.to_string());
+                    let err = PlaybackError::from(e);
                     self.finish_owned_stream_on_stop(my_owner, Some(err.clone()));
                     return Err(err);
                 }

@@ -19,6 +19,12 @@ pub struct TrackMetadata {
     pub duration_ms: u64,
 }
 
+impl TrackMetadata {
+    pub fn is_live(&self) -> bool {
+        crate::is_live_track_id(&self.track_id)
+    }
+}
+
 /// 播放器生命周期状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -91,6 +97,11 @@ pub enum PlaybackError {
     AuthExpired(String),
     #[error("DRM/解密错误：{0}")]
     DrmFailure(String),
+    #[error(
+        "{}",
+        crate::tr("Encrypted Apple Music live radio stations are not supported yet.")
+    )]
+    UnsupportedLiveDrm,
     #[error("音频设备或解码错误：{0}")]
     AudioFailure(String),
 }

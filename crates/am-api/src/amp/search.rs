@@ -106,8 +106,9 @@ pub struct SearchMedia {
     pub subtitle: String,
     pub artwork_url: Option<String>,
     pub url: Option<String>,
-    /// Only track-based, on-demand audio stations can enter Hesper's queue.
+    /// On-demand track stations and live audio streams are playable in-app.
     pub playable: bool,
+    pub is_live: bool,
     /// Present when this entry is an `apple-curators` page openable in-app.
     pub curator_id: Option<String>,
 }
@@ -477,6 +478,7 @@ fn parse_media(root: &Value, item: &Value, station: bool) -> Option<SearchMedia>
         .filter(|url| url.scheme() == "https" && url.host_str() == Some("music.apple.com"))
         .map(Into::into);
     let curator_id = (item_type == Some("apple-curators")).then(|| id.clone());
+    let is_live = station && is_live_station(item);
     Some(SearchMedia {
         id,
         title: non_empty_str(attrs.get("name"))?.to_owned(),
@@ -488,7 +490,8 @@ fn parse_media(root: &Value, item: &Value, station: bool) -> Option<SearchMedia>
             .to_owned(),
         artwork_url: extract_item_artwork_url(root, item, 600),
         url,
-        playable: station && is_playable_on_demand_station(item),
+        playable: is_live || (station && is_playable_on_demand_station(item)),
+        is_live,
         curator_id,
     })
 }
@@ -698,7 +701,8 @@ mod tests {
                 {"id":"ra.1","attributes":{"name":"Show","episodeNumber":"12","isLive":false}},
                 {"id":"ra.2","attributes":{"name":"Tracks","isLive":false,"playParams":{"format":"tracks"}}},
                 {"id":"ra.3","attributes":{"name":"Replay","streamingRadioSubType":"Episode"}},
-                {"id":"ra.4","attributes":{"name":"Live","isLive":true,"url":"https://music.apple.com/us/station/ra.4"}}
+                {"id":"ra.4","attributes":{"name":"Live","isLive":true,"url":"https://music.apple.com/us/station/ra.4"}},
+                {"id":"ra.7","attributes":{"name":"Live Audio","isLive":true,"playParams":{"format":"stream"}}}
             ]},
             "radio-episodes":{"data":[
                 {"id":"ra.3","attributes":{"name":"Replay"}},
@@ -726,7 +730,9 @@ mod tests {
         assert_eq!(r.curators.len(), 1);
         assert_eq!(r.record_labels.len(), 1);
         assert_eq!(r.radio_episodes.len(), 3);
-        assert_eq!(r.stations.len(), 2);
+        assert_eq!(r.stations.len(), 3);
+        assert!(!r.stations[0].is_live);
+        assert!(r.stations[2].is_live && r.stations[2].playable);
         assert!(r.stations[0].playable);
         assert!(!r.stations[1].playable);
         assert!(r.stations[1].url.is_some());

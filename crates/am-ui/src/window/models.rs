@@ -335,7 +335,7 @@ pub struct CollectionViewModel {
     pub tracks: Vec<TrackListItem>,
 }
 
-/// 发现页卡片资源类型（对齐 Apple Music 纯音频目录与点播电台）。
+/// 发现页卡片资源类型（对齐 Apple Music 纯音频目录、直播与点播电台）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryCardKind {
     Song,
@@ -413,7 +413,7 @@ pub struct NewPageViewModel {
     pub status_message: String,
 }
 
-/// 广播（Radio — 仅点播）视图模型。
+/// 广播（Radio — 直播与点播）视图模型。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RadioPageViewModel {
     pub signed_in: bool,

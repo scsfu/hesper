@@ -1484,7 +1484,9 @@ impl HesperWindow {
 
         let win_weak = self.downgrade();
         lyrics_view.connect_seek_requested(move |ms| {
-            if let Some(win) = win_weak.upgrade() {
+            if let Some(win) = win_weak.upgrade()
+                && win.player_bar().seek_scale().get_sensitive()
+            {
                 win.emit_action(UiAction::SeekLyric(ms));
             }
         });
@@ -3142,7 +3144,7 @@ impl HesperWindow {
                 imp.radio_guest_banner.set_visible(!imp.signed_in.get());
                 imp.content_stack.set_visible_child_name("radio");
                 imp.content_nav_page.set_title("Radio");
-                imp.header_title.set_subtitle("On-Demand Radio");
+                imp.header_title.set_subtitle(am_core::tr("Stations"));
                 if !preserve_history {
                     self.emit_action(UiAction::LoadRadio { force: false });
                 }

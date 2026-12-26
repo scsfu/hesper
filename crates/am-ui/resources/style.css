@@ -1329,6 +1329,15 @@ button.hesper-search-btn {
   font-size: 12px;
 }
 
+.hesper-live-badge {
+  background-color: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
 .hesper-time-display,
 .hesper-time-display label {
   padding: 0;

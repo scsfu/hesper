@@ -370,6 +370,7 @@ pub fn format_lyrics_badge_label(
         return match err {
             PlaybackError::ClockMismatch { .. } => "Mismatch".to_string(),
             PlaybackError::AuthExpired(_) => "Auth Expired".to_string(),
+            PlaybackError::UnsupportedLiveDrm => am_core::tr("Radio Unavailable").to_owned(),
             PlaybackError::DrmFailure(_) => "DRM Error".to_string(),
             PlaybackError::AudioFailure(_) => "Audio Error".to_string(),
         };
@@ -1145,6 +1146,8 @@ mod imp {
         #[template_child]
         pub center_controls: TemplateChild<gtk::Box>,
         #[template_child]
+        pub live_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub seek_section_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub playback_icons: TemplateChild<gtk::Stack>,
@@ -1334,6 +1337,7 @@ mod imp {
                 meta_header_box: Default::default(),
                 bottom_tools: Default::default(),
                 center_controls: Default::default(),
+                live_label: Default::default(),
                 seek_section_box: Default::default(),
                 playback_icons: Default::default(),
                 transport_row: Default::default(),
@@ -2353,7 +2357,11 @@ impl HesperLyricsPage {
 
     fn sync_track_rating_visuals(&self) {
         let imp = self.imp();
-        let has_track = imp.current_track_id.borrow().is_some();
+        let has_track = imp
+            .current_track_id
+            .borrow()
+            .as_deref()
+            .is_some_and(|id| !am_core::is_live_track_id(id));
         let fav = imp.track_favorite.get();
         let disliked = imp.track_disliked.get();
         let in_library = imp.track_library_id.borrow().is_some();
@@ -2434,8 +2442,14 @@ impl HesperLyricsPage {
 
     fn apply_menu_capabilities(&self) {
         let imp = self.imp();
-        let caps = imp.menu_capabilities.get();
+        let mut caps = imp.menu_capabilities.get();
         let track_id = imp.current_track_id.borrow();
+        if track_id.as_deref().is_some_and(am_core::is_live_track_id) {
+            caps = TrackMenuCapabilities {
+                sleep_timer: caps.sleep_timer,
+                ..TrackMenuCapabilities::none()
+            };
+        }
         let is_nonpublic_library_track = track_id.as_deref().is_some_and(|id| id.starts_with("i."));
 
         let show_library_group = caps.add_to_library || caps.add_to_playlist;
@@ -3103,6 +3117,12 @@ impl HesperLyricsPage {
         if self.reset_for_track(snap.current_track.as_ref().map(|t| t.track_id.clone())) {
             self.trigger_track_fade_animation();
         }
+        let live = snap
+            .current_track
+            .as_ref()
+            .is_some_and(am_core::TrackMetadata::is_live);
+        imp.live_label.set_visible(live);
+        imp.seek_section_box.set_visible(!live);
         SourceQuality::update(&imp.decoded_source, snap);
         let prev_lyrics_visible = self.effective_lyrics_visible();
         let track_inactive =
@@ -3121,27 +3141,19 @@ impl HesperLyricsPage {
             imp.album_row.set_visible(
                 !track.album.is_empty() && (!imp.narrow.get() || self.is_poster_mode()),
             );
-            imp.duration_ms.set(track.duration_ms);
-            imp.seek_controller.set_duration_ms(track.duration_ms);
-            imp.seek_adjustment
-                .set_upper(track.duration_ms.max(1) as f64);
-            imp.seek_controller
-                .sync_duration_label_if_changed(&imp.duration_label, track.duration_ms);
         } else {
             imp.title_label.set_label("Not Playing");
             imp.subtitle_label.set_label("Select a track to play");
             imp.album_label.set_label("");
             imp.album_row.set_visible(false);
-            imp.duration_ms.set(0);
             imp.has_valid_clock_sample.set(false);
-            imp.seek_controller.set_duration_ms(0);
-            imp.seek_adjustment.set_upper(100.0);
-            imp.seek_adjustment.set_value(0.0);
-            imp.seek_controller
-                .sync_position_label_if_changed(&imp.position_label, 0);
-            imp.seek_controller
-                .sync_duration_label_if_changed(&imp.duration_label, 0);
         }
+        imp.duration_ms.set(imp.seek_controller.bind_track(
+            snap.current_track.as_ref(),
+            &imp.seek_scale,
+            &imp.position_label,
+            &imp.duration_label,
+        ));
 
         let is_playing = matches!(snap.state, PlaybackState::Playing);
         if imp.is_playing.replace(is_playing) != is_playing {
@@ -3192,6 +3204,9 @@ impl HesperLyricsPage {
     /// 刷新当前播放进度条与时间标签（拖拽及松手收敛窗口内不覆盖本地预览；播放且已挂载帧时钟时仅补齐时长，不抢写滑块）。
     pub fn set_position_ms(&self, position_ms: u64, duration_ms: u64) {
         let imp = self.imp();
+        if imp.live_label.get_visible() {
+            return;
+        }
         let prev = imp.suppress_signals.replace(true);
         imp.duration_ms.set(duration_ms);
         let upper = duration_ms.max(1);
@@ -3561,6 +3576,77 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn live_radio_replaces_seek_controls_updates_metadata_and_restores_on_demand() {
+        crate::run_gtk_test(|| {
+            let page = HesperLyricsPage::new();
+            let bar = crate::player_bar::HesperPlayerBar::new();
+            let song = playing_snapshot("song");
+            let bind = |snapshot: &PlaybackSnapshot| {
+                bar.bind_snapshot(snapshot);
+                page.bind_snapshot(snapshot);
+            };
+            bind(&song);
+            bar.set_position_ms(72_000, 180_000);
+            page.set_position_ms(72_000, 180_000);
+            page.imp()
+                .seek_controller
+                .state_rc()
+                .borrow_mut()
+                .on_pointer_press();
+
+            let mut live = playing_snapshot(&am_core::live_track_id("ra.test"));
+            let track = live.current_track.as_mut().unwrap();
+            track.duration_ms = 0;
+            track.album.clear();
+            bind(&live);
+            assert!(!page.imp().seek_controller.state_rc().borrow().is_dragging());
+            assert!(!bar.imp().time_display_box.get_visible());
+            assert!(!page.imp().seek_section_box.get_visible());
+            assert!(!page.imp().favorite_button.get_sensitive());
+            bar.set_compact(true);
+            for label in [&*bar.imp().live_label, &*page.imp().live_label] {
+                assert!(label.get_visible());
+                assert_eq!(label.label(), "LIVE");
+            }
+            for scale in [bar.seek_scale(), page.seek_scale()] {
+                assert!(!scale.get_sensitive());
+                assert!(
+                    scale
+                        .emit_by_name::<bool>("change-value", &[&gtk::ScrollType::Jump, &42.0_f64])
+                );
+            }
+            // A metadata update keeps the station identity and can arrive while paused.
+            live.state = PlaybackState::Paused;
+            let track = live.current_track.as_mut().unwrap();
+            track.title = "New Title".into();
+            track.artist = "New Artist".into();
+            bind(&live);
+            bar.set_position_ms(77_000, 180_000);
+            page.set_position_ms(77_000, 180_000);
+            assert_eq!(bar.track_title_label().label(), "New Title");
+            assert_eq!(page.imp().title_label.label(), "New Title");
+            assert_eq!(bar.track_subtitle_label().label(), "New Artist");
+            assert_eq!(page.imp().subtitle_label.label(), "New Artist");
+            assert_eq!(bar.imp().duration_ms.get(), 0);
+            assert_eq!(page.imp().duration_ms.get(), 0);
+
+            bind(&song);
+            assert!(!bar.imp().live_label.get_visible());
+            assert!(!page.imp().live_label.get_visible());
+            assert!(bar.seek_scale().get_sensitive() && page.seek_scale().get_sensitive());
+            assert!(page.imp().favorite_button.get_sensitive());
+            assert!(!bar.imp().time_display_box.get_visible());
+            bar.set_compact(false);
+            assert!(bar.imp().time_display_box.get_visible());
+            assert!(page.imp().seek_section_box.get_visible());
+            assert_eq!(bar.imp().duration_label.label(), "3:00");
+            assert_eq!(page.imp().duration_label.label(), "3:00");
+            assert_eq!(bar.position_label().label(), "0:00");
+            assert_eq!(page.position_label().label(), "0:00");
+        });
     }
 
     #[test]

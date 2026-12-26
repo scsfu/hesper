@@ -280,7 +280,13 @@ fn build_drawer_track_row(
     trail_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     trail_stack.set_transition_duration(110);
 
-    let dur_label = gtk::Label::new(Some(&format_duration_ms(track.duration_ms)));
+    let live = am_core::is_live_track_id(&track.track_id);
+    let duration = if live {
+        "LIVE".to_owned()
+    } else {
+        format_duration_ms(track.duration_ms)
+    };
+    let dur_label = gtk::Label::new(Some(&duration));
     dur_label.set_width_request(38);
     dur_label.set_halign(gtk::Align::End);
     dur_label.set_valign(gtk::Align::Center);
@@ -356,17 +362,20 @@ fn build_drawer_track_row(
         motion: motion_weak,
         sync: sync_hover,
     };
-    let menu_target = win.track_menu_target(&track.into());
-    let row_weak = row.downgrade();
-    win.attach_right_click_menu(&row, move |win, rect| {
-        let anchor = row_weak.upgrade().map(|r| r.upcast::<gtk::Widget>());
-        win.open_track_menu_at_with_hold(
-            anchor.as_ref(),
-            rect,
-            &menu_target,
-            Some(hover_hold.clone()),
-        );
-    });
+    // Live station identifiers cannot be used in song actions.
+    if !live {
+        let menu_target = win.track_menu_target(&track.into());
+        let row_weak = row.downgrade();
+        win.attach_right_click_menu(&row, move |win, rect| {
+            let anchor = row_weak.upgrade().map(|r| r.upcast::<gtk::Widget>());
+            win.open_track_menu_at_with_hold(
+                anchor.as_ref(),
+                rect,
+                &menu_target,
+                Some(hover_hold.clone()),
+            );
+        });
+    }
 
     let activate_cb = std::rc::Rc::new(on_activate);
     let dbl_click = gtk::GestureClick::builder().button(1).build();
