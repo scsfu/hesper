@@ -324,7 +324,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("No Favorite Songs", "暂无喜爱的歌曲"),
     (
         "Mark songs with ★ to create and populate your Favorite Songs playlist.",
-        "点击星标 ★ 喜爱歌曲后，将自动创建并填充你的“喜爱的歌曲”播放列表。",
+        "点击 ★，歌曲会自动加入“喜爱的歌曲”。",
     ),
     (
         "Sign in required to load personal library",
@@ -360,18 +360,16 @@ pub const CATALOG: &[(&str, &str)] = &[
     ),
     ("Sign In for Personalized Home", "登录以查看个性化主页"),
     (
-        "Open Account & Wrapper to access personalized picks, recently played items, and personal mixes, or browse New and Search.",
-        "打开“账号与 Wrapper”登录后可查看个性化推荐、最近播放与专属播放列表，也可先浏览“新发现”与“搜索”。",
+        "Open Account & Wrapper to access personalized picks, recently played items, and personal mixes.",
+        "登录后可查看个性化推荐、最近播放和专属歌单。",
     ),
     ("Account & Wrapper", "账号与 Wrapper"),
-    ("Explore New", "探索新发现"),
     ("Personalized Home Unavailable", "个性化主页暂不可用"),
     (
-        "No personalized shelves were returned yet. Try refreshing or jump to Recently Added or Search.",
-        "暂未获取到个性化推荐栏目。请尝试刷新，或前往“最近添加”与“搜索”。",
+        "Personalized recommendations could not be loaded right now.",
+        "暂时无法加载个性化推荐。",
     ),
     ("Refresh", "刷新"),
-    ("Search Catalog", "搜索曲库"),
     ("Loading Home recommendations...", "正在加载主页推荐…"),
     ("Refresh Home", "刷新主页"),
     ("Nothing to Browse Yet", "暂无可浏览内容"),
@@ -401,8 +399,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Refresh Library", "刷新资料库"),
     ("Sign In to Browse Your Library", "登录以浏览你的资料库"),
     (
-        "Import Apple Music cookies or sign in via Account & Wrapper to access saved music, or explore New and Search.",
-        "在“账号与 Wrapper”中导入 Apple Music Cookie 或登录账号即可访问已保存的音乐，也可先探索“新发现”和“搜索”。",
+        "Import Apple Music cookies or sign in via Account & Wrapper to access saved music.",
+        "登录或导入 Cookie，查看已保存的音乐。",
     ),
     ("No Recently Added Items", "暂无最近添加内容"),
     (
@@ -442,7 +440,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Sign In to Open Favorite Songs", "登录以查看喜爱的歌曲"),
     (
         "Import Apple Music cookies or sign in via Account & Wrapper to view your Favorite Songs and personal playlists.",
-        "在“账号与 Wrapper”中导入 Cookie 或登录账号以查看喜爱的歌曲与个人播放列表。",
+        "登录或导入 Cookie，查看喜爱的歌曲和个人歌单。",
     ),
     ("No Collection Selected", "未选择专辑或播放列表"),
     (
@@ -503,7 +501,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("No Playback History", "暂无播放历史"),
     (
         "Played tracks will appear here for one-click replay.",
-        "播放过的歌曲会显示在这里，方便一键重播。",
+        "播放过的歌曲可在这里一键重播。",
     ),
     ("Open / Close Fullscreen Lyrics", "打开 / 关闭全屏歌词"),
     ("Not Playing", "未在播放"),
