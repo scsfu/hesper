@@ -724,33 +724,13 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Adw.StatusPage home_signed_out_status {
                               icon-name: "go-home-symbolic";
                               title: "Sign In for Personalized Home";
-                              description: "Open Account &amp; Wrapper to access personalized picks, recently played items, and personal mixes, or browse New and Search.";
+                              description: "Open Account &amp; Wrapper to access personalized picks, recently played items, and personal mixes.";
 
-                              child: Gtk.FlowBox {
-                                selection-mode: none;
-                                min-children-per-line: 1;
-                                max-children-per-line: 3;
-                                column-spacing: 8;
-                                row-spacing: 8;
+                              child: Gtk.Button home_sign_in_btn {
                                 halign: center;
-
-                                Gtk.Button home_sign_in_btn {
-                                  label: "Account & Wrapper";
-                                  focus-on-click: false;
-                                  styles ["suggested-action", "pill"]
-                                }
-
-                                Gtk.Button home_jump_new_btn {
-                                  label: "Explore New";
-                                  focus-on-click: false;
-                                  styles ["pill"]
-                                }
-
-                                Gtk.Button home_jump_search_btn {
-                                  label: "Search";
-                                  focus-on-click: false;
-                                  styles ["pill"]
-                                }
+                                label: "Account & Wrapper";
+                                focus-on-click: false;
+                                styles ["suggested-action", "pill"]
                               };
                             };
                           }
@@ -760,33 +740,13 @@ template $HesperWindow: Adw.ApplicationWindow {
                             child: Adw.StatusPage home_empty_status {
                               icon-name: "go-home-symbolic";
                               title: "Personalized Home Unavailable";
-                              description: "No personalized shelves were returned yet. Try refreshing or jump to Recently Added or Search.";
+                              description: "Personalized recommendations could not be loaded right now.";
 
-                              child: Gtk.FlowBox {
-                                selection-mode: none;
-                                min-children-per-line: 1;
-                                max-children-per-line: 3;
-                                column-spacing: 8;
-                                row-spacing: 8;
+                              child: Gtk.Button home_refresh_btn {
                                 halign: center;
-
-                                Gtk.Button home_refresh_btn {
-                                  label: "Refresh";
-                                  focus-on-click: false;
-                                  styles ["suggested-action", "pill"]
-                                }
-
-                                Gtk.Button home_open_recent_btn {
-                                  label: "Recently Added";
-                                  focus-on-click: false;
-                                  styles ["pill"]
-                                }
-
-                                Gtk.Button home_open_search_btn {
-                                  label: "Search Catalog";
-                                  focus-on-click: false;
-                                  styles ["pill"]
-                                }
+                                label: "Refresh";
+                                focus-on-click: false;
+                                styles ["suggested-action", "pill"]
                               };
                             };
                           }
@@ -1026,30 +986,15 @@ template $HesperWindow: Adw.ApplicationWindow {
                           Gtk.StackPage {
                             name: "empty";
                             child: Adw.StatusPage radio_empty_status {
-                              icon-name: "radio-symbolic";
+                              icon-name: "hesper-radio-symbolic";
                               title: "On-Demand Radio Unavailable";
                               description: "No on-demand track stations were returned right now.";
 
-                              child: Gtk.FlowBox {
-                                selection-mode: none;
-                                homogeneous: true;
-                                min-children-per-line: 1;
-                                max-children-per-line: 2;
-                                column-spacing: 8;
-                                row-spacing: 8;
+                              child: Gtk.Button radio_refresh_btn {
                                 halign: center;
-
-                                Gtk.Button radio_refresh_btn {
-                                  label: "Refresh";
-                                  focus-on-click: false;
-                                  styles ["suggested-action", "pill"]
-                                }
-
-                                Gtk.Button radio_open_search_btn {
-                                  label: "Search Catalog";
-                                  focus-on-click: false;
-                                  styles ["pill"]
-                                }
+                                label: "Refresh";
+                                focus-on-click: false;
+                                styles ["suggested-action", "pill"]
                               };
                             };
                           }
@@ -1191,33 +1136,13 @@ template $HesperWindow: Adw.ApplicationWindow {
                               child: Adw.StatusPage library_signed_out_status {
                                 icon-name: "avatar-default-symbolic";
                                 title: "Sign In to Browse Your Library";
-                                description: "Import Apple Music cookies or sign in via Account &amp; Wrapper to access saved music, or explore New and Search.";
+                                description: "Import Apple Music cookies or sign in via Account &amp; Wrapper to access saved music.";
 
-                                child: Gtk.FlowBox {
-                                  selection-mode: none;
-                                  min-children-per-line: 1;
-                                  max-children-per-line: 3;
-                                  column-spacing: 8;
-                                  row-spacing: 8;
+                                child: Gtk.Button library_sign_in_btn {
                                   halign: center;
-
-                                  Gtk.Button library_sign_in_btn {
-                                    label: "Account & Wrapper";
-                                    focus-on-click: false;
-                                    styles ["suggested-action", "pill"]
-                                  }
-
-                                  Gtk.Button library_jump_new_btn {
-                                    label: "Explore New";
-                                    focus-on-click: false;
-                                    styles ["pill"]
-                                  }
-
-                                  Gtk.Button library_jump_search_btn {
-                                    label: "Search";
-                                    focus-on-click: false;
-                                    styles ["pill"]
-                                  }
+                                  label: "Account & Wrapper";
+                                  focus-on-click: false;
+                                  styles ["suggested-action", "pill"]
                                 };
                               };
                             }
@@ -1648,31 +1573,11 @@ template $HesperWindow: Adw.ApplicationWindow {
                                 title: "Sign In to Open Favorite Songs";
                                 description: "Import Apple Music cookies or sign in via Account &amp; Wrapper to view your Favorite Songs and personal playlists.";
 
-                                child: Gtk.FlowBox {
-                                  selection-mode: none;
-                                  min-children-per-line: 1;
-                                  max-children-per-line: 3;
-                                  column-spacing: 8;
-                                  row-spacing: 8;
+                                child: Gtk.Button collection_sign_in_btn {
                                   halign: center;
-
-                                  Gtk.Button collection_sign_in_btn {
-                                    label: "Account & Wrapper";
-                                    focus-on-click: false;
-                                    styles ["suggested-action", "pill"]
-                                  }
-
-                                  Gtk.Button collection_jump_new_btn {
-                                    label: "Explore New";
-                                    focus-on-click: false;
-                                    styles ["pill"]
-                                  }
-
-                                  Gtk.Button collection_jump_search_btn {
-                                    label: "Search";
-                                    focus-on-click: false;
-                                    styles ["pill"]
-                                  }
+                                  label: "Account & Wrapper";
+                                  focus-on-click: false;
+                                  styles ["suggested-action", "pill"]
                                 };
                               };
                             }

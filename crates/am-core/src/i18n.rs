@@ -360,18 +360,16 @@ pub const CATALOG: &[(&str, &str)] = &[
     ),
     ("Sign In for Personalized Home", "登录以查看个性化主页"),
     (
-        "Open Account & Wrapper to access personalized picks, recently played items, and personal mixes, or browse New and Search.",
-        "打开“账号与 Wrapper”登录后可查看个性化推荐、最近播放与专属播放列表，也可先浏览“新发现”与“搜索”。",
+        "Open Account & Wrapper to access personalized picks, recently played items, and personal mixes.",
+        "打开“账号与 Wrapper”登录后可查看个性化推荐、最近播放与专属播放列表。",
     ),
     ("Account & Wrapper", "账号与 Wrapper"),
-    ("Explore New", "探索新发现"),
     ("Personalized Home Unavailable", "个性化主页暂不可用"),
     (
-        "No personalized shelves were returned yet. Try refreshing or jump to Recently Added or Search.",
-        "暂未获取到个性化推荐栏目。请尝试刷新，或前往“最近添加”与“搜索”。",
+        "Personalized recommendations could not be loaded right now.",
+        "暂时无法加载个性化推荐。",
     ),
     ("Refresh", "刷新"),
-    ("Search Catalog", "搜索曲库"),
     ("Loading Home recommendations...", "正在加载主页推荐…"),
     ("Refresh Home", "刷新主页"),
     ("Nothing to Browse Yet", "暂无可浏览内容"),
@@ -401,8 +399,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Refresh Library", "刷新资料库"),
     ("Sign In to Browse Your Library", "登录以浏览你的资料库"),
     (
-        "Import Apple Music cookies or sign in via Account & Wrapper to access saved music, or explore New and Search.",
-        "在“账号与 Wrapper”中导入 Apple Music Cookie 或登录账号即可访问已保存的音乐，也可先探索“新发现”和“搜索”。",
+        "Import Apple Music cookies or sign in via Account & Wrapper to access saved music.",
+        "在“账号与 Wrapper”中导入 Apple Music Cookie 或登录账号即可访问已保存的音乐。",
     ),
     ("No Recently Added Items", "暂无最近添加内容"),
     (

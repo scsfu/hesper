@@ -1811,15 +1811,7 @@ mod imp {
         #[template_child]
         pub home_sign_in_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub home_jump_new_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub home_jump_search_btn: TemplateChild<gtk::Button>,
-        #[template_child]
         pub home_refresh_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub home_open_recent_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub home_open_search_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub home_status_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -1873,8 +1865,6 @@ mod imp {
         #[template_child]
         pub radio_refresh_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub radio_open_search_btn: TemplateChild<gtk::Button>,
-        #[template_child]
         pub radio_status_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub radio_content_refresh_btn: TemplateChild<gtk::Button>,
@@ -1894,10 +1884,6 @@ mod imp {
         pub library_stack: TemplateChild<gtk::Stack>,
         #[template_child]
         pub library_sign_in_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub library_jump_new_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub library_jump_search_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub library_tabs_stack: TemplateChild<gtk::Stack>,
         #[template_child]
@@ -1982,10 +1968,6 @@ mod imp {
         pub collection_empty_status: TemplateChild<adw::StatusPage>,
         #[template_child]
         pub collection_sign_in_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub collection_jump_new_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub collection_jump_search_btn: TemplateChild<gtk::Button>,
         #[template_child]
         pub collection_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
@@ -2341,11 +2323,7 @@ mod imp {
                 home_stack: Default::default(),
                 home_scroll: Default::default(),
                 home_sign_in_btn: Default::default(),
-                home_jump_new_btn: Default::default(),
-                home_jump_search_btn: Default::default(),
                 home_refresh_btn: Default::default(),
-                home_open_recent_btn: Default::default(),
-                home_open_search_btn: Default::default(),
                 home_status_label: Default::default(),
                 home_content_refresh_btn: Default::default(),
                 home_shelves_box: Default::default(),
@@ -2372,7 +2350,6 @@ mod imp {
                 radio_stack: Default::default(),
                 radio_scroll: Default::default(),
                 radio_refresh_btn: Default::default(),
-                radio_open_search_btn: Default::default(),
                 radio_status_label: Default::default(),
                 radio_content_refresh_btn: Default::default(),
                 radio_guest_banner: Default::default(),
@@ -2383,8 +2360,6 @@ mod imp {
                 library_refresh_btn: Default::default(),
                 library_stack: Default::default(),
                 library_sign_in_btn: Default::default(),
-                library_jump_new_btn: Default::default(),
-                library_jump_search_btn: Default::default(),
                 library_tabs_stack: Default::default(),
                 library_recently_added_stack: Default::default(),
                 library_recently_added_scroll: Default::default(),
@@ -2430,8 +2405,6 @@ mod imp {
                 collection_stack: Default::default(),
                 collection_empty_status: Default::default(),
                 collection_sign_in_btn: Default::default(),
-                collection_jump_new_btn: Default::default(),
-                collection_jump_search_btn: Default::default(),
                 collection_scroll: Default::default(),
                 collection_header: Default::default(),
                 collection_header_content: Default::default(),
@@ -3222,25 +3195,6 @@ impl HesperWindow {
         );
         imp.new_top_playlists_box
             .bind_scrolled_window(&imp.new_top_playlists_scroll);
-
-        let wire_jump_btn = |btn: &gtk::Button, target: SidebarPage| {
-            let win_weak = self.downgrade();
-            btn.connect_clicked(move |_| {
-                if let Some(win) = win_weak.upgrade() {
-                    win.imp().user_has_navigated.set(true);
-                    win.navigate_to(target.clone());
-                }
-            });
-        };
-        wire_jump_btn(&imp.home_jump_new_btn, SidebarPage::New);
-        wire_jump_btn(&imp.home_jump_search_btn, SidebarPage::Search);
-        wire_jump_btn(&imp.home_open_recent_btn, SidebarPage::LibraryRecentlyAdded);
-        wire_jump_btn(&imp.home_open_search_btn, SidebarPage::Search);
-        wire_jump_btn(&imp.radio_open_search_btn, SidebarPage::Search);
-        wire_jump_btn(&imp.library_jump_new_btn, SidebarPage::New);
-        wire_jump_btn(&imp.library_jump_search_btn, SidebarPage::Search);
-        wire_jump_btn(&imp.collection_jump_new_btn, SidebarPage::New);
-        wire_jump_btn(&imp.collection_jump_search_btn, SidebarPage::Search);
 
         self.wire_search();
 
@@ -10862,6 +10816,90 @@ mod tests {
     }
 
     #[test]
+    fn status_pages_only_offer_the_relevant_primary_action() {
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperStatusPageTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            let status = |stack: &gtk::Stack, name: &str| {
+                stack
+                    .child_by_name(name)
+                    .and_downcast::<adw::StatusPage>()
+                    .unwrap()
+            };
+            for (stack, name, button) in [
+                (&imp.home_stack, "empty", &imp.home_refresh_btn),
+                (&imp.new_stack, "empty", &imp.new_refresh_btn),
+                (&imp.radio_stack, "empty", &imp.radio_refresh_btn),
+                (&imp.home_stack, "signed_out", &imp.home_sign_in_btn),
+                (&imp.library_stack, "signed_out", &imp.library_sign_in_btn),
+                (
+                    &imp.collection_stack,
+                    "signed_out",
+                    &imp.collection_sign_in_btn,
+                ),
+            ] {
+                let page = status(stack, name);
+                assert_eq!(
+                    page.child().as_ref(),
+                    Some(button.upcast_ref::<gtk::Widget>())
+                );
+                assert_eq!(button.halign(), gtk::Align::Center);
+                assert!(button.has_css_class("suggested-action") && button.has_css_class("pill"));
+                assert!(!button.gets_focus_on_click());
+                let description = page.description().unwrap();
+                assert!(
+                    am_core::translate_ui_markup(&description, am_core::ResolvedLanguage::ZhCn)
+                        .is_some()
+                );
+            }
+            assert_eq!(
+                status(&imp.radio_stack, "empty").icon_name().as_deref(),
+                Some("hesper-radio-symbolic")
+            );
+            for stack in [
+                &imp.search_results_stack,
+                &imp.library_recently_added_stack,
+                &imp.library_artists_stack,
+                &imp.library_albums_stack,
+                &imp.library_songs_stack,
+                &imp.library_made_for_you_stack,
+                &imp.library_playlists_stack,
+                &imp.collection_stack,
+                &imp.artist_stack,
+                &imp.browse_drilldown_stack,
+                &imp.drawer_up_next_stack,
+                &imp.drawer_history_stack,
+            ] {
+                let page = status(stack, "empty");
+                assert!(page.child().is_none(), "{}", page.title());
+            }
+            let rx = win.action_receiver();
+            while rx.try_recv().is_ok() {}
+            imp.home_refresh_btn.emit_clicked();
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::LoadHome { force: true })
+            ));
+            imp.new_refresh_btn.emit_clicked();
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::LoadNew { force: true, .. })
+            ));
+            imp.radio_refresh_btn.emit_clicked();
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::LoadRadio { force: true })
+            ));
+            win.close();
+        });
+    }
+
+    #[test]
     fn temporary_offset_resets_on_track_change_and_survives_device_updates() {
         crate::run_gtk_test(|| {
             let app = adw::Application::builder()
@@ -13412,23 +13450,6 @@ mod tests {
             assert_eq!(plain_toast.title().as_deref(), Some(raw_toast));
             win.show_toast(raw_toast);
 
-            let empty_action = |stack: &gtk::Stack| {
-                stack
-                    .child_by_name("empty")
-                    .and_downcast::<adw::StatusPage>()
-                    .and_then(|page| page.child())
-                    .expect("empty page action")
-            };
-            let new_action = empty_action(&win.imp().new_stack);
-            assert_eq!(new_action, *win.imp().new_refresh_btn);
-            assert_eq!(new_action.halign(), gtk::Align::Center);
-            let radio_actions = empty_action(&win.imp().radio_stack)
-                .downcast::<gtk::FlowBox>()
-                .unwrap();
-            assert!(radio_actions.is_homogeneous());
-            assert!(win.imp().radio_refresh_btn.is_ancestor(&radio_actions));
-            assert!(win.imp().radio_open_search_btn.is_ancestor(&radio_actions));
-
             win.set_signed_in(false);
             win.navigate_to(SidebarPage::Home);
             assert_eq!(
@@ -13439,22 +13460,16 @@ mod tests {
                 win.imp().library_stack.visible_child_name().as_deref(),
                 Some("signed_out")
             );
-            win.imp().home_jump_new_btn.emit_clicked();
-            assert!(win.has_user_navigated());
-            assert_eq!(
-                win.imp().content_stack.visible_child_name().as_deref(),
-                Some("new")
-            );
             win.navigate_to(SidebarPage::PlaylistsFavorites);
             assert_eq!(
                 win.imp().collection_stack.visible_child_name().as_deref(),
                 Some("signed_out")
             );
-            win.imp().collection_jump_search_btn.emit_clicked();
-            assert_eq!(
-                win.imp().content_stack.visible_child_name().as_deref(),
-                Some("search")
-            );
+            win.imp().collection_sign_in_btn.emit_clicked();
+            assert!(win.has_user_navigated());
+            assert!(win.showing_account_subpage());
+            win.imp().content_back_button.emit_clicked();
+            win.navigate_to(SidebarPage::Search);
 
             win.set_library(&LibraryViewModel {
                 tab: LibraryTab::Songs,
