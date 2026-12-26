@@ -769,6 +769,58 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_quality_badge_keeps_its_ink_without_a_popover() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let badge = gtk::MenuButton::new();
+            badge.set_css_classes(&[
+                "flat",
+                "hesper-lyrics-quality-badge",
+                "hesper-quality-neutral",
+            ]);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.add_css_class("ink-sample");
+            badge.set_child(Some(&row));
+
+            // Reproduce Adwaita's disabled filter even on other host themes.
+            let theme = gtk::CssProvider::new();
+            theme.load_from_string(
+                ".badge-test menubutton.flat > button:disabled:not(:checked) { filter: opacity(30%); }
+                 .badge-test .ink-sample { background-color: currentColor; }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &badge.display(),
+                &theme,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            let win = gtk::Window::builder().child(&badge).opacity(0.0).build();
+            win.add_css_class("badge-test");
+            win.present();
+            badge.allocate(80, 32, -1, None);
+            let button = badge.first_child().unwrap();
+            assert!(!button.is_sensitive());
+
+            // Include the button's filter and sample solid ink without glyph antialiasing.
+            let snapshot = gtk::Snapshot::new();
+            badge.snapshot_child(&button, &snapshot);
+            let mut pixel = gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, 1, 1).unwrap();
+            {
+                let cr = gtk::cairo::Context::new(&pixel).unwrap();
+                let center = row.compute_bounds(&badge).unwrap().center();
+                cr.translate(-f64::from(center.x()), -f64::from(center.y()));
+                snapshot.to_node().unwrap().draw(&cr);
+            }
+            win.close();
+            gtk::style_context_remove_provider_for_display(&badge.display(), &theme);
+            let alpha = pixel.data().unwrap()[0];
+            assert!(
+                alpha.abs_diff(153) <= 1,
+                "expected 60% ink, got {alpha}/255"
+            );
+        });
+    }
+
+    #[test]
     fn quality_badges_render_independent_outlines_fills_and_foregrounds() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
