@@ -183,8 +183,8 @@ pub(crate) fn apply_quality_badge<'a>(
 
 fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
     match tone {
-        BadgeTone::Green => "hesper-quality-green",
-        BadgeTone::Yellow => "hesper-quality-yellow",
+        BadgeTone::Green => "hesper-quality-ok",
+        BadgeTone::Yellow => "hesper-quality-warning",
         BadgeTone::Error => "hesper-quality-error",
         BadgeTone::Neutral => "hesper-quality-neutral",
     }
@@ -1782,7 +1782,7 @@ mod tests {
                 assert_eq!(icon.get_visible(), symbol.is_some());
                 assert_eq!(icon.icon_name().as_deref(), symbol);
                 assert_eq!(icon.pixel_size(), if tier == "Atmos" { 14 } else { 18 });
-                assert!(btn.has_css_class("hesper-quality-yellow"));
+                assert!(btn.has_css_class("hesper-quality-warning"));
                 assert!(btn.tooltip_text().unwrap().contains("192"));
                 assert_centered(tier);
             }
@@ -1827,7 +1827,7 @@ mod tests {
                 [bar.quality_menu_button(), page.quality_badge_button()].map(|button| {
                     let color = button.first_child().unwrap().color();
                     assert_eq!(color.alpha(), 1.0);
-                    if button.has_css_class("hesper-quality-yellow")
+                    if button.has_css_class("hesper-quality-warning")
                         || button.has_css_class("hesper-quality-error")
                     {
                         let row = button.child().unwrap();

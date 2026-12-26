@@ -1561,6 +1561,7 @@ menubutton.hesper-lyrics-quality-badge > button {
   color: var(--quality-ink, var(--hesper-on-surface-muted, currentColor));
   border: 1px solid alpha(var(--quality-outline, currentColor), 0.30);
   background: transparent;
+  background-clip: padding-box;
   box-shadow: none;
   transition: border-color 120ms ease;
 }
@@ -1574,14 +1575,14 @@ menubutton.hesper-lyrics-quality-badge > button {
 /* All badges draw their outline from the opaque foreground. Keep
  * the fullscreen content's 60% alpha out of the border and hover fill. */
 menubutton.hesper-quality-neutral > button,
-menubutton.hesper-quality-green > button,
-menubutton.hesper-quality-yellow > button,
+menubutton.hesper-quality-ok > button,
+menubutton.hesper-quality-warning > button,
 menubutton.hesper-quality-error > button {
   --quality-outline: currentColor;
 }
 
 menubutton.hesper-lyrics-quality-badge.hesper-quality-neutral > button > box,
-menubutton.hesper-lyrics-quality-badge.hesper-quality-green > button > box {
+menubutton.hesper-lyrics-quality-badge.hesper-quality-ok > button > box {
   color: alpha(currentColor, 0.60);
 }
 
@@ -1597,7 +1598,7 @@ label.hesper-quality-badge-label {
   margin: 0px;
 }
 
-menubutton.hesper-quality-yellow > button {
+menubutton.hesper-quality-warning > button {
   color: var(--quality-on-warning, #ffdd8c);
 }
 

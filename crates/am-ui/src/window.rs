@@ -12640,7 +12640,7 @@ mod tests {
             assert!(
                 win.player_bar()
                     .quality_menu_button()
-                    .has_css_class("hesper-quality-green")
+                    .has_css_class("hesper-quality-ok")
             );
             assert_eq!(
                 win.lyrics_page().subtitle_label().label(),

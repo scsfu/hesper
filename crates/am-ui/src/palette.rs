@@ -803,7 +803,7 @@ mod tests {
                 [0, 1].map(|i| u32::from_ne_bytes(pixels[i]).to_be_bytes())
             };
             for surface in ["hesper-quality-button", "hesper-lyrics-quality-badge"] {
-                for tone in ["neutral", "green", "yellow", "error"] {
+                for tone in ["neutral", "ok", "warning", "error"] {
                     badge.set_css_classes(&["flat", surface, &format!("hesper-quality-{tone}")]);
                     badge.allocate(80, 32, -1, None);
                     button.unset_state_flags(gtk::StateFlags::PRELIGHT);
@@ -816,12 +816,10 @@ mod tests {
                         "{surface} {tone} idle {border:?}/{idle:?} hover {highlight:?}/{hover:?}"
                     );
                     assert_eq!(idle, [0; 4], "{case}");
-                    // The 60% hover outline is composited over the 4% state layer.
-                    for ([a, r, g, b], expected) in [
-                        (border, 0.30),
-                        (highlight, 0.60 + 0.40 * 0.04),
-                        (hover, 0.04),
-                    ] {
+                    // The state layer stops at the inside edge of the outline.
+                    for ([a, r, g, b], expected) in
+                        [(border, 0.30), (highlight, 0.60), (hover, 0.04)]
+                    {
                         assert!(a.abs_diff(alpha_byte(expected)) <= 1, "{case}");
                         let rgb = [ink.red(), ink.green(), ink.blue()];
                         for (channel, color) in [r, g, b].into_iter().zip(rgb) {
