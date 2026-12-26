@@ -12,7 +12,7 @@ impl HesperWindow {
 
     pub(super) fn wire_library_artists(&self) {
         let imp = self.imp();
-        // Bind external overlay scrollbar to master pane vadjustment and center it over the 1px divider.
+        // The master scrollbar floats in the gutter between the row and the divider.
         let vadj = imp.library_artists_master_scroll.vadjustment();
         imp.library_artists_master_scrollbar
             .set_adjustment(Some(&vadj));
@@ -41,25 +41,28 @@ impl HesperWindow {
                 if child != &*imp.library_artists_master_scrollbar {
                     return None;
                 }
-                let sb_w = child.measure(gtk::Orientation::Horizontal, -1).1.max(5);
-                let (divider_center_x, y, height) = imp
+                let sb_w = child
+                    .measure(gtk::Orientation::Horizontal, -1)
+                    .1
+                    .clamp(4, 6);
+                let (divider_left_x, y, height) = imp
                     .library_artists_divider
                     .compute_bounds(overlay)
                     .map(|b| {
                         (
-                            b.x() + b.width() * 0.5,
+                            b.x(),
                             b.y().round() as i32,
                             b.height().round().max(1.0) as i32,
                         )
                     })
                     .unwrap_or_else(|| {
                         (
-                            imp.library_artists_master_scroll.width() as f32 + 0.5,
-                            12,
-                            (overlay.height() - 24).max(1),
+                            imp.library_artists_master_scroll.width() as f32,
+                            0,
+                            (overlay.height() - 12).max(1),
                         )
                     });
-                let x = (divider_center_x - sb_w as f32 * 0.5).round() as i32;
+                let x = divider_left_x.round() as i32 - 2 - sb_w;
                 Some(gdk::Rectangle::new(x, y, sb_w, height))
             });
 
@@ -153,6 +156,16 @@ impl HesperWindow {
                 icon.set_valign(gtk::Align::Center);
                 avatar_box.add_overlay(&icon);
             }
+            if self.is_artist_pinned(&item.id) {
+                // Keep the full name column available even for pinned artists.
+                let pin = gtk::Image::from_icon_name("view-pin-symbolic");
+                pin.set_pixel_size(10);
+                pin.set_halign(gtk::Align::End);
+                pin.set_valign(gtk::Align::End);
+                pin.set_can_target(false);
+                pin.add_css_class("hesper-library-artist-pin");
+                avatar_box.add_overlay(&pin);
+            }
             child.append(&avatar_box);
             let name_lbl = gtk::Label::builder()
                 .label(&item.title)
@@ -161,13 +174,6 @@ impl HesperWindow {
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .build();
             child.append(&name_lbl);
-            if self.is_artist_pinned(&item.id) {
-                let pin_icon = gtk::Image::from_icon_name("view-pin-symbolic");
-                pin_icon.set_pixel_size(12);
-                pin_icon.set_valign(gtk::Align::Center);
-                pin_icon.add_css_class("dim-label");
-                child.append(&pin_icon);
-            }
             row.set_child(Some(&child));
             let artist_item = item.clone();
             self.attach_right_click_menu(&row, move |win, rect| {
@@ -381,18 +387,12 @@ mod tests {
             let detail = &*imp.library_artists_detail_scroll;
             let minimum = overlay.measure(gtk::Orientation::Horizontal, -1).0;
             assert!(minimum <= 500, "artist panes need {minimum}px");
-            overlay.allocate(500, 640, -1, None);
             assert_ne!(master.vadjustment(), detail.vadjustment());
             overlay.allocate(760, 640, -1, None);
-            assert!(
-                (250..=270).contains(&master.width()),
-                "master allocated {}px, detail allocated {}px",
-                master.width(),
-                detail.width()
-            );
+            assert_eq!(master.width(), SIDEBAR_WIDTH_PX);
             assert!(master.width() < detail.width());
 
-            // Verify divider-centered vertical scrollbar aligns its horizontal center directly over the 1px divider.
+            // Check both sides of the thin scrollbar against actual allocated bounds.
             master
                 .vadjustment()
                 .configure(0.0, 0.0, 2000.0, 20.0, 200.0, 640.0);
@@ -403,12 +403,33 @@ mod tests {
                 .library_artists_master_scrollbar
                 .compute_bounds(overlay)
                 .unwrap();
-            let div_center = div_bounds.x() + div_bounds.width() * 0.5;
-            let sb_center = sb_bounds.x() + sb_bounds.width() * 0.5;
-            assert!(
-                (div_center - sb_center).abs() <= 0.5,
-                "scrollbar center ({sb_center}) should sit directly over divider center ({div_center})"
+            let sb_right_to_divider = div_bounds.x() - (sb_bounds.x() + sb_bounds.width());
+            assert!((3.0..=4.0).contains(&sb_bounds.width()));
+            let artist_row = imp.library_artists_list.selected_row().unwrap();
+            let artist_row_bounds = artist_row.compute_bounds(overlay).unwrap();
+            let avatar = artist_row.child().unwrap().first_child().unwrap();
+            let name = avatar
+                .next_sibling()
+                .unwrap()
+                .compute_bounds(overlay)
+                .unwrap();
+            let frame = avatar
+                .first_child()
+                .unwrap()
+                .compute_bounds(overlay)
+                .unwrap();
+            let avatar_x = frame.x();
+            assert_eq!(avatar_x, TRACK_TABLE_CONTENT_MARGIN as f32);
+            assert_eq!(avatar_x - artist_row_bounds.x(), 6.0);
+            assert_eq!(frame.y() - artist_row_bounds.y(), 6.0);
+            assert_eq!(artist_row_bounds.height() - frame.height(), 12.0);
+            assert_eq!(
+                artist_row_bounds.x() + artist_row_bounds.width() - name.x() - name.width(),
+                6.0
             );
+            let row_to_sb = sb_bounds.x() - artist_row_bounds.x() - artist_row_bounds.width();
+            assert_eq!(sb_right_to_divider, 2.0);
+            assert_eq!(row_to_sb, 24.0);
 
             imp.library_artist_open.emit_clicked();
             let mut catalog_artist = beta.clone();
@@ -427,7 +448,8 @@ mod tests {
             let artwork_bounds = artwork.compute_bounds(detail).unwrap();
             let artwork_x = artwork_bounds.x();
             let actions = imp.library_artist_more.compute_bounds(detail).unwrap();
-            assert_eq!(title_x, 20.0);
+            assert_eq!(title_x, TRACK_TABLE_CONTENT_MARGIN as f32);
+            assert_eq!(div_bounds.x() - name.x() - name.width(), artwork_x);
             assert_eq!(
                 artwork_x, title_x,
                 "the first artist album cover should align with the artist heading"
@@ -452,13 +474,9 @@ mod tests {
                 actions.width(),
                 actions.height()
             );
-            // The rightmost `⋮` circular button's right edge aligns strictly at 36px from detail right,
-            // matching the visual right edge of the rightmost album cover below.
+            // Match the visible avatar edge, independent of the selection capsule's padding.
             let more_right_margin = detail.width() as f32 - (actions.x() + actions.width());
-            assert!(
-                (more_right_margin - 36.0).abs() <= 0.5,
-                "right edge of ⋮ circle should sit 36px from detail right (matching rightmost album cover), got {more_right_margin}"
-            );
+            assert_eq!(more_right_margin, avatar_x);
 
             // Artist name link must be a pure flat text link (zero horizontal padding box),
             // align its header row flush with the left scroll area top, and keep a 16px gap below.
@@ -505,7 +523,7 @@ mod tests {
             imp.library_artist_name.set_label(&beta.title);
             overlay.allocate(760, 640, -1, None);
             album_card.emit_clicked();
-            assert_eq!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(album)));
+            assert_eq!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(album.clone())));
             for (button, shuffle) in [
                 (&imp.library_artist_play, false),
                 (&imp.library_artist_shuffle, true),
@@ -541,6 +559,191 @@ mod tests {
             assert_eq!(imp.library_artists_list.selected_row().unwrap().index(), 0);
             assert_eq!(imp.library_artist_name.label(), beta.title);
             win.close();
+        });
+    }
+
+    #[test]
+    fn library_artist_panels_share_the_navigation_width_and_album_grid_rhythm() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperLibraryGridTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            // Start each layout with a fresh split view to avoid measuring the
+            // transition between a pinned sidebar and the collapsed drawer.
+            // Window width, regular column count, regular and artist cover sides.
+            let desktop = [
+                (1100, 4, 168, 157),
+                (1120, 4, 173, 163),
+                (1280, 4, 215, 215),
+                (1366, 5, 181, 178),
+                (1440, 5, 197, 197),
+                (1509, 5, 212, 212),
+                (1510, 6, 169, 167),
+                (1536, 6, 173, 172),
+                (1600, 6, 185, 185),
+                (1920, 7, 201, 201),
+                (2560, 10, 196, 196),
+                (3840, 16, 192, 192),
+            ];
+            let compact = [
+                (651, 3, 171, 150),
+                (720, 3, 194, 184),
+                (760, 3, 207, 204),
+                (820, 4, 162, 149),
+                (821, 4, 162, 149),
+                (864, 4, 173, 163),
+                (900, 4, 182, 175),
+                (960, 4, 197, 195),
+                (1024, 4, 215, 215),
+                (1099, 5, 179, 176),
+            ];
+            let tiled = [
+                (500, 2, 197, 171),
+                (565, 2, 235, 236),
+                (593, 2, 249, 264),
+                (594, 2, 250, 265),
+                (612, 2, 259, 283),
+                (613, 3, 158, 131),
+                (650, 3, 170, 149),
+            ];
+            for widths in [&desktop[..], &compact[..], &tiled[..]] {
+                let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+                win.restore_startup_page(SidebarPage::LibraryArtists);
+                let imp = win.imp();
+                win.set_pinned_artists(&["r.alpha".into()]);
+                win.set_library(&LibraryViewModel {
+                    tab: LibraryTab::Artists,
+                    signed_in: true,
+                    items: vec![item(
+                        "r.alpha",
+                        "Alpha and the Long Artist Name",
+                        SearchResultKind::Artist,
+                    )],
+                    ..Default::default()
+                });
+                win.present();
+                let master = &*imp.library_artists_master_scroll;
+                let avatar = imp
+                    .library_artists_list
+                    .selected_row()
+                    .unwrap()
+                    .child()
+                    .unwrap()
+                    .first_child()
+                    .unwrap();
+                let album = item("l.album", "Saved album", SearchResultKind::Album);
+                // Include a complete row and enough overflow to exercise the right scrollbar.
+                let albums = vec![album; 24];
+                win.set_library(&LibraryViewModel {
+                    tab: LibraryTab::Albums,
+                    signed_in: true,
+                    items: albums.clone(),
+                    ..Default::default()
+                });
+                win.set_library_artist(
+                    imp.library_artist_request.get(),
+                    Some((Some("101".into()), false)),
+                    Some(Ok(albums)),
+                );
+                let content = &*imp.content_stack;
+                let covers_in = |grid: &CoverGrid| {
+                    std::iter::successors(grid.first_child(), WidgetExt::next_sibling)
+                        .map(|card| card.first_child().unwrap().first_child().unwrap())
+                        .map(|cover| cover.compute_bounds(content).unwrap())
+                        .collect::<Vec<_>>()
+                };
+                for &(window_width, album_cols, album_side, artist_side) in widths {
+                    let allocate = || {
+                        win.allocate(window_width, 740, -1, None);
+                        content.allocate(content.width(), content.height(), -1, None);
+                    };
+                    win.switch_library_tab_immediate(LibraryTab::Albums);
+                    allocate();
+                    let width = content.width();
+                    assert_eq!(
+                        imp.split_view.is_collapsed(),
+                        window_width < 1100,
+                        "{window_width}px"
+                    );
+                    assert_eq!(
+                        width,
+                        if window_width < 1100 {
+                            window_width
+                        } else {
+                            window_width - SIDEBAR_WIDTH_PX
+                        }
+                    );
+                    let reference = covers_in(&imp.library_albums_grid);
+                    win.switch_library_tab_immediate(LibraryTab::Artists);
+                    allocate();
+                    let covers = covers_in(&imp.library_artist_albums);
+                    let right_margin = |covers: &[gtk::graphene::Rect]| {
+                        width as f32 - covers.iter().map(|b| b.x() + b.width()).fold(0.0, f32::max)
+                    };
+                    let heading = imp.library_heading_label.compute_bounds(content).unwrap();
+                    let name = avatar
+                        .next_sibling()
+                        .unwrap()
+                        .compute_bounds(content)
+                        .unwrap();
+                    let pin = avatar.last_child().unwrap();
+                    assert!(pin.has_css_class("hesper-library-artist-pin"));
+                    let pin = pin.compute_bounds(content).unwrap();
+                    let avatar = avatar.compute_bounds(content).unwrap();
+                    assert_eq!(pin.x() + pin.width(), avatar.x() + avatar.width());
+                    assert_eq!(pin.y() + pin.height(), avatar.y() + avatar.height());
+                    let divider = imp.library_artists_divider.compute_bounds(content).unwrap();
+                    let action = imp.library_artist_more.compute_bounds(content).unwrap();
+                    let artist = imp.library_artist_name.compute_bounds(content).unwrap();
+                    assert_eq!(divider.x() - name.x() - name.width(), avatar.x());
+                    assert_eq!(covers[0].x() - divider.x() - divider.width(), avatar.x());
+                    assert_eq!(width as f32 - action.x() - action.width(), avatar.x());
+                    assert_eq!(artist.x(), covers[0].x());
+                    assert_eq!(
+                        action.y() >= artist.y() + artist.height(),
+                        window_width <= 593
+                    );
+                    assert!(
+                        artist.width() >= 48.0,
+                        "artist title at {window_width}px: {artist:?}"
+                    );
+                    assert_eq!(reference[0].x(), TRACK_TABLE_CONTENT_MARGIN as f32);
+                    assert_eq!(heading.x(), reference[0].x(), "heading at {width}px");
+                    assert_eq!(avatar.x(), reference[0].x(), "avatar at {width}px");
+                    assert_eq!(right_margin(&covers), avatar.x(), "symmetry at {width}px");
+                    assert_eq!(
+                        right_margin(&covers),
+                        right_margin(&reference),
+                        "album gutter at {width}px"
+                    );
+                    assert_eq!(master.width(), SIDEBAR_WIDTH_PX);
+                    for (row, count, side) in [
+                        (&reference, album_cols, album_side),
+                        (&covers, album_cols - 1, artist_side),
+                    ] {
+                        assert_eq!(row[count - 1].y(), row[0].y());
+                        assert!(row[count].y() > row[0].y());
+                        for art in row {
+                            assert_eq!(art.width(), side as f32, "{window_width}px: {art:?}");
+                            assert_eq!(art.height(), art.width());
+                        }
+                        let mut gaps = row[..count]
+                            .windows(2)
+                            .map(|pair| pair[1].x() - pair[0].x() - pair[0].width());
+                        if let Some(first) = gaps.next() {
+                            assert!((22.0..=34.0).contains(&first));
+                            assert!(
+                                gaps.all(|gap| (22.0..=34.0).contains(&gap)
+                                    && (gap - first).abs() <= 1.0)
+                            );
+                        }
+                    }
+                }
+                win.close();
+            }
         });
     }
 }

@@ -1,13 +1,16 @@
 //! `am-ui`: Blueprint 视图、动态主题与 Hesper 原生 GTK4/libadwaita 界面层。
 
 pub mod artwork;
+mod auto_palette;
 pub mod badges;
 pub mod dialogs;
 pub mod eq_indicator;
 pub mod i18n_ui;
+mod ink;
 pub mod lyrics_page;
 pub mod palette;
 pub mod player_bar;
+mod quality_badge_layout;
 pub mod seek;
 pub mod window;
 
@@ -26,8 +29,8 @@ pub use dialogs::{
     ALL_OUTPUT_ROUTE_MODES, AuthStatus, AuthTokenState, DialogKind, HesperAccountPage,
     HesperSettingsPage, OFFSET_MAX_MS, OFFSET_MIN_MS, OFFSET_STEP_MS, OffsetState, WrapperHealth,
     WrapperHealthState, WrapperUrlError, clamp_offset_ms, format_offset_sink_subtitle,
-    present_badge_details_dialog, present_clock_mismatch_dialog, present_hires_guide_dialog,
-    route_mode_display_label, validate_wrapper_loopback_url,
+    present_clock_mismatch_dialog, present_hires_guide_dialog, route_mode_display_label,
+    validate_wrapper_loopback_url,
 };
 pub use eq_indicator::{HesperEqIndicator, TRACK_PLAYING_EQ_ICON};
 pub use i18n_ui::apply_widget_tree_translations;
@@ -59,8 +62,9 @@ pub use window::{
     BrowseCategoryViewModel, BrowseDrilldownViewModel, CollectionViewModel, DiscoveryCardItem,
     DiscoveryCardKind, DiscoveryShelfViewModel, EntityRatingKind, GenreChipViewModel, HesperWindow,
     HomePageViewModel, LibraryTab, LibraryTrackRowMetadata, LibraryViewModel, NewPageViewModel,
-    RadioPageViewModel, SearchLandingViewModel, SearchResultItem, SearchResultKind, SidebarPage,
-    SidebarPlaylistItem, TrackListItem, TrackRowMetadata, UiAction, build_plain_toast,
+    RadioPageViewModel, SearchLandingViewModel, SearchMedia, SearchPage, SearchRequest,
+    SearchResultItem, SearchResultKind, SearchSection, SidebarPage, SidebarPlaylistItem,
+    TrackCreditGroup, TrackCredits, TrackListItem, TrackRowMetadata, UiAction, build_plain_toast,
 };
 
 pub const RESOURCE_PREFIX: &str = "/io/github/scsfu/Hesper";
@@ -76,12 +80,13 @@ pub fn init_resources() {
     });
 }
 
-/// 加载 `/io/github/scsfu/Hesper/style.css` 与内置符号图标路径到默认显示设备（在 `activate` 阶段调用）。
+/// 在主实例 `startup` 时注册内置样式、图标和默认窗口图标。
 pub fn load_base_stylesheet() {
     init_resources();
     if let Some(display) = gdk::Display::default() {
         let icon_theme = gtk4::IconTheme::for_display(&display);
         icon_theme.add_resource_path("/io/github/scsfu/Hesper/icons");
+        gtk4::Window::set_default_icon_name(APP_ID);
 
         let provider = gtk4::CssProvider::new();
         provider.load_from_resource("/io/github/scsfu/Hesper/style.css");
@@ -113,6 +118,7 @@ pub(crate) fn run_gtk_test(test: impl FnOnce() + Send + 'static) {
     let result = thread
         .push(move || {
             if *GTK_AVAILABLE.get_or_init(|| gtk4::init().is_ok()) {
+                init_resources();
                 test();
             } else {
                 eprintln!("Skipping GTK test: no graphical display available");
@@ -130,6 +136,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_and_window_share_the_application_icon() {
+        let desktop = include_str!("../../../data/io.github.scsfu.Hesper.desktop");
+        let icon = desktop.lines().find_map(|line| line.strip_prefix("Icon="));
+        assert_eq!(icon, Some(APP_ID));
+
+        init_resources();
+        let path = format!("{RESOURCE_PREFIX}/icons/scalable/apps/{APP_ID}.svg");
+        let asset = gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE).unwrap();
+        assert_eq!(
+            asset.as_ref(),
+            include_bytes!("../../../data/io.github.scsfu.Hesper.svg")
+        );
+
+        run_gtk_test(|| {
+            load_base_stylesheet();
+            let theme = gtk4::IconTheme::for_display(&gdk::Display::default().unwrap());
+            assert!(theme.has_icon(APP_ID));
+            assert_eq!(gtk4::Window::default_icon_name().as_deref(), Some(APP_ID));
+        });
+    }
+
+    #[test]
+    fn lossless_waveform_keeps_three_distinct_bands_at_native_and_double_scale() {
+        run_gtk_test(|| {
+            use gtk4::{cairo, prelude::*};
+
+            load_base_stylesheet();
+            let theme = gtk4::IconTheme::for_display(&gdk::Display::default().unwrap());
+            for scale in [1, 2] {
+                let icon = theme.lookup_icon(
+                    "hesper-lossless-symbolic",
+                    &[],
+                    19,
+                    scale,
+                    gtk4::TextDirection::None,
+                    gtk4::IconLookupFlags::FORCE_SYMBOLIC,
+                );
+                let snapshot = gtk4::Snapshot::new();
+                snapshot.scale(scale as f32, scale as f32);
+                icon.snapshot_symbolic(&snapshot, 19.0, 12.0, &[gdk::RGBA::WHITE]);
+                let node = snapshot.to_node().unwrap();
+                let mut surface =
+                    cairo::ImageSurface::create(cairo::Format::A8, 19 * scale, 12 * scale).unwrap();
+                node.draw(&cairo::Context::new(&surface).unwrap());
+                let stride = surface.stride() as usize;
+                let pixels = surface.data().unwrap();
+                let scale = scale as usize;
+                let alpha = |x: usize| pixels[6 * scale * stride + x * scale + scale / 2];
+                // Sample the three descending ribbons, their gaps and the thinner outer tails.
+                for x in [5, 9, 13] {
+                    assert!(alpha(x) > 205, "faint ribbon at {x} on {scale}×");
+                }
+                for x in [2, 7, 11, 16] {
+                    assert!(alpha(x) < 48, "filled gap at {x} on {scale}×");
+                }
+                for x in [0, 18] {
+                    assert!(alpha(x) > 150, "faint tail at {x} on {scale}×");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn gresource_bundle_contains_all_blueprint_templates_and_css() {
         init_resources();
         let expected_paths = [
@@ -140,6 +209,7 @@ mod tests {
             "/io/github/scsfu/Hesper/ui/settings_page.ui",
             "/io/github/scsfu/Hesper/icons/scalable/apps/io.github.scsfu.Hesper.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lyrics-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-radio-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-autoplay-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-outline-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-star-filled-badge-symbolic.svg",
@@ -174,6 +244,8 @@ mod tests {
 
         for path in [
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-explicit-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lossless-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-radio-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-link-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-station-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-play-next-symbolic.svg",
@@ -195,6 +267,27 @@ mod tests {
         )
         .expect("lookup style.css");
         let css = std::str::from_utf8(&css_bytes).expect("utf-8 style.css");
+        // GSK rejects negative blur radii when a spring overshoots a zero-blur
+        // shadow. Keep the shadow fixed and animate only the artwork transform.
+        let rule = |selector: &str| {
+            css.split_once(selector)
+                .unwrap()
+                .1
+                .split_once('}')
+                .unwrap()
+                .0
+        };
+        let artwork = rule(".hesper-lyrics-artwork-frame {");
+        let transition = artwork
+            .split_once("transition:")
+            .unwrap()
+            .1
+            .split_once(';')
+            .unwrap()
+            .0;
+        assert!(transition.trim().starts_with("transform "));
+        assert!(!transition.contains("box-shadow"));
+        assert!(!rule(".hesper-lyrics-artwork-frame.is-paused {").contains("box-shadow"));
         assert!(css.contains(".hesper-window.hesper-dark"));
         assert!(css.contains(".hesper-window.hesper-light"));
         assert!(!css.contains(".hesper-opaque"));
@@ -207,12 +300,41 @@ mod tests {
         assert!(css.contains("button.hesper-quality-option-btn"));
         assert!(css.contains(".hesper-floating-bar"));
         assert!(css.contains("backdrop-filter: none"));
-        assert!(css.contains("entry.hesper-search-entry"));
-        assert!(css.contains("border-radius: 0px;"));
-        assert!(css.contains("padding: 1px 2px 0px 2px;"));
+        let search_text = rule("entry.hesper-search-entry > text {");
+        assert!(search_text.contains("border-radius: 0px;"));
+        assert!(search_text.contains("padding: 0px 2px;"));
+        let combo_value = rule("row.combo listview.inline > row {");
+        assert!(combo_value.contains("background: transparent;"));
+        assert!(combo_value.contains("margin: 0;"));
+        let combo_surface = rule(".hesper-window row.combo popover > contents {");
+        assert!(combo_surface.contains("--hesper-combo-radius: 15px;"));
+        assert!(combo_surface.contains("--hesper-combo-padding: 6px;"));
+        assert!(combo_surface.contains("--hesper-combo-border: 1px;"));
+        assert!(combo_surface.contains("border: var(--hesper-combo-border) solid"));
+        assert!(combo_surface.contains("padding: var(--hesper-combo-padding);"));
+        assert!(combo_surface.contains("border-radius: var(--hesper-combo-radius);"));
+        for selector in [
+            "row.combo popover scrolledwindow,",
+            "row.combo popover listview {",
+        ] {
+            let inner = rule(selector);
+            assert!(inner.contains("padding: 0;"));
+            assert!(inner.contains("margin: 0;"));
+        }
+        assert!(rule("row.combo popover listview > row {").contains(
+            "border-radius: calc(var(--hesper-combo-radius) - var(--hesper-combo-border) - var(--hesper-combo-padding));"
+        ));
         assert!(css.contains(".hesper-nav-icon"));
         assert!(css.contains(".hesper-nav-section-header"));
-        assert!(css.contains(".hesper-nav-footer"));
+        assert!(rule(".hesper-nav-footer {").contains("border: none;"));
+        assert!(
+            rule(".hesper-window switch:checked {")
+                .contains("background-color: var(--accent-bg-color);")
+        );
+        assert!(
+            rule(".hesper-window switch:checked > slider {")
+                .contains("background-color: var(--accent-fg-color);")
+        );
         assert!(css.contains("button.hesper-cover-card"));
         assert!(css.contains(".hesper-detail-artwork"));
         assert!(css.contains("hesper-play-paused"));
@@ -220,7 +342,7 @@ mod tests {
         assert!(css.contains(".hesper-drawer-list"));
         assert!(css.contains(".hesper-drawer-mode-pill"));
         assert!(css.contains(".hesper-lyrics-page-fg"));
-        assert!(css.contains("button.hesper-lyrics-quality-badge"));
+        assert!(css.contains("menubutton.hesper-lyrics-quality-badge > button"));
         assert!(css.contains(":focus:not(:focus-visible)"));
         assert!(css.contains("button.favorite-btn"));
         assert!(css.contains("min-width: 32px;"));
@@ -397,8 +519,12 @@ mod tests {
         let lyrics_ui = std::str::from_utf8(&lyrics_ui_bytes).expect("utf-8 lyrics_page.ui");
         assert!(lyrics_ui.contains("id=\"lyrics_slot\""));
         assert!(lyrics_ui.contains("id=\"fullscreen_button\""));
-        assert!(lyrics_ui.contains("id=\"lyrics_settings_button\""));
-        assert!(lyrics_ui.contains("id=\"blend_mode_switch\""));
+        assert!(lyrics_ui.contains("id=\"offset_rail\""));
+        assert!(lyrics_ui.contains("id=\"offset_popover\""));
+        assert!(lyrics_ui.contains("id=\"offset_entry\""));
+        assert!(!lyrics_ui.contains("id=\"lyrics_settings_button\""));
+        assert!(!lyrics_ui.contains("id=\"blend_mode_switch\""));
+        assert!(!lyrics_ui.contains("id=\"translations_switch\""));
         assert!(lyrics_ui.contains("id=\"title_badge_row\""));
         assert!(lyrics_ui.contains("id=\"quality_label_stack\""));
         assert!(lyrics_ui.contains("id=\"shuffle_button\""));
@@ -448,6 +574,7 @@ mod tests {
         .expect("lookup settings_page.ui");
         let settings_ui = std::str::from_utf8(&settings_ui_bytes).expect("utf-8 settings_page.ui");
         assert!(settings_ui.contains("AdwNavigationView"));
+        assert!(settings_ui.contains("id=\"blend_mode_row\""));
         assert!(win_ui.contains("HesperPlayerBar"));
         assert!(win_ui.contains("HesperLyricsPage"));
         assert!(win_ui.contains("HesperSettingsPage"));

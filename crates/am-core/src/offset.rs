@@ -1,4 +1,4 @@
-//! 按输出设备与路由模式记忆毫秒级歌词延迟偏移。
+//! 按输出设备与路由模式记忆歌词延迟校准。
 
 use std::collections::BTreeMap;
 
@@ -86,6 +86,14 @@ impl LyricsOffsetStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_song_offsets_are_ignored_and_device_calibration_survives() {
+        let store: LyricsOffsetStore =
+            toml::from_str("[entries]\n'dac::pcm_standard' = -45\n[tracks]\n'i.a' = 350").unwrap();
+        assert_eq!(store.resolve_ms("dac", OutputRouteMode::PcmStandard), -45);
+        assert!(!toml::to_string(&store).unwrap().contains("tracks"));
+    }
 
     #[test]
     fn offset_lookup_uses_exact_then_standard_then_zero() {

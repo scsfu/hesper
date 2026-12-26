@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Lucide radio, solid center and 1.5px round outlines expanded for GTK. See icons/LICENSE-Lucide. -->
+  <path fill="currentColor" fill-rule="evenodd" d="M6 8a2 2 0 1 1 4 0a2 2 0 1 1-4 0Z"/>
+  <path fill="currentColor" fill-rule="evenodd" d="M11.536 4.464a5 5 0 0 1 0 7.072a.75.75 0 0 1-1.061-1.061a3.5 3.5 0 0 0 0-4.95a.75.75 0 0 1 1.061-1.061ZM4.464 11.536a5 5 0 0 1 0-7.072a.75.75 0 0 1 1.061 1.061a3.5 3.5 0 0 0 0 4.95a.75.75 0 0 1-1.061 1.061Z"/>
+  <path fill="currentColor" fill-rule="evenodd" d="M13.657 2.343a8 8 0 0 1 0 11.314a.75.75 0 0 1-1.061-1.061a6.5 6.5 0 0 0 0-9.192a.75.75 0 0 1 1.061-1.061ZM2.343 13.657a8 8 0 0 1 0-11.314a.75.75 0 0 1 1.061 1.061a6.5 6.5 0 0 0 0 9.192a.75.75 0 0 1-1.061 1.061Z"/>
+</svg>

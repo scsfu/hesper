@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- Lucide disc-3, 2px round outline expanded for GTK. See icons/LICENSE-Lucide. -->
+  <path fill="currentColor" fill-rule="evenodd" d="M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0ZM3 12a9 9 0 1 1 18 0a9 9 0 1 1-18 0ZM9 12a3 3 0 1 1 6 0a3 3 0 1 1-6 0ZM11 12a1 1 0 1 1 2 0a1 1 0 1 1-2 0Z"/>
+  <path fill="currentColor" fill-rule="evenodd" d="M5 12C5 10.025 5.815 8.253 7.127 7.06a1 1 0 0 1 1.346 1.48C7.585 9.347 7 10.575 7 12a1 1 0 0 1-2 0ZM19 12c0 1.975-.815 3.747-2.127 4.94a1 1 0 0 1-1.346-1.48C16.415 14.653 17 13.425 17 12a1 1 0 0 1 2 0Z"/>
+</svg>

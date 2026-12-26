@@ -16,8 +16,12 @@ use crate::auth::{
     SecretStorage,
 };
 
+mod credits;
 #[path = "amp/performance.rs"]
 mod performance;
+mod search;
+pub use credits::{CreditArtist, CreditGroup, SongCredits};
+pub use search::{CatalogSearchResults, SearchMedia, SearchSection};
 
 pub type HttpClient = Client;
 
@@ -164,6 +168,7 @@ pub struct AlbumDetail {
     pub track_count: Option<u32>,
     pub catalog_track_count: Option<u32>,
     pub copyright: Option<String>,
+    pub audio_traits: Vec<String>,
 }
 
 /// 专辑或歌单完整详情（含曲目列表）。
@@ -181,15 +186,6 @@ pub struct CatalogCollection {
     pub can_delete: Option<bool>,
     pub catalog_id: Option<String>,
     pub is_favorite_songs: bool,
-}
-
-/// Apple Music 目录多类型搜索结果（曲目 / 专辑 / 歌单 / 艺人）。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CatalogSearchResults {
-    pub songs: Vec<CatalogSong>,
-    pub albums: Vec<CatalogCollectionSummary>,
-    pub playlists: Vec<CatalogCollectionSummary>,
-    pub artists: Vec<LibraryArtistSummary>,
 }
 
 /// 搜索空态分类卡片的跳转目标。
@@ -720,7 +716,7 @@ impl<S: SecretStorage> AmpClient<S> {
             .append_pair("extend", "extendedAssetUrls");
 
         let json = self.get_json_with_auth(url.as_str(), false).await?;
-        parse_search_results_json(&json)
+        search::parse_search_results_json(&json, false, 0, limit)
     }
 
     /// 拉取搜索空态「类别浏览」彩色分类卡片（跳过外部外链与 `grouping/170872` 音乐视频分组）。
@@ -1531,7 +1527,8 @@ impl<S: SecretStorage> AmpClient<S> {
         if let Some(album) = col.album.as_mut()
             && (album.catalog_track_count.is_none()
                 || album.artists.is_empty()
-                || col.artwork_url.is_none())
+                || col.artwork_url.is_none()
+                || col.description.is_none())
             && let Some(catalog_id) = album.catalog_id.as_deref()
         {
             let url = format!(
@@ -1546,6 +1543,11 @@ impl<S: SecretStorage> AmpClient<S> {
                 if col.artwork_url.is_none() {
                     col.artwork_url = extract_item_artwork_url(&catalog, resolved_item, 600);
                 }
+                if col.description.is_none() {
+                    col.description = resolved_item
+                        .get("attributes")
+                        .and_then(extract_collection_description);
+                }
                 let catalog = parse_album_detail(&catalog, resolved_item, false);
                 album.catalog_track_count = catalog.track_count.or(album.catalog_track_count);
                 if !catalog.artists.is_empty() {
@@ -1556,6 +1558,9 @@ impl<S: SecretStorage> AmpClient<S> {
                 album.year = catalog.year.or_else(|| album.year.take());
                 album.genre = catalog.genre.or_else(|| album.genre.take());
                 album.artwork_color = catalog.artwork_color.or_else(|| album.artwork_color.take());
+                if !catalog.audio_traits.is_empty() {
+                    album.audio_traits = catalog.audio_traits;
+                }
             }
         }
         Ok(col)
@@ -1854,10 +1859,14 @@ impl<S: SecretStorage> AmpClient<S> {
         }
 
         let catalog_rel_url = format!("{}/v1/me/library/songs/{trimmed}/catalog", self.base_url);
-        if let Ok(json) = self.get_json_with_auth(&catalog_rel_url, true).await
-            && let Some(cat_id) = parse_first_data_id(&json)
-        {
-            return Ok(cat_id);
+        match self.get_json_with_auth(&catalog_rel_url, true).await {
+            Ok(json) => {
+                if let Some(id) = catalog_song_number(json.pointer("/data/0/id")) {
+                    return Ok(id);
+                }
+            }
+            Err(error @ AmpError::Auth(_)) => return Err(error),
+            Err(_) => {}
         }
 
         let detail_url = format!(
@@ -1865,58 +1874,53 @@ impl<S: SecretStorage> AmpClient<S> {
             self.base_url
         );
         let json = self.get_json_with_auth(&detail_url, true).await?;
-        json.pointer("/data/0/attributes/playParams/catalogId")
-            .or_else(|| json.pointer("/data/0/relationships/catalog/data/0/id"))
-            .or_else(|| json.pointer("/data/0/attributes/playParams/reportingId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
+        json.pointer("/data/0")
+            .and_then(|item| library_catalog_song_id(resolve_map_node(&json, item)))
             .ok_or_else(|| AmpError::NotFound(trimmed.to_string()))
     }
 
-    /// 拉取曲目 Apple Music TTML 歌词（自动归一化 `i.XXXX` 资料库 ID，优先逐字 `syllable-lyrics`，失败或无逐字时平滑回退逐行 `lyrics`）。
     pub async fn fetch_song_lyrics_ttml(
         &self,
         storefront: &str,
         song_id: &str,
     ) -> Result<Option<String>, AmpError> {
-        let sf = normalize_storefront(storefront);
-        let effective_id = match self.resolve_catalog_song_id(song_id).await {
-            Ok(resolved) => resolved,
-            Err(AmpError::Auth(e)) => return Err(AmpError::Auth(e)),
-            Err(_) => song_id.trim().to_string(),
-        };
-        let syllable_url = format!(
-            "{}/v1/catalog/{sf}/songs/{effective_id}/syllable-lyrics",
-            self.base_url
-        );
-        match self.get_json_with_auth(&syllable_url, true).await {
-            Ok(json) => {
-                if let Some(ttml) = parse_lyrics_ttml_json(&json) {
-                    return Ok(Some(ttml));
-                }
-            }
-            Err(AmpError::Auth(e)) => return Err(AmpError::Auth(e)),
-            Err(e) => {
-                tracing::debug!(
-                    song_id = %song_id,
-                    catalog_id = %effective_id,
-                    error = %e,
-                    "syllable-lyrics 不可用，回退尝试逐行 /lyrics"
-                );
-            }
-        }
+        self.fetch_song_lyrics(storefront, song_id, am_core::active_language(), |xml| {
+            Some(xml.to_owned())
+        })
+        .await
+    }
 
-        let line_url = format!(
-            "{}/v1/catalog/{sf}/songs/{effective_id}/lyrics",
-            self.base_url
-        );
-        match self.get_json_with_auth(&line_url, true).await {
-            Ok(json) => Ok(parse_lyrics_ttml_json(&json)),
-            Err(AmpError::NotFound(_)) | Err(AmpError::ApiStatus { status: 404, .. }) => Ok(None),
-            Err(e) => Err(e),
+    /// Let the consumer validate the document before choosing it over line lyrics.
+    /// AMP's hasLyrics hint may be absent or stale on library resources.
+    pub async fn fetch_song_lyrics<T>(
+        &self,
+        storefront: &str,
+        song_id: &str,
+        language: am_core::ResolvedLanguage,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Result<Option<T>, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let id = self.resolve_catalog_song_id(song_id).await?;
+        let locale = match language {
+            am_core::ResolvedLanguage::ZhCn => "l[lyrics]=zh-Hans-CN&l[script]=zh-Hans",
+            am_core::ResolvedLanguage::En => "l[lyrics]=en-US&l[script]=Latn",
+        };
+        let base = format!("{}/v1/catalog/{sf}/songs/{id}", self.base_url);
+        for resource in ["syllable-lyrics", "lyrics"] {
+            let url = format!("{base}/{resource}?{locale}&extend=ttmlLocalizations");
+            match self.get_json_with_auth(&url, true).await {
+                Ok(json) => {
+                    if let Some(result) = lyrics_documents(&json).find_map(&parse) {
+                        return Ok(Some(result));
+                    }
+                }
+                Err(err @ AmpError::Auth(_)) => return Err(err),
+                Err(AmpError::NotFound(_) | AmpError::ApiStatus { status: 404, .. }) => {}
+                Err(_) if resource == "syllable-lyrics" => {}
+                Err(err) => return Err(err),
+            }
         }
+        Ok(None)
     }
 
     /// 为 `∞` 自动播放拉取相关推荐/电台曲目（Station Next-Tracks -> Artist Top Songs + Similar Artists -> 搜索兜底）。
@@ -3402,12 +3406,20 @@ fn normalize_storefront(storefront: &str) -> &str {
 }
 
 pub fn parse_lyrics_ttml_json(v: &Value) -> Option<String> {
-    v.pointer("/data/0/attributes/ttml")
-        .or_else(|| v.pointer("/data/0/attributes/ttmlLocalizations"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    lyrics_documents(v).next().map(str::to_owned)
+}
+
+fn lyrics_documents(root: &Value) -> impl Iterator<Item = &str> {
+    root["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|item| {
+            let attrs = &resolve_map_node(root, item)["attributes"];
+            ["ttmlLocalizations", "ttml"]
+                .into_iter()
+                .filter_map(move |key| non_empty_str(attrs.get(key)))
+        })
 }
 
 pub fn parse_station_id_json(v: &Value) -> Option<String> {
@@ -3439,34 +3451,6 @@ fn parse_song_primary_artist_id(v: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-}
-
-fn parse_search_results_json(v: &Value) -> Result<CatalogSearchResults, AmpError> {
-    let songs = parse_search_songs_json(v)?;
-    let albums = parse_collection_array_json(
-        v.pointer("/results/albums/data").and_then(Value::as_array),
-        CatalogCollectionKind::Album,
-    );
-    let playlists = parse_collection_array_json(
-        v.pointer("/results/playlists/data")
-            .and_then(Value::as_array),
-        CatalogCollectionKind::Playlist,
-    );
-    let artists = v
-        .pointer("/results/artists/data")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(parse_catalog_artist_summary)
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(CatalogSearchResults {
-        songs,
-        albums,
-        playlists,
-        artists,
-    })
 }
 
 fn parse_collection_array_json(
@@ -3574,6 +3558,88 @@ fn collection_public_catalog_id(item: &Value, attrs: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn clean_editorial_text(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    break;
+                }
+                tag.push(tc);
+            }
+            let norm = tag.trim().to_ascii_lowercase();
+            let name = norm
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            if norm.starts_with("br") {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else if name == "p" && norm.starts_with('/') {
+                if !out.ends_with("\n\n") && !out.is_empty() {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push('\n');
+                }
+            } else if name == "p" && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut cleaned = String::with_capacity(decoded.len());
+    let mut blank_run = 0usize;
+    for line in decoded.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if !cleaned.is_empty() && blank_run == 1 {
+                cleaned.push('\n');
+            }
+            continue;
+        }
+        blank_run = 0;
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(trimmed);
+    }
+    let final_text = cleaned.trim();
+    (!final_text.is_empty()).then(|| final_text.to_owned())
+}
+
+fn extract_collection_description(attrs: &Value) -> Option<String> {
+    [
+        "/description/standard",
+        "/editorialNotes/standard",
+        "/editorialNotes/short",
+        "/description/short",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        attrs
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .and_then(clean_editorial_text)
+    })
+}
+
 pub fn parse_catalog_collection_json(
     v: &Value,
     kind: CatalogCollectionKind,
@@ -3608,11 +3674,7 @@ pub fn parse_catalog_collection_json(
             .unwrap_or("Apple Music Playlist")
             .to_string(),
     };
-    let description = attrs
-        .pointer("/description/standard")
-        .or_else(|| attrs.pointer("/editorialNotes/short"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let description = extract_collection_description(attrs);
     let artwork_url = attrs
         .get("artwork")
         .and_then(|_| {
@@ -3793,6 +3855,15 @@ fn parse_album_detail(root: &Value, item: &Value, in_library: bool) -> AlbumDeta
             catalog.and_then(|node| node.pointer("/attributes/trackCount")),
         ),
         copyright: non_empty_str(attribute("/copyright")).map(ToOwned::to_owned),
+        audio_traits: attribute("/audioTraits")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -3902,6 +3973,24 @@ fn parse_song_node(root: &Value, item: &Value) -> Result<CatalogSong, AmpError> 
     })
 }
 
+fn catalog_song_number(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    numeric_id(Some(value))
+        .map(str::to_owned)
+        .or_else(|| value.as_u64().map(|id| id.to_string()))
+        .filter(|id| id != "0")
+}
+
+fn library_catalog_song_id(item: &Value) -> Option<String> {
+    [
+        "/attributes/playParams/catalogId",
+        "/relationships/catalog/data/0/id",
+        "/attributes/playParams/reportingId",
+    ]
+    .into_iter()
+    .find_map(|path| catalog_song_number(item.pointer(path)))
+}
+
 /// 解析个人资料库单曲节点，优先将 `playParams.catalogId` / `relationships.catalog` 归一化为可播放 Catalog ID。
 fn parse_library_song_node(root: &Value, item: &Value) -> Result<CatalogSong, AmpError> {
     let attrs = item
@@ -3911,25 +4000,9 @@ fn parse_library_song_node(root: &Value, item: &Value) -> Result<CatalogSong, Am
         .pointer("/relationships/catalog/data/0")
         .map(|c| resolve_map_node(root, c));
 
-    let playable_id = attrs
-        .pointer("/playParams/catalogId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            catalog_node
-                .and_then(|c| c.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
-            attrs
-                .pointer("/playParams/reportingId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| item.get("id").and_then(Value::as_str))
-        .unwrap_or_default()
-        .to_string();
+    let playable_id = library_catalog_song_id(item)
+        .or_else(|| non_empty_str(item.get("id")).map(str::to_owned))
+        .unwrap_or_default();
 
     let catalog_attrs = catalog_node.and_then(|c| c.get("attributes"));
 
@@ -4025,7 +4098,7 @@ fn parse_library_song_node(root: &Value, item: &Value) -> Result<CatalogSong, Am
     })
 }
 
-fn library_page<T>(v: &Value, items: Vec<T>, offset: u32, limit: u32) -> LibraryPage<T> {
+fn page_next_offset(v: &Value, offset: u32) -> Option<u32> {
     let total = v.pointer("/meta/total").and_then(Value::as_u64);
     let next = non_empty_str(v.get("next"));
     let server_offset = next
@@ -4038,13 +4111,18 @@ fn library_page<T>(v: &Value, items: Vec<T>, offset: u32, limit: u32) -> Library
     // Filtered resources still occupy a slot in the server's original page.
     let raw_count = v.get("data").and_then(Value::as_array).map_or(0, Vec::len);
     let next_by_count = offset.saturating_add(raw_count as u32);
-    let next_offset = if let Some(server_offset) = server_offset {
+    if let Some(server_offset) = server_offset {
         (server_offset > offset).then_some(server_offset)
     } else {
         (next_by_count > offset
             && (next.is_some() || total.is_some_and(|total| u64::from(next_by_count) < total)))
         .then_some(next_by_count)
-    };
+    }
+}
+
+fn library_page<T>(v: &Value, items: Vec<T>, offset: u32, limit: u32) -> LibraryPage<T> {
+    let total = v.pointer("/meta/total").and_then(Value::as_u64);
+    let next_offset = page_next_offset(v, offset);
     LibraryPage {
         items,
         offset,
@@ -4157,6 +4235,12 @@ pub fn parse_library_collections_page_json(
             arr.iter()
                 .filter_map(|item| {
                     let resolved = resolve_map_node(v, item);
+                    if kind == CatalogCollectionKind::Playlist
+                        && resolved.get("type").and_then(Value::as_str)
+                            == Some("library-playlist-folders")
+                    {
+                        return None;
+                    }
                     parse_library_collection_summary_node(v, resolved, kind, default_sub)
                 })
                 .collect()
@@ -4417,7 +4501,7 @@ fn extract_category_artwork_url(attrs: &Value) -> Option<String> {
         .or_else(|| non_empty_str(attrs.pointer("/editorialArtwork/subscriptionCover/url")))
         .or_else(|| non_empty_str(attrs.pointer("/artwork/url")))
         .or_else(|| extract_editorial_artwork_template(attrs))?;
-    format_artwork_url_crop(candidate, 640, 366, "sr")
+    format_artwork_url_crop(candidate, 640, 360, "sr")
 }
 
 fn artwork_obj_aspect_ratio(art: &Value) -> Option<f32> {
@@ -4578,7 +4662,7 @@ fn extract_wide_hero_item_artwork_url(root: &Value, item: &Value) -> (Option<Str
         if let Some(tpl) = non_empty_str(cand.get("url"))
             && artwork_obj_is_wide(cand)
         {
-            return (format_artwork_url_crop(tpl, 800, 458, "sr"), true);
+            return (format_artwork_url_crop(tpl, 800, 459, "sr"), true);
         }
     }
     // 无专属横幅编辑图时保留完整 1:1 方图并标记 has_wide_artwork=false，禁止将方形封面硬裁成宽幅横图
@@ -5517,10 +5601,12 @@ pub fn parse_library_collection_json(
             .unwrap_or("Library Playlist")
             .to_string(),
     };
-    let description = attrs
-        .pointer("/description/standard")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let description = extract_collection_description(attrs).or_else(|| {
+        item.pointer("/relationships/catalog/data/0")
+            .map(|node| resolve_map_node(v, node))
+            .and_then(|node| node.get("attributes"))
+            .and_then(extract_collection_description)
+    });
     let tracks: Vec<CatalogSong> = item
         .pointer("/relationships/tracks/data")
         .and_then(Value::as_array)
@@ -6533,7 +6619,8 @@ track_gr128.m3u8
             }"#,
         )
         .unwrap();
-        let search = parse_search_results_json(&search_json).expect("search results");
+        let search =
+            search::parse_search_results_json(&search_json, false, 0, 25).expect("search results");
         assert_eq!(search.songs.len(), 1);
         assert_eq!(
             search.songs[0].artwork_url.as_deref(),
@@ -6579,6 +6666,33 @@ track_gr128.m3u8
         .unwrap();
         assert!(parse_lyrics_ttml_json(&ttml_json).is_some());
         assert_eq!(parse_lyrics_ttml_json(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn library_song_uses_valid_catalog_id_even_when_lyrics_flag_is_false() {
+        for invalid in [
+            serde_json::json!("i.invalid"),
+            serde_json::json!(""),
+            serde_json::json!(null),
+        ] {
+            let item = serde_json::json!({
+                "id":"i.song", "attributes":{"playParams":{"catalogId":invalid},"hasLyrics":false},
+                "relationships":{"catalog":{"data":[{"type":"songs","id":6827121761_u64}]}}
+            });
+            assert_eq!(
+                parse_library_song_node(&item, &item).unwrap().id,
+                "6827121761"
+            );
+        }
+    }
+
+    #[test]
+    fn lyrics_skip_empty_fields_and_resolve_map_references() {
+        let payload = serde_json::json!({
+            "data":[{"type":"lyrics","id":"1"}],
+            "resources":{"lyrics":{"1":{"attributes":{"ttml":" ", "ttmlLocalizations":"<tt/>"}}}}
+        });
+        assert_eq!(parse_lyrics_ttml_json(&payload).as_deref(), Some("<tt/>"));
     }
 
     #[test]
@@ -6635,6 +6749,42 @@ track_gr128.m3u8
         assert_eq!(track.album_id.as_deref(), Some("202"));
         assert!(track.is_explicit);
         assert_eq!(track.track_number, Some(8));
+    }
+
+    #[test]
+    fn library_album_extracts_catalog_editorial_notes_and_cleans_html() {
+        let payload = serde_json::json!({
+            "data": [{
+                "id": "l.notes",
+                "type": "library-albums",
+                "attributes": {
+                    "name": "Notes Album",
+                    "artistName": "Artist"
+                },
+                "relationships": {
+                    "catalog": {
+                        "data": [{
+                            "id": "999",
+                            "type": "albums",
+                            "attributes": {
+                                "name": "Notes Album",
+                                "artistName": "Artist",
+                                "editorialNotes": {
+                                    "standard": "<p>First paragraph with <i>italic</i> &amp; nuance.</p><p>Second paragraph.<br/>Line two.</p>",
+                                    "short": "Short note."
+                                }
+                            }
+                        }]
+                    }
+                }
+            }]
+        });
+        let col = parse_library_collection_json(&payload, CatalogCollectionKind::Album, "l.notes")
+            .unwrap();
+        assert_eq!(
+            col.description.as_deref(),
+            Some("First paragraph with italic & nuance.\n\nSecond paragraph.\nLine two.")
+        );
     }
 
     #[test]
@@ -6932,13 +7082,27 @@ track_gr128.m3u8
                             "application/json",
                             br#"{"data":[{"id":"1800580288","type":"songs"}]}"#.to_vec(),
                         )
+                    } else if path == "/v1/me/library/songs/i.fallback/catalog" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            br#"{"data":[{"id":"i.fallback"}]}"#.to_vec(),
+                        )
+                    } else if path == "/v1/me/library/songs/i.fallback?include=catalog" {
+                        ("200 OK", "application/json", br#"{"data":[{"attributes":{"hasLyrics":false,"playParams":{"catalogId":""}},"relationships":{"catalog":{"data":[{"id":42}]}}}]}"#.to_vec())
+                    } else if path.starts_with("/v1/catalog/cn/songs/42/syllable-lyrics?") {
+                        ("200 OK", "application/json", br#"{"data":[{"attributes":{"ttmlLocalizations":"<tt><body/></tt>"}}]}"#.to_vec())
                     } else if path.contains("/syllable-lyrics") {
                         (
                             "400 Bad Request",
                             "application/json",
                             br#"{"errors":[{"status":"400"}]}"#.to_vec(),
                         )
-                    } else if path.contains("/lyrics") {
+                    } else if path.starts_with("/v1/catalog/us/songs/1800580288/lyrics?")
+                        || (path.starts_with("/v1/catalog/cn/songs/42/lyrics?")
+                            && path.contains("zh-Hans-CN")
+                            && path.contains("ttmlLocalizations"))
+                    {
                         (
                             "200 OK",
                             "application/json",
@@ -7001,6 +7165,15 @@ track_gr128.m3u8
             .expect("fallback lyrics result")
             .expect("ttml body");
         assert!(ttml.contains("Fallback Line"));
+
+        let valid = amp
+            .fetch_song_lyrics("cn", "i.fallback", am_core::ResolvedLanguage::ZhCn, |xml| {
+                xml.contains("<p ").then(|| xml.to_owned())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(valid.contains("Fallback Line"));
 
         let art = amp
             .download_bytes(&format!("{base_url}/cover.jpg"))
@@ -8601,7 +8774,7 @@ track_gr128.m3u8
         assert_eq!(shelves[0].items[0].subtitle, "正在巡演中");
         assert_eq!(
             shelves[0].items[0].artwork_url.as_deref(),
-            Some("https://cdn.example.com/wide/800x458sr.jpg")
+            Some("https://cdn.example.com/wide/800x459sr.jpg")
         );
         assert_eq!(shelves[1].title, "2026 热门歌曲");
         assert!(!shelves[1].is_wide_hero);
@@ -8916,7 +9089,7 @@ track_gr128.m3u8
         assert_eq!(categories[0].bg_color.as_deref(), Some("e46689"));
         assert_eq!(
             categories[0].artwork_url.as_deref(),
-            Some("https://cdn.example.com/hero/640x366sr.jpg")
+            Some("https://cdn.example.com/hero/640x360sr.jpg")
         );
         assert_eq!(categories[1].name, "嘻哈/说唱");
         assert_eq!(categories[1].bg_color.as_deref(), Some("6b8ce9"));

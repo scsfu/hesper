@@ -15,7 +15,7 @@ use am_api::amp::{
     AmpClient, AmpError, ArtistDetail, BrowseCategory, BrowseCategoryTarget, CatalogCollectionKind,
     CatalogCollectionSummary, CatalogSearchResults, CatalogSong, DiscoveryItem, DiscoveryItemKind,
     DiscoveryShelf, HomePageData, HttpClient, NewPageData, RadioPageData, RatingResourceKind,
-    SearchLandingData, SongRating, default_http_client,
+    SearchLandingData, SearchSection as ApiSection, SongRating, default_http_client,
 };
 #[cfg(feature = "online")]
 use am_api::auth::{
@@ -36,26 +36,28 @@ use am_audio::{
     TrackEndReason,
 };
 use am_core::{
-    AudioClockReader, BitPerfectBadge, HesperConfig, OutputRouteMode, PlaybackCommand,
-    PlaybackControlState, PlaybackError, PlaybackEvent, PlaybackQueueEngine, PlaybackSession,
-    PlaybackSnapshot, PlaybackState, QueueAdvance, QueueEntryOrigin, QueueSource, QueueTrackId,
-    RemoveQueueOutcome, RepeatMode, SessionTrack, TrackMetadata, XdgCacheStore, format_human_size,
+    AudioClockReader, HesperConfig, OutputRouteMode, PlaybackCommand, PlaybackControlState,
+    PlaybackError, PlaybackEvent, PlaybackQueueEngine, PlaybackSession, PlaybackSnapshot,
+    PlaybackState, QueueAdvance, QueueEntryOrigin, QueueSource, QueueTrackId, RemoveQueueOutcome,
+    RepeatMode, SessionTrack, TrackMetadata, XdgCacheStore, format_human_size,
 };
 use am_lyrics::ParsedLyrics;
+use am_ui::window::TrackCreditsUpdate;
 #[cfg(feature = "online")]
 use am_ui::{
     AlbumDetailViewModel, ArtistLatestReleaseViewModel, ArtistLink, AuthTokenState,
     BrowseCategoryViewModel, DiscoveryShelfViewModel, GenreChipViewModel, LibraryTrackRowMetadata,
-    TrackRowMetadata, WrapperHealthState, decode_thumbnail_rgba_with_palette,
-    extract_palette_pair_from_image_bytes,
+    SearchMedia, SearchSection, TrackRowMetadata, WrapperHealthState,
+    decode_thumbnail_rgba_with_palette, palette::extract_playback_artwork,
 };
 use am_ui::{
     ArtistDetailViewModel, AuthStatus, BrowseCategoryTargetUi, BrowseDrilldownViewModel,
     CollectionViewModel, DiscoveryCardItem, DiscoveryCardKind, EntityRatingKind, HesperWindow,
     HomePageViewModel, LibraryTab, LibraryViewModel, NewPageViewModel, OffsetState, PalettePair,
-    RadioPageViewModel, SearchLandingViewModel, SearchResultItem, SearchResultKind, SidebarPage,
-    SidebarPlaylistItem, TrackListItem, TrackMenuCapabilities, TrackQualityState, UiAction,
-    WrapperHealth, format_duration_ms, present_hires_guide_dialog, validate_wrapper_loopback_url,
+    RadioPageViewModel, SearchLandingViewModel, SearchPage, SearchRequest, SearchResultItem,
+    SearchResultKind, SidebarPage, SidebarPlaylistItem, TrackCredits, TrackListItem,
+    TrackMenuCapabilities, TrackQualityState, UiAction, WrapperHealth, present_hires_guide_dialog,
+    validate_wrapper_loopback_url,
 };
 use gtk4 as gtk;
 use gtk4::{gdk, glib, prelude::*};
@@ -194,10 +196,7 @@ enum SleepTimerMode {
 /// GLib UI 主线程发往 Tokio 后台协调器的业务消息。
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
 enum BackendAction {
-    SearchSubmitted {
-        query: String,
-        request_id: [u8; 16],
-    },
+    SearchSubmitted(SearchRequest),
     OpenSearchResult(SearchResultItem),
     LoadLibrary {
         tab: LibraryTab,
@@ -468,6 +467,7 @@ enum BackendAction {
     MoveQueueIndex {
         from: usize,
         to: usize,
+        promote_to_manual: bool,
         expected: Vec<(usize, String)>,
     },
     ReplayHistoryTrack {
@@ -481,6 +481,8 @@ enum BackendAction {
     },
     PersistLastPage(String),
     SetLyricsBlendPlusLighter(bool),
+    SetFluidSettings(am_core::FluidSettings),
+    SetLongTitleScroll(bool),
     SetLyricsShowTranslations(bool),
     RequestArtworkThumbnail {
         url: String,
@@ -529,9 +531,6 @@ enum BackendAction {
         auth_generation: u64,
     },
     CopyTrackLink {
-        track_id: String,
-    },
-    RequestTrackInfo {
         track_id: String,
     },
     CreateTrackStation {
@@ -694,12 +693,11 @@ enum UiUpdate {
         track_id: String,
         duration_ms: u64,
         seek_ms: u64,
-        is_same_track_seek: bool,
+        reuse_visuals: bool,
     },
     SearchResults {
         request_id: [u8; 16],
-        items: Vec<SearchResultItem>,
-        status: String,
+        result: Result<Box<SearchPage>, String>,
     },
     LibraryLoaded(LibraryViewModel),
     LibraryArtistLoaded {
@@ -775,6 +773,7 @@ enum UiUpdate {
         track_id: String,
         bytes: Vec<u8>,
         palette_pair: PalettePair,
+        mesh: Option<am_lyrics::CoverMesh>,
     },
     ArtworkCleared {
         session_id: u64,
@@ -787,7 +786,7 @@ enum UiUpdate {
     },
     AuthStatus(AuthStatus),
     WrapperHealth(WrapperHealth),
-    OffsetState(OffsetState),
+    DeviceOffset(OffsetState),
     DeviceId(String),
     InitialSettings {
         strict: bool,
@@ -797,6 +796,8 @@ enum UiUpdate {
         signed_in: bool,
         controls: PlaybackControlState,
         lyrics_blend_plus_lighter: bool,
+        fluid: am_core::FluidSettings,
+        long_title_scroll: bool,
         lyrics_show_translations: bool,
         audio_quality_priority: am_core::AudioQualityPriority,
         atmos_output_mode: am_core::AtmosOutputMode,
@@ -833,6 +834,7 @@ enum UiUpdate {
     },
     Language(am_core::AppLanguage),
     LyricsBlendPlusLighter(bool),
+    LongTitleScroll(bool),
     LyricsShowTranslations(bool),
     CacheCleared,
     CacheSummary {
@@ -881,9 +883,9 @@ enum UiUpdate {
         text: String,
         toast: String,
     },
-    ShowTrackInfo {
-        title: String,
-        body: String,
+    ShowTrackCredits {
+        basic: TrackCredits,
+        pending: Option<async_channel::Receiver<TrackCreditsUpdate>>,
     },
     ShowPlaylistPicker {
         track_id: String,
@@ -911,6 +913,7 @@ enum PlaybackWorkerOutcome {
 #[derive(Default)]
 struct UiBridgeState {
     active_session_id: u64,
+    visuals_session_id: u64,
     active_track_id: Option<String>,
     active_duration_ms: u64,
     active_track_favorite: bool,
@@ -924,12 +927,24 @@ struct UiBridgeState {
     artist_favorite_changes: HashMap<String, bool>,
     detail_history: HashMap<u64, (DetailTarget, SearchResultItem, SidebarPage)>,
     last_error_key: Option<String>,
-    last_search_req: Option<[u8; 16]>,
     current_lyrics_generation: u64,
     sleep_timer_label: Option<String>,
 }
 
 impl UiBridgeState {
+    fn select_track(&mut self, session_id: u64, track_id: &str, reuse_visuals: bool) {
+        // Artwork and TTML can still be in flight when a decoder session changes.
+        if !reuse_visuals || self.active_track_id.as_deref() != Some(track_id) {
+            self.visuals_session_id = session_id;
+        }
+        self.active_session_id = session_id;
+        self.active_track_id = Some(track_id.to_owned());
+    }
+
+    fn accepts_visuals(&self, session_id: u64, track_id: &str) -> bool {
+        self.visuals_session_id == session_id && self.active_track_id.as_deref() == Some(track_id)
+    }
+
     fn next_row_revision(&mut self) -> u64 {
         self.row_revision = self.row_revision.wrapping_add(1);
         self.row_revision
@@ -1103,7 +1118,7 @@ pub fn run_gui() -> anyhow::Result<()> {
     let backend_startup = std::rc::Rc::clone(&backend_slot);
     let startup_error_slot = std::rc::Rc::clone(&startup_error);
     app.connect_startup(move |app| {
-        am_ui::init_resources();
+        am_ui::load_base_stylesheet();
         match PrimaryBackend::start() {
             Ok(backend) => {
                 *backend_startup.borrow_mut() = Some(backend);
@@ -1136,7 +1151,6 @@ pub fn run_gui() -> anyhow::Result<()> {
             return;
         };
 
-        am_ui::load_base_stylesheet();
         let window = HesperWindow::new(app, Arc::clone(&clock_ui));
         #[cfg(feature = "online")]
         window.set_track_menu_capabilities(TrackMenuCapabilities::all());
@@ -1264,8 +1278,12 @@ fn wire_glib_event_loops(
                 UiAction::Stop => {
                     let _ = ctrl_act.try_send(PlaybackCommand::Stop);
                 }
-                UiAction::SeekMs(ms) => {
-                    let _ = ctrl_act.try_send(PlaybackCommand::SeekMs(ms));
+                UiAction::SeekMs(ms) | UiAction::SeekLyric(ms) => {
+                    let resume = matches!(action, UiAction::SeekLyric(_))
+                        && matches!(ctrl_act.snapshot().state, PlaybackState::Paused);
+                    if ctrl_act.try_send(PlaybackCommand::SeekMs(ms)).is_ok() && resume {
+                        let _ = ctrl_act.try_send(PlaybackCommand::Resume);
+                    }
                 }
                 UiAction::SetVolume(vol) => {
                     let _ = ctrl_act.try_send(PlaybackCommand::SetVolume(vol));
@@ -1273,14 +1291,31 @@ fn wire_glib_event_loops(
                 UiAction::SetStrictBitPerfect(strict) => {
                     let _ = ctrl_act.try_send(PlaybackCommand::SetStrictBitPerfect(strict));
                 }
-                UiAction::SearchSubmitted { query, request_id } => {
-                    let req_bytes = request_id.into_bytes();
-                    state_act.borrow_mut().last_search_req = Some(req_bytes);
-                    win.set_status_text(&format!("Searching \"{query}\"…"));
-                    let _ = backend_act.try_send(BackendAction::SearchSubmitted {
-                        query,
-                        request_id: req_bytes,
-                    });
+                UiAction::SearchSubmitted(request) => {
+                    win.set_status_text(am_core::tr("Searching…"));
+                    let id = request.request_id.into_bytes();
+                    if backend_act
+                        .try_send(BackendAction::SearchSubmitted(request))
+                        .is_err()
+                    {
+                        win.complete_search(id, Err(am_core::tr("Search failed").to_owned()));
+                    }
+                }
+                UiAction::OpenAppleMusic(url) => {
+                    if url.starts_with("https://music.apple.com/") {
+                        let weak = win.downgrade();
+                        gtk::UriLauncher::new(&url).launch(
+                            Some(&win),
+                            gtk::gio::Cancellable::NONE,
+                            move |result| {
+                                if let Err(e) = result
+                                    && let Some(win) = weak.upgrade()
+                                {
+                                    win.show_toast(e.message());
+                                }
+                            },
+                        );
+                    }
                 }
                 UiAction::RestoreDetail {
                     history_id,
@@ -1918,9 +1953,18 @@ fn wire_glib_event_loops(
                 UiAction::RemoveQueueIndex(idx) => {
                     let _ = backend_act.try_send(BackendAction::RemoveQueueIndex(idx));
                 }
-                UiAction::MoveQueueIndex { from, to, expected } => {
-                    let _ =
-                        backend_act.try_send(BackendAction::MoveQueueIndex { from, to, expected });
+                UiAction::MoveQueueIndex {
+                    from,
+                    to,
+                    promote_to_manual,
+                    expected,
+                } => {
+                    let _ = backend_act.try_send(BackendAction::MoveQueueIndex {
+                        from,
+                        to,
+                        promote_to_manual,
+                        expected,
+                    });
                 }
                 UiAction::ReplayHistoryTrack { track_id } => {
                     let _ = backend_act.try_send(BackendAction::ReplayHistoryTrack { track_id });
@@ -1939,6 +1983,14 @@ fn wire_glib_event_loops(
                 }
                 UiAction::PersistLastPage(page) => {
                     let _ = backend_act.try_send(BackendAction::PersistLastPage(page));
+                }
+                UiAction::SetFluidSettings(settings) => {
+                    win.set_fluid_settings(settings);
+                    let _ = backend_act.try_send(BackendAction::SetFluidSettings(settings));
+                }
+                UiAction::SetLongTitleScroll(enabled) => {
+                    win.set_long_title_scroll(enabled);
+                    let _ = backend_act.try_send(BackendAction::SetLongTitleScroll(enabled));
                 }
                 UiAction::SetLyricsBlendPlusLighter(enabled) => {
                     win.set_lyrics_blend_plus_lighter(enabled);
@@ -2053,11 +2105,8 @@ fn wire_glib_event_loops(
                 UiAction::CopyTrackEmbedCode { track_id } => {
                     let _ = backend_act.try_send(BackendAction::CopyTrackEmbedCode { track_id });
                 }
-                UiAction::ViewTrackCredits { track_id } => {
+                UiAction::ViewTrackCredits { track_id } | UiAction::OpenTrackInfo { track_id } => {
                     let _ = backend_act.try_send(BackendAction::ViewTrackCredits { track_id });
-                }
-                UiAction::OpenTrackInfo { track_id } => {
-                    let _ = backend_act.try_send(BackendAction::RequestTrackInfo { track_id });
                 }
                 UiAction::CreateTrackStation { track_id } => {
                     let _ = backend_act.try_send(BackendAction::CreateTrackStation { track_id });
@@ -2161,13 +2210,12 @@ fn wire_glib_event_loops(
                     track_id,
                     duration_ms,
                     seek_ms,
-                    is_same_track_seek,
+                    reuse_visuals,
                 } => {
                     let mut st = state_upd.borrow_mut();
-                    st.active_session_id = session_id;
-                    st.active_track_id = Some(track_id.clone());
+                    st.select_track(session_id, &track_id, reuse_visuals);
                     st.active_duration_ms = duration_ms;
-                    if !is_same_track_seek {
+                    if !reuse_visuals {
                         st.active_track_favorite = false;
                         st.active_track_disliked = false;
                         st.rating_op_seq = 0;
@@ -2180,15 +2228,17 @@ fn wire_glib_event_loops(
                     }
                     win.set_playback_position_ms(seek_ms, duration_ms);
                 }
-                UiUpdate::SearchResults {
-                    request_id,
-                    items,
-                    status,
-                } => {
-                    let expected = state_upd.borrow().last_search_req;
-                    if expected.is_none() || expected == Some(request_id) {
-                        win.set_search_results(&items);
-                        win.set_status_text(&status);
+                UiUpdate::SearchResults { request_id, result } => {
+                    let ids = result.as_ref().map(|page| page.items.iter()
+                        .filter(|item| item.kind == SearchResultKind::Song)
+                        .map(|item| item.id.clone()).collect::<Vec<_>>()).unwrap_or_default();
+                    let status = match &result {
+                        Ok(_) => am_core::tr("Search"),
+                        Err(_) => am_core::tr("Search failed"),
+                    };
+                    if win.complete_search(request_id, result.map(|page| *page)) {
+                        win.set_status_text(status);
+                        state_upd.borrow().request_track_row_sync(&backend_for_updates, ids.into_iter(), true);
                     }
                 }
                 UiUpdate::LibraryLoaded(vm) => {
@@ -2365,14 +2415,12 @@ fn wire_glib_event_loops(
                     lyrics,
                 } => {
                     let st = state_upd.borrow();
-                    if st.active_session_id == session_id
-                        && st.active_track_id.as_deref() == Some(&track_id)
-                    {
-                        let has_lyrics = lyrics.as_ref().is_some_and(|p| !p.lines.is_empty());
+                    if st.accepts_visuals(session_id, &track_id) {
+                        let has_lyrics = lyrics.as_ref().is_some_and(|p| !p.is_empty());
                         if let Some(lv) = win.lyrics_view() {
                             lv.set_lyrics(lyrics);
                         }
-                        win.set_has_lyrics(has_lyrics);
+                        win.lyrics_page().set_lyrics_track_id(has_lyrics.then_some(track_id));
                     }
                 }
                 UiUpdate::ArtworkLoaded {
@@ -2380,11 +2428,10 @@ fn wire_glib_event_loops(
                     track_id,
                     bytes,
                     palette_pair,
+                    mesh,
                 } => {
                     let st = state_upd.borrow();
-                    if st.active_session_id == session_id
-                        && st.active_track_id.as_deref() == Some(&track_id)
-                    {
+                    if st.accepts_visuals(session_id, &track_id) {
                         let gbytes = glib::Bytes::from_owned(bytes);
                         match gdk::Texture::from_bytes(&gbytes) {
                             Ok(tex) => win.set_artwork_texture(Some(&tex)),
@@ -2393,6 +2440,7 @@ fn wire_glib_event_loops(
                             }
                         }
                         win.set_palette_pair(Some(palette_pair));
+                        win.lyrics_page().set_cover_mesh(mesh);
                     }
                 }
                 UiUpdate::ArtworkCleared {
@@ -2400,11 +2448,10 @@ fn wire_glib_event_loops(
                     track_id,
                 } => {
                     let st = state_upd.borrow();
-                    if st.active_session_id == session_id
-                        && st.active_track_id.as_deref() == Some(&track_id)
-                    {
+                    if st.accepts_visuals(session_id, &track_id) {
                         win.set_artwork_texture(None);
                         win.set_palette_pair(None);
+                        win.lyrics_page().set_cover_mesh(None);
                     }
                 }
                 UiUpdate::ThumbnailDecoded(art) => thumb_pacer.enqueue(art, &win),
@@ -2417,9 +2464,7 @@ fn wire_glib_event_loops(
                 UiUpdate::WrapperHealth(health) => {
                     win.set_wrapper_health(&health);
                 }
-                UiUpdate::OffsetState(offset) => {
-                    win.set_offset_state(&offset);
-                }
+                UiUpdate::DeviceOffset(offset) => win.set_offset_state(&offset),
                 UiUpdate::DeviceId(id) => {
                     win.set_device_id(&id);
                 }
@@ -2431,6 +2476,8 @@ fn wire_glib_event_loops(
                     signed_in,
                     controls,
                     lyrics_blend_plus_lighter,
+                    fluid,
+                    long_title_scroll,
                     lyrics_show_translations,
                     audio_quality_priority,
                     atmos_output_mode,
@@ -2445,15 +2492,13 @@ fn wire_glib_event_loops(
                     pinned_album_ids,
                     pinned_song_ids,
                 } => {
-                    win.player_bar().bind_snapshot(&PlaybackSnapshot {
-                        strict_bit_perfect: strict,
-                        volume,
-                        ..PlaybackSnapshot::default()
-                    });
+                    win.player_bar().set_volume_config(strict, volume);
                     win.set_playback_controls(controls);
                     win.set_idle_inhibit_enabled(idle_inhibit);
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);
                     win.set_lyrics_blend_plus_lighter(lyrics_blend_plus_lighter);
+                    win.set_fluid_settings(fluid);
+                    win.set_long_title_scroll(long_title_scroll);
                     win.set_lyrics_show_translations(lyrics_show_translations);
                     win.set_atmos_renderer_hint(orender_ready);
                     win.set_audio_quality_priority(audio_quality_priority);
@@ -2520,6 +2565,9 @@ fn wire_glib_event_loops(
                 }
                 UiUpdate::LyricsBlendPlusLighter(enabled) => {
                     win.set_lyrics_blend_plus_lighter(enabled);
+                }
+                UiUpdate::LongTitleScroll(enabled) => {
+                    win.set_long_title_scroll(enabled);
                 }
                 UiUpdate::LyricsShowTranslations(show) => {
                     win.set_lyrics_show_translations(show);
@@ -2613,8 +2661,8 @@ fn wire_glib_event_loops(
                     win.clipboard().set_text(&text);
                     win.show_toast(&toast);
                 }
-                UiUpdate::ShowTrackInfo { title, body } => {
-                    present_track_info_dialog(&win, &title, &body);
+                UiUpdate::ShowTrackCredits { basic, pending } => {
+                    win.present_track_credits_dialog(basic, pending);
                 }
                 UiUpdate::ShowPlaylistPicker {
                     track_id,
@@ -2718,17 +2766,6 @@ fn present_sleep_timer_dialog(
     dialog.present(Some(win));
 }
 
-fn present_track_info_dialog(win: &HesperWindow, title: &str, body: &str) {
-    let dialog = adw::AlertDialog::builder()
-        .heading(title)
-        .body(body)
-        .build();
-    dialog.add_response("close", "关闭");
-    dialog.set_default_response(Some("close"));
-    dialog.set_close_response("close");
-    dialog.present(Some(win));
-}
-
 fn present_playlist_picker_dialog(
     win: &HesperWindow,
     track_id: String,
@@ -2743,7 +2780,9 @@ fn present_playlist_picker_dialog(
             "{}「{track_title}」",
             am_core::tr("Choose a playlist for")
         ))
+        .content_width(460)
         .build();
+    dialog.add_css_class("hesper-m3-dialog");
     dialog.add_response("close", "取消");
     dialog.set_close_response("close");
 
@@ -2934,6 +2973,8 @@ async fn run_backend_coordinator(
             signed_in: initial_signed_in,
             controls,
             lyrics_blend_plus_lighter: config.lyrics_blend_plus_lighter,
+            fluid: config.fluid,
+            long_title_scroll: config.long_title_scroll,
             lyrics_show_translations: config.lyrics_show_translations,
             audio_quality_priority: config.audio_quality_priority,
             atmos_output_mode: config.atmos_output_mode,
@@ -2961,7 +3002,7 @@ async fn run_backend_coordinator(
         active_route_mode,
         config.lyrics_offsets.clone(),
     );
-    let _ = ui_tx.send(UiUpdate::OffsetState(initial_offset)).await;
+    let _ = ui_tx.send(UiUpdate::DeviceOffset(initial_offset)).await;
 
     queue_engine.restore_queue(
         saved_session
@@ -2979,6 +3020,10 @@ async fn run_backend_coordinator(
     );
     #[cfg_attr(not(feature = "online"), allow(unused_mut))]
     let mut search_song_cache: HashMap<String, QueueTrack> = HashMap::new();
+    // A new search drops the previous HTTP future. Poll it alongside playback,
+    // so a slow storefront never blocks the coordinator's transport commands.
+    let mut search_job: std::pin::Pin<Box<dyn Future<Output = SearchOutcome> + Send>> =
+        Box::pin(std::future::pending());
     #[cfg_attr(not(feature = "online"), allow(unused_mut))]
     #[cfg(feature = "online")]
     let mut search_kind_cache: HashMap<String, SearchResultKind> = HashMap::new();
@@ -3096,7 +3141,7 @@ async fn run_backend_coordinator(
                 track_id: track.id.clone(),
                 duration_ms: track.duration_ms,
                 seek_ms: saved_session.position_ms,
-                is_same_track_seek: false,
+                reuse_visuals: false,
             })
             .await;
         engine.snapshot_sender().send_modify(|snapshot| {
@@ -3155,6 +3200,49 @@ async fn run_backend_coordinator(
             .await;
             if let Some(sf) = detected_sf {
                 storefront = sf;
+            }
+            // Resolve the restored track's real source tier during startup so the
+            // quality badge is populated before the first play action. Keep the
+            // resolved plan in the same in-memory prefetch cache used by playback.
+            if wrapper_state.is_authenticated_online()
+                && let (Some(http), Some(wrapper), Some(track), Some(prefetch)) = (
+                    http_client.as_ref(),
+                    wrapper_client.as_ref(),
+                    queue_engine.current_track(),
+                    prefetch_coord.as_ref(),
+                )
+            {
+                let target_quality = engine.audio_quality_priority();
+                let http = http.clone();
+                let amp = Arc::clone(amp);
+                let wrapper = wrapper.clone();
+                let prefetch = Arc::clone(prefetch);
+                let track_id = track.id.clone();
+                let storefront = storefront.clone();
+                let ui_tx = ui_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(plan) = resolve_online_track_plan_with_priority(
+                        &track_id,
+                        &storefront,
+                        target_quality,
+                        &http,
+                        Some(amp.as_ref()),
+                        &wrapper,
+                        WrapperPriority::P2BackgroundPrefetch,
+                    )
+                    .await
+                    .map(Arc::new)
+                    {
+                        prefetch
+                            .store_plan_for_priority(&track_id, target_quality, Arc::clone(&plan))
+                            .await;
+                        let _ = ui_tx
+                            .send(UiUpdate::TrackQualityState(Some(
+                                build_track_quality_state(&track_id, &plan, None, false),
+                            )))
+                            .await;
+                    }
+                });
             }
             if let Some(track) = queue_engine.current_track() {
                 if !restored_artwork_started {
@@ -3319,12 +3407,12 @@ async fn run_backend_coordinator(
                         active_route_mode = snap.route_mode;
                     }
                     if sink_changed || mode_changed {
-                        let state = OffsetState::from_store(
-                            active_sink_name.clone(),
+                        let state = OffsetState::for_device(
+                            &active_sink_name,
                             active_route_mode,
-                            config.lyrics_offsets.clone(),
+                            &config.lyrics_offsets,
                         );
-                        let _ = ui_tx.send(UiUpdate::OffsetState(state)).await;
+                        let _ = ui_tx.send(UiUpdate::DeviceOffset(state)).await;
                     }
                 }
             }
@@ -3852,7 +3940,7 @@ async fn run_backend_coordinator(
                                 track_id: track.id.clone(),
                                 duration_ms: track.duration_ms,
                                 seek_ms,
-                                is_same_track_seek: true,
+                                reuse_visuals: true,
                             }).await;
                             let _ = engine.event_sender().send(PlaybackEvent::Seeked {
                                 position_ms: seek_ms,
@@ -4415,6 +4503,22 @@ async fn run_backend_coordinator(
                 let _ = radio_outcome;
             }
 
+            outcome = &mut search_job => {
+                search_job = Box::pin(std::future::pending());
+                #[cfg(feature = "online")]
+                {
+                    let result = outcome.result.map(|data| {
+                        Box::new(search_results_to_ui(
+                            data, !wrapper_state.is_authenticated_online(),
+                            &mut search_song_cache, &mut search_kind_cache,
+                        ))
+                    }).map_err(|err| format!("{}: {err}", am_core::tr("Search failed")));
+                    let _ = ui_tx.send(UiUpdate::SearchResults { request_id: outcome.request_id, result }).await;
+                }
+                #[cfg(not(feature = "online"))]
+                let _ = outcome;
+            }
+
             Some(sl_outcome) = search_landing_rx.recv() => {
                 #[cfg(feature = "online")]
                 {
@@ -4971,43 +5075,22 @@ async fn run_backend_coordinator(
                         let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
                         break;
                     }
-                    BackendAction::SearchSubmitted { query, request_id } => {
+                    BackendAction::SearchSubmitted(request) => {
+                        let request_id = request.request_id.into_bytes();
                         #[cfg(feature = "online")]
-                        if let Some(amp) = amp_client.as_ref() {
-                            match amp.search_catalog(&storefront, &query, 20).await {
-                                Ok(res) => {
-                                    let preview_mode = !wrapper_state.is_authenticated_online();
-                                    let items = search_results_to_ui(
-                                        &res,
-                                        preview_mode,
-                                        &mut search_song_cache,
-                                        &mut search_kind_cache,
-                                    );
-                                    let count = items.len();
-                                    let _ = ui_tx.send(UiUpdate::SearchResults {
-                                        request_id,
-                                        items,
-                                        status: format!("Found {count} results for \"{query}\""),
-                                    }).await;
-                                }
-                                Err(e) => {
-                                    let _ = ui_tx.send(UiUpdate::Toast(format!("Search failed: {e}"))).await;
-                                    let _ = ui_tx.send(UiUpdate::SearchResults {
-                                        request_id,
-                                        items: Vec::new(),
-                                        status: format!("Search failed: {e}"),
-                                    }).await;
-                                }
-                            }
+                        if let Some(amp) = amp_client.clone() {
+                            let sf = storefront.clone();
+                            search_job = Box::pin(async move {
+                                let section = request.section.and_then(api_search_section);
+                                let result = amp.search_page(&sf, &request.query, request.library,
+                                    section, request.offset, 20).await;
+                                SearchOutcome { request_id, result }
+                            });
+                            continue;
                         }
-                        #[cfg(not(feature = "online"))]
-                        {
-                            let _ = ui_tx.send(UiUpdate::SearchResults {
-                                request_id,
-                                items: Vec::new(),
-                                status: format!("Online search unavailable (built without online feature) for \"{query}\""),
-                            }).await;
-                        }
+                        let _ = ui_tx.send(UiUpdate::SearchResults {
+                            request_id, result: Err("Online search unavailable".to_owned()),
+                        }).await;
                     }
                     BackendAction::OpenSearchResult(item) => {
                         if let Some(track) = search_song_cache.get(&item.id).cloned() {
@@ -7808,26 +7891,29 @@ async fn run_backend_coordinator(
                             RemoveQueueOutcome::OutOfBounds => {}
                         }
                     }
-                    BackendAction::MoveQueueIndex { from, to, expected } => {
-                        let matches_snapshot = queue_reorder_snapshot_matches(
+                    BackendAction::MoveQueueIndex {
+                        from,
+                        to,
+                        promote_to_manual,
+                        expected,
+                    } => {
+                        if apply_queue_move(
+                            &mut queue_engine,
                             &expected,
-                            queue_engine
-                                .ordered_display_indices()
-                                .into_iter()
-                                .filter_map(|index| {
-                                    queue_engine.queue().get(index).map(|track| (index, track.id.as_str()))
-                                }),
-                        );
-                        if matches_snapshot && queue_engine.move_at(from, to) {
-                            push_queue(
-                                &ui_tx,
-                                &mpris_upd_tx,
-                                &queue_engine,
-                                active_ctrl.is_some(),
-                            )
-                            .await;
+                            from,
+                            to,
+                            promote_to_manual,
+                        ) {
                             save_session_now = true;
                         }
+                        // Reconcile the optimistic drop even if the queue changed during the drag.
+                        push_queue(
+                            &ui_tx,
+                            &mpris_upd_tx,
+                            &queue_engine,
+                            active_ctrl.is_some(),
+                        )
+                        .await;
                     }
                     BackendAction::ReplayHistoryTrack { track_id } => {
                         let track_opt = queue_engine
@@ -8776,6 +8862,15 @@ async fn run_backend_coordinator(
                             persist_config_async(&config, &config_path);
                         }
                     }
+                    BackendAction::SetFluidSettings(settings) => {
+                        config.fluid = settings;
+                        persist_config_async(&config, &config_path);
+                    }
+                    BackendAction::SetLongTitleScroll(enabled) => {
+                        config.long_title_scroll = enabled;
+                        persist_config_async(&config, &config_path);
+                        let _ = ui_tx.send(UiUpdate::LongTitleScroll(enabled)).await;
+                    }
                     BackendAction::SetLyricsBlendPlusLighter(enabled) => {
                         config.lyrics_blend_plus_lighter = enabled;
                         persist_config_async(&config, &config_path);
@@ -8816,6 +8911,10 @@ async fn run_backend_coordinator(
                         };
                         config.lyrics_offsets.set_ms(target_sink, mode, offset_ms);
                         persist_config_async(&config, &config_path);
+                        let state = OffsetState::for_device(
+                            &active_sink_name, active_route_mode, &config.lyrics_offsets,
+                        );
+                        let _ = ui_tx.send(UiUpdate::DeviceOffset(state)).await;
                     }
                     BackendAction::RotateDeviceId => {
                         let next_id = config.rotate_device_id().to_string();
@@ -9411,30 +9510,37 @@ async fn run_backend_coordinator(
                         let _ = track_id;
                     }
                     BackendAction::ViewTrackCredits { track_id } => {
-                        let _ = track_id;
-                        let _ = ui_tx
-                            .send(UiUpdate::Toast(
-                                am_core::tr("Track credits are not available").to_string(),
-                            ))
-                            .await;
-                    }
-                    BackendAction::RequestTrackInfo { track_id } => {
-                        let snap = engine.controller().snapshot();
-                        let track_opt = queue_engine
-                            .current_track()
-                            .filter(|t| t.id == track_id)
-                            .or_else(|| search_song_cache.get(&track_id))
-                            .or_else(|| queue_engine.current_track());
-                        let (title, body) = build_track_info_dialog_text(
-                            track_opt,
-                            &snap,
-                            &track_id,
-                            #[cfg(feature = "online")]
-                            current_online_plan.as_ref().and_then(|(id, plan)| {
-                                (id == &track_id).then_some(plan.quality_tier)
-                            }),
-                        );
-                        let _ = ui_tx.send(UiUpdate::ShowTrackInfo { title, body }).await;
+                        let track = search_song_cache.get(&track_id).or_else(|| {
+                            queue_engine.queue().iter().chain(queue_engine.history())
+                                .find(|track| track.id == track_id)
+                        });
+                        let basic = basic_track_credits(&track_id, track, &engine.controller().snapshot());
+                        #[cfg(feature = "online")]
+                        let pending = amp_client.as_ref()
+                            .filter(|_| track_id.starts_with("i.") || (!track_id.is_empty()
+                                && track_id.bytes().all(|b| b.is_ascii_digit())))
+                            .map(|amp| {
+                                let amp = Arc::clone(amp);
+                                let sf = storefront.clone();
+                                let ui = ui_tx.clone();
+                                let credits = basic.clone();
+                                let store = cache_store.clone();
+                                let (tx, rx) = async_channel::bounded(2);
+                                tokio::spawn(async move {
+                                    tokio::select! {
+                                        _ = tx.closed() => {}
+                                        result = load_credits(&amp, &sf, &track_id, credits, store.as_ref(), &tx) => {
+                                            if let Err(e) = result && e.is_auth_expired() {
+                                                let _ = ui.send(UiUpdate::Toast(e.user_toast_message())).await;
+                                            }
+                                        }
+                                    }
+                                });
+                                rx
+                            });
+                        #[cfg(not(feature = "online"))]
+                        let pending = None;
+                        let _ = ui_tx.send(UiUpdate::ShowTrackCredits { basic, pending }).await;
                     }
                     BackendAction::CreateTrackStation { track_id } => {
                         #[cfg(feature = "online")]
@@ -10135,6 +10241,14 @@ struct RadioFetchOutcome {
     result: Result<RadioPageData, AmpError>,
     #[cfg(not(feature = "online"))]
     result: Result<(), String>,
+}
+
+#[cfg_attr(not(feature = "online"), allow(dead_code))]
+struct SearchOutcome {
+    #[cfg(feature = "online")]
+    request_id: [u8; 16],
+    #[cfg(feature = "online")]
+    result: Result<CatalogSearchResults, AmpError>,
 }
 
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
@@ -12590,6 +12704,32 @@ fn queue_reorder_snapshot_matches<'a>(
     }) && actual.next().is_none()
 }
 
+fn apply_queue_move(
+    queue: &mut PlaybackQueueEngine<QueueTrack>,
+    expected: &[(usize, String)],
+    from: usize,
+    to: usize,
+    promote_to_manual: bool,
+) -> bool {
+    let displayed = queue
+        .ordered_display_indices()
+        .into_iter()
+        .filter_map(|index| {
+            queue
+                .queue()
+                .get(index)
+                .map(|track| (index, track.id.as_str()))
+        });
+    if !queue_reorder_snapshot_matches(expected, displayed) {
+        return false;
+    }
+    if promote_to_manual {
+        queue.promote_autoplay_at(from, to)
+    } else {
+        queue.move_at(from, to)
+    }
+}
+
 async fn push_queue(
     ui_tx: &async_channel::Sender<UiUpdate>,
     mpris_upd_tx: &async_channel::Sender<MprisUpdate>,
@@ -12619,10 +12759,13 @@ async fn push_queue(
             can_seek: !queue_engine.is_empty(),
         })
         .await;
+    let has_manual = queue_items.iter().any(|item| !item.is_autoplay);
     let _ = ui_tx
         .send(UiUpdate::QueueUpdated {
             tracks: queue_items,
-            source_header: queue_engine.source().display_header(),
+            source_header: has_manual
+                .then(|| queue_engine.source().display_header())
+                .flatten(),
         })
         .await;
 }
@@ -12660,95 +12803,91 @@ fn spawn_interactive_worker(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_track_info_dialog_text(
+fn basic_track_credits(
+    id: &str,
     track: Option<&QueueTrack>,
     snap: &PlaybackSnapshot,
-    fallback_track_id: &str,
-    #[cfg(feature = "online")] quality_tier: Option<OnlineQualityTier>,
-) -> (String, String) {
-    let title = track
-        .map(|t| t.title.clone())
-        .or_else(|| snap.current_track.as_ref().map(|m| m.title.clone()))
-        .unwrap_or_else(|| "曲目信息".to_string());
-    let artist = track
-        .map(|t| t.artist.as_str())
-        .or_else(|| snap.current_track.as_ref().map(|m| m.artist.as_str()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("未知艺人");
-    let album = track
-        .map(|t| t.album.as_str())
-        .or_else(|| snap.current_track.as_ref().map(|m| m.album.as_str()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("未知专辑");
-    let duration_ms = track
-        .map(|t| t.duration_ms)
-        .filter(|&d| d > 0)
-        .or_else(|| snap.current_track.as_ref().map(|m| m.duration_ms))
-        .unwrap_or(0);
-    let track_id = track
-        .map(|t| t.id.as_str())
-        .or_else(|| snap.current_track.as_ref().map(|m| m.track_id.as_str()))
-        .unwrap_or(fallback_track_id);
+) -> TrackCredits {
+    if let Some(track) = track {
+        return TrackCredits {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            artwork_url: track.artwork_url.clone(),
+            ..Default::default()
+        };
+    }
+    let current = snap.current_track.as_ref().filter(|t| t.track_id == id);
+    TrackCredits {
+        title: current.map_or_else(|| id.to_owned(), |t| t.title.clone()),
+        artist: current.map(|t| t.artist.clone()).unwrap_or_default(),
+        album: current.map(|t| t.album.clone()).unwrap_or_default(),
+        ..Default::default()
+    }
+}
 
-    let quality = {
-        #[cfg(feature = "online")]
+/// Each dialog owns its two replies. Either section may arrive first or fail independently.
+#[cfg(feature = "online")]
+async fn load_credits(
+    amp: &AmpClient<KeyringStore>,
+    sf: &str,
+    track_id: &str,
+    mut credits: TrackCredits,
+    store: Option<&Arc<XdgCacheStore>>,
+    tx: &async_channel::Sender<TrackCreditsUpdate>,
+) -> Result<(), AmpError> {
+    let id = amp.resolve_catalog_song_id(track_id).await?;
+    let metadata = async {
+        let result = amp.fetch_song_credits(sf, &id).await?;
+        apply_song_credits(&mut credits, result);
+        let _ = tx.send(TrackCreditsUpdate::Metadata(credits)).await;
+        Ok::<_, AmpError>(())
+    };
+    let lyrics = async {
+        if let (Some(lyrics), _) = load_track_lyrics(amp, sf, &id, store).await? {
+            let _ = tx.send(TrackCreditsUpdate::Lyrics(lyrics)).await;
+        }
+        Ok::<_, AmpError>(())
+    };
+    let (metadata, lyrics) = tokio::join!(metadata, lyrics);
+    for result in [metadata, lyrics] {
+        if let Err(error) = result
+            && error.is_auth_expired()
         {
-            match quality_tier {
-                Some(OnlineQualityTier::HiResAlac {
-                    sample_rate_hz,
-                    bit_depth,
-                }) => format!("Hi-Res Lossless · ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
-                Some(OnlineQualityTier::LosslessAlac {
-                    sample_rate_hz,
-                    bit_depth,
-                }) => format!("Lossless · ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
-                Some(OnlineQualityTier::Aac256Fallback) => "AAC 256 kbps Fallback".to_string(),
-                Some(OnlineQualityTier::DolbyAtmosEac3 { channels }) => {
-                    format!("Dolby Atmos · E-AC-3 JOC ({channels}ch / 48000Hz)")
-                }
-                None => snap
-                    .current_track
-                    .as_ref()
-                    .map(|m| format!("{} {}bit/{}Hz", m.codec, m.bit_depth, m.sample_rate_hz))
-                    .unwrap_or_else(|| "未播放 / 待解析".to_string()),
-            }
+            return Err(error);
         }
-        #[cfg(not(feature = "online"))]
-        {
-            snap.current_track
-                .as_ref()
-                .map(|m| format!("{} {}bit/{}Hz", m.codec, m.bit_depth, m.sample_rate_hz))
-                .unwrap_or_else(|| "本地曲目".to_string())
-        }
-    };
+    }
+    Ok(())
+}
 
-    let sink = if snap.active_sink_name.is_empty() {
-        "默认输出设备"
-    } else {
-        snap.active_sink_name.as_str()
+#[cfg(feature = "online")]
+fn apply_song_credits(credits: &mut TrackCredits, result: am_api::amp::SongCredits) {
+    let song = result.song;
+    credits.title = song.name;
+    credits.artist = song.artist_name;
+    if !song.album_name.is_empty() {
+        credits.album = song.album_name;
+    }
+    if song.artwork_url.is_some() {
+        credits.artwork_url = song.artwork_url;
+    }
+    credits.release_date = result.release_date;
+    let separator = match am_core::active_language() {
+        am_core::ResolvedLanguage::ZhCn => "、",
+        am_core::ResolvedLanguage::En => ", ",
     };
-    let bit_perfect = match &snap.badge {
-        BitPerfectBadge::BitPerfect { rate_hz, bit_depth } => {
-            format!("是（{bit_depth}bit/{rate_hz} Hz 原生锁定）")
-        }
-        BitPerfectBadge::NonBitPerfect {
-            track_hz,
-            output_hz,
-            reason,
-        } => format!("否（{track_hz} Hz -> {output_hz} Hz，{reason:?}）"),
-        BitPerfectBadge::PassthroughIec61937 { carrier_hz } => {
-            format!("直通 IEC61937（{carrier_hz} Hz）")
-        }
-        BitPerfectBadge::AtmosRendered { renderer } => format!("空间渲染（{renderer}）"),
-        BitPerfectBadge::Inactive => "未激活".to_string(),
-    };
-
-    let body = format!(
-        "艺人：{artist}\n专辑：{album}\n时长：{}\n曲目 ID：{track_id}\n音质流：{quality}\n输出设备：{sink}\nBit-Perfect：{bit_perfect}",
-        format_duration_ms(duration_ms)
-    );
-    (title, body)
+    credits.groups = result
+        .groups
+        .into_iter()
+        .map(|group| am_ui::TrackCreditGroup {
+            title: group.title,
+            members: group
+                .artists
+                .into_iter()
+                .map(|person| (person.name, person.roles.join(separator)))
+                .collect(),
+        })
+        .collect();
 }
 
 #[cfg(feature = "online")]
@@ -12846,8 +12985,30 @@ fn build_track_quality_state(
             }
         })
         .collect();
+    // During a pending switch the selected option can differ from the resolved stream.
+    let stream_description = match plan.quality_tier {
+        OnlineQualityTier::HiResAlac {
+            sample_rate_hz,
+            bit_depth,
+        } => format!(
+            "Hi-Res ALAC {bit_depth}-bit / {}",
+            format_sample_rate_khz(sample_rate_hz)
+        ),
+        OnlineQualityTier::LosslessAlac {
+            sample_rate_hz,
+            bit_depth,
+        } => format!(
+            "Lossless ALAC {bit_depth}-bit / {}",
+            format_sample_rate_khz(sample_rate_hz)
+        ),
+        OnlineQualityTier::Aac256Fallback => "AAC 256 kbps Fallback".to_string(),
+        OnlineQualityTier::DolbyAtmosEac3 { channels } => {
+            format!("Dolby Atmos · E-AC-3 JOC ({channels}ch / 48 kHz)")
+        }
+    };
     TrackQualityState {
         track_id: track_id.to_string(),
+        stream_description,
         switching,
         options,
     }
@@ -12966,23 +13127,26 @@ async fn start_track_session_with_quality(
     let snapshot = engine.controller().snapshot();
     let resume_restored_track = !is_same_track_seek
         && snapshot.state == PlaybackState::Paused
-        && snapshot.badge == BitPerfectBadge::Inactive
+        && snapshot.badge == am_core::BitPerfectBadge::Inactive
         && snapshot
             .current_track
             .as_ref()
             .is_some_and(|current| current.track_id == track.id);
+    // Startup already requested the restored artwork and lyrics. The first
+    // lyric click resumes playback without starting a second mesh crossfade
+    // or resetting the lyric springs while they move to the selected line.
+    let reuse_visuals = is_same_track_seek || resume_restored_track;
     let _ = ui_tx
         .send(UiUpdate::TrackSelected {
             session_id,
             track_id: track.id.clone(),
             duration_ms: track.duration_ms,
             seek_ms,
-            is_same_track_seek: is_same_track_seek || resume_restored_track,
+            reuse_visuals,
         })
         .await;
 
-    // 同曲 Seek 不清空也不重复拉取封面、歌词与喜爱状态；切歌时并行异步拉取
-    if !is_same_track_seek && let Some(amp) = amp_client {
+    if !reuse_visuals && let Some(amp) = amp_client {
         spawn_lyrics_task(
             session_id,
             Arc::clone(amp),
@@ -13000,6 +13164,8 @@ async fn start_track_session_with_quality(
             ui_tx.clone(),
             mpris_upd_tx.clone(),
         );
+    }
+    if !is_same_track_seek && let Some(amp) = amp_client {
         spawn_track_rating_task(session_id, Arc::clone(amp), track.id.clone(), ui_tx.clone());
     }
 
@@ -13114,20 +13280,7 @@ async fn start_track_session_with_quality(
             Ok(plan) => {
                 *current_online_plan = Some((track.id.clone(), Arc::clone(&plan)));
                 let quality_state = build_track_quality_state(&track.id, &plan, None, false);
-                let _ = ui_tx
-                    .send(UiUpdate::TrackQualityState(Some(quality_state)))
-                    .await;
-
                 let tier_label = match plan.quality_tier {
-                    OnlineQualityTier::HiResAlac {
-                        sample_rate_hz,
-                        bit_depth,
-                    } => format!("Hi-Res ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
-                    OnlineQualityTier::LosslessAlac {
-                        sample_rate_hz,
-                        bit_depth,
-                    } => format!("Lossless ALAC {bit_depth}bit/{sample_rate_hz}Hz"),
-                    OnlineQualityTier::Aac256Fallback => "AAC 256 kbps Fallback".to_string(),
                     OnlineQualityTier::DolbyAtmosEac3 { channels } => {
                         let orender_ready = am_audio::OrenderDiscovery::probe().is_ready();
                         let allow_passthrough = engine.hdmi_passthrough_enabled();
@@ -13147,10 +13300,14 @@ async fn start_track_session_with_quality(
                             am_core::AudioFallbackState::CoreEac3PcmFallback { .. } => {
                                 format!("Dolby Atmos ({channels}ch · 5.1 Core PCM Fallback)")
                             }
-                            _ => format!("Dolby Atmos E-AC-3 JOC ({channels}ch)"),
+                            _ => quality_state.stream_description.clone(),
                         }
                     }
+                    _ => quality_state.stream_description.clone(),
                 };
+                let _ = ui_tx
+                    .send(UiUpdate::TrackQualityState(Some(quality_state)))
+                    .await;
                 let _ = ui_tx
                     .send(UiUpdate::Status(format!(
                         "Playing \"{}\" · {tier_label}",
@@ -13399,23 +13556,7 @@ async fn warm_next_track_metadata_cache(
         return;
     };
     // 1. 预热歌词 TTML 到磁盘缓存
-    let has_lyrics = {
-        let st = Arc::clone(&store);
-        let sf_c = storefront.clone();
-        let id_c = next_adam_id.clone();
-        tokio::task::spawn_blocking(move || st.read_lyrics_ttml(&sf_c, &id_c).is_some())
-            .await
-            .unwrap_or(false)
-    };
-    if !has_lyrics
-        && let Ok(Some(ttml)) = amp.fetch_song_lyrics_ttml(&storefront, &next_adam_id).await
-    {
-        let st = Arc::clone(&store);
-        let sf_w = storefront.clone();
-        let id_w = next_adam_id.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || st.write_lyrics_ttml(&sf_w, &id_w, &ttml)).await;
-    }
+    let _ = load_track_lyrics(&amp, &storefront, &next_adam_id, Some(&store)).await;
 
     // 2. 预热封面字节到磁盘缓存
     let art_url = match next_track.artwork_url {
@@ -13442,6 +13583,75 @@ async fn warm_next_track_metadata_cache(
 }
 
 #[cfg(feature = "online")]
+fn playable_lyrics(xml: &str) -> Option<ParsedLyrics> {
+    am_lyrics::parse_ttml(xml)
+        .ok()
+        .filter(|lyrics| !lyrics.is_empty())
+}
+
+/// Playback, prefetch and credits must agree on which TTML is usable. Keep legacy
+/// unlocalized cache entries available offline, but never cache an empty document.
+#[cfg(feature = "online")]
+async fn load_track_lyrics(
+    amp: &AmpClient<KeyringStore>,
+    storefront: &str,
+    track_id: &str,
+    cache: Option<&Arc<XdgCacheStore>>,
+) -> Result<(Option<Arc<ParsedLyrics>>, bool), AmpError> {
+    let id = amp.resolve_catalog_song_id(track_id).await?;
+    let language = am_core::active_language();
+    let locale = match language {
+        am_core::ResolvedLanguage::ZhCn => "zh-Hans-CN",
+        am_core::ResolvedLanguage::En => "en-US",
+    };
+    let cache_key = format!("{storefront}-{locale}");
+    let mut offline = None;
+    if let Some(store) = cache {
+        let store = Arc::clone(store);
+        let (key, sf, id) = (cache_key.clone(), storefront.to_owned(), id.clone());
+        let cached = tokio::task::spawn_blocking(move || {
+            let read = |sf: &str| {
+                store
+                    .read_lyrics_ttml(sf, &id)
+                    .as_deref()
+                    .and_then(playable_lyrics)
+            };
+            read(&key)
+                .map(|lyrics| (lyrics, true))
+                .or_else(|| read(&sf).map(|lyrics| (lyrics, false)))
+        })
+        .await
+        .ok()
+        .flatten();
+        match cached {
+            Some((lyrics, true)) => return Ok((Some(Arc::new(lyrics)), false)),
+            Some((lyrics, false)) => offline = Some(Arc::new(lyrics)),
+            None => {}
+        }
+    }
+    let result = amp
+        .fetch_song_lyrics(storefront, &id, language, |xml| {
+            playable_lyrics(xml).map(|lyrics| (xml.to_owned(), lyrics))
+        })
+        .await;
+    let (xml, lyrics) = match result {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok((offline, false)),
+        Err(e) if offline.is_some() && !e.is_auth_expired() => return Ok((offline, false)),
+        Err(e) => return Err(e),
+    };
+    let updated = if let Some(store) = cache {
+        let store = Arc::clone(store);
+        tokio::task::spawn_blocking(move || store.write_lyrics_ttml(&cache_key, &id, &xml).is_ok())
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    Ok((Some(Arc::new(lyrics)), updated))
+}
+
+#[cfg(feature = "online")]
 fn spawn_lyrics_task(
     session_id: u64,
     amp_lyrics: Arc<AmpClient<KeyringStore>>,
@@ -13451,69 +13661,22 @@ fn spawn_lyrics_task(
     ui_lyrics: async_channel::Sender<UiUpdate>,
 ) {
     tokio::spawn(async move {
-        let effective_id = if !tid_lyrics.chars().all(|c| c.is_ascii_digit()) {
-            amp_lyrics
-                .resolve_catalog_song_id(&tid_lyrics)
-                .await
-                .unwrap_or_else(|_| tid_lyrics.clone())
-        } else {
-            tid_lyrics.clone()
-        };
-
-        let cached_ttml = if let Some(store) = cache_lyrics.as_ref() {
-            let st = Arc::clone(store);
-            let sf_c = sf_lyrics.clone();
-            let id_c = effective_id.clone();
-            tokio::task::spawn_blocking(move || st.read_lyrics_ttml(&sf_c, &id_c))
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-
-        let mut cache_updated = false;
-        let ttml_opt = if let Some(hit) = cached_ttml {
-            Some(hit)
-        } else {
-            match amp_lyrics
-                .fetch_song_lyrics_ttml(&sf_lyrics, &effective_id)
+        let (parsed, cache_updated) =
+            match load_track_lyrics(&amp_lyrics, &sf_lyrics, &tid_lyrics, cache_lyrics.as_ref())
                 .await
             {
-                Ok(Some(ttml)) => {
-                    if let Some(store) = cache_lyrics.as_ref() {
-                        let st = Arc::clone(store);
-                        let sf_w = sf_lyrics.clone();
-                        let id_w = effective_id.clone();
-                        let ttml_w = ttml.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            st.write_lyrics_ttml(&sf_w, &id_w, &ttml_w)
-                        })
-                        .await;
-                        cache_updated = true;
+                Ok(result) => result,
+                Err(error) => {
+                    if error.is_auth_expired() {
+                        let _ = ui_lyrics
+                            .send(UiUpdate::Toast(error.user_toast_message()))
+                            .await;
+                    } else if !matches!(error, AmpError::Auth(_) | AmpError::NotFound(_)) {
+                        warn!(error = %error.user_toast_message(), "获取在线歌词失败");
                     }
-                    Some(ttml)
+                    (None, false)
                 }
-                Ok(None) | Err(AmpError::Auth(_) | AmpError::NotFound(_)) => None,
-                Err(e) => {
-                    warn!(
-                        track_id = %tid_lyrics,
-                        catalog_id = %effective_id,
-                        error = %e,
-                        "获取在线歌词失败"
-                    );
-                    None
-                }
-            }
-        };
-
-        let parsed = ttml_opt.and_then(|ttml| match am_lyrics::parse_ttml(&ttml) {
-            Ok(p) => Some(Arc::new(p)),
-            Err(e) => {
-                warn!(track_id = %tid_lyrics, error = %e, "TTML 解析失败，回退纯音乐占位");
-                None
-            }
-        });
+            };
         let _ = ui_lyrics
             .send(UiUpdate::LyricsLoaded {
                 session_id,
@@ -13623,10 +13786,8 @@ fn spawn_artwork_task(
         };
 
         let bytes_for_palette = bytes.clone();
-        let mut palette_res = tokio::task::spawn_blocking(move || {
-            extract_palette_pair_from_image_bytes(&bytes_for_palette)
-        })
-        .await;
+        let mut palette_res =
+            tokio::task::spawn_blocking(move || extract_playback_artwork(&bytes_for_palette)).await;
 
         // 若命中磁盘缓存但文件损坏无法解码，丢弃坏缓存并发起一次网络重下刷新
         if !downloaded_fresh
@@ -13649,10 +13810,8 @@ fn spawn_artwork_task(
             };
             bytes = fresh_bytes.clone();
             local_path = fresh_local;
-            palette_res = tokio::task::spawn_blocking(move || {
-                extract_palette_pair_from_image_bytes(&fresh_bytes)
-            })
-            .await;
+            palette_res =
+                tokio::task::spawn_blocking(move || extract_playback_artwork(&fresh_bytes)).await;
         }
 
         let _ = mpris_upd_tx
@@ -13663,15 +13822,15 @@ fn spawn_artwork_task(
             })
             .await;
 
-        let palette_pair = match palette_res {
-            Ok(Ok(pair)) => pair,
+        let (palette_pair, mesh) = match palette_res {
+            Ok(Ok((pair, mesh))) => (pair, Some(mesh)),
             Ok(Err(e)) => {
                 warn!(track_id = %tid_art, error = %e, "封面取色失败，回退默认色板但保留封面图渲染");
-                PalettePair::default()
+                (PalettePair::default(), None)
             }
             Err(e) => {
                 warn!(track_id = %tid_art, error = %e, "封面取色任务异常，回退默认色板");
-                PalettePair::default()
+                (PalettePair::default(), None)
             }
         };
 
@@ -13681,6 +13840,7 @@ fn spawn_artwork_task(
                 track_id: tid_art,
                 bytes,
                 palette_pair,
+                mesh,
             })
             .await;
 
@@ -13744,12 +13904,34 @@ async fn resolve_track_related(
 }
 
 #[cfg(feature = "online")]
+const SEARCH_SECTIONS: [(SearchSection, ApiSection); 10] = [
+    (SearchSection::Songs, ApiSection::Songs),
+    (SearchSection::Albums, ApiSection::Albums),
+    (SearchSection::Artists, ApiSection::Artists),
+    (SearchSection::Playlists, ApiSection::Playlists),
+    (SearchSection::Stations, ApiSection::Stations),
+    (SearchSection::RadioEpisodes, ApiSection::RadioEpisodes),
+    (SearchSection::RadioShows, ApiSection::RadioShows),
+    (SearchSection::Curators, ApiSection::Curators),
+    (SearchSection::Categories, ApiSection::Categories),
+    (SearchSection::RecordLabels, ApiSection::RecordLabels),
+];
+
+#[cfg(feature = "online")]
+fn api_search_section(section: SearchSection) -> Option<ApiSection> {
+    SEARCH_SECTIONS
+        .iter()
+        .find(|(ui, _)| *ui == section)
+        .map(|(_, api)| *api)
+}
+
+#[cfg(feature = "online")]
 fn search_results_to_ui(
-    results: &CatalogSearchResults,
+    results: CatalogSearchResults,
     preview_mode: bool,
     song_cache: &mut HashMap<String, QueueTrack>,
     kind_cache: &mut HashMap<String, SearchResultKind>,
-) -> Vec<SearchResultItem> {
+) -> SearchPage {
     let mut out = Vec::new();
     for song in &results.songs {
         let q = QueueTrack::from_catalog_song(song);
@@ -13764,7 +13946,10 @@ fn search_results_to_ui(
             audio_traits: song.audio_traits.clone(),
             duration_ms: Some(song.duration_ms),
             preview_only: preview_mode,
-            track_row: None,
+            track_row: Some(LibraryTrackRowMetadata {
+                album: song.album_name.clone(),
+                row_metadata: catalog_track_row_metadata(song),
+            }),
         });
     }
     for artist in &results.artists {
@@ -13814,7 +13999,58 @@ fn search_results_to_ui(
             track_row: None,
         });
     }
-    out
+    let top = results
+        .top
+        .into_iter()
+        .filter_map(|(section, id)| {
+            let kind = match section {
+                ApiSection::Artists => SearchResultKind::Artist,
+                ApiSection::Albums => SearchResultKind::Album,
+                ApiSection::Songs => SearchResultKind::Song,
+                ApiSection::Playlists => SearchResultKind::Playlist,
+                _ => return None,
+            };
+            Some((kind, id))
+        })
+        .collect();
+    let media = [
+        (SearchSection::Stations, results.stations),
+        (SearchSection::RadioEpisodes, results.radio_episodes),
+        (SearchSection::RadioShows, results.radio_shows),
+        (SearchSection::Curators, results.curators),
+        (SearchSection::Categories, results.categories),
+        (SearchSection::RecordLabels, results.record_labels),
+    ]
+    .into_iter()
+    .filter(|(_, items)| !items.is_empty())
+    .map(|(section, items)| {
+        (
+            section,
+            items
+                .into_iter()
+                .map(|m| SearchMedia {
+                    id: m.id,
+                    title: m.title,
+                    subtitle: m.subtitle,
+                    artwork_url: m.artwork_url,
+                    url: m.url,
+                    playable: m.playable,
+                    curator_id: m.curator_id,
+                })
+                .collect(),
+        )
+    })
+    .collect();
+    let next = SEARCH_SECTIONS
+        .iter()
+        .filter_map(|(ui, api)| results.next_offsets.get(api).map(|offset| (*ui, *offset)))
+        .collect();
+    SearchPage {
+        items: out,
+        top,
+        media,
+        next,
+    }
 }
 
 #[cfg(feature = "online")]
@@ -13826,6 +14062,7 @@ fn catalog_track_row_metadata(song: &CatalogSong) -> TrackRowMetadata {
         explicit: song.is_explicit,
         release_year: song.release_year.clone(),
         track_number: song.track_number,
+        audio_traits: song.audio_traits.clone(),
     }
 }
 
@@ -13894,6 +14131,7 @@ fn collection_to_ui(
             release_date: album.release_date.clone(),
             track_count: album.track_count,
             copyright: album.copyright.clone(),
+            audio_traits: album.audio_traits.clone(),
         }),
         tracks: col
             .tracks
@@ -14933,7 +15171,7 @@ mod live_tests {
             .expect("artwork bytes");
         assert!(!artwork_bytes.is_empty());
 
-        let pair = extract_palette_pair_from_image_bytes(&artwork_bytes)
+        let pair = am_ui::extract_palette_pair_from_image_bytes(&artwork_bytes)
             .expect("palette extraction from artwork");
         assert!(pair.dark.is_dark && !pair.light.is_dark);
         assert_ne!(pair.dark.surface_tint, pair.light.surface_tint);
@@ -14966,8 +15204,112 @@ mod live_tests {
 }
 
 #[cfg(test)]
+mod lyric_loading_tests {
+    use super::*;
+
+    #[test]
+    fn pending_artwork_and_lyrics_survive_resume_and_seek_but_not_reselection() {
+        let mut ui = UiBridgeState::default();
+        ui.select_track(1, "i.song", false);
+        ui.select_track(2, "i.song", true);
+        ui.select_track(3, "i.song", true);
+        assert!(ui.accepts_visuals(1, "i.song"));
+        assert!(!ui.accepts_visuals(1, "i.other"));
+        ui.select_track(4, "i.other", false);
+        assert!(!ui.accepts_visuals(1, "i.song"));
+        ui.select_track(5, "i.song", false);
+        assert!(!ui.accepts_visuals(1, "i.song"));
+        assert!(ui.accepts_visuals(5, "i.song"));
+    }
+
+    #[cfg(feature = "online")]
+    #[test]
+    fn unusable_documents_cannot_mask_line_lyrics() {
+        for xml in ["<tt>", "<tt/>", "<tt><body><p> </p></body></tt>"] {
+            assert!(playable_lyrics(xml).is_none());
+        }
+        assert!(playable_lyrics("<tt><body><p>line</p></body></tt>").is_some());
+    }
+}
+
+#[cfg(test)]
+mod track_credit_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_never_substitutes_an_unrelated_playing_track() {
+        let snapshot = PlaybackSnapshot {
+            current_track: Some(TrackMetadata {
+                track_id: "123".into(),
+                title: "Playing song".into(),
+                artist: "Playing artist".into(),
+                album: "Playing album".into(),
+                codec: "FLAC".into(),
+                sample_rate_hz: 44_100,
+                bit_depth: 16,
+                channels: 2,
+                duration_ms: 90_000,
+            }),
+            ..Default::default()
+        };
+        let other = basic_track_credits("456", None, &snapshot);
+        assert_eq!(other.title, "456");
+        assert!(other.artist.is_empty() && other.album.is_empty());
+        let playing = basic_track_credits("123", None, &snapshot);
+        assert_eq!(playing.title, "Playing song");
+        assert_eq!(playing.artist, "Playing artist");
+        assert!(playing.groups.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod queue_reorder_snapshot_tests {
-    use super::queue_reorder_snapshot_matches;
+    use super::{
+        PlaybackQueueEngine, QueueEntryOrigin, QueueTrack, SessionTrack, apply_queue_move,
+        queue_reorder_snapshot_matches,
+    };
+
+    fn track(id: &str) -> QueueTrack {
+        QueueTrack::from_session(SessionTrack {
+            id: id.into(),
+            title: id.into(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            artwork_url: None,
+            audio_traits: vec![],
+            origin: QueueEntryOrigin::Manual,
+        })
+    }
+
+    #[test]
+    fn stale_drop_cannot_reorder_or_promote_an_autoplay_entry() {
+        let mut queue = PlaybackQueueEngine::default();
+        queue.replace_queue(vec![track("playing"), track("one"), track("two")], Some(0));
+        queue.extend_autoplay([track("auto")]);
+        let mut expected = vec![
+            (0, "playing".into()),
+            (1, "one".into()),
+            (2, "two".into()),
+            (3, "auto".into()),
+        ];
+        // Autoplay can append a recommendation while all drag indices remain valid.
+        queue.extend_autoplay([track("new")]);
+
+        assert!(!apply_queue_move(&mut queue, &expected, 2, 1, false));
+        assert_eq!(queue.queue()[1].id, "one");
+        assert_eq!(queue.queue()[2].id, "two");
+        assert!(!apply_queue_move(&mut queue, &expected, 3, 3, true));
+        assert_eq!(queue.origin_at(3), QueueEntryOrigin::Autoplay);
+
+        expected.push((4, "new".into()));
+        assert!(!apply_queue_move(&mut queue, &expected, 0, 1, false));
+        assert!(apply_queue_move(&mut queue, &expected, 3, 3, true));
+        assert_eq!(queue.origin_at(3), QueueEntryOrigin::Manual);
+        assert!(apply_queue_move(&mut queue, &expected, 2, 1, false));
+        assert_eq!(queue.queue()[1].id, "two");
+        assert_eq!(queue.queue()[2].id, "one");
+    }
 
     #[test]
     fn accepts_the_unchanged_queue_including_duplicate_tracks() {

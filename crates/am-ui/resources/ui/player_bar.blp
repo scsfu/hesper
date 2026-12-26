@@ -15,67 +15,70 @@ template $HesperPlayerBar: Gtk.Box {
       hexpand: true;
       vexpand: true;
       valign: fill;
-      margin-start: 24;
-      margin-end: 24;
+      margin-top: 6;
+      margin-start: 12;
+      margin-end: 12;
       styles ["hesper-player-bar-row"]
 
-      // 左栏：52×52 封面 + 自适应歌名/歌手（点击切换全屏歌词页）
+      // 左栏：仅 56×56 封面响应悬停和点击，文字独立省略。
       [start]
       Gtk.Box track_trigger_slot {
         hexpand: true;
         valign: center;
 
-        Gtk.Button open_lyrics_button {
-          tooltip-text: "Open / Close Fullscreen Lyrics";
-          focus-on-click: false;
-          hexpand: false;
+        Gtk.Box track_info_box {
+          spacing: 12;
           halign: start;
           valign: center;
-          styles ["flat", "hesper-track-trigger-btn"]
 
-          child: Gtk.Box track_info_box {
-            orientation: horizontal;
-            spacing: 12;
-            hexpand: true;
-            halign: fill;
+          Gtk.Button open_lyrics_button {
+            tooltip-text: "Open / Close Fullscreen Lyrics";
+            focus-on-click: false;
+            hexpand: false;
             valign: center;
+            styles ["flat", "hesper-track-trigger-btn"]
 
-            $HesperArtworkFrame artwork_frame {
-              width-request: 52;
-              height-request: 52;
-              valign: center;
-              styles ["hesper-artwork-frame"]
-            }
+            child: Gtk.Overlay {
+              $HesperArtworkFrame artwork_frame {
+                styles ["hesper-artwork-frame"]
+              }
 
-            Gtk.Box track_meta_box {
-              orientation: vertical;
+              [overlay]
+              Gtk.Image {
+                icon-name: "hesper-chevron-up-symbolic";
+                pixel-size: 24;
+                can-target: false;
+                styles ["hesper-artwork-expand"]
+              }
+            };
+          }
+
+          Gtk.Box track_meta_box {
+            orientation: vertical;
+            hexpand: true;
+            valign: center;
+            spacing: 4;
+
+            Gtk.Label track_title_label {
+              label: "Not Playing";
               hexpand: true;
-              halign: fill;
-              valign: center;
-              margin-top: 1;
-              spacing: 2;
-
-              Gtk.Label track_title_label {
-                label: "Not Playing";
-                hexpand: true;
-                xalign: 0.0;
-                width-chars: 6;
-                ellipsize: end;
-                single-line-mode: true;
-                styles ["hesper-bar-title"]
-              }
-
-              Gtk.Label track_subtitle_label {
-                label: "Select a track or import cookies";
-                hexpand: true;
-                xalign: 0.0;
-                width-chars: 6;
-                ellipsize: end;
-                single-line-mode: true;
-                styles ["hesper-bar-subtitle", "dim-label"]
-              }
+              xalign: 0.0;
+              width-chars: 6;
+              ellipsize: end;
+              single-line-mode: true;
+              styles ["hesper-bar-title"]
             }
-          };
+
+            Gtk.Label track_subtitle_label {
+              label: "Select a track or import cookies";
+              hexpand: true;
+              xalign: 0.0;
+              width-chars: 6;
+              ellipsize: end;
+              single-line-mode: true;
+              styles ["hesper-bar-subtitle"]
+            }
+          }
         }
       }
 
@@ -93,8 +96,8 @@ template $HesperPlayerBar: Gtk.Box {
           focus-on-click: false;
           halign: center;
           valign: center;
-          width-request: 34;
-          height-request: 34;
+          width-request: 38;
+          height-request: 38;
           styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
         }
 
@@ -104,8 +107,8 @@ template $HesperPlayerBar: Gtk.Box {
           focus-on-click: false;
           halign: center;
           valign: center;
-          width-request: 34;
-          height-request: 34;
+          width-request: 38;
+          height-request: 38;
           styles ["flat", "circular", "hesper-transport-btn"]
         }
 
@@ -115,8 +118,10 @@ template $HesperPlayerBar: Gtk.Box {
           focus-on-click: false;
           halign: center;
           valign: center;
-          width-request: 42;
-          height-request: 42;
+          margin-start: 4;
+          margin-end: 4;
+          width-request: 44;
+          height-request: 44;
           styles ["circular", "hesper-play-button", "hesper-play-paused"]
         }
 
@@ -126,8 +131,8 @@ template $HesperPlayerBar: Gtk.Box {
           focus-on-click: false;
           halign: center;
           valign: center;
-          width-request: 34;
-          height-request: 34;
+          width-request: 38;
+          height-request: 38;
           styles ["flat", "circular", "hesper-transport-btn"]
         }
 
@@ -137,42 +142,47 @@ template $HesperPlayerBar: Gtk.Box {
           focus-on-click: false;
           halign: center;
           valign: center;
-          width-request: 34;
-          height-request: 34;
+          width-request: 38;
+          height-request: 38;
           styles ["flat", "circular", "hesper-icon-button", "hesper-mode-btn"]
         }
       }
 
-      // 右栏：合并时间 (0:33 / 4:35) + Audio 胶囊 + 音量弹窗按钮 + 队列
+      // 右栏：合并时间 (0:33 / 4:35) + 音质徽章 + 音量弹窗按钮 + 队列
       [end]
       Gtk.Box controls_right_box {
         orientation: horizontal;
         halign: end;
         valign: center;
-        spacing: 6;
+        spacing: 4;
 
+        // Align the last painted digit with the end of this box. The outer
+        // 10px margin and 4px spacing then match the speaker's 10px inset.
         Gtk.Box time_display_box {
           orientation: horizontal;
           spacing: 3;
-          valign: center;
+          margin-end: 10;
           styles ["hesper-time-display"]
 
-          Gtk.Label position_label {
-            label: "0:00";
-            valign: center;
-            styles ["caption", "numeric", "dim-label"]
+          Gtk.Box {
+            Gtk.Label position_label {
+              label: "0:00";
+              styles ["caption", "numeric"]
+            }
           }
 
-          Gtk.Label {
-            label: "/";
-            valign: center;
-            styles ["caption", "dim-label"]
+          Gtk.Box {
+            Gtk.Label {
+              label: "/";
+              styles ["caption"]
+            }
           }
 
-          Gtk.Label duration_label {
-            label: "0:00";
-            valign: center;
-            styles ["caption", "numeric", "dim-label"]
+          Gtk.Box {
+            Gtk.Label duration_label {
+              label: "0:00";
+              styles ["caption", "numeric"]
+            }
           }
         }
 
@@ -184,24 +194,21 @@ template $HesperPlayerBar: Gtk.Box {
 
           child: Gtk.Box {
             orientation: horizontal;
-            spacing: 5;
             valign: fill;
 
-            Gtk.Box quality_dot {
-              width-request: 6;
-              height-request: 6;
+            Gtk.Image quality_icon {
+              pixel-size: 18;
               valign: center;
-              halign: center;
-              styles ["hesper-quality-dot", "hesper-dot-neutral"]
+              visible: false;
             }
 
-            Gtk.Box badge_label_slot {
+            $HesperBadgeLabelSlot badge_label_slot {
               valign: fill;
 
               Gtk.Label badge_label {
                 label: "Audio";
                 valign: fill;
-                styles ["caption-heading", "numeric", "hesper-quality-badge-label"]
+                styles ["hesper-quality-badge-label"]
               }
             }
           };
@@ -213,7 +220,7 @@ template $HesperPlayerBar: Gtk.Box {
 
             child: Gtk.Box {
               orientation: vertical;
-              spacing: 6;
+              spacing: 10;
               // 284 + 2 × (8px margin + 5px padding + 1px border) = 312px.
               width-request: 284;
               margin-top: 6;
@@ -230,25 +237,20 @@ template $HesperPlayerBar: Gtk.Box {
                 Gtk.Label quality_headline_label {
                   label: "Audio Output Idle";
                   xalign: 0.0;
-                  wrap: true;
-                  wrap-mode: word_char;
+                  single-line-mode: true;
+                  ellipsize: end;
                   max-width-chars: 24;
                   styles ["heading"]
                 }
 
                 Gtk.Label quality_explanation_label {
-                  label: "No active PipeWire stream is currently playing.";
+                  visible: false;
                   xalign: 0.0;
                   wrap: true;
                   wrap-mode: word_char;
                   max-width-chars: 24;
                   styles ["caption", "dim-label"]
                 }
-              }
-
-              Gtk.Separator quality_switcher_sep {
-                visible: false;
-                styles ["hesper-context-menu-sep"]
               }
 
               Gtk.Box quality_switcher_section {
@@ -270,10 +272,6 @@ template $HesperPlayerBar: Gtk.Box {
                 }
               }
 
-              Gtk.Separator {
-                styles ["hesper-context-menu-sep"]
-              }
-
               Gtk.Box {
                 orientation: horizontal;
                 spacing: 10;
@@ -293,11 +291,11 @@ template $HesperPlayerBar: Gtk.Box {
                   }
 
                   Gtk.Label {
-                    label: "Lock 100% volume & halt on clock mismatch";
+                    label: "100% volume, stop on mismatch";
                     xalign: 0.0;
-                    wrap: true;
-                    wrap-mode: word_char;
-                    max-width-chars: 22;
+                    single-line-mode: true;
+                    ellipsize: end;
+                    max-width-chars: 28;
                     styles ["caption", "dim-label"]
                   }
                 }
@@ -315,13 +313,14 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Volume 100% (scroll to adjust)";
           focus-on-click: false;
           valign: center;
-          width-request: 34;
-          height-request: 34;
+          width-request: 36;
+          height-request: 36;
           styles ["flat", "circular", "hesper-icon-button", "hesper-volume-trigger"]
 
           popover: Gtk.Popover volume_popover {
-            has-arrow: true;
+            has-arrow: false;
             position: top;
+            styles ["hesper-context-menu", "hesper-audio-popover"]
 
             child: Gtk.Box volume_box {
               orientation: horizontal;
@@ -374,8 +373,8 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Up Next & Playback History";
           focus-on-click: false;
           valign: center;
-          width-request: 34;
-          height-request: 34;
+          width-request: 36;
+          height-request: 36;
           styles ["flat", "circular", "hesper-icon-button", "hesper-drawer-toggle"]
         }
       }

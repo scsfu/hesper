@@ -13,6 +13,15 @@ use cli::{Cli, RootCommand, run_smoke};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
+    // Keep GtkGLArea textures on the same backend as GSK. On NVIDIA the
+    // Vulkan renderer falls back to an unoptimized DMA-BUF upload per frame.
+    // SAFETY: first operation in single-threaded startup, before GTK, tracing
+    // or any worker starts. Preserve explicit renderer choices for diagnostics.
+    #[cfg(feature = "gui")]
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        unsafe { std::env::set_var("GSK_RENDERER", "gl") };
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

@@ -9,6 +9,7 @@ rust-version.workspace = true
 am-core.workspace = true
 gtk4.workspace = true
 glib.workspace = true
+glow.workspace = true
 roxmltree.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

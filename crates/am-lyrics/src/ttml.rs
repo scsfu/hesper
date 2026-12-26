@@ -36,7 +36,7 @@ pub struct LyricSyllable {
 }
 
 /// 单行歌词（含主唱词、背景人声及翻译/音译侧车）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LyricLine {
     pub key: Option<String>,
     pub begin_ms: u64,
@@ -50,6 +50,12 @@ pub struct LyricLine {
     pub background_syllables: Vec<LyricSyllable>,
     pub translations: Vec<(String, String)>,
     pub transliterations: Vec<(String, String)>,
+}
+
+impl LyricLine {
+    fn is_blank(&self) -> bool {
+        self.text.is_empty() && self.background_text.is_none()
+    }
 }
 
 /// 解析后的结构化歌词。
@@ -502,7 +508,9 @@ fn process_inline_node(node: Node<'_, '_>, in_background: bool, acc: &mut LinePa
             if in_background {
                 acc.bg.push_text(" ");
             } else {
+                // Keep word separation for timed spans and a hard break for plain text.
                 acc.main.push_text(" ");
+                acc.main.text.push('\n');
             }
             continue;
         }
@@ -622,7 +630,16 @@ fn parse_p_node(
         ..Default::default()
     };
 
-    process_inline_node(p, false, &mut acc);
+    // Preserve hard line breaks inside a plain text paragraph. In mixed markup,
+    // newlines between spans are XML indentation and must not split a lyric.
+    if let Some(text) = p.text()
+        && text.trim().contains('\n')
+        && p.children().count() == 1
+    {
+        acc.main.text.push_str(text.trim());
+    } else {
+        process_inline_node(p, false, &mut acc);
+    }
 
     let (text, syllables) = acc.main.finalize();
     let (bg_text, bg_syllables) = acc.bg.finalize();
@@ -709,12 +726,16 @@ fn walk_body_node(
             "div" => {
                 let part =
                     attr_value_ns_preferred(child, "song-part", "itunes").or(current_song_part);
+                // Apple groups untimed stanzas into sibling divs, often without empty p tags.
+                if out_lines.last().is_some_and(|l| !l.is_blank()) {
+                    out_lines.push(LyricLine::default());
+                }
                 walk_body_node(child, part, doc_lang, agents, sidecar, out_lines);
             }
             "p" => {
-                if let Some(line) =
-                    parse_p_node(child, current_song_part, doc_lang, agents, sidecar)
-                {
+                let line = parse_p_node(child, current_song_part, doc_lang, agents, sidecar)
+                    .unwrap_or_default();
+                if !line.is_blank() || out_lines.last().is_some_and(|l| !l.is_blank()) {
                     out_lines.push(line);
                 }
             }
@@ -744,12 +765,6 @@ pub fn parse_ttml(xml: &str) -> Result<ParsedLyrics, TtmlError> {
         return Err(TtmlError::MissingRootTt);
     }
 
-    let timing_mode = match attr_value_ns_preferred(root, "timing", "itunes") {
-        Some(v) if v.eq_ignore_ascii_case("Word") => LyricsTimingMode::Word,
-        Some(v) if v.eq_ignore_ascii_case("Line") => LyricsTimingMode::Line,
-        _ => LyricsTimingMode::Unsynced,
-    };
-
     let language = attr_value(root, "lang").map(str::to_string);
     let agents = collect_agents(root);
     let sidecar = collect_sidecar_metadata(root);
@@ -769,6 +784,17 @@ pub fn parse_ttml(xml: &str) -> Result<ParsedLyrics, TtmlError> {
         );
     }
 
+    if lines.last().is_some_and(LyricLine::is_blank) {
+        lines.pop();
+    }
+    let timing_mode = match attr_value_ns_preferred(root, "timing", "itunes") {
+        Some(v) if v.eq_ignore_ascii_case("Word") => LyricsTimingMode::Word,
+        Some(v) if v.eq_ignore_ascii_case("Line") => LyricsTimingMode::Line,
+        Some(v) if v.eq_ignore_ascii_case("None") || v.eq_ignore_ascii_case("Unsynced") => {
+            LyricsTimingMode::Unsynced
+        }
+        _ => infer_timing_mode(&lines),
+    };
     let mut parsed = ParsedLyrics {
         timing_mode,
         language,
@@ -779,6 +805,51 @@ pub fn parse_ttml(xml: &str) -> Result<ParsedLyrics, TtmlError> {
     Ok(parsed)
 }
 
+fn infer_timing_mode(lines: &[LyricLine]) -> LyricsTimingMode {
+    let mut mode = LyricsTimingMode::Unsynced;
+    for line in lines {
+        if line
+            .syllables
+            .iter()
+            .chain(&line.background_syllables)
+            .any(|s| s.begin_ms > 0 || s.end_ms > 0)
+        {
+            return LyricsTimingMode::Word;
+        }
+        if line.begin_ms > 0 || line.end_ms > 0 {
+            mode = LyricsTimingMode::Line;
+        }
+    }
+    mode
+}
+
+fn split_static_breaks(lines: Vec<LyricLine>) -> Vec<LyricLine> {
+    let mut result = Vec::with_capacity(lines.len());
+    for mut line in lines {
+        if !line.text.contains('\n') {
+            result.push(line);
+            continue;
+        }
+        let text = std::mem::take(&mut line.text);
+        let mut parts = text.split('\n');
+        // Zero-timestamp word spans would otherwise render the unsplit text again.
+        line.syllables.clear();
+        line.text = parts.next().unwrap_or_default().trim().to_owned();
+        let first = result.len();
+        result.push(line);
+        for part in parts {
+            result.push(LyricLine {
+                text: part.trim().to_owned(),
+                agent_id: result[first].agent_id.clone(),
+                agent_role: result[first].agent_role.clone(),
+                song_part: result[first].song_part.clone(),
+                ..LyricLine::default()
+            });
+        }
+    }
+    result
+}
+
 /// 依据实际出场演唱声部数量规范化左右对齐：
 /// - `<ttm:agent type="group|other|character">` 映射的 `Other(_)` 保持原样（左对齐合唱/旁白）；
 /// - 若实际仅有一名（或零名）非群体声部演唱，强制全部非 `Other` 行为 `Primary`（左对齐），
@@ -787,7 +858,7 @@ pub fn parse_ttml(xml: &str) -> Result<ParsedLyrics, TtmlError> {
 fn normalize_duet_agent_roles(lines: &mut [LyricLine]) {
     let mut person_vocalists: Vec<String> = Vec::new();
     for line in lines.iter() {
-        if matches!(line.agent_role, AgentRole::Other(_)) {
+        if line.is_blank() || matches!(line.agent_role, AgentRole::Other(_)) {
             continue;
         }
         let id = line.agent_id.as_deref().unwrap_or("__default__");
@@ -814,7 +885,7 @@ fn normalize_duet_agent_roles(lines: &mut [LyricLine]) {
     };
 
     for line in lines.iter_mut() {
-        if matches!(line.agent_role, AgentRole::Other(_)) {
+        if line.is_blank() || matches!(line.agent_role, AgentRole::Other(_)) {
             continue;
         }
         let id = line.agent_id.as_deref().unwrap_or("__default__");
@@ -868,6 +939,20 @@ fn collapse_spaces_preserving_ends(raw: &str) -> String {
 /// 2. 同步 `x-bg` 背景人声时间范围至所属主行（无时间戳背景行继承主行范围）；
 /// 3. 消除同声部相邻行 `<= 600ms` 的微小时间重叠（保留男女对唱重叠）。
 pub fn clean_lyrics_timeline(parsed: &mut ParsedLyrics) {
+    if parsed.timing_mode != LyricsTimingMode::Unsynced
+        && !parsed.lines.is_empty()
+        && infer_timing_mode(&parsed.lines) == LyricsTimingMode::Unsynced
+    {
+        parsed.timing_mode = LyricsTimingMode::Unsynced;
+    }
+    if parsed.timing_mode == LyricsTimingMode::Unsynced {
+        if parsed.lines.iter().any(|line| line.text.contains('\n')) {
+            parsed.lines = split_static_breaks(std::mem::take(&mut parsed.lines));
+        }
+    } else {
+        parsed.lines.retain(|line| !line.is_blank());
+    }
+
     for line in &mut parsed.lines {
         line.text = collapse_spaces_preserving_ends(line.text.trim());
         for syl in &mut line.syllables {
@@ -927,15 +1012,6 @@ pub fn clean_lyrics_timeline(parsed: &mut ParsedLyrics) {
                 line.end_ms = line.end_ms.max(bg_max);
             }
         }
-    }
-
-    if !parsed.lines.is_empty()
-        && parsed
-            .lines
-            .iter()
-            .all(|l| l.begin_ms == 0 && l.end_ms == 0 && l.syllables.is_empty())
-    {
-        parsed.timing_mode = LyricsTimingMode::Unsynced;
     }
 
     if parsed.timing_mode == LyricsTimingMode::Unsynced {
@@ -1160,6 +1236,69 @@ mod tests {
         assert_eq!(parsed_unsynced.lines.len(), 1);
         assert_eq!(parsed_unsynced.lines[0].text, "Plain verse line");
         assert_eq!(parsed_unsynced.lines[0].begin_ms, 0);
+    }
+
+    #[test]
+    fn missing_timing_is_inferred_from_real_line_or_word_timestamps() {
+        let line =
+            parse_ttml("<tt><body><p begin='0s'>Intro</p><p begin='2s'>Verse</p></body></tt>")
+                .unwrap();
+        assert_eq!(line.timing_mode, LyricsTimingMode::Line);
+        let word = parse_ttml("<tt><body><p begin='2s'><span begin='2s'>One</span><span begin='3s'>Two</span></p></body></tt>").unwrap();
+        assert_eq!(word.timing_mode, LyricsTimingMode::Word);
+        let explicit_none =
+            parse_ttml("<tt timing='None'><body><p begin='2s'>Verse</p></body></tt>").unwrap();
+        assert_eq!(explicit_none.timing_mode, LyricsTimingMode::Unsynced);
+        let zero = parse_ttml(
+            "<tt timing='Word'><body><p><span begin='0s' end='0s'>Verse</span></p></body></tt>",
+        )
+        .unwrap();
+        assert_eq!(zero.timing_mode, LyricsTimingMode::Unsynced);
+    }
+
+    #[test]
+    fn static_stanzas_keep_separators_without_introducing_a_second_vocalist() {
+        for timing in ["None", "Line"] {
+            let xml = format!(
+                r#"<tt xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions"
+                xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="{timing}">
+                <body><div><p/><p ttm:agent="v2">First</p><p ttm:agent="v2">Second</p></div>
+                <div><p ttm:agent="v2">Third</p><p> </p>
+                <p ttm:agent="v2">Fourth<br/><br/>Fifth</p><p/></div></body></tt>"#
+            );
+            let parsed = parse_ttml(&xml).unwrap();
+            assert_eq!(parsed.timing_mode, LyricsTimingMode::Unsynced);
+            let texts: Vec<_> = parsed.lines.iter().map(|line| line.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                ["First", "Second", "", "Third", "", "Fourth", "", "Fifth"]
+            );
+            assert!(
+                parsed
+                    .lines
+                    .iter()
+                    .all(|l| l.agent_role == AgentRole::Primary)
+            );
+        }
+        let paragraph = parse_ttml("<tt><body><p>\n  One\n\n  Two\n</p></body></tt>").unwrap();
+        assert_eq!(paragraph.lines.len(), 3);
+        assert!(paragraph.lines[1].is_blank());
+        assert_eq!(paragraph.lines[2].text, "Two");
+        assert!(
+            parse_ttml("<tt><body><div><p/></div><div><p> </p></div></body></tt>")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn timed_stanzas_do_not_add_phantom_timeline_entries() {
+        let parsed = parse_ttml(r#"<tt xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions" itunes:timing="Line">
+            <body><div><p begin="2s">One</p><p/></div>
+            <div><p begin="5s">Two<br/>Three</p></div></body></tt>"#).unwrap();
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[1].text, "Two Three");
+        assert_eq!(parsed.lines[1].begin_ms, 5000);
     }
 
     #[test]

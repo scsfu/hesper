@@ -1,7 +1,7 @@
 //! 严格锁定正方形测量尺寸与圆角裁剪的专辑封面控件 (`$HesperArtworkFrame`)。
 //!
 //! 根治 `600×600` 高清 `gdk::Texture` 注入 `GtkPicture` 时因自然尺寸传递撑爆底栏的问题：
-//! 通过自管 `measure()` 强制上报 `[min_size_px, target_size_px]`，底栏锁定 `52×52`，
+//! 通过自管 `measure()` 强制上报 `[min_size_px, target_size_px]`，底栏锁定 `56×56`，
 //! 同时允许全屏沉浸歌词页传入同一张原始 `600×600` 高清纹理并以响应式大尺寸展示。
 
 use std::cell::{Cell, OnceCell};
@@ -125,8 +125,7 @@ mod imp {
                             let h = for_size.max(self.min_height_px.get());
                             return (h, h, -1, -1);
                         }
-                        let max_h = f64::from(self.target_height_px.get().max(360));
-                        let h = ((for_size as f64) / ratio).round().clamp(min_h, max_h) as i32;
+                        let h = ((for_size as f64) / ratio).round().max(min_h) as i32;
                         return (h, h, -1, -1);
                     }
                     let min = self.min_height_px.get().max(1);
@@ -410,7 +409,7 @@ impl HesperArtworkFrame {
         self.queue_resize();
     }
 
-    /// 设定可随容器均匀伸展且保持指定宽高比（如 `1.75:1`）的弹性矩形尺寸（用于 Search 空态 5 列类别浏览彩色网格）。
+    /// 设定可随容器均匀伸展且保持指定宽高比（如 `1.5:1`）的弹性矩形尺寸（用于搜索页分类浏览网格）。
     pub fn set_responsive_dimensions(
         &self,
         min_w: i32,

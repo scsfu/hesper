@@ -141,6 +141,11 @@ fn translate_single_widget(widget: &gtk::Widget, lang: ResolvedLanguage) {
     }
 
     if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        // Compact source format names stay consistent with the badge icons.
+        // Quality picker options still use the localized names.
+        if label.has_css_class("hesper-quality-badge-label") && label.label() == "Lossless" {
+            return;
+        }
         let col_name = label.widget_name();
         let col_text = crate::window::track_table_header_text(col_name.as_str(), lang);
         if !col_text.is_empty() {
@@ -228,6 +233,10 @@ mod tests {
             let (tx, rx) = async_channel::unbounded();
             let page = HesperSettingsPage::new(tx);
             page.set_audio_quality_priority(am_core::AudioQualityPriority::DolbyAtmos);
+            page.set_fluid_settings(am_core::FluidSettings {
+                render_scale: am_core::FluidRenderScale::ThreeQuarters,
+                ..Default::default()
+            });
             page.set_atmos_renderer_hint(false);
             page.set_atmos_output_config(am_core::AtmosOutputMode::Binaural, None, None);
             page.set_hdmi_passthrough_enabled(true);
@@ -254,7 +263,24 @@ mod tests {
                 account_page.imp().wrapper_restore_btn.label().as_deref(),
                 Some("恢复缓存会话")
             );
+            assert_eq!(imp.current_stream_row.title(), "当前音质流");
+            assert_eq!(imp.current_output_device_row.title(), "当前输出设备");
+            assert_eq!(imp.current_output_status_row.title(), "当前输出状态");
+            for row in [
+                &*imp.current_stream_row,
+                &*imp.current_output_device_row,
+                &*imp.current_output_status_row,
+            ] {
+                assert!(!row.is_activatable());
+                assert!(!row.uses_markup());
+            }
+            assert_eq!(
+                imp.current_output_device_row.subtitle(),
+                imp.offset_sink_row.subtitle()
+            );
             assert_eq!(imp.audio_quality_row.title().as_str(), "音质优先级");
+            assert_eq!(imp.fluid_scale_row.title().as_str(), "流光渲染比例");
+            assert_eq!(imp.fluid_scale_row.selected(), 1);
             assert_eq!(
                 imp.audio_quality_row.subtitle().as_deref(),
                 Some("全景声渲染器：5.1 Core PCM 回退（未安装 orender）")
@@ -356,6 +382,15 @@ mod tests {
                 apply_widget_tree_translations(&account_page, ResolvedLanguage::En);
                 page.refresh_dynamic_translations();
             });
+            assert_eq!(imp.current_stream_row.title(), "Current Audio Stream");
+            assert_eq!(
+                imp.current_output_status_row.title(),
+                "Current Output Status"
+            );
+            assert_eq!(
+                imp.current_output_device_row.subtitle(),
+                imp.offset_sink_row.subtitle()
+            );
             assert_eq!(
                 imp.offset_sink_row.subtitle().as_deref(),
                 Some("Default PipeWire Sink · PCM Standard")
@@ -386,6 +421,8 @@ mod tests {
                 imp.audio_quality_row.title().as_str(),
                 "Audio Quality Priority"
             );
+            assert_eq!(imp.fluid_scale_row.title().as_str(), "Flow Render Scale");
+            assert_eq!(imp.fluid_scale_row.selected(), 1);
             assert_eq!(
                 imp.audio_quality_row.subtitle().as_deref(),
                 Some("Atmos renderer: 5.1 Core PCM fallback (orender not installed)")

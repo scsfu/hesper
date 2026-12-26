@@ -46,6 +46,25 @@ template $HesperSettingsPage: Adw.Bin {
       title: "Audio &amp; Bit-Perfect";
       description: "PipeWire clock verification and Strict hardware rate matching.";
 
+      Adw.ActionRow current_stream_row {
+        title: "Current Audio Stream";
+        subtitle: "—";
+        use-markup: false;
+        activatable: false;
+      }
+
+      Adw.ActionRow current_output_device_row {
+        title: "Active Output Sink";
+        use-markup: false;
+        activatable: false;
+      }
+
+      Adw.ActionRow current_output_status_row {
+        title: "Current Output Status";
+        use-markup: false;
+        activatable: false;
+      }
+
       Adw.SwitchRow strict_bit_perfect_row {
         title: "Strict Bit-Perfect Mode";
         subtitle: "Lock software volume to 100% and stop immediately on clock mismatch";
@@ -235,6 +254,45 @@ template $HesperSettingsPage: Adw.Bin {
     Adw.PreferencesGroup appearance_group {
       title: "Appearance";
       description: "Interface language and dynamic color scheme.";
+
+      Adw.ComboRow fluid_engine_row {
+        title: "Flow Background Engine";
+        model: Gtk.StringList {
+          strings ["Mesh (Gradient Mesh)", "Isolation (Four Colors)"]
+        };
+      }
+
+      Adw.ComboRow fluid_rate_row {
+        title: "Flow Background Frame Rate";
+        model: Gtk.StringList {
+          strings ["30 fps", "60 fps", "90 fps", "120 fps", "Follow Display"]
+        };
+        selected: 1;
+      }
+
+      Adw.ComboRow fluid_scale_row {
+        title: "Flow Render Scale";
+        model: Gtk.StringList {
+          strings ["0.5x", "0.75x", "1.0x"]
+        };
+        selected: 2;
+      }
+
+      Adw.SwitchRow freeze_fluid_row {
+        title: "Freeze Background When Paused";
+      }
+
+      Adw.SwitchRow long_title_scroll_row {
+        title: "Scroll Long Track Titles";
+        subtitle: "Horizontally scroll track titles that exceed the display width";
+        active: true;
+      }
+
+      Adw.SwitchRow blend_mode_row {
+        title: "Background Blend";
+        subtitle: "Blend fullscreen lyrics with the album artwork";
+        active: true;
+      }
 
       Adw.ComboRow language_row {
         title: "Language";

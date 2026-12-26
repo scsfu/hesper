@@ -5,18 +5,13 @@ use std::net::IpAddr;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use am_core::{
-    BitPerfectBadge, LyricsOffsetStore, NonBitPerfectReason, OutputRouteMode, PlaybackError,
-};
+use am_core::{LyricsOffsetStore, NonBitPerfectReason, OutputRouteMode};
 use gtk4 as gtk;
 use gtk4::{CompositeTemplate, gdk, gio, glib};
 use libadwaita as adw;
 use url::{Host, Url};
 
-use crate::badges::{
-    BadgeDetails, describe_badge, describe_clock_mismatch, describe_playback_error,
-    format_hires_pipewire_guide,
-};
+use crate::badges::{BadgeDetails, describe_clock_mismatch, format_hires_pipewire_guide};
 use crate::window::UiAction;
 
 pub const OFFSET_MIN_MS: i32 = -2_000;
@@ -200,6 +195,11 @@ impl Default for OffsetState {
 }
 
 impl OffsetState {
+    /// Route notifications carry only device calibration. Song edits are local to the player.
+    pub fn for_device(sink: &str, mode: OutputRouteMode, store: &LyricsOffsetStore) -> Self {
+        Self::from_store(sink, mode, store.clone())
+    }
+
     pub fn from_store(
         sink_node_name: impl Into<String>,
         route_mode: OutputRouteMode,
@@ -869,6 +869,12 @@ pub(crate) mod settings_imp {
         #[template_child]
         pub account_wrapper_row: TemplateChild<adw::ActionRow>,
         #[template_child]
+        pub current_stream_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub current_output_device_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub current_output_status_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
         pub strict_bit_perfect_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub audio_quality_row: TemplateChild<adw::ComboRow>,
@@ -909,6 +915,18 @@ pub(crate) mod settings_imp {
         #[template_child]
         pub offset_plus_btn: TemplateChild<gtk::Button>,
         #[template_child]
+        pub fluid_engine_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub fluid_rate_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub fluid_scale_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub freeze_fluid_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub long_title_scroll_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub blend_mode_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub language_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub idle_inhibit_row: TemplateChild<adw::SwitchRow>,
@@ -926,6 +944,8 @@ pub(crate) mod settings_imp {
         pub account_page: OnceCell<HesperAccountPage>,
         pub action_tx: RefCell<Option<async_channel::Sender<UiAction>>>,
         pub offset_state: RefCell<OffsetState>,
+        // Playback and per-device calibration updates arrive independently.
+        pub playback_device: RefCell<Option<(String, OutputRouteMode)>>,
         pub suppress_signals: Cell<bool>,
         pub hdmi_passthrough_supported: Cell<bool>,
         pub orender_ready: Cell<Option<bool>>,
@@ -966,6 +986,10 @@ pub(crate) mod settings_imp {
                 clamp.set_tightening_threshold(560);
             }
             self.obj().wire_signals();
+            self.obj().refresh_device_rows();
+            self.obj().set_output_status(&crate::badges::describe_badge(
+                &am_core::BitPerfectBadge::Inactive,
+            ));
         }
     }
 
@@ -1235,6 +1259,43 @@ impl HesperSettingsPage {
         });
 
         let page_weak = self.downgrade();
+        for row in [
+            &imp.fluid_engine_row,
+            &imp.fluid_rate_row,
+            &imp.fluid_scale_row,
+        ] {
+            let weak = self.downgrade();
+            row.connect_selected_notify(move |_| {
+                if let Some(page) = weak.upgrade() {
+                    page.emit_fluid_settings();
+                }
+            });
+        }
+        imp.freeze_fluid_row.connect_active_notify(move |_| {
+            if let Some(page) = page_weak.upgrade() {
+                page.emit_fluid_settings();
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.long_title_scroll_row.connect_active_notify(move |row| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetLongTitleScroll(row.is_active()));
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.blend_mode_row.connect_active_notify(move |row| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetLyricsBlendPlusLighter(row.is_active()));
+            }
+        });
+
+        let page_weak = self.downgrade();
         imp.offset_spin_row.connect_value_notify(move |row| {
             if let Some(page) = page_weak.upgrade()
                 && !page.imp().suppress_signals.get()
@@ -1358,6 +1419,57 @@ impl HesperSettingsPage {
             mode,
             offset_ms,
         });
+    }
+
+    pub(crate) fn set_current_stream(&self, description: &str) {
+        let row = &self.imp().current_stream_row;
+        if row.subtitle().as_deref() != Some(description) {
+            row.set_subtitle(description);
+        }
+    }
+
+    pub(crate) fn set_output_status(&self, details: &BadgeDetails) {
+        let status = format!("{}\n{}", details.headline, details.explanation);
+        let row = &self.imp().current_output_status_row;
+        if row.subtitle().as_deref() != Some(status.as_str()) {
+            row.set_subtitle(&status);
+        }
+    }
+
+    pub(crate) fn set_output_device(&self, sink_name: &str, mode: OutputRouteMode) {
+        let imp = self.imp();
+        if imp
+            .playback_device
+            .borrow()
+            .as_ref()
+            .is_some_and(|(name, route)| name == sink_name && *route == mode)
+        {
+            return;
+        }
+        imp.playback_device
+            .replace(Some((sink_name.to_owned(), mode)));
+        self.refresh_device_rows();
+    }
+
+    fn refresh_device_rows(&self) {
+        let imp = self.imp();
+        let state = imp.offset_state.borrow();
+        let offset = format_offset_sink_subtitle(&state.sink_node_name, state.route_mode);
+        let playback = imp.playback_device.borrow();
+        let current = playback
+            .as_ref()
+            .map(|(name, mode)| format_offset_sink_subtitle(name, *mode));
+        for (row, subtitle) in [
+            (&*imp.offset_sink_row, offset.as_str()),
+            (
+                &*imp.current_output_device_row,
+                current.as_deref().unwrap_or(&offset),
+            ),
+        ] {
+            if row.subtitle().as_deref() != Some(subtitle) {
+                row.set_subtitle(subtitle);
+            }
+        }
     }
 
     pub fn set_strict_bit_perfect(&self, strict: bool) {
@@ -1520,16 +1632,58 @@ impl HesperSettingsPage {
     /// 语言热切换后刷新包含动态拼接文案的设置行（当前输出设备 + 自动识别路由、HDMI 直通提示、Atmos 渲染器提示）。
     pub fn refresh_dynamic_translations(&self) {
         let imp = self.imp();
-        let (sink_name, mode) = {
-            let st = imp.offset_state.borrow();
-            (st.sink_node_name.clone(), st.route_mode)
-        };
-        let sink_subtitle = format_offset_sink_subtitle(&sink_name, mode);
-        if imp.offset_sink_row.subtitle().as_deref() != Some(sink_subtitle.as_str()) {
-            imp.offset_sink_row.set_subtitle(&sink_subtitle);
-        }
+        self.refresh_device_rows();
         self.set_hdmi_passthrough_supported(imp.hdmi_passthrough_supported.get());
         self.sync_atmos_customization_rows();
+    }
+
+    fn emit_fluid_settings(&self) {
+        use am_core::{FluidEngine, FluidFrameRate, FluidRenderScale, FluidSettings};
+        let imp = self.imp();
+        if imp.suppress_signals.get() {
+            return;
+        }
+        self.emit_action(UiAction::SetFluidSettings(FluidSettings {
+            engine: if imp.fluid_engine_row.selected() == 1 {
+                FluidEngine::Isolation
+            } else {
+                FluidEngine::Mesh
+            },
+            frame_rate: FluidFrameRate::from_index(imp.fluid_rate_row.selected()),
+            render_scale: FluidRenderScale::from_index(imp.fluid_scale_row.selected()),
+            freeze_on_pause: imp.freeze_fluid_row.is_active(),
+        }));
+    }
+
+    pub(crate) fn set_fluid_settings(&self, settings: am_core::FluidSettings) {
+        let imp = self.imp();
+        let prev = imp.suppress_signals.replace(true);
+        imp.fluid_engine_row.set_selected(u32::from(
+            settings.engine == am_core::FluidEngine::Isolation,
+        ));
+        imp.fluid_rate_row
+            .set_selected(settings.frame_rate.to_index());
+        imp.fluid_scale_row
+            .set_selected(settings.render_scale.to_index());
+        imp.freeze_fluid_row.set_active(settings.freeze_on_pause);
+        imp.suppress_signals.set(prev);
+    }
+
+    pub(crate) fn set_long_title_scroll(&self, enabled: bool) {
+        let imp = self.imp();
+        if imp.long_title_scroll_row.is_active() == enabled {
+            return;
+        }
+        let prev = imp.suppress_signals.replace(true);
+        imp.long_title_scroll_row.set_active(enabled);
+        imp.suppress_signals.set(prev);
+    }
+
+    pub(crate) fn set_blend_plus_lighter(&self, enabled: bool) {
+        let imp = self.imp();
+        let prev = imp.suppress_signals.replace(true);
+        imp.blend_mode_row.set_active(enabled);
+        imp.suppress_signals.set(prev);
     }
 
     pub fn set_language(&self, lang: am_core::AppLanguage) {
@@ -1578,12 +1732,9 @@ impl HesperSettingsPage {
     pub fn apply_offset_state(&self, state: &OffsetState) {
         let imp = self.imp();
         *imp.offset_state.borrow_mut() = state.clone();
+        self.refresh_device_rows();
 
         let prev = imp.suppress_signals.replace(true);
-        let sink_label = format_offset_sink_subtitle(&state.sink_node_name, state.route_mode);
-        if imp.offset_sink_row.subtitle().as_deref() != Some(sink_label.as_str()) {
-            imp.offset_sink_row.set_subtitle(&sink_label);
-        }
         let target_val = f64::from(clamp_offset_ms(state.offset_ms));
         if (imp.offset_spin_row.value() - target_val).abs() > f64::EPSILON {
             imp.offset_spin_row.set_value(target_val);
@@ -1624,20 +1775,6 @@ pub fn present_clock_mismatch_dialog(
     action_tx: Option<async_channel::Sender<UiAction>>,
 ) {
     let details = describe_clock_mismatch(requested_hz, actual_hz, reason);
-    present_badge_details_alert(parent, &details, action_tx);
-}
-
-/// 点击音质徽章时弹出完整状态说明与 `99-hesper-hires.conf` 指引。
-pub fn present_badge_details_dialog(
-    parent: &impl IsA<gtk::Widget>,
-    badge: &BitPerfectBadge,
-    playback_error: Option<&PlaybackError>,
-    action_tx: Option<async_channel::Sender<UiAction>>,
-) {
-    let details = match playback_error {
-        Some(err) => describe_playback_error(err),
-        None => describe_badge(badge),
-    };
     present_badge_details_alert(parent, &details, action_tx);
 }
 
@@ -1730,6 +1867,221 @@ fn find_descendant_clamp(widget: &gtk::Widget) -> Option<adw::Clamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combo_popover_keeps_equal_insets_around_the_first_and_last_rows() {
+        fn descendant(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+            if widget.css_name() == name {
+                return Some(widget.clone());
+            }
+            std::iter::successors(widget.first_child(), WidgetExt::next_sibling)
+                .find_map(|child| descendant(&child, name))
+        }
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let row = adw::ComboRow::builder()
+                .title("Flow Render Scale")
+                .model(&gtk::StringList::new(&["0.5x", "0.75x", "1.0x"]))
+                .selected(2)
+                .build();
+            let list = gtk::ListBox::new();
+            list.add_css_class("boxed-list");
+            list.append(&row);
+            let host = gtk::Window::builder()
+                .child(&list)
+                .default_width(480)
+                .build();
+            host.add_css_class("hesper-window");
+            host.present();
+            let popover = descendant(row.upcast_ref(), "popover")
+                .and_downcast::<gtk::Popover>()
+                .unwrap();
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            popover.popup();
+            let contents = descendant(popover.upcast_ref(), "contents").unwrap();
+            let view = descendant(&contents, "listview").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while view.height() == 0 && std::time::Instant::now() < deadline {
+                ctx.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let bounds = contents.compute_bounds(&popover).unwrap();
+            let first = view
+                .first_child()
+                .unwrap()
+                .compute_bounds(&popover)
+                .unwrap();
+            let last = view.last_child().unwrap().compute_bounds(&popover).unwrap();
+            // 1px border + 6px padding. Measure real row bounds, including
+            // any extra spacing GTK may add inside the scroll container.
+            assert!(last.y() > first.y());
+            assert_eq!(first.x() - bounds.x(), 7.0);
+            assert_eq!(first.y() - bounds.y(), 7.0);
+            assert_eq!(bounds.bottom_right().x() - last.bottom_right().x(), 7.0);
+            assert_eq!(bounds.bottom_right().y() - last.bottom_right().y(), 7.0);
+            popover.popdown();
+            host.close();
+        });
+    }
+
+    #[test]
+    fn fluid_rows_default_to_mesh_60_full_and_restore_without_emitting_changes() {
+        use am_core::{FluidEngine, FluidFrameRate, FluidRenderScale, FluidSettings};
+        crate::run_gtk_test(|| {
+            let (tx, rx) = async_channel::unbounded();
+            let page = HesperSettingsPage::new(tx);
+            let imp = page.imp();
+            assert_eq!(imp.fluid_engine_row.selected(), 0);
+            assert_eq!(imp.fluid_rate_row.selected(), 1);
+            assert_eq!(imp.fluid_scale_row.selected(), 2);
+            assert!(!imp.freeze_fluid_row.is_active());
+            assert!(imp.long_title_scroll_row.is_active());
+            let rate_model = imp
+                .fluid_rate_row
+                .model()
+                .and_downcast::<gtk::StringList>()
+                .expect("fluid_rate_row StringList");
+            assert_eq!(rate_model.n_items(), 5);
+            assert_eq!(rate_model.string(0).as_deref(), Some("30 fps"));
+            assert_eq!(rate_model.string(1).as_deref(), Some("60 fps"));
+            assert_eq!(rate_model.string(2).as_deref(), Some("90 fps"));
+            assert_eq!(rate_model.string(3).as_deref(), Some("120 fps"));
+            assert_eq!(rate_model.string(4).as_deref(), Some("Follow Display"));
+            let scale_model = imp
+                .fluid_scale_row
+                .model()
+                .and_downcast::<gtk::StringList>()
+                .expect("fluid_scale_row StringList");
+            assert_eq!(scale_model.n_items(), 3);
+            assert_eq!(scale_model.string(0).as_deref(), Some("0.5x"));
+            assert_eq!(scale_model.string(1).as_deref(), Some("0.75x"));
+            assert_eq!(scale_model.string(2).as_deref(), Some("1.0x"));
+
+            for rate in FluidFrameRate::ALL {
+                let settings = FluidSettings {
+                    engine: FluidEngine::Isolation,
+                    frame_rate: rate,
+                    render_scale: FluidRenderScale::ThreeQuarters,
+                    freeze_on_pause: true,
+                };
+                page.set_fluid_settings(settings);
+                assert_eq!(imp.fluid_rate_row.selected(), rate.to_index());
+                assert_eq!(imp.fluid_scale_row.selected(), 1);
+                assert!(rx.is_empty());
+            }
+
+            let settings = FluidSettings {
+                engine: FluidEngine::Isolation,
+                frame_rate: FluidFrameRate::Fps30,
+                render_scale: FluidRenderScale::Full,
+                freeze_on_pause: true,
+            };
+            page.set_fluid_settings(settings);
+            assert!(rx.is_empty());
+            for scale in [
+                FluidRenderScale::Half,
+                FluidRenderScale::ThreeQuarters,
+                FluidRenderScale::Full,
+            ] {
+                imp.fluid_scale_row.set_selected(scale.to_index());
+                let Ok(UiAction::SetFluidSettings(actual)) = rx.try_recv() else {
+                    panic!("missing scale change");
+                };
+                assert_eq!(
+                    actual,
+                    FluidSettings {
+                        render_scale: scale,
+                        ..settings
+                    }
+                );
+                assert!(rx.is_empty());
+            }
+            imp.freeze_fluid_row.set_active(false);
+            let UiAction::SetFluidSettings(actual) = rx.try_recv().unwrap() else {
+                panic!("unexpected action")
+            };
+            assert_eq!(
+                actual,
+                FluidSettings {
+                    freeze_on_pause: false,
+                    ..settings
+                }
+            );
+            for rate in [
+                FluidFrameRate::Fps90,
+                FluidFrameRate::Fps120,
+                FluidFrameRate::Native,
+                FluidFrameRate::Fps60,
+            ] {
+                imp.fluid_rate_row.set_selected(rate.to_index());
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(UiAction::SetFluidSettings(FluidSettings {
+                        frame_rate,
+                        ..
+                    })) if frame_rate == rate
+                ));
+            }
+            imp.fluid_engine_row.set_selected(0);
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::SetFluidSettings(s)) if s == FluidSettings::default())
+            );
+
+            page.set_long_title_scroll(false);
+            assert!(!imp.long_title_scroll_row.is_active());
+            assert!(rx.is_empty());
+            imp.long_title_scroll_row.set_active(true);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::SetLongTitleScroll(true))
+            ));
+        });
+    }
+
+    #[test]
+    fn settings_and_account_share_centered_form_edges_at_tile_and_desktop_widths() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let settings: HesperSettingsPage = glib::Object::new();
+            let account = settings.account_page().unwrap();
+            let root = &*settings.imp().settings_page;
+            let subpage = &*account.imp().account_scroll;
+            let root_group = settings
+                .imp()
+                .account_wrapper_row
+                .ancestor(adw::PreferencesGroup::static_type())
+                .unwrap();
+            let account_group = account
+                .imp()
+                .account_status_row
+                .ancestor(adw::PreferencesGroup::static_type())
+                .unwrap();
+            assert!(settings.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
+            assert!(subpage.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
+            for width in [500, 870, 1400] {
+                root.allocate(width, 740, -1, None);
+                subpage.allocate(width, 740, -1, None);
+                let a = root_group.compute_bounds(root).unwrap();
+                let b = account_group.compute_bounds(subpage).unwrap();
+                let title = settings
+                    .settings_heading_label()
+                    .compute_bounds(root)
+                    .unwrap();
+                assert_eq!(title.x(), a.x());
+                assert_eq!((a.x(), a.width()), (b.x(), b.width()), "width {width}");
+                let right = width as f32 - a.x() - a.width();
+                assert!(a.x() >= 36.0 && (right - a.x()).abs() <= 1.0, "{a:?}");
+                if width == 500 {
+                    assert_eq!((a.x(), right), (36.0, 36.0));
+                } else if width == 1400 {
+                    assert_eq!(a.width(), 760.0);
+                }
+            }
+        });
+    }
 
     #[test]
     fn validates_wrapper_loopback_urls_strictly() {

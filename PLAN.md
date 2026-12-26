@@ -338,12 +338,15 @@ pub struct LyricsOffsetStore {
 ```
 
 - 持久化路径：`$XDG_CONFIG_HOME/hesper/config.toml`；查询顺序：`精确 (sink, mode)` → `同 sink 下 PcmStandard` → `0 ms`。
+- 全屏页仅在内存中保存临时歌词偏移，切歌自动归零，忽略旧配置的 `lyrics_offsets.tracks`。歌词时钟叠加设备校准与临时偏移，正值提前。设置页只修改设备校准。
 - **持久化随机 `device_id` 与桌面配置（`crates/am-core/src/config.rs`）**：首次启动时以 `0600` 权限原子生成并持久化独立随机 64-bit `device_id`（及设备上下文标识），仅在用户主动触发“忘记设备”时轮换，避免固定 ID 引发 Apple 风控或会话互踢；同时持久化 `idle_inhibit_enabled`（默认 `false`）、三独立播控状态（`shuffle`、`repeat: RepeatMode`、`autoplay`）、上次打开顶层页面 `last_page: Option<String>`（无配置偏好 `None` 时已登录默认 `"home"`、未登录默认 `"new"`；兼容历史 `"library"` 映射至 `"library_songs"`；覆盖 `"search"` / `"home"` / `"new"` / `"radio"` / `"library_recently_added"` / `"library_artists"` / `"library_albums"` / `"library_songs"` / `"library_made_for_you"` / `"playlists_all"` / `"playlists_favorites"` / `"settings"`）以及全屏歌词视觉设置 `lyrics_blend_plus_lighter`（默认 `true`）与 `lyrics_show_translations`（默认 `true`）。
 - **三独立播控与来源队列状态机（`crates/am-core/src/queue.rs`）**：`RepeatMode`（`Off` / `All` / `One`）、`PlaybackControlState`（正交 `shuffle` / `repeat` / `autoplay`）、`QueueSource`（`None` / `Playlist` / `Album` / `LibrarySongs` / `SearchSingle` / `Station { id, name }` / `Artist` / `Chart`）、`QueueEntryOrigin`（`Manual` / `Autoplay`）与 `PlaybackQueueEngine`（负责独立 Fisher-Yates 洗牌序、`needs_autoplay_prefill`、`trim_unplayed_autoplay`、`ordered_display_indices` 与 MPRIS2 `Shuffle` / `LoopStatus` 映射）。
 - **播放会话与历史（`crates/am-core/src/session.rs`）**：在私有 `playback_session.toml` 中原子保存队列、播放进度与最近 100 条播放历史。历史按最新优先排序，合并相邻的同一曲目，只保存可用于重新查询曲目的元数据。没有 `history` 字段的旧会话仍可按空历史加载。
 - **XDG 磁盘缓存（`crates/am-core/src/cache.rs`）**：`$XDG_CACHE_HOME/hesper/{artwork,lyrics}` 原子落盘封面图与 TTML 歌词，`clear_media_cache()` 仅清理媒体缓存并保留 `developer_token.json`。
 
 ### 3.4 M3 动态色板结构体（`crates/am-core/src/theme.rs`）
+
+全局 UI 直接使用 MCU TonalSpot 角色，`lyric_active` 为播放封面的浅色 primary_fixed，`fluid_stops` 为独立 AutoPalette 四色。`HesperConfig.fluid` 保存 `FluidSettings`，引擎 Mesh / Isolation，共用 30 / 60 / 90 / 120 fps 或跟随显示器、暂停冻结开关及 `render_scale: FluidRenderScale`（TOML 字符串 `"0.5"` / `"0.75"` / `"1.0"`）。比例仅缩放流光背景的渲染尺寸，切换时实时生效。旧配置缺失字段分别默认 Mesh、60 fps、暂停继续流动、1.0x。
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]

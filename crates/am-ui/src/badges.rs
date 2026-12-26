@@ -421,7 +421,7 @@ fn describe_non_bit_perfect_reason(
     }
 }
 
-fn format_khz(hz: u32) -> String {
+pub(crate) fn format_khz(hz: u32) -> String {
     if hz.is_multiple_of(1000) {
         format!("{}", hz / 1000)
     } else {
