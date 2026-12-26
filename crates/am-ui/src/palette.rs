@@ -465,27 +465,21 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
         ("hesper-lyrics-quality-badge", true),
     ] {
         let scheme = if dark { track.dark } else { track.light };
-        // Keep status hues independent of the artwork. Use softer tints for
-        // the translucent fills and fully opaque ink for small text and icons.
-        let amber = Rgb::new(186, 134, 40);
-        let red = Rgb::new(189, 69, 72);
+        // Status ink stays opaque and independent of the artwork. CSS derives
+        // the outline and hover state layer from the same foreground.
         let (on_amber, on_red) = if dark {
             (Rgb::new(255, 221, 140), Rgb::new(255, 193, 188))
         } else {
             (Rgb::new(113, 71, 0), Rgb::new(153, 30, 37))
         };
         writeln!(css, ".hesper-window menubutton.{selector} {{").unwrap();
-        for (role, color, alpha) in [
-            ("ink", scheme.on_surface_variant, 1.0),
-            ("outline", scheme.outline_variant, 1.0),
-            ("warning", amber, 0.14),
-            ("warning-hover", amber, 0.22),
-            ("on-warning", on_amber, 1.0),
-            ("error", red, 0.14),
-            ("error-hover", red, 0.22),
-            ("on-error", on_red, 1.0),
+        for (role, color) in [
+            ("ink", scheme.on_surface_variant),
+            ("outline", scheme.outline_variant),
+            ("on-warning", on_amber),
+            ("on-error", on_red),
         ] {
-            let rgba = format_css_rgba(rgb_to_rgba(color, alpha));
+            let rgba = format_css_rgba(rgb_to_rgba(color, 1.0));
             writeln!(css, "  --quality-{role}: {rgba};").unwrap();
         }
         css.push_str("}\n");
@@ -755,19 +749,20 @@ mod tests {
                 let (dock, lyrics) = css
                     .split_once("menubutton.hesper-lyrics-quality-badge")
                     .unwrap();
-                for rules in [dock, lyrics] {
-                    for (role, tint) in [
-                        ("warning", Rgb::new(186, 134, 40)),
-                        ("error", Rgb::new(189, 69, 72)),
-                    ] {
-                        for (suffix, alpha) in [("", 0.14), ("-hover", 0.22)] {
-                            assert_eq!(
-                                css_color(rules, &format!("--quality-{role}{suffix}")),
-                                rgb_to_rgba(tint, alpha),
-                            );
-                        }
-                        assert_eq!(css_color(rules, &format!("--quality-on-{role}")).a, 1.0);
-                    }
+                for (rules, dark) in [(dock, palette.is_dark), (lyrics, true)] {
+                    let (amber, red) = if dark {
+                        (Rgb::new(255, 221, 140), Rgb::new(255, 193, 188))
+                    } else {
+                        (Rgb::new(113, 71, 0), Rgb::new(153, 30, 37))
+                    };
+                    assert_eq!(
+                        css_color(rules, "--quality-on-warning"),
+                        rgb_to_rgba(amber, 1.0)
+                    );
+                    assert_eq!(
+                        css_color(rules, "--quality-on-error"),
+                        rgb_to_rgba(red, 1.0)
+                    );
                 }
             }
         }
@@ -816,19 +811,17 @@ mod tests {
                     button.set_state_flags(gtk::StateFlags::PRELIGHT, false);
                     let [highlight, hover] = sample();
                     let ink = button.color();
-                    let normal = matches!(tone, "neutral" | "green");
-                    // Normal outlines sit over the 4% hover fill. Status
-                    // fills stop at the inner edge of the 1px border.
-                    let (fills, borders) = if normal {
-                        ([0.0, 0.04], [0.30, 0.60 + 0.40 * 0.04])
-                    } else {
-                        ([0.14, 0.22], [0.40, 0.60])
-                    };
                     let alpha_byte = |alpha: f32| (alpha * 255.0).round() as u8;
                     let case = format!(
                         "{surface} {tone} idle {border:?}/{idle:?} hover {highlight:?}/{hover:?}"
                     );
-                    for ([a, r, g, b], expected) in [border, highlight].into_iter().zip(borders) {
+                    assert_eq!(idle, [0; 4], "{case}");
+                    // The 60% hover outline is composited over the 4% state layer.
+                    for ([a, r, g, b], expected) in [
+                        (border, 0.30),
+                        (highlight, 0.60 + 0.40 * 0.04),
+                        (hover, 0.04),
+                    ] {
                         assert!(a.abs_diff(alpha_byte(expected)) <= 1, "{case}");
                         let rgb = [ink.red(), ink.green(), ink.blue()];
                         for (channel, color) in [r, g, b].into_iter().zip(rgb) {
@@ -836,14 +829,6 @@ mod tests {
                                 (f32::from(channel) - color * f32::from(a)).abs() <= 2.0,
                                 "{case}"
                             );
-                        }
-                    }
-                    for ([a, r, g, b], expected) in [idle, hover].into_iter().zip(fills) {
-                        assert!(a.abs_diff(alpha_byte(expected)) <= 1, "{case}");
-                        match tone {
-                            "yellow" => assert!(r > g && g > b, "{case}"),
-                            "error" => assert!(r > g && r > b && g.abs_diff(b) <= 2, "{case}"),
-                            _ => {}
                         }
                     }
                 }
