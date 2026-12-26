@@ -1797,6 +1797,8 @@ mod tests {
 
     #[test]
     fn quality_badges_use_playback_tones_on_both_surfaces() {
+        use material_colors::color::Rgb;
+
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1813,7 +1815,7 @@ mod tests {
                 &provider,
                 gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
             );
-            let seed = material_colors::color::Rgb::new(118, 108, 42);
+            let seed = Rgb::new(118, 108, 42);
             let palettes = crate::palette_pair_from_seed(seed, &[]);
             let schemes = material_colors::theme::ThemeBuilder::with_source(seed)
                 .variant(material_colors::dynamic_color::Variant::TonalSpot)
@@ -1824,9 +1826,18 @@ mod tests {
                 page.bind_snapshot(&snapshot);
                 [bar.quality_menu_button(), page.quality_badge_button()].map(|button| {
                     let color = button.first_child().unwrap().color();
+                    assert_eq!(color.alpha(), 1.0);
+                    if button.has_css_class("hesper-quality-yellow")
+                        || button.has_css_class("hesper-quality-error")
+                    {
+                        let row = button.child().unwrap();
+                        assert_eq!(row.color(), color);
+                        assert_eq!(row.first_child().unwrap().color(), color);
+                        assert_eq!(row.last_child().unwrap().color(), color);
+                    }
                     let [r, g, b] = [color.red(), color.green(), color.blue()]
                         .map(|c| (c * 255.0).round() as u8);
-                    material_colors::color::Rgb::new(r, g, b)
+                    Rgb::new(r, g, b)
                 })
             };
             for (palette, dock) in [
@@ -1835,9 +1846,8 @@ mod tests {
             ] {
                 crate::palette::sync_window_theme_class(&root, palette.is_dark);
                 provider.load_from_string(&crate::generate_palette_css(palette));
-                let expected = [dock, schemes.dark];
                 let ink = palette.lyric_active;
-                let cover = material_colors::color::Rgb::new(
+                let cover = Rgb::new(
                     (ink.r * 255.0).round() as u8,
                     (ink.g * 255.0).round() as u8,
                     (ink.b * 255.0).round() as u8,
@@ -1868,12 +1878,24 @@ mod tests {
                     },
                     ..Default::default()
                 });
-                assert_eq!(warning, expected.map(|scheme| scheme.on_tertiary_container));
+                let amber = Rgb::new(255, 221, 140);
+                let dock_amber = if palette.is_dark {
+                    amber
+                } else {
+                    Rgb::new(113, 71, 0)
+                };
+                assert_eq!(warning, [dock_amber, amber]);
                 let error = colors(PlaybackSnapshot {
                     state: PlaybackState::Error(PlaybackError::AudioFailure("error".into())),
                     ..Default::default()
                 });
-                assert_eq!(error, expected.map(|scheme| scheme.on_error_container));
+                let red = Rgb::new(255, 193, 188);
+                let dock_red = if palette.is_dark {
+                    red
+                } else {
+                    Rgb::new(153, 30, 37)
+                };
+                assert_eq!(error, [dock_red, red]);
             }
             gtk::style_context_remove_provider_for_display(&display, &provider);
         });

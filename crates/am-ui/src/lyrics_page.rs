@@ -5330,9 +5330,9 @@ mod tests {
         );
         for [_, top, _, bottom] in &pads[first..] {
             assert!(*top + *bottom < (button.height() - 2) as f32, "{case}");
-            assert!((top - bottom).abs() < 1.0, "{case}");
+            assert!((top - bottom).abs() <= 0.125, "{case}");
         }
-        assert!((pads[first][0] - pads[1][2]).abs() < 1.0, "{case}");
+        assert!((pads[first][0] - pads[1][2]).abs() <= 0.125, "{case}");
     }
 
     #[test]
