@@ -18,10 +18,13 @@ use crate::auth::{
 use crate::editorial_video::{MotionArtworkSlot, extract_editorial_video};
 
 mod credits;
+mod live_radio;
 #[path = "amp/performance.rs"]
 mod performance;
 mod search;
 pub use credits::{CreditArtist, CreditGroup, SongCredits};
+pub use live_radio::LiveRadioAsset;
+use live_radio::is_live_station;
 pub use search::{CatalogSearchResults, SearchMedia, SearchSection};
 
 pub type HttpClient = Client;
@@ -224,6 +227,7 @@ pub enum DiscoveryItemKind {
     Playlist,
     Artist,
     Station,
+    LiveStation,
 }
 
 /// 发现页/推荐货架单张卡片或单曲条目。
@@ -280,7 +284,7 @@ pub struct NewPageData {
     pub top_playlists: Vec<CatalogCollectionSummary>,
 }
 
-/// 广播（Radio — 仅点播）页面聚合数据。
+/// 广播（直播与点播电台）页面聚合数据。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RadioPageData {
     pub shelves: Vec<DiscoveryShelf>,
@@ -847,7 +851,7 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(parse_recent_played_items_json(&json))
     }
 
-    /// 拉取「新发现（New）」页面数据（编辑精选货架 + 排行榜 + 流派，严格过滤视频与流式单流节目）。
+    /// 拉取「新发现（New）」页面数据（编辑精选货架 + 排行榜 + 流派，严格过滤视频与电台回放）。
     pub async fn fetch_new_discovery(
         &self,
         storefront: &str,
@@ -897,9 +901,7 @@ impl<S: SecretStorage> AmpClient<S> {
         })
     }
 
-    /// 拉取「广播（Radio — 仅点播）」页面数据：
-    /// 聚焦展示官方 `editorial/groupings?name=radio` 的「热门电台」与「风格电台」等点播电台货架，
-    /// 严格经 5 条件白名单过滤并剥离与 Home 重复的个人/最近播放电台。
+    /// 从 `editorial/groupings?name=radio` 拉取直播与点播电台货架，过滤视频与电台回放。
     pub async fn fetch_radio_discovery(
         &self,
         storefront: &str,
@@ -4962,7 +4964,8 @@ fn parse_discovery_item(
 
     match res_type {
         "stations" => {
-            if !is_playable_on_demand_station(node) {
+            let live = is_live_station(node);
+            if !live && !is_playable_on_demand_station(node) {
                 return None;
             }
             let attrs = node.get("attributes")?;
@@ -4976,12 +4979,16 @@ fn parse_discovery_item(
                 .or_else(|| attrs.pointer("/editorialNotes/tagline"))
                 .or_else(|| attrs.get("stationProviderName"))
                 .and_then(Value::as_str)
-                .unwrap_or("On-Demand Radio")
+                .unwrap_or(if live { "LIVE" } else { "On-Demand Radio" })
                 .to_string();
             let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
                 id,
-                kind: DiscoveryItemKind::Station,
+                kind: if live {
+                    DiscoveryItemKind::LiveStation
+                } else {
+                    DiscoveryItemKind::Station
+                },
                 title,
                 subtitle,
                 artwork_url,
@@ -5545,7 +5552,7 @@ pub fn parse_editorial_groupings_map_json(v: &Value, stations_only: bool) -> Vec
     shelves
 }
 
-/// 整理并去重官方 `Radio` 编辑推荐点播电台货架（如「热门电台」「风格电台」）。
+/// 整理并去重官方 `Radio` 编辑推荐电台货架（如「热门电台」「风格电台」）。
 pub fn dedup_editorial_radio_shelves(editorial_shelves: Vec<DiscoveryShelf>) -> RadioPageData {
     let mut shelves = Vec::new();
     let mut seen_shelf_ids = HashSet::new();
@@ -5572,7 +5579,7 @@ pub fn dedup_editorial_radio_shelves(editorial_shelves: Vec<DiscoveryShelf>) -> 
     RadioPageData { shelves }
 }
 
-/// 解析 `/v1/me/recent/played` 最近播放条目（自动过滤视频与非点播电台）。
+/// 解析 `/v1/me/recent/played` 最近播放条目（自动过滤视频与电台回放）。
 pub fn parse_recent_played_items_json(v: &Value) -> Vec<DiscoveryItem> {
     v.get("data")
         .and_then(Value::as_array)
@@ -5584,7 +5591,7 @@ pub fn parse_recent_played_items_json(v: &Value) -> Vec<DiscoveryItem> {
         .unwrap_or_default()
 }
 
-/// 解析 `/v1/me/recent/radio-stations` 最近电台（严格经 `is_playable_on_demand_station` 过滤）。
+/// 解析 `/v1/me/recent/radio-stations` 最近直播与点播电台。
 pub fn parse_recent_radio_stations_json(v: &Value) -> Vec<DiscoveryItem> {
     v.get("data")
         .and_then(Value::as_array)
@@ -8150,8 +8157,12 @@ track_gr128.m3u8
         assert_eq!(home.shelves[0].items.len(), 1);
         assert_eq!(home.shelves[0].items[0].kind, DiscoveryItemKind::Playlist);
         assert!(!home.shelves[1].is_hero);
-        assert_eq!(home.shelves[1].items.len(), 1);
+        assert_eq!(home.shelves[1].items.len(), 2);
         assert_eq!(home.shelves[1].items[0].id, "ra.u-1");
+        assert_eq!(
+            home.shelves[1].items[1].kind,
+            DiscoveryItemKind::LiveStation
+        );
 
         let mixes = extract_made_for_you_from_recommendations(&json);
         assert_eq!(mixes.len(), 1);
@@ -9071,7 +9082,11 @@ track_gr128.m3u8
         let radio = dedup_editorial_radio_shelves(raw_shelves);
         assert_eq!(radio.shelves.len(), 1);
         assert_eq!(radio.shelves[0].title, "热门电台");
-        assert_eq!(radio.shelves[0].items.len(), 1);
+        assert_eq!(radio.shelves[0].items.len(), 2);
+        assert_eq!(
+            radio.shelves[0].items[1].kind,
+            DiscoveryItemKind::LiveStation
+        );
         assert_eq!(radio.shelves[0].items[0].id, "ra.985488923");
         assert_eq!(
             radio.shelves[0].items[0].artwork_url.as_deref(),

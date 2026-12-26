@@ -395,6 +395,8 @@ mod imp {
         #[template_child]
         pub repeat_button: TemplateChild<gtk::Button>,
         #[template_child]
+        pub live_label: TemplateChild<gtk::Label>,
+        #[template_child]
         pub time_display_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub position_label: TemplateChild<gtk::Label>,
@@ -449,6 +451,7 @@ mod imp {
         pub controls: Cell<PlaybackControlState>,
         pub clock_reader: RefCell<Option<Arc<dyn AudioClockReader>>>,
         pub clock_sampler: RefCell<SmoothClockSampler>,
+        pub show_time: Cell<bool>,
         pub is_playing: Cell<bool>,
         pub duration_ms: Cell<u64>,
         pub has_valid_clock_sample: Cell<bool>,
@@ -479,6 +482,7 @@ mod imp {
                 play_pause_button: Default::default(),
                 next_button: Default::default(),
                 repeat_button: Default::default(),
+                live_label: Default::default(),
                 time_display_box: Default::default(),
                 position_label: Default::default(),
                 seek_scale: Default::default(),
@@ -510,6 +514,7 @@ mod imp {
                 controls: Cell::new(PlaybackControlState::default()),
                 clock_reader: RefCell::new(None),
                 clock_sampler: RefCell::new(SmoothClockSampler::new()),
+                show_time: Cell::new(true),
                 is_playing: Cell::new(false),
                 duration_ms: Cell::new(0),
                 has_valid_clock_sample: Cell::new(false),
@@ -1088,6 +1093,15 @@ impl HesperPlayerBar {
             imp.has_valid_clock_sample.set(false);
         }
 
+        let live = snap
+            .current_track
+            .as_ref()
+            .is_some_and(am_core::TrackMetadata::is_live);
+        imp.live_label.set_visible(live);
+        imp.time_display_box
+            .set_visible(!live && imp.show_time.get());
+        imp.seek_scale.set_visible(!live);
+
         // Restored sessions have estimated metadata until the decoder reports real channels.
         let decoded_stream = snap
             .current_track
@@ -1115,26 +1129,18 @@ impl HesperPlayerBar {
                 format!("{} · {}", track.artist, track.album)
             };
             imp.track_subtitle_label.set_label(&subtitle);
-            imp.duration_ms.set(track.duration_ms);
-            imp.seek_controller.set_duration_ms(track.duration_ms);
-            imp.seek_adjustment
-                .set_upper(track.duration_ms.max(1) as f64);
-            imp.seek_controller
-                .sync_duration_label_if_changed(&imp.duration_label, track.duration_ms);
         } else {
             imp.track_title_label.set_label(am_core::tr("Not Playing"));
             imp.track_subtitle_label
                 .set_label(am_core::tr("Select a track or import cookies"));
-            imp.duration_ms.set(0);
             imp.has_valid_clock_sample.set(false);
-            imp.seek_controller.set_duration_ms(0);
-            imp.seek_adjustment.set_upper(100.0);
-            imp.seek_adjustment.set_value(0.0);
-            imp.seek_controller
-                .sync_position_label_if_changed(&imp.position_label, 0);
-            imp.seek_controller
-                .sync_duration_label_if_changed(&imp.duration_label, 0);
         }
+        imp.duration_ms.set(imp.seek_controller.bind_track(
+            snap.current_track.as_ref(),
+            &imp.seek_scale,
+            &imp.position_label,
+            &imp.duration_label,
+        ));
 
         let is_playing = matches!(snap.state, PlaybackState::Playing);
         imp.is_playing.set(is_playing);
@@ -1207,6 +1213,9 @@ impl HesperPlayerBar {
     /// 刷新当前播放进度条与时间标签（拖拽及松手收敛窗口内不覆盖本地预览；播放且帧时钟有效时不抢写滑块）。
     pub fn set_position_ms(&self, position_ms: u64, duration_ms: u64) {
         let imp = self.imp();
+        if imp.live_label.get_visible() {
+            return;
+        }
         let prev = imp.suppress_signals.replace(true);
         imp.duration_ms.set(duration_ms);
         let upper = duration_ms.max(1);
@@ -1251,7 +1260,9 @@ impl HesperPlayerBar {
         // 依次收起时长、音质、随机与循环，保留主控和两侧工具的点击尺寸。
         imp.volume_scale.set_visible(true);
         imp.volume_menu_button.set_visible(true);
-        imp.time_display_box.set_visible(show_time);
+        imp.show_time.set(show_time);
+        imp.time_display_box
+            .set_visible(show_time && !imp.live_label.get_visible());
         imp.quality_menu_button.set_visible(show_quality);
         imp.shuffle_button.set_visible(!compact);
         imp.repeat_button.set_visible(!compact);

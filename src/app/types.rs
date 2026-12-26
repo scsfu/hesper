@@ -56,6 +56,21 @@ impl QueueTrackId for QueueTrack {
 
 impl QueueTrack {
     #[cfg(feature = "online")]
+    pub(super) fn live(id: String, title: String, artwork_url: Option<String>) -> Self {
+        Self {
+            id,
+            title,
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            artwork_url,
+            audio_traits: Vec::new(),
+            restored_from_disk: false,
+            preview_url: None,
+        }
+    }
+
+    #[cfg(feature = "online")]
     pub(super) fn from_catalog_song(song: &CatalogSong) -> Self {
         Self {
             id: song.id.clone(),
@@ -117,6 +132,9 @@ impl QueueTrack {
     }
 
     pub(super) fn codec_display(&self) -> String {
+        if am_core::is_live_track_id(&self.id) {
+            return "LIVE".into();
+        }
         if self
             .audio_traits
             .iter()

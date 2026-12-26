@@ -3,6 +3,8 @@
 pub mod atmos_ipc;
 pub mod decoder;
 pub mod ffi_pw;
+pub mod live_hls;
+mod live_metadata;
 mod motion;
 pub mod pipewire_engine;
 pub mod rate_switch;
@@ -22,6 +24,8 @@ pub use atmos_ipc::{
 pub use decoder::{
     AudioDecoder, AudioStreamInfo, DecodedPcmChunk, DecoderError, EncodedAudioPacket, FfmpegDecoder,
 };
+pub use live_hls::{LiveHlsReader, LiveHlsSource, LiveSegmentDecryptor};
+pub use live_metadata::LiveMetadata;
 pub use motion::{MotionFrame, decode_motion};
 pub use pipewire_engine::{
     DecoderTrackSource, InteractiveTrackControl, LocalPlaybackEngine, OpenDecoderFn,

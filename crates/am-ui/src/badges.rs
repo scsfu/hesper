@@ -276,6 +276,14 @@ pub fn describe_playback_error_for(err: &PlaybackError, lang: ResolvedLanguage) 
             ),
             recommends_hires_guide: false,
         },
+        PlaybackError::UnsupportedLiveDrm => BadgeDetails {
+            tone: BadgeTone::Error,
+            pill_text: tr_for(lang, "Radio Unavailable").to_string(),
+            headline: tr_for(lang, "Radio Unavailable").to_string(),
+            explanation: tr_for(lang, "Encrypted Apple Music live radio stations are not supported yet.").to_string(),
+            action_hint: None,
+            recommends_hires_guide: false,
+        },
         PlaybackError::DrmFailure(detail) => BadgeDetails {
             tone: BadgeTone::Error,
             pill_text: tr_for(lang, "DRM / Wrapper Error").to_string(),
@@ -506,6 +514,20 @@ mod tests {
                 combined.contains(expected_fragment),
                 "missing `{expected_fragment}` for {reason:?}: {combined}"
             );
+        }
+    }
+
+    #[test]
+    fn encrypted_live_radio_never_suggests_a_wrapper_or_device_fix() {
+        for (lang, phrase) in [
+            (ResolvedLanguage::En, "not supported"),
+            (ResolvedLanguage::ZhCn, "暂不支持"),
+        ] {
+            let details = describe_playback_error_for(&PlaybackError::UnsupportedLiveDrm, lang);
+            assert_eq!(details.tone, BadgeTone::Error);
+            assert!(details.explanation.contains(phrase));
+            assert!(details.action_hint.is_none());
+            assert!(!details.recommends_hires_guide);
         }
     }
 

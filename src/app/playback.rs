@@ -116,7 +116,8 @@ pub(super) fn capture_playback_session(
     snapshot: &PlaybackSnapshot,
 ) -> PlaybackSession {
     let position_ms = queue.current_track().map_or(0, |track| {
-        if matches!(snapshot.state, PlaybackState::Idle)
+        if am_core::is_live_track_id(&track.id)
+            || matches!(snapshot.state, PlaybackState::Idle)
             || snapshot
                 .current_track
                 .as_ref()
@@ -254,7 +255,9 @@ pub(super) async fn push_queue(
         .send(MprisUpdate::QueueCapabilities {
             can_go_next: queue_engine.can_go_next(),
             can_go_previous: queue_engine.can_go_previous(),
-            can_seek: !queue_engine.is_empty(),
+            can_seek: queue_engine
+                .current_track()
+                .is_some_and(|t| !am_core::is_live_track_id(&t.id)),
         })
         .await;
     let has_manual = queue_items.iter().any(|item| !item.is_autoplay);
@@ -598,10 +601,13 @@ pub(super) async fn start_track_session_with_quality(
     mpris_upd_tx: &async_channel::Sender<MprisUpdate>,
     done_tx: &tokio::sync::mpsc::Sender<PlaybackWorkerOutcome>,
 ) {
+    let live_station = am_core::live_station_id(&track.id);
+    let seek_ms = if live_station.is_some() { 0 } else { seek_ms };
     let t0_start = Instant::now();
     let next_track = queue_engine
         .peek_next_index()
         .and_then(|i| queue_engine.queue().get(i))
+        .filter(|t| !am_core::is_live_track_id(&t.id))
         .cloned();
     if let Some(prev) = active_ctrl.take() {
         prev.request_cancel();
@@ -644,15 +650,37 @@ pub(super) async fn start_track_session_with_quality(
         })
         .await;
 
+    if live_station.is_some()
+        || snapshot
+            .current_track
+            .as_ref()
+            .is_some_and(am_core::TrackMetadata::is_live)
+    {
+        engine.snapshot_sender().send_modify(|s| {
+            s.current_track = Some(track.to_metadata());
+            s.badge = am_core::BitPerfectBadge::Inactive;
+            s.state = if live_station.is_some() {
+                PlaybackState::PreBuffering {
+                    track_id: track.id.clone(),
+                    buffered_bytes: 0,
+                    target_bytes: 0,
+                }
+            } else {
+                PlaybackState::Idle
+            };
+        });
+    }
     if !reuse_visuals && let Some(amp) = amp_client {
-        spawn_lyrics_task(
-            session_id,
-            Arc::clone(amp),
-            storefront.to_string(),
-            track.id.clone(),
-            cache_store.cloned(),
-            ui_tx.clone(),
-        );
+        if live_station.is_none() {
+            spawn_lyrics_task(
+                session_id,
+                Arc::clone(amp),
+                storefront.to_string(),
+                track.id.clone(),
+                cache_store.cloned(),
+                ui_tx.clone(),
+            );
+        }
         spawn_artwork_task(
             session_id,
             Arc::clone(amp),
@@ -663,7 +691,10 @@ pub(super) async fn start_track_session_with_quality(
             mpris_upd_tx.clone(),
         );
     }
-    if !is_same_track_seek && let Some(amp) = amp_client {
+    if live_station.is_none()
+        && !is_same_track_seek
+        && let Some(amp) = amp_client
+    {
         spawn_track_rating_task(session_id, Arc::clone(amp), track.id.clone(), ui_tx.clone());
     }
 
@@ -672,6 +703,37 @@ pub(super) async fn start_track_session_with_quality(
         ctrl.set_paused(true);
     }
     *active_ctrl = Some(Arc::clone(&ctrl));
+
+    if let Some(station) = live_station {
+        *current_online_plan = None;
+        let _ = ui_tx.send(UiUpdate::TrackQualityState(None)).await;
+        let (Some(amp), Some(http)) = (amp_client, http_client) else {
+            *active_ctrl = None;
+            engine.snapshot_sender().send_modify(|s| {
+                s.state =
+                    PlaybackState::Error(PlaybackError::AudioFailure("直播服务不可用".into()));
+            });
+            return;
+        };
+        let source = super::live_radio::live_source(
+            &track,
+            station,
+            amp.clone(),
+            http.clone(),
+            storefront.to_owned(),
+            engine.snapshot_sender(),
+        );
+        spawn_interactive_worker(
+            session_id,
+            engine,
+            source,
+            ctrl,
+            false,
+            Some(track),
+            done_tx.clone(),
+        );
+        return;
+    }
 
     // 若队列传入了资料库曲目 ID (`i.XXXX`)，先归一化为真实 Apple Music Catalog ID
     let effective_adam_id = if !track.id.chars().all(|c| c.is_ascii_digit())

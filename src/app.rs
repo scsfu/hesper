@@ -60,6 +60,8 @@ mod cache;
 mod coordinator;
 #[cfg(feature = "online")]
 mod discovery_ui;
+#[cfg(feature = "online")]
+mod live_radio;
 mod playback;
 mod types;
 mod ui_bridge;

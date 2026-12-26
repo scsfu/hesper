@@ -317,6 +317,7 @@ pub(super) fn spawn_artwork_task(
     tokio::spawn(async move {
         let resolved_url = match track.artwork_url {
             Some(url) if !url.trim().is_empty() => Some(url),
+            _ if am_core::is_live_track_id(&tid_art) => None,
             _ => {
                 let effective_id = if tid_art.chars().all(|c| c.is_ascii_digit()) {
                     tid_art.clone()

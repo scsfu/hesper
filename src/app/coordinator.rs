@@ -6,7 +6,7 @@ mod discovery_actions;
 mod library_detail_actions;
 mod playback_actions;
 
-type StationResult = Result<(String, String, Vec<QueueTrack>), String>;
+type StationResult = (u64, Result<(String, String, Vec<QueueTrack>), String>);
 
 // A few handlers discard stale results or defer work. Those paths must skip
 // both session persistence and discovery refresh at the end of this iteration.
@@ -487,7 +487,9 @@ pub(super) async fn run_backend_coordinator(
                 && let (Some(http), Some(wrapper), Some(track), Some(prefetch)) = (
                     http_client.as_ref(),
                     wrapper_client.as_ref(),
-                    queue_engine.current_track(),
+                    queue_engine
+                        .current_track()
+                        .filter(|t| !am_core::is_live_track_id(&t.id)),
                     prefetch_coord.as_ref(),
                 )
             {
@@ -523,7 +525,10 @@ pub(super) async fn run_backend_coordinator(
                     }
                 });
             }
-            if let Some(track) = queue_engine.current_track() {
+            if let Some(track) = queue_engine
+                .current_track()
+                .filter(|t| !am_core::is_live_track_id(&t.id))
+            {
                 if !restored_artwork_started {
                     spawn_artwork_task(
                         active_session_id,

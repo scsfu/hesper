@@ -70,8 +70,19 @@ pub enum DecoderError {
     NoAudioStream,
     #[error("不支持的采样格式: {0}")]
     UnsupportedSampleFormat(String),
+    #[error(transparent)]
+    Live(am_core::PlaybackError),
     #[error("解码已被取消")]
     Cancelled,
+}
+
+impl From<DecoderError> for am_core::PlaybackError {
+    fn from(err: DecoderError) -> Self {
+        match err {
+            DecoderError::Live(cause) => cause,
+            other => Self::AudioFailure(other.to_string()),
+        }
+    }
 }
 
 /// 常规音频解码统一抽象（保留 Trait 边界，便于隔离测试与后续扩展）。
@@ -148,6 +159,7 @@ pub struct FfmpegDecoder {
     info: AudioStreamInfo,
     cancel: Arc<AtomicBool>,
     is_random_access: bool,
+    live_failure: Option<Arc<std::sync::OnceLock<am_core::PlaybackError>>>,
     eof_sent: bool,
     last_pts_ms: u64,
     pending_packet: Option<Packet>,
@@ -180,6 +192,23 @@ impl FfmpegDecoder {
         let file = File::open(path)?;
         let hint = path.file_name().and_then(|s| s.to_str());
         Self::open_reader(BufReader::with_capacity(64 * 1024, file), hint, cancel)
+    }
+
+    /// Preserve the original AVIO error even if probing reports a generic
+    /// format error or succeeds with a partial stream.
+    pub fn open_live<S: crate::LiveHlsSource + 'static>(
+        reader: crate::LiveHlsReader<S>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, am_core::PlaybackError> {
+        let failure = reader.failure();
+        let opened = Self::open_reader(reader, None, cancel);
+        if let Some(err) = failure.get() {
+            return Err(err.clone());
+        }
+        let mut decoder = opened?;
+        decoder.info.duration_ms = 0;
+        decoder.live_failure = Some(failure);
+        Ok(decoder)
     }
 
     /// 打开任意 `Read + Seek` 阻塞流（M1a 本地文件与 M1b 解密内存流共用同一入口）。
@@ -295,6 +324,7 @@ impl FfmpegDecoder {
             info,
             cancel,
             is_random_access,
+            live_failure: None,
             eof_sent: false,
             last_pts_ms: 0,
             pending_packet: None,
@@ -435,7 +465,11 @@ impl AudioDecoder for FfmpegDecoder {
             }
 
             let mut packet = Packet::empty();
-            match packet.read(&mut self.input) {
+            let result = packet.read(&mut self.input);
+            if let Some(err) = self.live_failure.as_ref().and_then(|failure| failure.get()) {
+                return Err(DecoderError::Live(err.clone()));
+            }
+            match result {
                 Ok(()) => {
                     if packet.stream() != self.stream_index {
                         continue;
@@ -660,7 +694,7 @@ fn f32_to_i32(sample: f32) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
 
@@ -882,7 +916,7 @@ mod tests {
 
     /// 离线纯 Rust 合成真实的 ALAC 16bit/44.1kHz CMAF 分片 MP4（`init` + 多段 `moof/mdat`），
     /// 用于端到端验证流式 fMP4（`SeekFrom::End -> Unsupported`）打开与片段内精细 Seek 绝不拉取多余分片。
-    fn synthesize_alac_cmaf_fragments(
+    pub(crate) fn synthesize_alac_cmaf_fragments(
         num_fragments: usize,
         packets_per_fragment: usize,
     ) -> (Vec<u8>, Vec<Vec<u8>>) {

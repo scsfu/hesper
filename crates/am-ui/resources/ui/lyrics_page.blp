@@ -678,6 +678,13 @@ template $HesperLyricsPage: Gtk.Widget {
             }
           }
 
+          Gtk.Label live_label {
+            label: "LIVE";
+            visible: false;
+            halign: center;
+            styles ["hesper-live-badge"]
+          }
+
           $HesperControlsBox seek_section_box {
             orientation: horizontal;
             spacing: 5;

@@ -6,5 +6,6 @@ pub mod decrypt;
 pub mod editorial_video;
 pub mod motion;
 pub mod radio;
+pub mod radio_http;
 pub mod stream;
 pub mod wrapper;

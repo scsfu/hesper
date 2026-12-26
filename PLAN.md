@@ -455,7 +455,8 @@ pub struct DynamicPalette {
 
 ### Phase C（Issue #3）：发现页、资料库/播放列表补全与官方 5 键播控
 - **官方三分组侧边栏**（纯音频客户端跳过“音乐视频”）：顶层发现（搜索 / 主页 / 新发现 / 广播）+ 资料库（最近添加 / 艺人及详情 / 专辑 / 歌曲 / 专属推荐）+ 播放列表（所有播放列表 / 喜爱歌曲 / 侧边栏动态用户歌单）+ 底部设置；无 `last_page` 偏好时已登录默认进入 `"home"`、未登录默认进入 `"new"`，未登录态下新发现/点播广播/搜索可逛可试听，个人页面引导登录；
-- **Radio 严格白名单**：仅接纳 `isLive == false && playParams.format == "tracks" && kind != "streaming" && streamingRadioSubType.is_none()` 的可无损点播电台，严禁将纯直播流、Shoutcast 或 `Episode` 单流回放放入广播列表，并由 `QueueSource::Station` 自动调用 `next-tracks` 续播；
+- **Radio 分流（Issue #9）**：点播仍使用原有 tracks 白名单与 `QueueSource::Station` 的 next-tracks 续播。直播音频台由 playParams 请求 `/v1/play/assets`，只播放明确无 DRM 的 HLS。加密直播返回 `PlaybackError::UnsupportedLiveDrm` 并提示用户。跳过 Episode 回放。
+- **直播契约**：`am-core` 共享直播分片、清单窗口与追踪器。队列及快照仅以 `live:<station_id>` 标识直播，`TrackMetadata::is_live()` 判定，时长与持久化位置均为零。重新播放时解析新地址，不持久化签名 URL。带内元数据按会话更新快照，GTK 与 MPRIS 禁止跳转，切回点播时恢复。
 - **官方 5 键独立随机/循环播控**：主界面底栏与全屏沉浸歌词页统一升级为对称 5 键（`🔀` — `⏮` — `⏸` — `⏭` — `🔁`），移除右下角旧单键，与队列抽屉及 MPRIS2 四端双向同步；
 - **分阶段切片落地**：按 `C1`（契约 + AMP API + 5 键播控）→ `C2`（三分组侧边栏 + 资料库/艺人/播放列表）→ `C3`（发现页 + 货架 + 电台续播）依次通过 CI 对齐全量门禁后合入。
 

@@ -5,7 +5,7 @@
 //! - 无固定总时长的 Live HLS 滑动窗口清单解析（识别缺失 `#EXT-X-ENDLIST` 的直播流）；
 //! - 跨刷新周期的分片去重与符合 RFC 8216 §6.3.4 的安全轮询间隔计算。
 
-use std::collections::VecDeque;
+pub use am_core::radio::{LiveHlsSegment, LiveHlsWindow, LiveSegmentTracker};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -41,26 +41,6 @@ pub struct LiveRadioNowPlaying {
     pub show_name: Option<String>,
     pub artwork_url: Option<String>,
     pub poll_after: Duration,
-}
-
-/// Live HLS 单个媒体分片。
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveHlsSegment {
-    pub media_sequence: u64,
-    pub uri: String,
-    pub duration_secs: f64,
-    pub discontinuity: bool,
-    pub program_date_time: Option<String>,
-}
-
-/// Live HLS 滑动窗口媒体清单快照。
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveHlsWindow {
-    pub media_sequence: u64,
-    pub target_duration_secs: u64,
-    pub is_live: bool,
-    pub init_segment_uri: Option<String>,
-    pub segments: Vec<LiveHlsSegment>,
 }
 
 /// 从 AMP `/v1/catalog/{storefront}/stations/{id}` 单条资源 JSON 解析电台站点元数据。
@@ -198,6 +178,9 @@ pub fn parse_live_hls_playlist(playlist_url: &str, body: &str) -> LiveHlsWindow 
     let mut init_segment_uri: Option<String> = None;
     let mut segments = Vec::new();
 
+    let mut encrypted = false;
+    let mut next_title = None;
+    let mut active_range: std::sync::Arc<[(String, String)]> = Default::default();
     let mut next_duration: Option<f64> = None;
     let mut next_discontinuity = false;
     let mut next_pdt: Option<String> = None;
@@ -240,6 +223,19 @@ pub fn parse_live_hls_playlist(playlist_url: &str, body: &str) -> LiveHlsWindow 
             }
             continue;
         }
+        if let Some(val) = line.strip_prefix("#EXT-X-KEY:") {
+            encrypted = !crate::editorial_video::parse_hls_attribute_list(val)
+                .iter()
+                .any(|(k, v)| k == "METHOD" && v == "NONE");
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("#EXT-X-DATERANGE:") {
+            let attrs = crate::editorial_video::parse_hls_attribute_list(val);
+            if attrs.iter().any(|(k, _)| k.starts_with("X-")) {
+                active_range = attrs.into();
+            }
+            continue;
+        }
         if let Some(val) = line.strip_prefix("#EXT-X-MAP:") {
             let attrs = crate::editorial_video::parse_hls_attribute_list(val);
             if let Some((_, raw_uri)) = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("URI")) {
@@ -248,7 +244,9 @@ pub fn parse_live_hls_playlist(playlist_url: &str, body: &str) -> LiveHlsWindow 
             continue;
         }
         if let Some(val) = line.strip_prefix("#EXTINF:") {
-            let dur_part = val.split(',').next().unwrap_or("").trim();
+            let (dur_part, title) = val.split_once(',').unwrap_or((val, ""));
+            next_title = (!title.trim().is_empty()).then(|| title.trim().to_owned());
+            let dur_part = dur_part.trim();
             next_duration = dur_part.parse::<f64>().ok();
             continue;
         }
@@ -263,6 +261,10 @@ pub fn parse_live_hls_playlist(playlist_url: &str, body: &str) -> LiveHlsWindow 
                 uri,
                 duration_secs,
                 discontinuity: next_discontinuity,
+                encrypted,
+                init_segment_uri: init_segment_uri.clone(),
+                extinf_title: next_title.take(),
+                date_range: active_range.clone(),
                 program_date_time: next_pdt.take(),
             });
             next_discontinuity = false;
@@ -276,62 +278,6 @@ pub fn parse_live_hls_playlist(playlist_url: &str, body: &str) -> LiveHlsWindow 
         is_live: !saw_endlist,
         init_segment_uri,
         segments,
-    }
-}
-
-/// 跨播放列表刷新周期的 Live HLS 分片去重追踪器。
-#[derive(Debug, Default)]
-pub struct LiveSegmentTracker {
-    last_sequence: Option<u64>,
-    recent_uris: VecDeque<String>,
-    max_recent: usize,
-}
-
-impl LiveSegmentTracker {
-    pub fn new(max_recent: usize) -> Self {
-        Self {
-            last_sequence: None,
-            recent_uris: VecDeque::with_capacity(max_recent.max(16)),
-            max_recent: max_recent.max(16),
-        }
-    }
-
-    /// 吸收最新一次拉取的 `LiveHlsWindow`，返回尚未入队的新分片列表与建议的下次刷新等待时长。
-    ///
-    /// 首次接入直播窗口时，默认从末尾最多 3 个分片切入以贴近直播边缘（Live Edge）。
-    pub fn ingest_window(&mut self, window: &LiveHlsWindow) -> (Vec<LiveHlsSegment>, Duration) {
-        let candidates: &[LiveHlsSegment] =
-            if self.last_sequence.is_none() && window.is_live && window.segments.len() > 3 {
-                &window.segments[window.segments.len() - 3..]
-            } else {
-                &window.segments
-            };
-
-        let mut fresh = Vec::new();
-        for seg in candidates {
-            let seq_new = self
-                .last_sequence
-                .is_none_or(|last| seg.media_sequence > last);
-            let uri_seen = self.recent_uris.iter().any(|u| u == &seg.uri);
-            if seq_new && !uri_seen {
-                self.last_sequence = Some(seg.media_sequence);
-                if self.recent_uris.len() >= self.max_recent {
-                    self.recent_uris.pop_front();
-                }
-                self.recent_uris.push_back(seg.uri.clone());
-                fresh.push(seg.clone());
-            }
-        }
-
-        // RFC 8216 §6.3.4：有新分片按 target_duration 刷新，无变化按 target_duration / 2 重试
-        let target = window.target_duration_secs.max(2);
-        let next_poll_secs = if fresh.is_empty() {
-            (target / 2).max(1)
-        } else {
-            target
-        };
-
-        (fresh, Duration::from_secs(next_poll_secs))
     }
 }
 
@@ -401,6 +347,43 @@ mod tests {
         assert_eq!(np.artist.as_deref(), Some("The Weeknd"));
         assert_eq!(np.show_name.as_deref(), Some("The Zane Lowe Show"));
         assert_eq!(np.poll_after, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn live_edge_retains_daterange_and_respects_key_changes_and_rotating_urls() {
+        let base = "https://radio.example/media/index.m3u8";
+        let body = r#"#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:8
+#EXT-X-DATERANGE:ID="show",X-TITLE="Hello, world",X-ARTIST="DJ"
+#EXTINF:4,
+first.aac
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://example"
+#EXTINF:4,
+second.aac
+#EXT-X-KEY:METHOD=NONE
+#EXTINF:4,Artist - Track, live
+third.aac
+#EXTINF:4,
+shared.aac"#;
+        let mut tracker = LiveSegmentTracker::default();
+        let (fresh, _) = tracker.ingest_window(&parse_live_hls_playlist(base, body));
+        assert_eq!(fresh[0].date_range[1].1, "Hello, world");
+        assert!(fresh[0].encrypted && !fresh[1].encrypted);
+        assert_eq!(
+            fresh[1].extinf_title.as_deref(),
+            Some("Artist - Track, live")
+        );
+        let rotated = body.replace("shared.aac", "shared.aac?new");
+        assert!(
+            tracker
+                .ingest_window(&parse_live_hls_playlist(base, &rotated))
+                .0
+                .is_empty()
+        );
+        let next = format!("{body}\n#EXTINF:4,\nshared.aac");
+        let (fresh, _) = tracker.ingest_window(&parse_live_hls_playlist(base, &next));
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].media_sequence, 12);
     }
 
     #[test]

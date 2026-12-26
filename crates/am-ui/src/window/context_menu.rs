@@ -1261,6 +1261,7 @@ pub(super) fn is_public_playlist_catalog_id(id: &str) -> bool {
 }
 
 pub(super) fn is_public_station_catalog_id(id: &str) -> bool {
+    let id = am_core::live_station_id(id).unwrap_or(id);
     !id.is_empty() && (id.starts_with("ra.") || is_public_numeric_catalog_id(id))
 }
 
