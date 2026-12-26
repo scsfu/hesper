@@ -1329,6 +1329,12 @@ button.hesper-search-btn {
   font-size: 12px;
 }
 
+.hesper-time-display,
+.hesper-time-display label {
+  padding: 0;
+  margin: 0;
+}
+
 .hesper-time-display {
   opacity: 0.80;
   font-feature-settings: "tnum";
@@ -1554,7 +1560,7 @@ menubutton.hesper-lyrics-quality-badge > button {
   line-height: 1;
   color: var(--quality-ink, var(--hesper-on-surface-muted, currentColor));
   border: 1px solid alpha(var(--quality-outline, currentColor), 0.30);
-  background-color: alpha(var(--quality-surface, currentColor), 0.38);
+  background: transparent;
   box-shadow: none;
   transition: border-color 120ms ease;
 }
@@ -1567,6 +1573,11 @@ menubutton.hesper-lyrics-quality-badge > button {
 menubutton.hesper-quality-button > button:hover,
 menubutton.hesper-lyrics-quality-badge > button:hover {
   border-color: alpha(var(--quality-outline, currentColor), 0.60);
+}
+
+menubutton.hesper-quality-neutral > button:hover,
+menubutton.hesper-quality-green > button:hover {
+  background-color: alpha(currentColor, 0.04);
 }
 
 label.hesper-quality-badge-label {

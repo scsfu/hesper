@@ -154,33 +154,35 @@ template $HesperPlayerBar: Gtk.Box {
         orientation: horizontal;
         halign: end;
         valign: center;
-        // The speaker already has a 10px inset. Keep its hover disc
-        // 4px clear of both the quality border and the queue disc.
-        spacing: 0;
+        spacing: 4;
 
+        // Align the last painted digit with the end of this box. The outer
+        // 10px margin and 4px spacing then match the speaker's 10px inset.
         Gtk.Box time_display_box {
           orientation: horizontal;
           spacing: 3;
-          valign: center;
-          margin-end: 12;
+          margin-end: 10;
           styles ["hesper-time-display"]
 
-          Gtk.Label position_label {
-            label: "0:00";
-            valign: center;
-            styles ["caption", "numeric"]
+          Gtk.Box {
+            Gtk.Label position_label {
+              label: "0:00";
+              styles ["caption", "numeric"]
+            }
           }
 
-          Gtk.Label {
-            label: "/";
-            valign: center;
-            styles ["caption"]
+          Gtk.Box {
+            Gtk.Label {
+              label: "/";
+              styles ["caption"]
+            }
           }
 
-          Gtk.Label duration_label {
-            label: "0:00";
-            valign: center;
-            styles ["caption", "numeric"]
+          Gtk.Box {
+            Gtk.Label duration_label {
+              label: "0:00";
+              styles ["caption", "numeric"]
+            }
           }
         }
 
@@ -188,7 +190,6 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Audio Quality & Bit-Perfect Controls";
           focus-on-click: false;
           valign: center;
-          margin-end: 4;
           styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
           child: Gtk.Box {
@@ -315,7 +316,6 @@ template $HesperPlayerBar: Gtk.Box {
           valign: center;
           width-request: 36;
           height-request: 36;
-          margin-end: 4;
           styles ["flat", "circular", "hesper-icon-button", "hesper-volume-trigger"]
 
           popover: Gtk.Popover volume_popover {

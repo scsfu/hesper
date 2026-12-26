@@ -12255,7 +12255,7 @@ mod tests {
                 assert!(track_info.width() > short_width);
                 assert!(long_bounds.width() < long_natural as f32);
                 assert_eq!(
-                    player_bar.position_label().parent().unwrap().get_visible(),
+                    player_bar.imp().time_display_box.get_visible(),
                     width >= 900
                 );
                 assert_eq!(player_bar.quality_menu_button().get_visible(), width >= 800);
@@ -12340,9 +12340,8 @@ mod tests {
                 );
                 if width >= 900 {
                     let time_bounds = player_bar
-                        .position_label()
-                        .parent()
-                        .unwrap()
+                        .imp()
+                        .time_display_box
                         .compute_bounds(player_bar)
                         .unwrap();
                     let quality_bounds = player_bar

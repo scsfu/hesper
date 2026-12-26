@@ -472,7 +472,6 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
     ] {
         writeln!(css, ".hesper-window menubutton.{selector} {{").unwrap();
         for (role, color) in [
-            ("surface", scheme.surface_container_highest),
             ("ink", scheme.on_surface_variant),
             ("outline", scheme.outline_variant),
             ("warning", scheme.tertiary_container),
@@ -703,7 +702,6 @@ mod tests {
             (lyrics, expected.schemes.dark),
         ] {
             for (role, color) in [
-                ("--quality-surface", scheme.surface_container_highest),
                 ("--quality-outline", scheme.outline_variant),
                 ("--quality-warning", scheme.tertiary_container),
                 ("--quality-error", scheme.error_container),
@@ -719,6 +717,55 @@ mod tests {
             css_color(&css, "--hesper-offset-bg"),
             rgb_to_rgba(expected.schemes.dark.on_primary, 1.0)
         );
+    }
+
+    #[test]
+    fn only_warning_and_error_badges_keep_an_opaque_fill() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let css = DynamicCssManager::new();
+            css.apply_palette(&default_palette_for_scheme(true));
+            let badge = gtk::MenuButton::new();
+            badge.set_popover(Some(&gtk::Popover::new()));
+            // Leave the center free of glyphs to sample only the background.
+            badge.set_child(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+            let win = gtk::Window::builder().child(&badge).build();
+            win.add_css_class("hesper-window");
+            win.present();
+            let button = badge.first_child().unwrap();
+            let fill = || {
+                button.queue_draw();
+                let snapshot = gtk::Snapshot::new();
+                badge.snapshot_child(&button, &snapshot);
+                let mut mask =
+                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, 1, 1).unwrap();
+                {
+                    let cr = gtk::cairo::Context::new(&mask).unwrap();
+                    let center = button.compute_bounds(&badge).unwrap().center();
+                    cr.translate(-f64::from(center.x()), -f64::from(center.y()));
+                    snapshot.to_node().unwrap().draw(&cr);
+                }
+                mask.data().unwrap()[0]
+            };
+            for surface in ["hesper-quality-button", "hesper-lyrics-quality-badge"] {
+                for tone in ["neutral", "green", "yellow", "error"] {
+                    badge.set_css_classes(&["flat", surface, &format!("hesper-quality-{tone}")]);
+                    badge.allocate(80, 32, -1, None);
+                    button.unset_state_flags(gtk::StateFlags::PRELIGHT);
+                    let idle = fill();
+                    button.set_state_flags(gtk::StateFlags::PRELIGHT, false);
+                    let hover = fill();
+                    if matches!(tone, "neutral" | "green") {
+                        assert_eq!(idle, 0);
+                        assert!((1..=13).contains(&hover));
+                    } else {
+                        assert_eq!((idle, hover), (255, 255));
+                    }
+                }
+            }
+            win.close();
+            gtk::style_context_remove_provider_for_display(&badge.display(), &css.provider);
+        });
     }
 
     #[test]

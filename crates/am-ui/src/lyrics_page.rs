@@ -790,12 +790,23 @@ mod meta_row_layout_imp {
 
     const META_ROW_SPACING: i32 = 6;
 
-    /// Horizontally lays out `[icon, label]`, shifting the icon
-    /// vertically to match the label's visible Pango `ink_rect` center (same optical
-    /// formula as `player_bar::OpticalCenterLayout`).
+    /// Align the icon and the cap line on the same row center. A flat
+    /// capital avoids moving the baseline for ascenders and descenders.
     #[derive(Default)]
-    pub struct MetaRowLayout {
-        pub last_dy: Cell<f32>,
+    pub struct MetaRowLayout;
+
+    fn centered_cap_baseline(label: &gtk::Label, row_center: f32) -> i32 {
+        let layout = label.layout();
+        let cap = layout.copy();
+        cap.set_width(-1);
+        cap.set_text("H");
+        let (ink, _) = cap.extents();
+        let center =
+            (layout.baseline() - cap.baseline() + ink.y()) as f32 + ink.height() as f32 * 0.5;
+        // GtkLabel positions its Pango layout at an integer offset from
+        // the allocated baseline. Round the offset only after centering.
+        layout.baseline() / gtk::pango::SCALE
+            + (row_center - center / gtk::pango::SCALE as f32).round() as i32
     }
 
     #[glib::object_subclass]
@@ -878,37 +889,32 @@ mod meta_row_layout_imp {
                 0
             };
             let label_w = (width - label_x).max(0);
-            let label_h = height;
-
-            // Allocate the label first so `layout_offsets()` and extents reflect
-            // the final allocated size before vertically centering the icon.
-            if label_x > 0 {
-                let tr =
-                    gsk::Transform::new().translate(&graphene::Point::new(label_x as f32, 0.0));
-                label_widget.allocate(label_w, label_h, -1, Some(tr));
-            } else {
-                label_widget.allocate(label_w, label_h, -1, None);
-            }
-
-            let dy = label_widget
-                .downcast_ref::<gtk::Label>()
-                .map_or(0.0, crate::player_bar::compute_pango_optical_dy);
-            self.last_dy.set(dy);
-
+            let mut icon_cy = height as f32 * 0.5;
+            let label = label_widget.downcast_ref::<gtk::Label>();
+            let baseline = label
+                .filter(|label| {
+                    icon.is_some() && label.text().chars().any(|c| c.is_ascii_alphabetic())
+                })
+                .map_or(-1, |label| centered_cap_baseline(label, icon_cy));
+            let origin = graphene::Point::new(label_x as f32, 0.0);
+            label_widget.allocate(
+                label_w,
+                height,
+                baseline,
+                Some(gsk::Transform::new().translate(&origin)),
+            );
             if let Some(icon) = icon {
-                let icon_cy = if let Some(label) = label_widget.downcast_ref::<gtk::Label>() {
-                    let (_, off_y) = label.layout_offsets();
+                // Preserve the actual ink center for CJK and symbol-only rows.
+                if baseline < 0
+                    && let Some(label) = label
+                {
                     let (ink, _) = label.layout().extents();
                     if ink.height() > 0 {
-                        off_y as f32
+                        icon_cy = label.layout_offsets().1 as f32
                             + (ink.y() as f32 + ink.height() as f32 * 0.5)
-                                / gtk::pango::SCALE as f32
-                    } else {
-                        height as f32 * 0.5
+                                / gtk::pango::SCALE as f32;
                     }
-                } else {
-                    height as f32 * 0.5
-                };
+                }
                 let y = icon_cy - icon_h as f32 * 0.5;
                 let tr = gsk::Transform::new().translate(&graphene::Point::new(0.0, y));
                 icon.allocate(icon_w, icon_h, -1, Some(tr));
@@ -920,13 +926,6 @@ mod meta_row_layout_imp {
 glib::wrapper! {
     pub struct MetaRowLayout(ObjectSubclass<meta_row_layout_imp::MetaRowLayout>)
         @extends gtk::LayoutManager;
-}
-
-impl MetaRowLayout {
-    #[cfg(test)]
-    pub(super) fn last_dy(&self) -> f32 {
-        self.imp().last_dy.get()
-    }
 }
 
 glib::wrapper! {
@@ -5190,7 +5189,10 @@ mod tests {
             host.present();
 
             for (height, artist, album) in [
-                (800, "Artist Name", "Album Title"),
+                (800, "Charlie Puth", "Nine Track Mind"),
+                (1000, "Charlie Puth", "Nine Track Mind"),
+                (1080, "Charlie Puth", "Nine Track Mind"),
+                (1440, "Charlie Puth", "Nine Track Mind"),
                 (1080, "gyjpq Melody", "Symphony gjpqy"),
                 (1440, "周杰伦", "十一月的萧邦"),
             ] {
@@ -5204,22 +5206,24 @@ mod tests {
                     (&*imp.artist_row, &*imp.artist_icon, &*imp.subtitle_label),
                     (&*imp.album_row, &*imp.album_icon, &*imp.album_label),
                 ] {
-                    let lm = row
-                        .layout_manager()
-                        .and_downcast::<MetaRowLayout>()
-                        .expect("MetaRowLayout on meta row");
-                    let expected_dy = crate::player_bar::compute_pango_optical_dy(label);
-                    assert!((lm.last_dy() - expected_dy).abs() <= 0.05);
-
                     let icon_b = icon.compute_bounds(row).unwrap();
                     let label_b = label.compute_bounds(row).unwrap();
-                    let (ink, _) = label.layout().extents();
+                    let layout = label.layout();
+                    let probe = layout.copy();
+                    if label.text().is_ascii() {
+                        // Use a different flat capital for an independent check.
+                        probe.set_text("E");
+                        assert_eq!(icon_b.center().y(), row.height() as f32 * 0.5);
+                    }
+                    let (ink, _) = probe.extents();
                     let (_, off_y) = label.layout_offsets();
                     let ink_mid = label_b.y()
                         + off_y as f32
-                        + (ink.y() as f32 + ink.height() as f32 * 0.5) / gtk::pango::SCALE as f32;
+                        + ((layout.baseline() - probe.baseline() + ink.y()) as f32
+                            + ink.height() as f32 * 0.5)
+                            / gtk::pango::SCALE as f32;
                     assert!(
-                        (icon_b.center().y() - ink_mid).abs() <= 0.6,
+                        (icon_b.center().y() - ink_mid).abs() <= 0.5,
                         "artist={artist} album={album}: icon_cy={} ink_mid={ink_mid}",
                         icon_b.center().y()
                     );

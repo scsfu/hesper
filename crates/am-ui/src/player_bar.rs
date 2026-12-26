@@ -249,7 +249,7 @@ glib::wrapper! {
         @extends gtk::LayoutManager;
 }
 
-pub(crate) fn compute_pango_optical_dy(label: &gtk::Label) -> f32 {
+fn compute_pango_optical_dy(label: &gtk::Label) -> f32 {
     let (ink, logical) = label.layout().extents();
     if ink.height() <= 0 || logical.height() <= 0 {
         return 0.0;
@@ -259,13 +259,21 @@ pub(crate) fn compute_pango_optical_dy(label: &gtk::Label) -> f32 {
     ((logical_mid - ink_mid) / gtk::pango::SCALE as f32).clamp(-6.0, 6.0)
 }
 
+#[derive(Clone, Copy, Default)]
+enum InkAlignment {
+    #[default]
+    Natural,
+    RightEdge,
+    LastPixelCenter,
+}
+
 mod optical_center_layout_imp {
     use super::*;
 
     #[derive(Default)]
     pub struct OpticalCenterLayout {
         pub last_dy: Cell<f32>,
-        pub align_ink_right: Cell<bool>,
+        pub(super) alignment: Cell<InkAlignment>,
     }
 
     #[glib::object_subclass]
@@ -306,13 +314,19 @@ mod optical_center_layout_imp {
                         let logical_mid_local =
                             (logical.y() as f32 + logical.height() as f32 * 0.5) / scale;
                         let y_offset = (height as f32 * 0.5) - logical_mid_local + dy;
-                        // Compensate for the final glyph's side bearing so each
-                        // spec ends on the same pixel as the switch below it.
-                        let x_offset = if self.align_ink_right.get() {
-                            let (ink, logical) = label.layout().pixel_extents();
-                            (logical.width() - ink.x() - ink.width()) as f32
-                        } else {
-                            0.0
+                        let x_offset = match self.alignment.get() {
+                            InkAlignment::Natural => 0.0,
+                            InkAlignment::RightEdge => {
+                                let (ink, logical) = label.layout().pixel_extents();
+                                (logical.width() - ink.x() - ink.width()) as f32
+                            }
+                            InkAlignment::LastPixelCenter => {
+                                // A rounded digit can barely touch the last pixel
+                                // of its enclosing rectangle. Keep its edge halfway
+                                // into that pixel so the painted gap stays constant.
+                                let (ink, _) = label.layout().extents();
+                                width as f32 - 0.5 - (ink.x() + ink.width()) as f32 / scale
+                            }
                         };
                         (dy, x_offset, y_offset)
                     } else {
@@ -534,6 +548,16 @@ mod imp {
                 .set_layout_manager(Some(glib::Object::new::<TrackTriggerLayout>()));
             self.badge_label_slot
                 .set_layout_manager(Some(glib::Object::new::<OpticalCenterLayout>()));
+            // Center the digits and slash on the same axis as the badge.
+            let mut child = self.time_display_box.first_child();
+            while let Some(slot) = child {
+                child = slot.next_sibling();
+                let layout = glib::Object::new::<OpticalCenterLayout>();
+                if slot.first_child().as_ref() == Some(self.duration_label.upcast_ref()) {
+                    layout.imp().alignment.set(InkAlignment::LastPixelCenter);
+                }
+                slot.set_layout_manager(Some(layout));
+            }
             self.obj().wire_signals();
         }
 
@@ -977,7 +1001,7 @@ impl HesperPlayerBar {
                 detail_lbl.add_css_class("hesper-quality-option-detail");
                 let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 let layout = glib::Object::new::<OpticalCenterLayout>();
-                layout.imp().align_ink_right.set(true);
+                layout.imp().alignment.set(InkAlignment::RightEdge);
                 slot.set_layout_manager(Some(layout));
                 slot.append(&detail_lbl);
                 row_box.append(&slot);
@@ -2089,7 +2113,7 @@ mod tests {
             bar.track_title_label().set_label("夜曲 Nocturne");
             bar.track_subtitle_label()
                 .set_label("周杰伦 · 十一月的萧邦");
-            bar.set_position_ms(45_000, 226_000);
+            bar.set_position_ms(39_000, 217_000);
             win.set_child(Some(&bar));
             win.set_default_size(1200, 86);
             win.present();
@@ -2139,10 +2163,25 @@ mod tests {
                 ]
                 .map(|child| tool_paint_span(tools, child));
                 let gaps = [0, 1, 2].map(|i| spans[i + 1].0 - spans[i].1);
-                // Allow a pixel for the final digit's side bearing.
-                assert!((12..=14).contains(&gaps[0]), "painted gaps: {gaps:?}");
-                assert_eq!(&gaps[1..], &[14, 25]);
+                assert_eq!(gaps, [14, 14, 25], "painted gaps: {gaps:?}");
+                assert_eq!(quality_b.x() - time_b.bottom_right().x(), 14.0);
                 assert_eq!(vol_b.x() - quality_b.bottom_right().x(), 4.0);
+                for label in [
+                    &*imp.position_label,
+                    &*imp.duration_label,
+                    &*imp.badge_label,
+                ] {
+                    let (ink, _) = label.layout().extents();
+                    let bounds = label.compute_bounds(&bar).unwrap();
+                    let ink_cy = bounds.y()
+                        + label.layout_offsets().1 as f32
+                        + (ink.y() as f32 + 0.5 * ink.height() as f32) / gtk::pango::SCALE as f32;
+                    assert!(
+                        (ink_cy - expected_cy).abs() <= 0.5,
+                        "{} ink center {ink_cy} differs from {expected_cy}",
+                        label.label()
+                    );
+                }
                 let centers = [
                     ("left_btn", left_btn_b.center().y()),
                     ("left_art", left_art_b.center().y()),
@@ -2179,6 +2218,20 @@ mod tests {
                         "h={bar_height}: {name} center_y={cy} deviates from expected {expected_cy}"
                     );
                 }
+            }
+            // Check every final digit, including the narrow 1 and rounded 9.
+            let tools = &*imp.controls_right_box;
+            for seconds in 210..220 {
+                bar.set_position_ms(39_000, seconds * 1000);
+                bar.allocate(1200, 86, -1, None);
+                let time = tool_paint_span(tools, imp.time_display_box.upcast_ref());
+                let quality = tool_paint_span(tools, imp.quality_menu_button.upcast_ref());
+                assert_eq!(
+                    quality.0 - time.1,
+                    14,
+                    "duration {}",
+                    imp.duration_label.label()
+                );
             }
             settings.set_gtk_icon_theme_name(original_theme.as_deref());
             win.close();
