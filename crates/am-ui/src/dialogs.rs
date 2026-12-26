@@ -923,6 +923,8 @@ pub(crate) mod settings_imp {
         #[template_child]
         pub freeze_fluid_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub motion_artwork_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub long_title_scroll_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub blend_mode_row: TemplateChild<adw::SwitchRow>,
@@ -1274,6 +1276,15 @@ impl HesperSettingsPage {
         imp.freeze_fluid_row.connect_active_notify(move |_| {
             if let Some(page) = page_weak.upgrade() {
                 page.emit_fluid_settings();
+            }
+        });
+
+        let page_weak = self.downgrade();
+        imp.motion_artwork_row.connect_active_notify(move |row| {
+            if let Some(page) = page_weak.upgrade()
+                && !page.imp().suppress_signals.get()
+            {
+                page.emit_action(UiAction::SetMotionArtwork(row.is_active()));
             }
         });
 
@@ -1669,6 +1680,10 @@ impl HesperSettingsPage {
         imp.suppress_signals.set(prev);
     }
 
+    pub(crate) fn set_motion_artwork(&self, enabled: bool) {
+        self.with_signals_suppressed(|| self.imp().motion_artwork_row.set_active(enabled));
+    }
+
     pub(crate) fn set_long_title_scroll(&self, enabled: bool) {
         let imp = self.imp();
         if imp.long_title_scroll_row.is_active() == enabled {
@@ -2029,6 +2044,15 @@ mod tests {
             assert!(
                 matches!(rx.try_recv(), Ok(UiAction::SetFluidSettings(s)) if s == FluidSettings::default())
             );
+
+            assert!(imp.motion_artwork_row.is_active());
+            page.set_motion_artwork(false);
+            assert!(!imp.motion_artwork_row.is_active());
+            imp.motion_artwork_row.set_active(true);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UiAction::SetMotionArtwork(true))
+            ));
 
             page.set_long_title_scroll(false);
             assert!(!imp.long_title_scroll_row.is_active());

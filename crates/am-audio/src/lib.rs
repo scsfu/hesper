@@ -3,8 +3,13 @@
 pub mod atmos_ipc;
 pub mod decoder;
 pub mod ffi_pw;
+mod motion;
 pub mod pipewire_engine;
 pub mod rate_switch;
+
+// ffmpeg-next 的错误字符串表是进程全局的；音频与封面工作线程只初始化一次。
+static FFMPEG_INIT: std::sync::LazyLock<Result<(), ffmpeg_next::Error>> =
+    std::sync::LazyLock::new(ffmpeg_next::init);
 
 pub use atmos_ipc::{
     AtmosPacketPipeline, AtmosPipelineMode, AtmosPumpOutput, IEC61937_EAC3_BURST_BYTES,
@@ -17,6 +22,7 @@ pub use atmos_ipc::{
 pub use decoder::{
     AudioDecoder, AudioStreamInfo, DecodedPcmChunk, DecoderError, EncodedAudioPacket, FfmpegDecoder,
 };
+pub use motion::{MotionFrame, decode_motion};
 pub use pipewire_engine::{
     DecoderTrackSource, InteractiveTrackControl, LocalPlaybackEngine, OpenDecoderFn,
     PlayLocalOutcome, TrackEndReason, TrackPlaybackReport,

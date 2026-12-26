@@ -503,6 +503,27 @@ impl HesperWindow {
         *imp.collection_complete_album.borrow_mut() = complete;
     }
 
+    /// 补齐渐进加载的封面，不重新绑定已有静态图或重建曲目列表。
+    pub fn backfill_album_artwork(
+        &self,
+        album_id: &str,
+        poster: Option<&str>,
+        motion: Option<&str>,
+    ) {
+        let imp = self.imp();
+        if imp.current_collection_is_playlist.get()
+            || imp.current_collection_id.borrow().as_deref() != Some(album_id)
+        {
+            return;
+        }
+        if imp.collection_artwork_url.borrow().is_none() && poster.is_some() {
+            self.bind_static_artwork_url(&imp.collection_artwork, poster);
+        }
+        if motion.is_some() {
+            self.bind_album_motion(motion);
+        }
+    }
+
     pub fn set_album_in_library(&self, album_id: &str, in_library: bool) {
         let imp = self.imp();
         if imp.current_collection_id.borrow().as_deref() == Some(album_id) {
@@ -568,6 +589,11 @@ impl HesperWindow {
     /// 对大歌单采用首屏同步挂载（36 行）+ 滚动按需增量挂载（每批 36 行），彻底消除冷进入时的主线程空转与掉帧。
     pub fn set_collection(&self, collection: Option<&CollectionViewModel>) {
         let imp = self.imp();
+        self.bind_album_motion(
+            collection
+                .and_then(|c| c.album.as_ref())
+                .and_then(|a| a.motion_artwork_url.as_deref()),
+        );
         let render_gen = imp.collection_render_gen.get().wrapping_add(1);
         imp.collection_render_gen.set(render_gen);
         *imp.collection_pending_rows.borrow_mut() = None;
@@ -850,6 +876,7 @@ impl HesperWindow {
     /// 设置集合详情空状态文案（用于「喜爱歌曲」缺省等优雅占位，严禁复用全局无选中文案）。
     pub fn set_collection_empty_state(&self, icon_name: &str, title: &str, description: &str) {
         let imp = self.imp();
+        self.bind_album_motion(None);
         *imp.current_collection_id.borrow_mut() = None;
         self.bind_static_artwork_url(&imp.collection_artwork, None);
         imp.collection_empty_status.set_icon_name(Some(icon_name));

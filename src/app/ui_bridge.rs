@@ -7,6 +7,13 @@ pub(super) fn wire_glib_event_loops(
     backend_tx: &async_channel::Sender<BackendAction>,
     ui_rx: async_channel::Receiver<UiUpdate>,
 ) {
+    #[cfg(feature = "online")]
+    {
+        let backend = backend_tx.clone();
+        window.set_motion_loader(move |request| {
+            let _ = backend.try_send(BackendAction::LoadMotion(request));
+        });
+    }
     let bridge_state = std::rc::Rc::new(std::cell::RefCell::new(UiBridgeState::default()));
     let idle_inhibitor =
         std::rc::Rc::new(std::cell::RefCell::new(WaylandIdleInhibitor::new(false)));
@@ -785,6 +792,10 @@ pub(super) fn wire_glib_event_loops(
                     win.set_fluid_settings(settings);
                     let _ = backend_act.try_send(BackendAction::SetFluidSettings(settings));
                 }
+                UiAction::SetMotionArtwork(enabled) => {
+                    win.set_motion_artwork(enabled);
+                    let _ = backend_act.try_send(BackendAction::SetMotionArtwork(enabled));
+                }
                 UiAction::SetLongTitleScroll(enabled) => {
                     win.set_long_title_scroll(enabled);
                     let _ = backend_act.try_send(BackendAction::SetLongTitleScroll(enabled));
@@ -1097,14 +1108,17 @@ pub(super) fn wire_glib_event_loops(
                     start_index,
                     tracks,
                     extras,
-                    album_library_state,
+                    album,
                 } => {
                     if !win.is_detail_request_current(request) {
                         continue;
                     }
                     extras.install(&win, &state_upd.borrow());
-                    if let Some((album_id, in_library)) = album_library_state {
-                        win.set_album_in_library(&album_id, in_library);
+                    if let Some(album) = album {
+                        win.set_album_in_library(&collection_id, album.in_library);
+                        win.backfill_album_artwork(
+                            &collection_id, album.artwork_url.as_deref(), album.motion_artwork_url.as_deref(),
+                        );
                     }
                     if !tracks.is_empty() {
                         state_upd.borrow().request_track_row_sync(
@@ -1274,6 +1288,7 @@ pub(super) fn wire_glib_event_loops(
                     controls,
                     lyrics_blend_plus_lighter,
                     fluid,
+                    motion_artwork,
                     long_title_scroll,
                     lyrics_show_translations,
                     audio_quality_priority,
@@ -1295,6 +1310,7 @@ pub(super) fn wire_glib_event_loops(
                     inhib_upd.borrow_mut().set_enabled(&win, idle_inhibit);
                     win.set_lyrics_blend_plus_lighter(lyrics_blend_plus_lighter);
                     win.set_fluid_settings(fluid);
+                    win.set_motion_artwork(motion_artwork);
                     win.set_long_title_scroll(long_title_scroll);
                     win.set_lyrics_show_translations(lyrics_show_translations);
                     win.set_atmos_renderer_hint(orender_ready);

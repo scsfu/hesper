@@ -803,6 +803,7 @@ pub(super) fn collection_to_ui(
                 .and(album.catalog_id.clone()),
             genre: album.genre.clone(),
             year: album.year.clone(),
+            motion_artwork_url: album.motion_artwork_url.clone(),
             artwork_color: album.artwork_color.clone(),
             in_library: album.in_library,
             release_date: album.release_date.clone(),
@@ -831,6 +832,7 @@ pub(super) fn artist_detail_to_ui(
         name: detail.name.clone(),
         genre: detail.genre.clone(),
         artwork_url: detail.artwork_url.clone(),
+        motion_artwork_url: detail.motion_artwork_url.clone(),
         artwork_focal_y_permille: detail.artwork_focal_y_permille,
         biography: detail.biography.clone(),
         latest_release: detail.latest_release.as_ref().map(|release| {

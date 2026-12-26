@@ -543,6 +543,7 @@ impl HesperWindow {
     /// 更新艺人详情页（资料库内专辑 + 热门歌曲 + Catalog 专辑 + 单曲）。
     pub fn set_artist_detail(&self, detail: Option<&ArtistDetailViewModel>) {
         let imp = self.imp();
+        self.bind_artist_motion(detail.and_then(|d| d.motion_artwork_url.as_deref()));
         imp.loaded_artist_history_id
             .set(detail.and(imp.current_detail.get()));
         clear_box_children(imp.artist_library_albums_grid.upcast_ref());
@@ -745,10 +746,6 @@ impl HesperWindow {
 
     pub(super) fn artist_header_luminance(&self, background: f32) -> Option<f32> {
         let imp = self.imp();
-        let keys = imp.artist_artwork_keys.borrow();
-        let (sharp_key, blur_key) = keys.as_ref()?;
-        let mut profiles = imp.thumbnails.cache.borrow_mut();
-        let sharp = profiles.get(sharp_key)?.luminance.as_ref()?;
         let adjustment = imp.artist_scroll.vadjustment();
         let scroll = adjustment.value() as f32;
         let allocated_height = imp.artist_artwork.height();
@@ -774,11 +771,20 @@ impl HesperWindow {
                 background,
             )
         };
-        let sharp_luminance = sample(sharp);
-        let blurred_luminance = profiles
-            .get(blur_key)
-            .and_then(|v| v.luminance.as_ref())
-            .map_or(sharp_luminance, sample);
+        let (sharp_luminance, blurred_luminance) =
+            if let Some((sharp, blur)) = imp.motion.luminance.borrow().as_ref() {
+                (sample(sharp), sample(blur))
+            } else {
+                let keys = imp.artist_artwork_keys.borrow();
+                let (sharp_key, blur_key) = keys.as_ref()?;
+                let mut profiles = imp.thumbnails.cache.borrow_mut();
+                let sharp = sample(profiles.get(sharp_key)?.luminance.as_ref()?);
+                let blur = profiles
+                    .get(blur_key)
+                    .and_then(|v| v.luminance.as_ref())
+                    .map_or(sharp, sample);
+                (sharp, blur)
+            };
         let blurred = imp.artist_blurred_artwork.opacity() as f32;
         let image = sharp_luminance + (blurred_luminance - sharp_luminance) * blurred;
         let fade_progress = ((scroll + header_height * 0.5) / height - 0.45) / 0.55;

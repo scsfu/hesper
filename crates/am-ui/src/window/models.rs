@@ -189,6 +189,7 @@ pub struct LibraryViewModel {
 /// 艺人详情页视图模型。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ArtistDetailViewModel {
+    pub motion_artwork_url: Option<String>,
     pub id: String,
     pub catalog_id: Option<String>,
     pub name: String,
@@ -305,6 +306,7 @@ pub struct TrackListItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AlbumDetailViewModel {
+    pub motion_artwork_url: Option<String>,
     pub artists: Vec<ArtistLink>,
     pub complete_album_id: Option<String>,
     pub genre: Option<String>,
@@ -742,6 +744,7 @@ pub enum UiAction {
     PersistLastPage(String),
     SetLyricsBlendPlusLighter(bool),
     SetFluidSettings(am_core::FluidSettings),
+    SetMotionArtwork(bool),
     SetLongTitleScroll(bool),
     SetLyricsShowTranslations(bool),
     RequestArtworkThumbnail {
@@ -1201,6 +1204,7 @@ impl fmt::Debug for UiAction {
             }
             Self::PersistLastPage(page) => f.debug_tuple("PersistLastPage").field(page).finish(),
             Self::SetFluidSettings(v) => f.debug_tuple("SetFluidSettings").field(v).finish(),
+            Self::SetMotionArtwork(v) => f.debug_tuple("SetMotionArtwork").field(v).finish(),
             Self::SetLongTitleScroll(v) => f.debug_tuple("SetLongTitleScroll").field(v).finish(),
             Self::SetLyricsBlendPlusLighter(v) => {
                 f.debug_tuple("SetLyricsBlendPlusLighter").field(v).finish()

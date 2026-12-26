@@ -7,12 +7,12 @@
 use serde_json::Value;
 use url::Url;
 
-/// 动态封面槽位类型（区分专辑方形封面与艺人竖幅 Hero 封面）。
+/// 动态封面槽位类型（区分专辑方形封面与艺人 Hero 封面）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionArtworkSlot {
-    /// 专辑/歌单详情页 1:1 方形动态封面（优先 `motionDetailSquare`，次选 `motionSquareVideo1x1`）。
+    /// 专辑详情页优先方形封面，最后回退至 3:4 竖幅。
     AlbumSquare,
-    /// 艺人页竖幅动态封面（优先 `motionDetailTall`，次选 `motionTall` / `motionDetailTall3x4`）。
+    /// 艺人页 Hero 沿用原槽位名，依次选择横幅、方形、旧版竖幅。
     ArtistTall,
 }
 
@@ -20,8 +20,19 @@ impl MotionArtworkSlot {
     /// 按优先级返回 AMP `editorialVideo` 对象中的候选键名。
     pub const fn candidate_keys(self) -> &'static [&'static str] {
         match self {
-            Self::AlbumSquare => &["motionDetailSquare", "motionSquareVideo1x1"],
-            Self::ArtistTall => &["motionDetailTall", "motionTall", "motionDetailTall3x4"],
+            Self::AlbumSquare => &[
+                "motionDetailSquare",
+                "motionSquareVideo1x1",
+                "motionTallVideo3x4",
+            ],
+            Self::ArtistTall => &[
+                "motionArtistWide16x9",
+                "motionArtistFullscreen16x9",
+                "motionArtistSquare1x1",
+                "motionTall",
+                "motionDetailTall",
+                "motionDetailTall3x4",
+            ],
         }
     }
 }
@@ -389,6 +400,42 @@ pub(crate) fn parse_hls_attribute_list(input: &str) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn editorial_video_prioritizes_view_aspect_ratio_and_skips_empty_candidates() {
+        for (slot, keys) in [
+            (
+                MotionArtworkSlot::ArtistTall,
+                &[
+                    "motionArtistWide16x9",
+                    "motionArtistFullscreen16x9",
+                    "motionArtistSquare1x1",
+                    "motionTall",
+                    "motionDetailTall",
+                    "motionDetailTall3x4",
+                ][..],
+            ),
+            (
+                MotionArtworkSlot::AlbumSquare,
+                &[
+                    "motionDetailSquare",
+                    "motionSquareVideo1x1",
+                    "motionTallVideo3x4",
+                ][..],
+            ),
+        ] {
+            let mut video = json!({});
+            for &key in keys {
+                video[key] = json!({"video": format!("https://example.com/{key}.m3u8")});
+            }
+            for &key in keys {
+                let selected = extract_editorial_video(&video, slot).unwrap();
+                assert_eq!(selected.variant_key, key);
+                video[key]["video"] = json!("  ");
+            }
+            assert!(extract_editorial_video(&video, slot).is_none());
+        }
+    }
 
     #[test]
     fn prefers_motion_detail_square_and_falls_back_to_1x1() {

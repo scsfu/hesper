@@ -46,6 +46,8 @@ mod library_artists;
 mod library_pagination;
 mod models;
 pub use models::*;
+mod motion;
+pub use motion::{MotionRequest, MotionVideoFrame};
 mod nav_row;
 mod queue_drag;
 mod queue_row;
@@ -666,6 +668,7 @@ mod imp {
         pub suppress_mode_sync: Cell<bool>,
         pub suppress_page_persist: Cell<bool>,
         pub applying_language: Cell<bool>,
+        pub(super) motion: motion::MotionArtwork,
         pub long_title_scroll: Cell<bool>,
         pub playback_controls: Cell<PlaybackControlState>,
         pub queue_source_header: RefCell<Option<String>>,
@@ -1005,6 +1008,7 @@ mod imp {
                 suppress_mode_sync: Cell::new(false),
                 suppress_page_persist: Cell::new(false),
                 applying_language: Cell::new(false),
+                motion: Default::default(),
                 long_title_scroll: Cell::new(true),
                 playback_controls: Cell::new(PlaybackControlState::default()),
                 queue_source_header: RefCell::new(None),

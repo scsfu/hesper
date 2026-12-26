@@ -8,7 +8,7 @@ rust-version.workspace = true
 [dependencies]
 am-core.workspace = true
 am-lyrics.workspace = true
-gtk4.workspace = true
+gtk4 = { workspace = true, features = ["gio_v2_80"] }
 libadwaita.workspace = true
 glib.workspace = true
 material-colors.workspace = true
