@@ -46,6 +46,9 @@ mod queue_row;
 mod search;
 use queue_row::QueueRow;
 pub use search::{SearchMedia, SearchPage, SearchRequest, SearchSection};
+mod thumbnails;
+pub use thumbnails::COLLECTION_ARTWORK_PX;
+use thumbnails::{ThumbKey, Thumbnails, thumbnail_bucket_px};
 mod track_table;
 use context_menu::{EntityContextMenuState, EntityContextTarget};
 use cover_grid::{CoverGrid, CoverRail};
@@ -2235,7 +2238,7 @@ mod imp {
         pub playback_palette: RefCell<Option<PalettePair>>,
         pub playback_tint_active: Cell<bool>,
         pub artist_artwork_url: RefCell<Option<String>>,
-        pub artist_artwork_keys: RefCell<Option<(String, String)>>,
+        pub(super) artist_artwork_keys: RefCell<Option<(ThumbKey, ThumbKey)>>,
         pub page_luminance: Cell<f32>,
         pub collection_artwork_url: RefCell<Option<String>>,
         pub detail_artwork_palettes: RefCell<VecDeque<(String, PalettePair)>>,
@@ -2253,11 +2256,7 @@ mod imp {
         pub active_drawer_tab: Cell<DrawerTab>,
         pub queue_count: Cell<usize>,
         pub history_count: Cell<usize>,
-        pub thumbnail_cache: RefCell<HashMap<String, gdk::Texture>>,
-        pub artwork_luminance: RefCell<HashMap<String, ArtworkLuminance>>,
-        pub thumbnail_order: RefCell<VecDeque<String>>,
-        pub pending_thumbs: RefCell<HashSet<String>>,
-        pub thumb_slots: RefCell<HashMap<String, Vec<glib::WeakRef<HesperArtworkFrame>>>>,
+        pub(super) thumbnails: Thumbnails,
         pub collection_thumb_slots:
             RefCell<HashMap<String, Vec<glib::WeakRef<HesperArtworkFrame>>>>,
         pub pinned_artist_ids: RefCell<HashSet<String>>,
@@ -2605,11 +2604,7 @@ mod imp {
                 active_drawer_tab: Cell::new(DrawerTab::UpNext),
                 queue_count: Cell::new(0),
                 history_count: Cell::new(0),
-                thumbnail_cache: RefCell::new(HashMap::new()),
-                artwork_luminance: RefCell::default(),
-                thumbnail_order: RefCell::new(VecDeque::new()),
-                pending_thumbs: RefCell::new(HashSet::new()),
-                thumb_slots: RefCell::new(HashMap::new()),
+                thumbnails: Thumbnails::default(),
                 collection_thumb_slots: RefCell::new(HashMap::new()),
                 pinned_artist_ids: RefCell::new(HashSet::new()),
                 pinned_album_ids: RefCell::new(HashSet::new()),
@@ -2748,6 +2743,14 @@ impl HesperWindow {
         let header_height_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
         header_height_group.add_widget(&*imp.sidebar_header);
         header_height_group.add_widget(&*imp.content_header);
+        for frame in [
+            &*imp.collection_artwork,
+            &*imp.artist_artwork,
+            &*imp.artist_blurred_artwork,
+            &*imp.artist_latest_artwork,
+        ] {
+            window.watch_thumbnail(frame);
+        }
         imp.collection_artwork.set_fixed_size(224);
         imp.collection_title_slot
             .set_layout_manager(Some(OpticalTopAlignLayout::new()));
@@ -6089,9 +6092,10 @@ impl HesperWindow {
                 .set_visible(release.is_explicit || release.track_count.is_some());
             Self::sync_album_library_button(&imp.artist_latest_library_btn, release.in_library);
         }
-        self.bind_static_artwork_url(
+        self.bind_static_artwork_url_with_size(
             &imp.artist_latest_artwork,
             release.and_then(|release| release.album.artwork_url.as_deref()),
+            thumbnail_bucket_px(ARTIST_LATEST_COVER_PX, ARTIST_LATEST_COVER_PX),
         );
     }
 
@@ -6244,85 +6248,6 @@ impl HesperWindow {
         self.sync_drawer_subtitle();
     }
 
-    /// 将后台线程解码好的封面缩略图按目标分辨率桶注入内存缓存并刷新对应 URL 槽位封面。
-    pub fn set_artwork_thumbnail(&self, url: &str, target_px: u32, texture: &gdk::Texture) {
-        self.set_artwork_thumbnail_with_luminance(url, target_px, texture, None);
-    }
-
-    pub fn set_artwork_thumbnail_with_luminance(
-        &self,
-        url: &str,
-        target_px: u32,
-        texture: &gdk::Texture,
-        luminance: Option<ArtworkLuminance>,
-    ) {
-        let imp = self.imp();
-        let cache_key = thumb_cache_key(url, target_px);
-        imp.pending_thumbs.borrow_mut().remove(&cache_key);
-        {
-            let mut cache = imp.thumbnail_cache.borrow_mut();
-            let mut order = imp.thumbnail_order.borrow_mut();
-            order.retain(|key| key != &cache_key);
-            while !cache.contains_key(&cache_key) && cache.len() >= 256 {
-                if let Some(oldest) = order.pop_front() {
-                    cache.remove(&oldest);
-                    imp.artwork_luminance.borrow_mut().remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-            order.push_back(cache_key.clone());
-            cache.insert(cache_key.clone(), texture.clone());
-        }
-        if let Some(luminance) = luminance {
-            imp.artwork_luminance
-                .borrow_mut()
-                .insert(cache_key.clone(), luminance);
-        }
-
-        if let Some(slots) = imp.thumb_slots.borrow_mut().get_mut(&cache_key) {
-            slots.retain(|weak| {
-                if let Some(frame) = weak.upgrade() {
-                    frame.set_texture(Some(texture));
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        // When a high-res texture (>= 600px) arrives (e.g. from detail view), also illuminate
-        // any live thumbnail slots waiting on smaller resolution buckets of the exact same URL.
-        if target_px >= 600 {
-            let suffix = format!(":{url}");
-            let mut thumb_slots = imp.thumb_slots.borrow_mut();
-            for (slot_key, slots) in thumb_slots.iter_mut() {
-                if slot_key != &cache_key && slot_key.ends_with(&suffix) {
-                    slots.retain(|weak| {
-                        if let Some(frame) = weak.upgrade() {
-                            frame.set_texture(Some(texture));
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                }
-            }
-        }
-        if imp.artist_artwork_url.borrow().as_deref() == Some(url) {
-            self.sync_content_header_foreground();
-        }
-    }
-
-    /// 封面下载或解码失败时释放 `pending_thumbs` 占位，防止永久跳过后续重试与回填。
-    pub fn mark_artwork_thumbnail_failed(&self, url: &str, target_px: u32) {
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let cache_key = thumb_cache_key(trimmed, target_px);
-        self.imp().pending_thumbs.borrow_mut().remove(&cache_key);
-    }
-
     /// 详情页成功拉取到专辑/歌单封面后，同步回填资料库内存缓存并刷新对应网格卡片封面。
     pub fn backfill_collection_artwork(&self, collection_id: &str, artwork_url: &str) {
         let cid = collection_id.trim();
@@ -6359,43 +6284,12 @@ impl HesperWindow {
             }
         };
         for frame in live_frames {
-            self.bind_frame_to_url(&frame, url, 600);
-        }
-    }
-
-    /// 清理内存中的缩略图缓存（供用户清空 XDG 磁盘缓存时同步调用）。
-    pub fn clear_thumbnail_cache(&self) {
-        let imp = self.imp();
-        imp.thumbnail_cache.borrow_mut().clear();
-        imp.artwork_luminance.borrow_mut().clear();
-        imp.thumbnail_order.borrow_mut().clear();
-        imp.pending_thumbs.borrow_mut().clear();
-        imp.detail_artwork_palettes.borrow_mut().clear();
-        self.refresh_palettes();
-    }
-
-    fn bind_frame_to_url(&self, frame: &HesperArtworkFrame, url: &str, target_px: u32) {
-        let imp = self.imp();
-        let cache_key = thumb_cache_key(url, target_px);
-        let cached = imp.thumbnail_cache.borrow().get(&cache_key).cloned();
-        if let Some(tex) = cached {
-            let mut order = imp.thumbnail_order.borrow_mut();
-            order.retain(|key| key != &cache_key);
-            order.push_back(cache_key.clone());
-            drop(order);
-            frame.set_texture(Some(&tex));
-        } else {
-            imp.thumb_slots
-                .borrow_mut()
-                .entry(cache_key.clone())
-                .or_default()
-                .push(frame.downgrade());
-            if imp.pending_thumbs.borrow_mut().insert(cache_key) {
-                self.emit_action(UiAction::RequestArtworkThumbnail {
-                    url: url.to_string(),
-                    target_px,
-                });
-            }
+            self.unbind_thumbnail(&frame);
+            self.bind_frame_to_url(
+                &frame,
+                url,
+                thumbnail_bucket_px(COVER_CARD_PX, COVER_CARD_PX),
+            );
         }
     }
 
@@ -6610,6 +6504,7 @@ impl HesperWindow {
         frame.add_css_class(css_class);
         frame.set_valign(gtk::Align::Center);
 
+        self.watch_thumbnail(&frame);
         let target_px = thumbnail_bucket_px(width_px, height_px);
         if let Some(url) = artwork_url.map(str::trim).filter(|s| !s.is_empty()) {
             self.bind_frame_to_url(&frame, url, target_px);
@@ -6618,7 +6513,7 @@ impl HesperWindow {
     }
 
     fn bind_static_artwork_url(&self, frame: &HesperArtworkFrame, artwork_url: Option<&str>) {
-        self.bind_static_artwork_url_with_size(frame, artwork_url, 600);
+        self.bind_static_artwork_url_with_size(frame, artwork_url, COLLECTION_ARTWORK_PX);
     }
 
     fn bind_static_artwork_url_with_size(
@@ -6632,8 +6527,8 @@ impl HesperWindow {
         let tint_source = if frame == &*imp.artist_artwork {
             *imp.artist_artwork_keys.borrow_mut() = url.map(|url| {
                 (
-                    thumb_cache_key(url, ARTIST_HERO_THUMBNAIL_PX),
-                    thumb_cache_key(url, ARTIST_BLUR_THUMBNAIL_PX),
+                    ThumbKey::new(url, ARTIST_HERO_THUMBNAIL_PX),
+                    ThumbKey::new(url, ARTIST_BLUR_THUMBNAIL_PX),
                 )
             });
             Some(&imp.artist_artwork_url)
@@ -6648,12 +6543,7 @@ impl HesperWindow {
             *tint_source.borrow_mut() = url.map(str::to_owned);
             self.refresh_palettes();
         }
-        frame.set_texture(None);
-        let frame_ptr = frame.as_ptr();
-        imp.thumb_slots.borrow_mut().retain(|_, list| {
-            list.retain(|weak| weak.upgrade().is_some_and(|w| w.as_ptr() != frame_ptr));
-            !list.is_empty()
-        });
+        self.unbind_thumbnail(frame);
         if let Some(url) = url {
             self.bind_frame_to_url(frame, url, target_px);
         }
@@ -6661,10 +6551,7 @@ impl HesperWindow {
 
     fn prune_dead_thumb_slots(&self) {
         self.prune_track_table_widgets();
-        self.imp().thumb_slots.borrow_mut().retain(|_, list| {
-            list.retain(|weak| weak.upgrade().is_some());
-            !list.is_empty()
-        });
+        self.imp().thumbnails.prune_dead_slots();
         self.imp()
             .collection_thumb_slots
             .borrow_mut()
@@ -6922,8 +6809,8 @@ impl HesperWindow {
         let imp = self.imp();
         let keys = imp.artist_artwork_keys.borrow();
         let (sharp_key, blur_key) = keys.as_ref()?;
-        let profiles = imp.artwork_luminance.borrow();
-        let sharp = profiles.get(sharp_key)?;
+        let mut profiles = imp.thumbnails.cache.borrow_mut();
+        let sharp = profiles.get(sharp_key)?.luminance.as_ref()?;
         let adjustment = imp.artist_scroll.vadjustment();
         let scroll = adjustment.value() as f32;
         let allocated_height = imp.artist_artwork.height();
@@ -6950,7 +6837,10 @@ impl HesperWindow {
             )
         };
         let sharp_luminance = sample(sharp);
-        let blurred_luminance = profiles.get(blur_key).map_or(sharp_luminance, sample);
+        let blurred_luminance = profiles
+            .get(blur_key)
+            .and_then(|v| v.luminance.as_ref())
+            .map_or(sharp_luminance, sample);
         let blurred = imp.artist_blurred_artwork.opacity() as f32;
         let image = sharp_luminance + (blurred_luminance - sharp_luminance) * blurred;
         let fade_progress = ((scroll + header_height * 0.5) / height - 0.45) / 0.55;
@@ -8042,21 +7932,6 @@ fn sidebar_playlist_prefetch(id: String, title: String) -> UiAction {
     }
 }
 
-fn thumbnail_bucket_px(width_px: i32, height_px: i32) -> u32 {
-    let max_side = width_px.max(height_px);
-    if max_side <= 64 {
-        160
-    } else if max_side <= 300 {
-        600
-    } else {
-        800
-    }
-}
-
-fn thumb_cache_key(url: &str, target_px: u32) -> String {
-    format!("{target_px}:{url}")
-}
-
 fn shelf_click_step_px(page_size: f64) -> f64 {
     (page_size * 0.45).clamp(240.0, 440.0)
 }
@@ -8867,6 +8742,9 @@ impl HesperWindow {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            self.watch_thumbnail(&frame);
+            // The five-column FlowBox can stretch a category to 424lp at
+            // 2304lp content width. Keep its full 640×360sr source at 150%.
             self.bind_frame_to_url(&frame, url, 640);
         }
 
@@ -12370,6 +12248,56 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_cards_do_not_request_or_pin_hundreds_of_textures() {
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperCoverBudgetTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let rx = win.action_receiver();
+            let cards: Vec<_> = (0..607)
+                .map(|i| {
+                    win.create_bound_thumb(
+                        Some(&format!("cover-{i}")),
+                        192,
+                        "hesper-cover-card-art",
+                    )
+                })
+                .collect();
+            let requests = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|a| matches!(a, UiAction::RequestArtworkThumbnail { .. }))
+                .count();
+            // Simulate late completions after a page change. Share the backing
+            // fixture to count actual GTK lifetimes without allocating 579 MiB.
+            let pixels = glib::Bytes::from_owned(vec![255u8; 500 * 500 * 4]);
+            let mut textures = Vec::new();
+            for i in 0..cards.len() {
+                let texture =
+                    gdk::MemoryTexture::new(500, 500, gdk::MemoryFormat::R8g8b8a8, &pixels, 2000);
+                textures.push(texture.downgrade());
+                win.set_artwork_thumbnail(&format!("cover-{i}"), 384, texture.upcast_ref());
+            }
+            let alive = || {
+                textures
+                    .iter()
+                    .filter(|weak| weak.upgrade().is_some())
+                    .count()
+            };
+            let cached = alive();
+            win.clear_thumbnail_cache();
+            let pinned = alive();
+            assert_eq!(
+                (requests, cached, pinned),
+                (0, thumbnails::THUMBNAIL_CACHE_BYTES / pixels.len(), 0)
+            );
+            drop(cards);
+            win.close();
+        });
+    }
+
+    #[test]
     fn failed_thumbnail_releases_pending_and_detail_backfills_library_grid_card() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -12382,24 +12310,31 @@ mod tests {
             let rx = win.action_receiver();
             while rx.try_recv().is_ok() {}
 
-            // 1. A failed thumbnail download must release pending_thumbs so retry can reschedule.
+            // Only mapped slots request artwork. Failed requests release the
+            // pending key so another visible card can retry.
             let flaky_url = "https://cdn.example.com/flaky-600x600bb.jpg";
-            let frame = win.create_bound_thumb(Some(flaky_url), 168, "hesper-cover-card-art");
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(UiAction::RequestArtworkThumbnail { ref url, target_px: 600 }) if url == flaky_url
-            ));
-            // Second bind while pending deduplicates.
-            let _frame2 = win.create_bound_thumb(Some(flaky_url), 168, "hesper-cover-card-art");
+            let host = gtk::Window::new();
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            host.set_child(Some(&row));
+            host.present();
+            let add_card = || {
+                let frame = win.create_bound_thumb(Some(flaky_url), 168, "hesper-cover-card-art");
+                row.append(&frame);
+                row.allocate(600, 200, -1, None);
+                win.refresh_thumbnails();
+            };
+            let request = UiAction::RequestArtworkThumbnail {
+                url: flaky_url.into(),
+                target_px: 384,
+            };
+            add_card();
+            assert_eq!(rx.try_recv(), Ok(request.clone()));
+            add_card();
             assert!(rx.try_recv().is_err());
-            // Mark failed -> releases pending_thumbs -> next bind reschedules!
-            win.mark_artwork_thumbnail_failed(flaky_url, 600);
-            let _frame3 = win.create_bound_thumb(Some(flaky_url), 168, "hesper-cover-card-art");
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(UiAction::RequestArtworkThumbnail { ref url, target_px: 600 }) if url == flaky_url
-            ));
-            drop(frame);
+            win.mark_artwork_thumbnail_failed(flaky_url, 384);
+            add_card();
+            assert_eq!(rx.try_recv(), Ok(request));
+            host.close();
 
             // 2. A library album initially missing artwork_url gets backfilled when detail loads its cover.
             win.set_library(&LibraryViewModel {
@@ -12421,6 +12356,9 @@ mod tests {
                 page_failed: false,
                 status_message: String::new(),
             });
+            win.navigate_to(SidebarPage::LibraryAlbums);
+            win.present();
+            win.allocate(1200, 800, -1, None);
             let resolved_url = "https://cdn.example.com/resolved-jp-600x600bb.jpg";
             let bytes = glib::Bytes::from_owned(vec![200u8; 4 * 4 * 4]);
             let tex: gdk::Texture =
@@ -13421,7 +13359,17 @@ mod tests {
                 indicator.icon_name().as_deref(),
                 Some("media-playback-pause-symbolic")
             );
-            win.set_artwork_thumbnail(preview_art_url, 160, &big_tex);
+            // 验证双态未登录默认启动页为 New，且窄屏平铺预算 <= 500px，冷启动未触碰用户导航标记
+            assert!(!win.has_user_navigated());
+            assert_eq!(
+                win.imp().content_stack.visible_child_name().as_deref(),
+                Some("new")
+            );
+            win.navigate_to(SidebarPage::Search);
+            win.present();
+            win.allocate(1200, 800, -1, None);
+            win.refresh_thumbnails();
+            win.set_artwork_thumbnail(preview_art_url, thumbnail_bucket_px(40, 40), &big_tex);
 
             let measure = |orientation| {
                 let (min, natural, _, _) = cover_overlay.measure(orientation, -1);
@@ -13454,6 +13402,9 @@ mod tests {
             );
             assert_eq!(cover.picture().unwrap().paintable(), Some(artwork_paintable));
 
+            win.set_visible(false);
+            win.navigate_to(SidebarPage::New);
+
             // 校验含 & / < / > 的 Toast 禁用 markup 且完整保留原文，不触发空白药丸
             let raw_toast = "Wrapper v2 not signed in — playing 30s Preview (<Account & Wrapper>)";
             let plain_toast = crate::build_plain_toast(raw_toast);
@@ -13478,12 +13429,6 @@ mod tests {
             assert!(win.imp().radio_refresh_btn.is_ancestor(&radio_actions));
             assert!(win.imp().radio_open_search_btn.is_ancestor(&radio_actions));
 
-            // 验证双态未登录默认启动页为 New，且窄屏平铺预算 <= 500px，冷启动未触碰用户导航标记
-            assert!(!win.has_user_navigated());
-            assert_eq!(
-                win.imp().content_stack.visible_child_name().as_deref(),
-                Some("new")
-            );
             win.set_signed_in(false);
             win.navigate_to(SidebarPage::Home);
             assert_eq!(
@@ -14597,18 +14542,18 @@ mod tests {
             win.set_artwork_thumbnail("https://example.com/art1.jpg", 600, &big_tex);
             assert_eq!(
                 win.imp()
-                    .thumbnail_cache
-                    .borrow()
-                    .get("160:https://example.com/art1.jpg")
-                    .map(|t| t.width()),
+                    .thumbnails.cache
+                    .borrow_mut()
+                    .get(&ThumbKey::new("https://example.com/art1.jpg", 160))
+                    .map(|t| t.texture.width()),
                 Some(40)
             );
             assert_eq!(
                 win.imp()
-                    .thumbnail_cache
-                    .borrow()
-                    .get("600:https://example.com/art1.jpg")
-                    .map(|t| t.width()),
+                    .thumbnails.cache
+                    .borrow_mut()
+                    .get(&ThumbKey::new("https://example.com/art1.jpg", 600))
+                    .map(|t| t.texture.width()),
                 Some(600)
             );
 
@@ -18079,7 +18024,7 @@ mod tests {
             let cached: gdk::Texture =
                 gdk::MemoryTexture::new(16, 16, gdk::MemoryFormat::R8g8b8a8, &pixels, 64).upcast();
             let cover_url = "https://example.invalid/queue-cover";
-            win.set_artwork_thumbnail(cover_url, 160, &cached);
+            win.set_artwork_thumbnail(cover_url, thumbnail_bucket_px(40, 40), &cached);
             let mut manual = make_track("manual", 1, false, false);
             manual.artwork_url = Some(cover_url.into());
             win.set_queue(

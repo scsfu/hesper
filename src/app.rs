@@ -3060,15 +3060,16 @@ async fn run_backend_coordinator(
     #[cfg(feature = "online")]
     let mut station_last_empty_id: Option<String> = None;
     #[cfg(feature = "online")]
-    let thumb_in_flight = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
-    #[cfg(feature = "online")]
-    let thumb_sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let artwork_sources = Arc::new(ArtworkSources {
+        store: cache_store.clone(),
+        ..Default::default()
+    });
 
     #[cfg(feature = "online")]
     let mut storefront = "us".to_string();
     #[cfg(feature = "online")]
     let mut lib_cache = OnlineLibraryCache {
-        detail_artwork_cache: cache_store.clone(),
+        artwork_sources: Arc::clone(&artwork_sources),
         detail_signed_in: library_signed_in,
         ..Default::default()
     };
@@ -8888,16 +8889,14 @@ async fn run_backend_coordinator(
                         if let Some(amp) = amp_client.as_ref() {
                             spawn_artwork_thumbnail_task(
                                 Arc::clone(amp),
-                                cache_store.clone(),
+                                Arc::clone(&artwork_sources),
                                 url,
                                 target_px,
-                                Arc::clone(&thumb_in_flight),
-                                Arc::clone(&thumb_sem),
                                 ui_tx.clone(),
                             );
+                            continue;
                         }
-                        #[cfg(not(feature = "online"))]
-                        let _ = (url, target_px);
+                        let _ = ui_tx.send(UiUpdate::ThumbnailFailed { url, target_px }).await;
                     }
                     BackendAction::SetLyricsOffset {
                         sink_node_name,
@@ -9738,57 +9737,39 @@ struct DetailProgressState {
 
 #[derive(Default)]
 struct DetailExtras {
-    artwork: Vec<DetailArtwork>,
     favorites: Vec<(String, bool)>,
     artist_favorite: Option<bool>,
     collection_favorite: Option<(String, bool)>,
 }
 
+/// One transfer to GTK per pending UI request. Installation releases the
+/// slot in the window and hands the pixel allocation to GdkMemoryTexture.
 struct DetailArtwork {
     url: String,
     target_px: u32,
-    width: i32,
-    height: i32,
-    pixels: glib::Bytes,
+    image: am_ui::DecodedRgbaImage,
     palette: Option<PalettePair>,
-    luminance: Option<am_ui::ArtworkLuminance>,
 }
 
 impl DetailArtwork {
-    #[cfg(feature = "online")]
-    fn new(
-        url: &str,
-        target_px: u32,
-        (decoded, palette): (am_ui::DecodedRgbaImage, Option<PalettePair>),
-    ) -> Self {
-        Self {
-            url: url.to_owned(),
-            target_px,
-            width: decoded.width as i32,
-            height: decoded.height as i32,
-            pixels: glib::Bytes::from_owned(decoded.pixels),
-            palette,
-            luminance: decoded.luminance,
-        }
-    }
-
-    fn install(&self, win: &HesperWindow) {
+    fn install(self, win: &HesperWindow) {
+        let image = self.image;
         let texture: gdk::Texture = gdk::MemoryTexture::new(
-            self.width,
-            self.height,
+            image.width as i32,
+            image.height as i32,
             gdk::MemoryFormat::R8g8b8a8,
-            &self.pixels,
-            self.width as usize * 4,
+            &glib::Bytes::from_owned(image.pixels),
+            image.width as usize * 4,
         )
         .upcast();
         win.set_artwork_thumbnail_with_luminance(
             &self.url,
             self.target_px,
             &texture,
-            self.luminance.clone(),
+            image.luminance,
         );
-        if let Some(palette) = &self.palette {
-            win.set_detail_artwork_palette(&self.url, palette.clone());
+        if let Some(palette) = self.palette {
+            win.set_detail_artwork_palette(&self.url, palette);
         }
     }
 }
@@ -9891,9 +9872,6 @@ impl ThumbnailInstallPacer {
 
 impl DetailExtras {
     fn install(&self, win: &HesperWindow, state: &UiBridgeState) {
-        for art in &self.artwork {
-            art.install(win);
-        }
         for (id, favorite) in &self.favorites {
             if !state.row_favorite_revisions.contains_key(id) {
                 win.set_track_row_favorite(id, *favorite);
@@ -9913,7 +9891,7 @@ async fn fetch_ready_detail(
     key: &DetailKey,
     favorite_id: Option<String>,
     library_artist_id: Option<String>,
-    cache_store: Option<&Arc<XdgCacheStore>>,
+    artwork_sources: &ArtworkSources,
     signed_in: bool,
     progress_tx: Option<&tokio::sync::mpsc::Sender<DetailFetchOutcome>>,
     progress_sequence: u64,
@@ -9958,28 +9936,16 @@ async fn fetch_ready_detail(
         DetailData::EmptyFavorites => (&[][..], None, None, None, None),
     };
     let ids: Vec<_> = tracks.iter().map(|track| track.id.clone()).collect();
-    let (artwork, (favorites, artist_favorite, collection_favorite)) = tokio::join!(
+    // A progressive first page already bound these URLs. For prefetched
+    // details only warm the encoded source. The UI requests its own sizes.
+    let (_, (favorites, artist_favorite, collection_favorite)) = tokio::join!(
         async {
-            let (cover, hero) = tokio::join!(
-                async { load_detail_artwork(amp, cache_store, cover_url?, 600).await },
-                async {
-                    let url = hero_url?;
-                    load_artwork_sizes(
-                        amp,
-                        cache_store,
-                        url,
-                        &[
-                            am_ui::ARTIST_HERO_THUMBNAIL_PX,
-                            am_ui::ARTIST_BLUR_THUMBNAIL_PX,
-                        ],
-                    )
-                    .await
-                },
-            );
-            cover
-                .into_iter()
-                .chain(hero.into_iter().flatten())
-                .collect()
+            if !progress.first_event_sent && artwork_sources.store.is_some() {
+                tokio::join!(
+                    artwork_sources.warm(amp, cover_url),
+                    artwork_sources.warm(amp, hero_url),
+                );
+            }
         },
         async {
             if !signed_in {
@@ -10010,7 +9976,6 @@ async fn fetch_ready_detail(
     Ok(ReadyDetail {
         data,
         extras: Arc::new(DetailExtras {
-            artwork,
             favorites,
             artist_favorite,
             collection_favorite,
@@ -10785,7 +10750,7 @@ impl OnlineLibraryCache {
             DetailKey::LibraryArtist(id) => Some(id.clone()),
             _ => None,
         };
-        let artwork_cache = self.detail_artwork_cache.clone();
+        let artwork_sources = Arc::clone(&self.artwork_sources);
         let signed_in = self.detail_signed_in;
         let publish_progress = !prefetch && !force_refresh;
         let task = tokio::spawn(async move {
@@ -10795,7 +10760,7 @@ impl OnlineLibraryCache {
                 &requested,
                 favorite_id,
                 library_artist_id,
-                artwork_cache.as_ref(),
+                &artwork_sources,
                 signed_in,
                 publish_progress.then_some(&tx),
                 sequence,
@@ -10863,6 +10828,54 @@ mod detail_cache_tests {
             catalog_id: None,
             is_favorite_songs: false,
         }))
+    }
+
+    #[tokio::test]
+    async fn legacy_artwork_is_resized_and_tinted_on_demand() {
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+
+        let http = default_http_client().unwrap();
+        let dev = DeveloperTokenProvider::from_config(http.clone(), &HesperConfig::default());
+        let auth = AuthSessionManager::new(Arc::new(dev), Arc::new(KeyringStore::new()));
+        let amp = Arc::new(AmpClient::new(http, Arc::new(auth)));
+        let dir = std::env::temp_dir().join(format!(
+            "hesper-artwork-{}",
+            am_core::config::generate_random_device_id()
+        ));
+        let store = Arc::new(XdgCacheStore::at(dir.clone()));
+        let url = "fixture:640x360sr.jpg";
+        let image = Pixbuf::new(Colorspace::Rgb, false, 8, 160, 90).unwrap();
+        image.fill(0x4354aaff);
+        let bytes = image.save_to_bufferv("png", &[]).unwrap();
+        store
+            .write_artwork(&format!("v3:800:{url}"), &bytes)
+            .unwrap();
+        let sources = Arc::new(ArtworkSources {
+            store: Some(store),
+            ..Default::default()
+        });
+        let (tx, rx) = async_channel::unbounded();
+        for (target_px, width, height, tint) in [
+            (80, 80, 45, false),
+            (704, 160, 90, false),
+            (am_ui::COLLECTION_ARTWORK_PX, 160, 90, true),
+            (am_ui::ARTIST_BLUR_THUMBNAIL_PX, 96, 54, false),
+            (am_ui::ARTIST_HERO_THUMBNAIL_PX, 160, 90, true),
+        ] {
+            spawn_artwork_thumbnail_task(
+                Arc::clone(&amp),
+                Arc::clone(&sources),
+                url.to_owned(),
+                target_px,
+                tx.clone(),
+            );
+            let UiUpdate::ThumbnailDecoded(art) = rx.recv().await.unwrap() else {
+                panic!("expected disk hit");
+            };
+            assert_eq!((art.image.width, art.image.height), (width, height));
+            assert_eq!(art.palette.is_some(), tint);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -11314,7 +11327,7 @@ struct OnlineLibraryCache {
     #[cfg(feature = "online")]
     details: HashMap<DetailKey, CachedDetail>,
     #[cfg(feature = "online")]
-    detail_artwork_cache: Option<Arc<XdgCacheStore>>,
+    artwork_sources: Arc<ArtworkSources>,
     #[cfg(feature = "online")]
     detail_signed_in: bool,
     #[cfg(feature = "online")]
@@ -12215,124 +12228,133 @@ fn sanitize_url_for_log(raw: &str) -> String {
     format!("{scheme}://{host}{path_part}")
 }
 
+// All resolution buckets for a URL use the same compressed image, including
+// the artist portrait and its blurred counterpart. A completed download lives
+// only while there are concurrent consumers, never in the detail cache.
+#[cfg(feature = "online")]
+type ArtworkDownload = tokio::sync::OnceCell<Option<Arc<Vec<u8>>>>;
+
+#[cfg(feature = "online")]
+#[derive(Default)]
+struct ArtworkSources {
+    store: Option<Arc<XdgCacheStore>>,
+    downloads: std::sync::Mutex<HashMap<String, std::sync::Weak<ArtworkDownload>>>,
+}
+
+#[cfg(feature = "online")]
+impl ArtworkSources {
+    fn download_slot(&self, url: &str) -> Arc<ArtworkDownload> {
+        let mut slots = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|_, slot| slot.strong_count() > 0);
+        let slot = slots.entry(url.to_owned()).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let download = Arc::new(ArtworkDownload::new());
+            *slot = Arc::downgrade(&download);
+            download
+        })
+    }
+
+    async fn cached(&self, url: &str) -> Option<Vec<u8>> {
+        let store = self.store.clone()?;
+        let url = url.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // Older thumbnail keys stored the original encoded file too.
+            store
+                .read_artwork(&url)
+                .or_else(|| {
+                    [600, 160, 800, 640, 96]
+                        .into_iter()
+                        .find_map(|size| store.read_artwork(&format!("v3:{size}:{url}")))
+                })
+                .map(|(bytes, _)| bytes)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn download(
+        &self,
+        amp: &AmpClient<KeyringStore>,
+        url: &str,
+        slot: &ArtworkDownload,
+    ) -> Option<Arc<Vec<u8>>> {
+        slot.get_or_init(|| async {
+            let Ok(bytes) = amp.download_bytes(url).await else {
+                warn!("Artwork download failed for {}", sanitize_url_for_log(url));
+                return None;
+            };
+            let bytes = Arc::new(bytes);
+            if let Some(store) = self.store.clone() {
+                let url = url.to_owned();
+                let bytes = Arc::clone(&bytes);
+                let _ =
+                    tokio::task::spawn_blocking(move || store.write_artwork(&url, &bytes)).await;
+            }
+            Some(bytes)
+        })
+        .await
+        .clone()
+    }
+
+    async fn warm(&self, amp: &AmpClient<KeyringStore>, url: Option<&str>) {
+        if let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) {
+            let slot = self.download_slot(url);
+            if self.cached(url).await.is_none() {
+                let _ = self.download(amp, url, &slot).await;
+            }
+        }
+    }
+
+    async fn thumbnail(
+        &self,
+        amp: &AmpClient<KeyringStore>,
+        url: &str,
+        target_px: u32,
+    ) -> Option<(am_ui::DecodedRgbaImage, Option<PalettePair>)> {
+        let slot = self.download_slot(url);
+        let decode = move |bytes: Arc<Vec<u8>>| {
+            tokio::task::spawn_blocking(move || {
+                let tint = matches!(
+                    target_px,
+                    am_ui::COLLECTION_ARTWORK_PX | am_ui::ARTIST_HERO_THUMBNAIL_PX
+                );
+                decode_thumbnail_rgba_with_palette(&bytes, target_px, tint)
+            })
+        };
+        if let Some(bytes) = self.cached(url).await
+            && let Ok(Some(image)) = decode(Arc::new(bytes)).await
+        {
+            return Some(image);
+        }
+        // Missing or undecodable disk entry. Fetch one fresh copy for all sizes.
+        decode(self.download(amp, url, &slot).await?)
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
 #[cfg(feature = "online")]
 fn spawn_artwork_thumbnail_task(
     amp: Arc<AmpClient<KeyringStore>>,
-    cache_store: Option<Arc<XdgCacheStore>>,
+    sources: Arc<ArtworkSources>,
     url: String,
     target_px: u32,
-    in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
-    sem: Arc<tokio::sync::Semaphore>,
     ui_tx: async_channel::Sender<UiUpdate>,
 ) {
-    let trimmed = url.trim().to_string();
-    if trimmed.is_empty() {
-        return;
-    }
-    let cache_key = format!("{target_px}:{trimmed}");
-    if !in_flight
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(cache_key.clone())
-    {
-        return;
-    }
     tokio::spawn(async move {
-        let _permit = sem.acquire_owned().await;
-        if let Some(art) =
-            load_detail_artwork(&amp, cache_store.as_ref(), &trimmed, target_px).await
-        {
-            let _ = ui_tx.send(UiUpdate::ThumbnailDecoded(art)).await;
-        } else {
-            let _ = ui_tx
-                .send(UiUpdate::ThumbnailFailed {
-                    url: trimmed,
-                    target_px,
-                })
-                .await;
-        }
-        in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&cache_key);
+        let update = match sources.thumbnail(&amp, &url, target_px).await {
+            Some((image, palette)) => UiUpdate::ThumbnailDecoded(DetailArtwork {
+                url,
+                target_px,
+                image,
+                palette,
+            }),
+            None => UiUpdate::ThumbnailFailed { url, target_px },
+        };
+        let _ = ui_tx.send(update).await;
     });
-}
-
-#[cfg(feature = "online")]
-async fn load_detail_artwork(
-    amp: &AmpClient<KeyringStore>,
-    cache_store: Option<&Arc<XdgCacheStore>>,
-    url: &str,
-    target_px: u32,
-) -> Option<DetailArtwork> {
-    load_artwork_sizes(amp, cache_store, url, &[target_px])
-        .await?
-        .pop()
-}
-
-#[cfg(feature = "online")]
-async fn load_artwork_sizes(
-    amp: &AmpClient<KeyringStore>,
-    cache_store: Option<&Arc<XdgCacheStore>>,
-    url: &str,
-    sizes: &[u32],
-) -> Option<Vec<DetailArtwork>> {
-    let url = url.trim();
-    if url.is_empty() {
-        return None;
-    }
-    let decode_size = |size: u32| {
-        if size == am_ui::ARTIST_BLUR_THUMBNAIL_PX {
-            size
-        } else {
-            size.clamp(160, 800)
-        }
-    };
-    let cache_size = sizes.iter().copied().map(decode_size).max()?;
-    let cache_key = format!("v3:{cache_size}:{url}");
-    let decode = {
-        let sizes = sizes.to_vec();
-        let url = url.to_owned();
-        move |bytes: &[u8]| {
-            sizes
-                .iter()
-                .map(|&size| {
-                    let pixels =
-                        decode_thumbnail_rgba_with_palette(bytes, decode_size(size), size >= 600)?;
-                    Some(DetailArtwork::new(&url, size, pixels))
-                })
-                .collect::<Option<Vec<_>>>()
-        }
-    };
-    if let Some(store) = cache_store {
-        let (store, key, decode) = (Arc::clone(store), cache_key.clone(), decode.clone());
-        if let Ok(Some(result)) = tokio::task::spawn_blocking(move || {
-            let (bytes, _) = store.read_artwork(&key)?;
-            decode(&bytes)
-        })
-        .await
-        {
-            return Some(result);
-        }
-    }
-    let bytes = match amp.download_bytes(url).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            warn!("Artwork download failed for {}", sanitize_url_for_log(url));
-            return None;
-        }
-    };
-    let store = cache_store.cloned();
-    tokio::task::spawn_blocking(move || {
-        let result = decode(&bytes)?;
-        if let Some(store) = store {
-            let _ = store.write_artwork(&cache_key, &bytes);
-        }
-        Some(result)
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 #[cfg(feature = "online")]

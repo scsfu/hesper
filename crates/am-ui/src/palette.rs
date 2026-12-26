@@ -22,6 +22,7 @@ pub const LANG_CLASS_ZH: &str = "hesper-lang-zh";
 pub const LANG_CLASS_EN: &str = "hesper-lang-en";
 
 const MAX_QUANTIZE_DIMENSION: u32 = 128;
+const MAX_THUMBNAIL_PX: u32 = 800;
 
 /// 封面解码或色板提取错误。
 #[derive(Debug, thiserror::Error)]
@@ -141,7 +142,7 @@ pub fn decode_thumbnail_rgba_with_palette(
     target_px: u32,
     extract_palette: bool,
 ) -> Option<(DecodedRgbaImage, Option<PalettePair>)> {
-    let size = target_px.clamp(16, 800);
+    let size = target_px.clamp(16, MAX_THUMBNAIL_PX);
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -157,7 +158,7 @@ pub fn decode_thumbnail_rgba_with_palette(
     } else {
         decoded.resize(size, size, image::imageops::FilterType::CatmullRom)
     };
-    let rgba = resized.to_rgba8();
+    let rgba = resized.into_rgba8();
     let rgba = if size == crate::ARTIST_BLUR_THUMBNAIL_PX {
         image::imageops::blur(&rgba, 1.8)
     } else {
@@ -241,7 +242,7 @@ fn extract_theme(decoded: &DynamicImage) -> Result<PalettePair, PaletteError> {
     }
 
     let downscaled = decoded.thumbnail(MAX_QUANTIZE_DIMENSION, MAX_QUANTIZE_DIMENSION);
-    let rgba = downscaled.to_rgba8();
+    let rgba = downscaled.into_rgba8();
     if rgba.width() == 0 || rgba.height() == 0 {
         return Err(PaletteError::EmptyImage);
     }
@@ -628,6 +629,24 @@ mod tests {
         img.write_to(&mut buf, ImageFormat::Png)
             .expect("encode synthetic png");
         buf.into_inner()
+    }
+
+    #[test]
+    fn thumbnail_preserves_source_crop_and_caps_rgba_allocation() {
+        for (w, h, target, expected) in [
+            (500, 500, 384, (384, 384)),
+            (640, 360, 640, (640, 360)),
+            (800, 459, 704, (704, 404)),
+            (64, 64, 128, (64, 64)),
+            (960, 540, crate::ARTIST_HERO_THUMBNAIL_PX, (800, 450)),
+        ] {
+            let encoded = make_synthetic_png(w, h, [255; 4], [0, 0, 0, 255]);
+            let (image, palette) =
+                decode_thumbnail_rgba_with_palette(&encoded, target, false).unwrap();
+            assert_eq!((image.width, image.height), expected);
+            assert_eq!(image.pixels.len(), (expected.0 * expected.1 * 4) as usize);
+            assert!(palette.is_none());
+        }
     }
 
     #[test]
