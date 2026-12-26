@@ -1827,13 +1827,15 @@ mod tests {
                 [bar.quality_menu_button(), page.quality_badge_button()].map(|button| {
                     let color = button.first_child().unwrap().color();
                     assert_eq!(color.alpha(), 1.0);
-                    if button.has_css_class("hesper-quality-warning")
-                        || button.has_css_class("hesper-quality-error")
-                    {
-                        let row = button.child().unwrap();
-                        assert_eq!(row.color(), color);
-                        assert_eq!(row.first_child().unwrap().color(), color);
-                        assert_eq!(row.last_child().unwrap().color(), color);
+                    let mut foreground = color;
+                    if button == page.quality_badge_button() {
+                        foreground.set_alpha(0.60);
+                        assert_eq!(page.imp().quality_label_a.color(), foreground);
+                        assert_eq!(page.imp().quality_label_b.color(), foreground);
+                        assert_eq!(page.imp().quality_icon.color(), foreground);
+                    } else {
+                        assert_eq!(bar.imp().badge_label.color(), foreground);
+                        assert_eq!(bar.imp().quality_icon.color(), foreground);
                     }
                     let [r, g, b] = [color.red(), color.green(), color.blue()]
                         .map(|c| (c * 255.0).round() as u8);

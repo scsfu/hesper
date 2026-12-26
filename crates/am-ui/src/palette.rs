@@ -769,58 +769,75 @@ mod tests {
     }
 
     #[test]
-    fn quality_badges_render_normal_and_status_outlines_and_fills() {
+    fn quality_badges_render_independent_outlines_fills_and_foregrounds() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let css = DynamicCssManager::new();
             let palette = palette_pair_from_seed(Rgb::new(118, 108, 42), &[]).light;
-            // Sample both endpoints without waiting on the 120ms transition.
+            // Paint the row's foreground as a solid strip to avoid glyph antialiasing.
             let rules = generate_palette_css(&palette)
-                + ".hesper-window menubutton > button { transition: none; }";
+                + ".hesper-window menubutton > button { transition: none; }
+                   .ink-sample { background-color: currentColor; }";
             css.provider.load_from_string(&rules);
             let badge = gtk::MenuButton::new();
             badge.set_popover(Some(&gtk::Popover::new()));
-            // Sample the straight top border and the fill immediately below it.
-            badge.set_child(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.add_css_class("ink-sample");
+            row.set_hexpand(true);
+            row.set_valign(gtk::Align::Center);
+            row.set_height_request(4);
+            badge.set_child(Some(&row));
             let win = gtk::Window::builder().child(&badge).build();
             win.add_css_class("hesper-window");
             win.present();
             let button = badge.first_child().unwrap();
             let sample = || {
-                button.queue_draw();
+                row.queue_draw();
                 let snapshot = gtk::Snapshot::new();
                 badge.snapshot_child(&button, &snapshot);
+                let bounds = button.compute_bounds(&badge).unwrap();
                 let mut image =
-                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 2).unwrap();
+                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, badge.height())
+                        .unwrap();
                 {
                     let cr = gtk::cairo::Context::new(&image).unwrap();
-                    let bounds = button.compute_bounds(&badge).unwrap();
                     cr.translate(-f64::from(bounds.center().x()), -f64::from(bounds.y()));
                     snapshot.to_node().unwrap().draw(&cr);
                 }
                 let data = image.data().unwrap();
                 let pixels = data.as_chunks::<4>().0;
-                [0, 1].map(|i| u32::from_ne_bytes(pixels[i]).to_be_bytes())
+                [0, 1, bounds.height() as usize / 2]
+                    .map(|i| u32::from_ne_bytes(pixels[i]).to_be_bytes())
             };
-            for surface in ["hesper-quality-button", "hesper-lyrics-quality-badge"] {
+            for (surface, alpha) in [
+                ("hesper-quality-button", 1.0),
+                ("hesper-lyrics-quality-badge", 0.60),
+            ] {
                 for tone in ["neutral", "ok", "warning", "error"] {
                     badge.set_css_classes(&["flat", surface, &format!("hesper-quality-{tone}")]);
                     badge.allocate(80, 32, -1, None);
                     button.unset_state_flags(gtk::StateFlags::PRELIGHT);
-                    let [border, idle] = sample();
+                    let [border, idle, foreground] = sample();
                     button.set_state_flags(gtk::StateFlags::PRELIGHT, false);
-                    let [highlight, hover] = sample();
+                    let [highlight, hover, hover_foreground] = sample();
                     let ink = button.color();
                     let alpha_byte = |alpha: f32| (alpha * 255.0).round() as u8;
                     let case = format!(
                         "{surface} {tone} idle {border:?}/{idle:?} hover {highlight:?}/{hover:?}"
                     );
                     assert_eq!(idle, [0; 4], "{case}");
-                    // The state layer stops at the inside edge of the outline.
-                    for ([a, r, g, b], expected) in
-                        [(border, 0.30), (highlight, 0.60), (hover, 0.04)]
-                    {
-                        assert!(a.abs_diff(alpha_byte(expected)) <= 1, "{case}");
+                    // The hover fill sits under the foreground and stops inside the outline.
+                    for ([a, r, g, b], expected) in [
+                        (border, 0.30),
+                        (highlight, 0.60),
+                        (hover, 0.04),
+                        (foreground, alpha),
+                        (hover_foreground, alpha + (1.0 - alpha) * 0.04),
+                    ] {
+                        assert!(
+                            a.abs_diff(alpha_byte(expected)) <= 1,
+                            "{case}: {a} vs {expected}"
+                        );
                         let rgb = [ink.red(), ink.green(), ink.blue()];
                         for (channel, color) in [r, g, b].into_iter().zip(rgb) {
                             assert!(

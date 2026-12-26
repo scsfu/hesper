@@ -1581,8 +1581,7 @@ menubutton.hesper-quality-error > button {
   --quality-outline: currentColor;
 }
 
-menubutton.hesper-lyrics-quality-badge.hesper-quality-neutral > button > box,
-menubutton.hesper-lyrics-quality-badge.hesper-quality-ok > button > box {
+menubutton.hesper-lyrics-quality-badge > button > box {
   color: alpha(currentColor, 0.60);
 }
 
