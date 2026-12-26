@@ -10815,8 +10815,38 @@ mod tests {
         crate::run_gtk_test(check_window_and_dialogs_mount_contract_and_bindings);
     }
 
+    fn assert_single_line_zh_description(page: &adw::StatusPage) {
+        fn find_description(widget: &gtk::Widget, text: &str) -> Option<gtk::Label> {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>()
+                && label.label() == text
+            {
+                return Some(label.clone());
+            }
+            std::iter::successors(widget.first_child(), WidgetExt::next_sibling)
+                .find_map(|child| find_description(&child, text))
+        }
+
+        let description = page.description().unwrap();
+        let zh = am_core::translate_ui_markup(&description, am_core::ResolvedLanguage::ZhCn)
+            .expect("Chinese status page description");
+        // Measure inactive stack pages with the native StatusPage clamp and padding.
+        let probe = adw::StatusPage::new();
+        probe.set_description(Some(&zh));
+        let width = if page.has_css_class("compact") {
+            probe.add_css_class("compact");
+            300
+        } else {
+            500
+        };
+        let height = probe.measure(gtk::Orientation::Vertical, width).1;
+        probe.allocate(width, height, -1, None);
+        let label = find_description(probe.upcast_ref(), &zh).expect("status description label");
+        assert_eq!(label.layout().line_count(), 1, "{zh}");
+        assert!(!label.layout().is_ellipsized(), "{zh}");
+    }
+
     #[test]
-    fn status_pages_only_offer_the_relevant_primary_action() {
+    fn status_pages_keep_short_chinese_descriptions_and_relevant_actions() {
         crate::run_gtk_test(|| {
             let app = adw::Application::builder()
                 .application_id("io.github.scsfu.HesperStatusPageTest")
@@ -10851,11 +10881,7 @@ mod tests {
                 assert_eq!(button.halign(), gtk::Align::Center);
                 assert!(button.has_css_class("suggested-action") && button.has_css_class("pill"));
                 assert!(!button.gets_focus_on_click());
-                let description = page.description().unwrap();
-                assert!(
-                    am_core::translate_ui_markup(&description, am_core::ResolvedLanguage::ZhCn)
-                        .is_some()
-                );
+                assert_single_line_zh_description(&page);
             }
             assert_eq!(
                 status(&imp.radio_stack, "empty").icon_name().as_deref(),
@@ -10877,7 +10903,12 @@ mod tests {
             ] {
                 let page = status(stack, "empty");
                 assert!(page.child().is_none(), "{}", page.title());
+                assert_single_line_zh_description(&page);
             }
+            assert_single_line_zh_description(&status(&imp.search_results_stack, "error"));
+            assert_single_line_zh_description(&imp.artist_empty_content_status);
+            win.present_empty_favorite_songs();
+            assert_single_line_zh_description(&imp.collection_empty_status);
             let rx = win.action_receiver();
             while rx.try_recv().is_ok() {}
             imp.home_refresh_btn.emit_clicked();
