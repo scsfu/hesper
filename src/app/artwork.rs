@@ -468,24 +468,62 @@ pub(super) fn spawn_artwork_task(
 #[cfg(feature = "online")]
 pub(super) fn spawn_motion_task(
     request: am_ui::window::MotionRequest,
+    amp: Option<Arc<AmpClient<KeyringStore>>>,
+    storefront: String,
+    album_id: Option<String>,
+    cached_url: Option<String>,
     store: Option<Arc<XdgCacheStore>>,
     ui_tx: async_channel::Sender<UiUpdate>,
 ) {
     static DECODER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     tokio::spawn(async move {
-        let am_ui::window::MotionRequest {
-            url,
-            artist,
+        use am_ui::window::{MotionRequest, MotionSource};
+        let MotionRequest {
+            source,
             cancel,
             frames,
         } = request;
+        let page = match &source {
+            MotionSource::Artist(_) => "artist",
+            MotionSource::Album(_) => "album",
+            MotionSource::Lyrics { .. } => "lyrics",
+        };
+        tracing::debug!(page, "spawn_motion_task started");
+        let artist = matches!(source, MotionSource::Artist(_));
+        let url = match source {
+            MotionSource::Artist(url) | MotionSource::Album(url) => url,
+            MotionSource::Lyrics { track_id } => {
+                if let Some(url) = cached_url {
+                    url
+                } else if let Some(amp) = amp {
+                    tokio::select! {
+                        biased;
+                        _ = frames.closed() => return,
+                        result = amp.fetch_album_motion_artwork(&storefront, &track_id, album_id.as_deref()) => match result {
+                            Ok(Some(url)) => url,
+                            Ok(None) => {
+                                tracing::debug!(page, "no album editorialVideo, using static artwork");
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::debug!(page, "album lookup failed, using static artwork");
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    tracing::debug!(page, "AMP unavailable, using static artwork");
+                    return;
+                }
+            }
+        };
         let data = tokio::select! {
             biased;
             _ = frames.closed() => return,
             result = am_api::motion::load_motion_video(&url) => match result {
                 Ok(bytes) => bytes,
                 Err(err) => {
-                    tracing::debug!("动态封面回退至静态图: {err}");
+                    tracing::debug!(page, error = %err, "motion download failed, using static artwork");
                     return;
                 }
             }
@@ -495,6 +533,7 @@ pub(super) fn spawn_motion_task(
             _ = frames.closed() => return,
             Ok(permit) = DECODER.acquire() => permit,
         };
+        tracing::debug!(page, "motion decoder started");
         let worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             am_audio::decode_motion(data, cancel, |frame| {
@@ -511,10 +550,14 @@ pub(super) fn spawn_motion_task(
             })
         });
         push_cache_summary(store.as_ref(), &ui_tx).await;
-        if let Ok(Err(err)) = worker.await {
-            tracing::debug!("动态封面解码失败，回退至静态图: {err}");
-            am_api::motion::evict_motion_video(&url).await;
-            push_cache_summary(store.as_ref(), &ui_tx).await;
+        match worker.await {
+            Ok(Ok(())) => return,
+            Ok(Err(err)) => {
+                tracing::debug!(page, error = %err, "motion decode failed, using static artwork")
+            }
+            Err(_) => tracing::debug!(page, "motion worker stopped, using static artwork"),
         }
+        am_api::motion::evict_motion_video(&url).await;
+        push_cache_summary(store.as_ref(), &ui_tx).await;
     });
 }

@@ -6,6 +6,9 @@ impl HesperWindow {
         let imp = self.imp();
         let has_manual = tracks.iter().any(|track| !track.is_autoplay);
         let has_autoplay = tracks.iter().any(|track| track.is_autoplay);
+        if tracks.is_empty() {
+            self.bind_lyrics_motion(None);
+        }
         imp.queue_count.set(tracks.len());
         imp.queue_has_manual.set(has_manual);
         imp.queue_has_autoplay.set(has_autoplay);

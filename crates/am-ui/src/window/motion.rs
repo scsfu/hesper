@@ -1,4 +1,4 @@
-//! 详情页共用一个视频槽位。每次绑定独立的有界通道，旧任务不能覆盖新页面。
+//! 详情页和全屏歌词共用一个视频槽位。每次绑定独立的有界通道，旧任务不能覆盖新页面。
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,6 +18,13 @@ mod paintable {
     impl ObjectImpl for MotionPaintable {}
 
     impl gdk::subclass::prelude::PaintableImpl for MotionPaintable {
+        fn current_image(&self) -> gdk::Paintable {
+            self.0
+                .borrow()
+                .clone()
+                .map_or_else(|| self.parent_current_image(), |t| t.upcast())
+        }
+
         fn intrinsic_width(&self) -> i32 {
             self.0.borrow().as_ref().map_or(0, |t| t.width())
         }
@@ -56,9 +63,16 @@ impl MotionPaintable {
     }
 }
 
+/// 详情页已知视频地址，歌词页按当前曲目按需解析专辑，避免后台播放时请求视频。
+#[derive(Clone, PartialEq, Eq)]
+pub enum MotionSource {
+    Artist(String),
+    Album(String),
+    Lyrics { track_id: String },
+}
+
 pub struct MotionRequest {
-    pub url: String,
-    pub artist: bool,
+    pub source: MotionSource,
     pub cancel: Arc<AtomicBool>,
     pub frames: async_channel::Sender<MotionVideoFrame>,
 }
@@ -118,16 +132,18 @@ fn memory_texture(width: i32, height: i32, stride: usize, rgba: Vec<u8>) -> gdk:
 pub(super) struct MotionArtwork {
     album: RefCell<Option<String>>,
     artist: RefCell<Option<String>>,
+    // 只跟随 TrackSelected，切歌时先到的旧播放快照不能重启上一首视频。
+    lyrics_track: RefCell<Option<String>>,
     loader: OnceCell<Box<dyn Fn(MotionRequest)>>,
     enabled: Cell<bool>,
     power: OnceCell<gio::PowerProfileMonitor>,
     active: RefCell<Option<Playback>>,
+    blocked: Cell<Option<&'static str>>,
     pub(super) luminance: RefCell<Option<(ArtworkLuminance, ArtworkLuminance)>>,
 }
 
 struct Playback {
-    artist: bool,
-    url: String,
+    source: MotionSource,
     cancel: Arc<AtomicBool>,
     frames: async_channel::Receiver<MotionVideoFrame>,
     tick: Option<gtk::TickCallbackId>,
@@ -164,7 +180,11 @@ impl HesperWindow {
             let sync = sync.clone();
             stack.connect_visible_child_notify(move |_| sync());
         }
-        for frame in [&*imp.collection_artwork, &*imp.artist_artwork] {
+        for frame in [
+            &*imp.collection_artwork,
+            &*imp.artist_artwork,
+            imp.lyrics_page.cover_frame(),
+        ] {
             let sync = sync.clone();
             frame.connect_unmap(move |_| sync());
         }
@@ -200,69 +220,115 @@ impl HesperWindow {
         self.sync_motion_artwork();
     }
 
-    fn motion_target(&self) -> Option<(bool, String)> {
+    pub(super) fn bind_lyrics_motion(&self, track_id: Option<&str>) {
+        let track_id = track_id.filter(|id| !am_core::is_live_track_id(id));
+        self.imp()
+            .motion
+            .lyrics_track
+            .replace(track_id.map(str::to_owned));
+        self.sync_motion_artwork();
+    }
+
+    fn motion_target(&self) -> Result<MotionSource, &'static str> {
         let imp = self.imp();
         let motion = &imp.motion;
-        if !motion.enabled.get()
-            || !self.is_mapped()
-            || imp.root_view_stack.visible_child_name().as_deref() != Some("main")
-            || !self.settings().is_gtk_enable_animations()
-            || motion.power.get()?.is_power_saver_enabled()
-            || self
-                .surface()
-                .and_downcast::<gdk::Toplevel>()?
-                .state()
-                .intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
-        {
-            return None;
+        if !motion.enabled.get() {
+            return Err("disabled");
         }
-        let (artist, stack, frame, url) = match imp.content_stack.visible_child_name()?.as_str() {
-            "artist" => (true, &imp.artist_stack, &imp.artist_artwork, &motion.artist),
-            "collection" => (
-                false,
+        if !self.is_mapped() {
+            return Err("window unmapped");
+        }
+        if !self.settings().is_gtk_enable_animations() {
+            return Err("animations disabled");
+        }
+        if motion
+            .power
+            .get()
+            .ok_or("power monitor unavailable")?
+            .is_power_saver_enabled()
+        {
+            return Err("power saver");
+        }
+        if self
+            .surface()
+            .and_downcast::<gdk::Toplevel>()
+            .ok_or("no surface")?
+            .state()
+            .intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
+        {
+            return Err("window inactive");
+        }
+        match imp.root_view_stack.visible_child_name().as_deref() {
+            Some("lyrics") => {
+                if !thumbnails::in_viewport(imp.lyrics_page.cover_frame(), 0.0) {
+                    return Err("lyrics cover hidden");
+                }
+                let track_id = motion
+                    .lyrics_track
+                    .borrow()
+                    .clone()
+                    .ok_or("no album track")?;
+                return Ok(MotionSource::Lyrics { track_id });
+            }
+            Some("main") => {}
+            _ => return Err("inactive page"),
+        }
+        let (stack, frame, source) = match imp.content_stack.visible_child_name().as_deref() {
+            Some("artist") => (
+                &imp.artist_stack,
+                &imp.artist_artwork,
+                motion.artist.borrow().clone().map(MotionSource::Artist),
+            ),
+            Some("collection") => (
                 &imp.collection_stack,
                 &imp.collection_artwork,
-                &motion.album,
+                motion.album.borrow().clone().map(MotionSource::Album),
             ),
-            _ => return None,
+            _ => return Err("no detail page"),
         };
-        if stack.visible_child_name().as_deref() != Some("loaded")
-            || !thumbnails::in_viewport(frame, 0.0)
-        {
-            return None;
+        if stack.visible_child_name().as_deref() != Some("loaded") {
+            return Err("detail not loaded");
         }
-        Some((artist, url.borrow().clone()?))
+        if !thumbnails::in_viewport(frame, 0.0) {
+            return Err("cover outside viewport");
+        }
+        source.ok_or("no editorialVideo")
     }
 
     pub(super) fn sync_motion_artwork(&self) {
-        let motion = &self.imp().motion;
+        let imp = self.imp();
+        let motion = &imp.motion;
         let Some(loader) = motion.loader.get() else {
             return;
         };
         let target = self.motion_target();
-        if motion.active.borrow().as_ref().map(|p| (p.artist, &p.url))
-            == target.as_ref().map(|(artist, url)| (*artist, url))
+        // 缩略图会在滚动期间逐帧刷新，只记录门控变化。
+        let blocked = target.as_ref().err().copied();
+        if motion.blocked.replace(blocked) != blocked
+            && let Some(reason) = blocked
         {
+            tracing::debug!(reason, page = ?imp.root_view_stack.visible_child_name(),
+                detail = ?imp.content_stack.visible_child_name(), "motion_target blocked");
+        }
+        let target = target.ok();
+        if motion.active.borrow().as_ref().map(|p| &p.source) == target.as_ref() {
             return;
         }
         if let Some(old) = motion.active.take() {
-            let artist = old.artist;
+            self.restore_poster(&old.source);
             drop(old);
-            self.restore_poster(artist);
         }
-        let Some((artist, url)) = target else { return };
+        let Some(source) = target else { return };
         let (tx, frames) = async_channel::bounded(2);
         let cancel = Arc::new(AtomicBool::new(false));
         motion.active.replace(Some(Playback {
-            artist,
-            url: url.clone(),
+            source: source.clone(),
             cancel: cancel.clone(),
             frames: frames.clone(),
             tick: None,
         }));
         loader(MotionRequest {
-            url,
-            artist,
+            source: source.clone(),
             cancel: cancel.clone(),
             frames: tx,
         });
@@ -277,26 +343,33 @@ impl HesperWindow {
                 return;
             }
             if let Some(win) = weak.upgrade() {
-                win.start_motion_ticks(artist, frames, first);
+                win.start_motion_ticks(source, frames, first);
             }
         });
     }
 
-    fn restore_poster(&self, artist: bool) {
+    fn motion_frame(&self, source: &MotionSource) -> &HesperArtworkFrame {
         let imp = self.imp();
-        if artist {
-            imp.artist_artwork.set_motion(None);
+        match source {
+            MotionSource::Artist(_) => &imp.artist_artwork,
+            MotionSource::Album(_) => &imp.collection_artwork,
+            MotionSource::Lyrics { .. } => imp.lyrics_page.cover_frame(),
+        }
+    }
+
+    fn restore_poster(&self, source: &MotionSource) {
+        self.motion_frame(source).set_motion(None);
+        if matches!(source, MotionSource::Artist(_)) {
+            let imp = self.imp();
             imp.artist_blurred_artwork.set_motion(None);
             imp.motion.luminance.take();
             self.sync_content_header_foreground();
-        } else {
-            imp.collection_artwork.set_motion(None);
         }
     }
 
     fn start_motion_ticks(
         &self,
-        artist: bool,
+        source: MotionSource,
         frames: async_channel::Receiver<MotionVideoFrame>,
         first: MotionVideoFrame,
     ) {
@@ -318,7 +391,7 @@ impl HesperWindow {
                         if let Some(session) = win.imp().motion.active.borrow_mut().as_mut() {
                             session.tick.take();
                         }
-                        win.restore_poster(artist);
+                        win.restore_poster(&source);
                         return glib::ControlFlow::Break;
                     }
                 };
@@ -330,13 +403,11 @@ impl HesperWindow {
             }
             if let Some(frame) = due {
                 let imp = win.imp();
+                sharp.present(win.motion_frame(&source), frame.texture);
                 if let Some((texture, a, b)) = frame.hero {
-                    sharp.present(&imp.artist_artwork, frame.texture);
                     blur.present(&imp.artist_blurred_artwork, texture);
                     imp.motion.luminance.replace(Some((a, b)));
                     win.sync_content_header_foreground();
-                } else {
-                    sharp.present(&imp.collection_artwork, frame.texture);
                 }
             }
             glib::ControlFlow::Continue
@@ -365,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn motion_tracks_visible_detail_and_restores_late_poster() {
+    fn motion_shares_one_slot_across_artist_album_and_lyrics_and_restores_posters() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let app = adw::Application::builder()
@@ -397,7 +468,7 @@ mod tests {
             }
             wait_until(|| !rx.is_empty());
             let artist = rx.try_recv().unwrap();
-            assert!(artist.artist);
+            assert!(matches!(artist.source, MotionSource::Artist(_)));
             let frame = |is_artist| {
                 MotionVideoFrame::new(Duration::ZERO, 16, 9, 64, vec![255; 16 * 9 * 4], is_artist)
             };
@@ -441,8 +512,65 @@ mod tests {
             );
             wait_until(|| !rx.is_empty());
             let album = rx.try_recv().unwrap();
-            assert!(!album.artist);
-            imp.collection_artwork.set_texture(Some(&poster));
+            assert!(matches!(album.source, MotionSource::Album(_)));
+            win.set_artwork_thumbnail("poster.jpg", COLLECTION_ARTWORK_PX, &poster);
+            album.frames.try_send(frame(false)).unwrap();
+            wait_until(|| {
+                current(&imp.collection_artwork).is_some_and(|p| p.is::<MotionPaintable>())
+            });
+            // 详情与歌词即使属于同一专辑也不能共享正在显示的画面。
+            win.set_active_track_id(Some("100"));
+            win.set_artwork_texture(Some(&poster));
+            let lyrics = imp.lyrics_page.cover_frame();
+            let bar = imp.player_bar.artwork_frame();
+            let static_poster = Some(poster.clone().upcast::<gdk::Paintable>());
+            win.set_lyrics_open(true);
+            assert!(album.cancel.load(Ordering::Acquire) && album.frames.is_closed());
+            assert_eq!(current(&imp.collection_artwork), static_poster);
+            wait_until(|| !rx.is_empty());
+            let playing = rx.try_recv().unwrap();
+            assert!(
+                matches!(&playing.source, MotionSource::Lyrics { track_id } if track_id == "100")
+            );
+            assert_eq!(current(lyrics), static_poster);
+            playing.frames.try_send(frame(false)).unwrap();
+            wait_until(|| current(lyrics).is_some_and(|p| p.is::<MotionPaintable>()));
+            assert_eq!(current(bar), static_poster);
+            win.set_active_track_id(Some("100"));
+            assert!(rx.is_empty());
+            win.set_active_track_id(Some("101"));
+            assert!(playing.cancel.load(Ordering::Acquire) && playing.frames.is_closed());
+            assert_eq!(current(lyrics), static_poster);
+            let missing = rx.try_recv().unwrap();
+            assert!(
+                matches!(&missing.source, MotionSource::Lyrics { track_id } if track_id == "101")
+            );
+            // 无视频时关闭发送端，不应在缩略图刷新时重复查找或移除静态图。
+            drop(missing);
+            win.refresh_thumbnails();
+            assert!(rx.is_empty());
+            assert_eq!(current(lyrics), static_poster);
+            win.set_active_track_id(Some("live:station"));
+            assert!(rx.is_empty());
+            win.set_motion_artwork(false);
+            win.set_active_track_id(Some("102"));
+            assert!(rx.is_empty());
+            win.set_motion_artwork(true);
+            let last = rx.try_recv().unwrap();
+            last.frames.try_send(frame(false)).unwrap();
+            wait_until(|| current(lyrics).is_some_and(|p| p.is::<MotionPaintable>()));
+            // 等到整个主视图卸载，返回的第一帧也必须有封面。
+            wait_until(|| !imp.collection_artwork.is_mapped());
+            win.refresh_thumbnails();
+            assert_eq!(current(&imp.collection_artwork), static_poster);
+            win.set_lyrics_open(false);
+            assert!(last.cancel.load(Ordering::Acquire) && last.frames.is_closed());
+            assert_eq!(current(lyrics), static_poster);
+            assert_eq!(current(bar), static_poster);
+            wait_until(|| !rx.is_empty());
+            let album = rx.try_recv().unwrap();
+            assert!(matches!(album.source, MotionSource::Album(_)));
+            assert_eq!(current(&imp.collection_artwork), static_poster);
             album.frames.try_send(frame(false)).unwrap();
             wait_until(|| {
                 current(&imp.collection_artwork).is_some_and(|p| p.is::<MotionPaintable>())

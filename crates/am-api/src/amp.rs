@@ -664,6 +664,36 @@ impl<S: SecretStorage> AmpClient<S> {
         parse_account_status_json(&json)
     }
 
+    /// 仅取歌词页需要的专辑视频，不分页加载曲目、艺人或资料库状态。
+    pub async fn fetch_album_motion_artwork(
+        &self,
+        storefront: &str,
+        track_id: &str,
+        album_id: Option<&str>,
+    ) -> Result<Option<String>, AmpError> {
+        let sf = normalize_storefront(storefront);
+        let album_id =
+            match album_id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
+                Some(id) => id.to_owned(),
+                None => {
+                    // 恢复的播放队列和部分资料库歌曲没有目录专辑 ID。
+                    let song_id = self.resolve_catalog_song_id(track_id).await?;
+                    let Some(id) = self.fetch_catalog_song(sf, &song_id).await?.album_id else {
+                        return Ok(None);
+                    };
+                    id
+                }
+            };
+        let url = format!(
+            "{}/v1/catalog/{sf}/albums/{album_id}?extend=editorialVideo&platform=web",
+            self.base_url
+        );
+        let json = self.get_json_with_auth(&url, false).await?;
+        Ok(json.pointer("/data/0").and_then(|item| {
+            parse_album_detail(&json, resolve_map_node(&json, item), false).motion_artwork_url
+        }))
+    }
+
     /// 查询曲目详情（含 `audioTraits`、`extendedAssetUrls.enhancedHls` 与 `previews`）。
     /// 不强制要求已登录 `media-user-token`（未登录时仍可用公开 `developer-token` 拉取试听）。
     pub async fn fetch_catalog_song(
@@ -1346,6 +1376,15 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(tracks)
     }
 
+    fn catalog_artist_detail_url(&self, sf: &str, id: &str, include_top_songs: bool) -> String {
+        let top_songs = if include_top_songs { "top-songs," } else { "" };
+        let lang = amp_locale_tag();
+        format!(
+            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,{top_songs}full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,editorialVideo,artistBio&l={lang}&platform=web",
+            self.base_url
+        )
+    }
+
     /// 获取艺人资料库专辑和目录详情分区。
     pub async fn fetch_artist_detail(
         &self,
@@ -1354,7 +1393,6 @@ impl<S: SecretStorage> AmpClient<S> {
         catalog_artist_id: Option<&str>,
     ) -> Result<ArtistDetail, AmpError> {
         let sf = normalize_storefront(storefront);
-        let lang = amp_locale_tag();
         let library_artist_id = library_artist_id.map(str::trim).filter(|s| !s.is_empty());
         let mut cat_id = catalog_artist_id
             .map(str::trim)
@@ -1370,10 +1408,7 @@ impl<S: SecretStorage> AmpClient<S> {
         }
         let cid = cat_id
             .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
-        let cat_url = format!(
-            "{}/v1/catalog/{sf}/artists/{cid}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,editorialVideo,artistBio&l={lang}",
-            self.base_url
-        );
+        let cat_url = self.catalog_artist_detail_url(sf, &cid, true);
         let (cat_json, library_albums) =
             tokio::join!(self.get_json_with_auth(&cat_url, false), async {
                 let mapped_library_id = if library_artist_id.is_none()
@@ -3504,12 +3539,7 @@ fn parse_catalog_artist_summary(item: &Value) -> Option<LibraryArtistSummary> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let artwork_url = attrs
-        .get("artwork")
-        .and_then(|_| {
-            non_empty_str(attrs.pointer("/artwork/url")).and_then(|u| format_artwork_url(u, 600))
-        })
-        .or_else(|| extract_best_artwork_url(attrs));
+    let artwork_url = extract_best_artwork_url(attrs);
     Some(LibraryArtistSummary {
         id: id.clone(),
         catalog_id: Some(id),
@@ -3542,12 +3572,7 @@ fn parse_collection_summary(
             .unwrap_or("Apple Music Playlist")
             .to_string(),
     };
-    let artwork_url = attrs
-        .get("artwork")
-        .and_then(|_| {
-            non_empty_str(attrs.pointer("/artwork/url")).and_then(|u| format_artwork_url(u, 600))
-        })
-        .or_else(|| extract_best_artwork_url(attrs));
+    let artwork_url = extract_best_artwork_url(attrs);
 
     Some(CatalogCollectionSummary {
         id,
@@ -3696,12 +3721,7 @@ pub fn parse_catalog_collection_json(
             .to_string(),
     };
     let description = extract_collection_description(attrs);
-    let artwork_url = attrs
-        .get("artwork")
-        .and_then(|_| {
-            non_empty_str(attrs.pointer("/artwork/url")).and_then(|u| format_artwork_url(u, 600))
-        })
-        .or_else(|| extract_best_artwork_url(attrs));
+    let artwork_url = extract_item_artwork_url(v, item, 600);
 
     let tracks = item
         .pointer("/relationships/tracks/data")
@@ -3942,12 +3962,7 @@ fn parse_song_node(root: &Value, item: &Value) -> Result<CatalogSong, AmpError> 
         .get("durationInMillis")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let artwork_url = attrs
-        .get("artwork")
-        .and_then(|_| {
-            non_empty_str(attrs.pointer("/artwork/url")).and_then(|u| format_artwork_url(u, 600))
-        })
-        .or_else(|| extract_best_artwork_url(attrs));
+    let artwork_url = extract_item_artwork_url(root, item, 600);
     let audio_traits = attrs
         .get("audioTraits")
         .and_then(Value::as_array)
@@ -4455,16 +4470,25 @@ pub fn parse_catalog_artist_detail_json(
         })
     });
 
+    let editorial_video = attrs.and_then(|attrs| attrs.get("editorialVideo"));
+    let motion_artwork_url = editorial_video
+        .and_then(|video| extract_editorial_video(video, MotionArtworkSlot::ArtistTall))
+        .map(|asset| asset.video_hls_url);
+    if motion_artwork_url.is_none() {
+        tracing::debug!(
+            artist_id = %id,
+            variants = editorial_video.and_then(serde_json::Value::as_object).map_or(0, |map| map.len()),
+            "artist_detail: no usable editorialVideo, using static artwork"
+        );
+    }
+
     Ok(ArtistDetail {
         id: id.clone(),
         catalog_id: Some(id),
         name,
         genre,
         artwork_url,
-        motion_artwork_url: attrs
-            .and_then(|attrs| attrs.get("editorialVideo"))
-            .and_then(|video| extract_editorial_video(video, MotionArtworkSlot::ArtistTall))
-            .map(|asset| asset.video_hls_url),
+        motion_artwork_url,
         artwork_focal_y_permille,
         biography,
         latest_release,
@@ -4511,20 +4535,41 @@ fn extract_editorial_artwork_template(attrs: &Value) -> Option<&str> {
 }
 
 fn extract_best_artwork_url(attrs: &Value) -> Option<String> {
-    if let Some(u) = non_empty_str(attrs.pointer("/editorialArtwork/staticDetailSquare/url")) {
-        return format_artwork_url(u, 600);
-    }
-    if let Some(art) = attrs.get("artwork")
-        && let Some(u) = non_empty_str(art.get("url"))
-    {
-        return if artwork_obj_is_square(art) {
-            format_artwork_url_crop(u, 600, 600, "bb")
-        } else {
-            format_artwork_url_crop(u, 600, 600, "cc")
-        };
-    }
-    let candidate = extract_editorial_artwork_template(attrs)?;
-    format_artwork_url_crop(candidate, 600, 600, "cc")
+    extract_square_artwork_url(Some(attrs), None, 600)
+}
+
+fn extract_square_artwork_url(
+    attrs: Option<&Value>,
+    catalog_attrs: Option<&Value>,
+    size_px: u32,
+) -> Option<String> {
+    let mut sources = [attrs, catalog_attrs].into_iter().flatten();
+    let mut standard = sources.clone().filter_map(|a| a.get("artwork"));
+    let render = |art: &Value, crop| {
+        format_artwork_url_crop(non_empty_str(art.get("url"))?, size_px, size_px, crop)
+    };
+
+    // 资料库与目录的标准方图均优先于动态封面的编辑首帧。只有横幅时先找专用方图，再居中裁剪。
+    standard
+        .clone()
+        .filter(|art| artwork_obj_is_square(art))
+        .find_map(|art| render(art, "bb"))
+        .or_else(|| {
+            sources
+                .clone()
+                .find_map(|a| render(a.pointer("/editorialArtwork/staticDetailSquare")?, "bb"))
+        })
+        .or_else(|| standard.find_map(|art| render(art, "cc")))
+        .or_else(|| {
+            sources.find_map(|a| {
+                format_artwork_url_crop(
+                    extract_editorial_artwork_template(a)?,
+                    size_px,
+                    size_px,
+                    "cc",
+                )
+            })
+        })
 }
 
 fn extract_category_artwork_url(attrs: &Value) -> Option<String> {
@@ -4613,44 +4658,7 @@ fn extract_item_artwork_url(root: &Value, item: &Value, size_px: u32) -> Option<
         .map(|c| resolve_map_node(root, c));
     let catalog_attrs = catalog_node.and_then(|c| c.get("attributes"));
 
-    // 1. 若自身 artwork 为正方形（或未标注宽高的普通曲目/专辑封面），严格使用不裁切的 bb 完整方图
-    if let Some(art) = attrs.and_then(|a| a.get("artwork"))
-        && let Some(u) = non_empty_str(art.get("url"))
-        && artwork_obj_is_square(art)
-    {
-        return format_artwork_url_crop(u, size_px, size_px, "bb");
-    }
-    // 2. 优先取官方专用正方形 editorialArtwork（3840x3840 staticDetailSquare），同样不裁切
-    if let Some(u) = attrs
-        .and_then(|a| non_empty_str(a.pointer("/editorialArtwork/staticDetailSquare/url")))
-        .or_else(|| {
-            catalog_attrs
-                .and_then(|a| non_empty_str(a.pointer("/editorialArtwork/staticDetailSquare/url")))
-        })
-    {
-        return format_artwork_url_crop(u, size_px, size_px, "bb");
-    }
-    // 3. 官方对 4320x1080 专辑/电台方卡使用 attrs.artwork + cc 居中取正方中心区（而非竖版 superHeroTall），对齐 Web 版 592x592cc
-    if let Some(art) = attrs.and_then(|a| a.get("artwork"))
-        && let Some(u) = non_empty_str(art.get("url"))
-    {
-        return format_artwork_url_crop(u, size_px, size_px, "cc");
-    }
-    // 4. 资料库条目回退至 catalog.artwork（正方形用 bb，横幅中心用 cc）
-    if let Some(art) = catalog_attrs.and_then(|a| a.get("artwork"))
-        && let Some(u) = non_empty_str(art.get("url"))
-    {
-        return if artwork_obj_is_square(art) {
-            format_artwork_url_crop(u, size_px, size_px, "bb")
-        } else {
-            format_artwork_url_crop(u, size_px, size_px, "cc")
-        };
-    }
-
-    let candidate = attrs
-        .and_then(extract_editorial_artwork_template)
-        .or_else(|| catalog_attrs.and_then(extract_editorial_artwork_template))?;
-    format_artwork_url_crop(candidate, size_px, size_px, "cc")
+    extract_square_artwork_url(attrs, catalog_attrs, size_px)
 }
 
 fn extract_hero_item_artwork_url(root: &Value, item: &Value) -> (Option<String>, bool) {
@@ -6729,6 +6737,45 @@ track_gr128.m3u8
             "resources":{"lyrics":{"1":{"attributes":{"ttml":" ", "ttmlLocalizations":"<tt/>"}}}}
         });
         assert_eq!(parse_lyrics_ttml_json(&payload).as_deref(), Some("<tt/>"));
+    }
+
+    #[test]
+    fn square_cards_prefer_standard_library_and_catalog_art_over_editorial_frames() {
+        let mut item = serde_json::json!({
+            "id": "l.saved",
+            "attributes": {
+                "artwork": {"url": "https://example.com/local/{w}x{h}{c}.{f}"},
+                "editorialArtwork": {
+                    "staticDetailSquare": {"url": "https://example.com/frame/{w}x{h}{c}.{f}"}
+                }
+            },
+            "relationships": {"catalog": {"data": [{"type": "albums", "id": "123"}]}}
+        });
+        let root = serde_json::json!({"resources": {"albums": {"123": {"attributes": {
+            "artwork": {"url": "https://example.com/catalog/{w}x{h}{c}.{f}", "width": 3000, "height": 3000}
+        }}}}});
+        let album = parse_collection_summary(&item, CatalogCollectionKind::Album).unwrap();
+        assert_eq!(
+            album.artwork_url.as_deref(),
+            Some("https://example.com/local/600x600bb.jpg")
+        );
+        assert_eq!(
+            parse_song_node(&root, &item).unwrap().artwork_url,
+            album.artwork_url
+        );
+
+        item["attributes"]["artwork"] = Value::Null;
+        assert_eq!(
+            extract_item_artwork_url(&root, &item, 320).as_deref(),
+            Some("https://example.com/catalog/320x320bb.jpg")
+        );
+        item["attributes"]["artwork"] = serde_json::json!({
+            "url": "https://example.com/banner/{w}x{h}{c}.{f}", "width": 4320, "height": 1080
+        });
+        assert_eq!(
+            extract_item_artwork_url(&Value::Null, &item, 320).as_deref(),
+            Some("https://example.com/frame/320x320bb.jpg")
+        );
     }
 
     #[test]
@@ -9454,6 +9501,19 @@ track_gr128.m3u8
                         "200 OK",
                         r#"{"data":[{"id":"1584001234","type":"albums","attributes":{"name":"常夏☆サンシャイン","artwork":{"url":"https://is1-ssl.mzstatic.com/image/thumb/Music/{w}x{h}bb.{f}","width":3000,"height":3000}}}]}"#,
                     )
+                } else if path.starts_with("/v1/catalog/jp/songs/777111?") {
+                    assert!(path.contains("include=artists,albums"));
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":"777111","attributes":{"name":"Song"},"relationships":{"albums":{"data":[{"id":"123"}]}}}]}"#,
+                    )
+                } else if path == "/v1/catalog/jp/albums/123?extend=editorialVideo&platform=web" {
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":"123","attributes":{"editorialVideo":{"motionDetailSquare":{"video":"https://example.com/album.m3u8"}}}}]}"#,
+                    )
+                } else if path.starts_with("/v1/catalog/jp/albums/456?") {
+                    ("200 OK", r#"{"data":[{"id":"456","attributes":{}}]}"#)
                 } else if path.starts_with("/v1/me/library/artists/r.art9?") {
                     (
                         "200 OK",
@@ -9508,6 +9568,21 @@ track_gr128.m3u8
         assert_eq!(station.station_name.as_deref(), Some("Baekhyun Station"));
         assert_eq!(station.tracks.len(), 1);
         assert_eq!(station.tracks[0].name, "Candy");
+
+        // 缺失专辑 ID 的电台歌曲和恢复队列走曲目关系。已知 ID 时直接请求专辑。
+        assert_eq!(
+            amp.fetch_album_motion_artwork("jp", &station.tracks[0].id, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("https://example.com/album.m3u8")
+        );
+        assert_eq!(
+            amp.fetch_album_motion_artwork("jp", "888", Some("456"))
+                .await
+                .unwrap(),
+            None
+        );
 
         server.abort();
     }

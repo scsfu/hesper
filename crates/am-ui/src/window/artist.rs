@@ -567,7 +567,8 @@ impl HesperWindow {
             return;
         };
 
-        if imp.current_artist_id.borrow().as_deref() != Some(artist.id.as_str()) {
+        let artist_changed = imp.current_artist_id.borrow().as_deref() != Some(artist.id.as_str());
+        if artist_changed {
             imp.artist_scroll.vadjustment().set_value(0.0);
         }
         let (viewport_w, viewport_h) = self.current_artist_viewport_size();
@@ -593,16 +594,24 @@ impl HesperWindow {
         for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
             artwork.set_vertical_focal_point(focal_y);
         }
-        self.bind_static_artwork_url_with_size(
-            &imp.artist_artwork,
-            artist.artwork_url.as_deref(),
-            ARTIST_HERO_THUMBNAIL_PX,
-        );
-        self.bind_static_artwork_url_with_size(
-            &imp.artist_blurred_artwork,
-            artist.artwork_url.as_deref(),
-            ARTIST_BLUR_THUMBNAIL_PX,
-        );
+        // 渐进式更新会多次提交同一张 Hero。保留已绑定的两层，避免淘汰后重新经过占位图。
+        let url = artist
+            .artwork_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        if artist_changed || imp.artist_artwork_url.borrow().as_deref() != url {
+            self.bind_static_artwork_url_with_size(
+                &imp.artist_artwork,
+                url,
+                ARTIST_HERO_THUMBNAIL_PX,
+            );
+            self.bind_static_artwork_url_with_size(
+                &imp.artist_blurred_artwork,
+                url,
+                ARTIST_BLUR_THUMBNAIL_PX,
+            );
+        }
         imp.artist_title_label.set_label(&artist.name);
         imp.artist_bio_btn.set_sensitive(artist.biography.is_some());
 

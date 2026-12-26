@@ -28,6 +28,7 @@ impl MotionArtworkSlot {
             Self::ArtistTall => &[
                 "motionArtistWide16x9",
                 "motionArtistFullscreen16x9",
+                "motionArtistSingular16x9",
                 "motionArtistSquare1x1",
                 "motionTall",
                 "motionDetailTall",
@@ -409,6 +410,7 @@ mod tests {
                 &[
                     "motionArtistWide16x9",
                     "motionArtistFullscreen16x9",
+                    "motionArtistSingular16x9",
                     "motionArtistSquare1x1",
                     "motionTall",
                     "motionDetailTall",

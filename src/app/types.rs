@@ -40,6 +40,8 @@ pub(super) struct QueueTrack {
     pub(super) title: String,
     pub(super) artist: String,
     pub(super) album: String,
+    #[cfg(feature = "online")]
+    pub(super) album_id: Option<String>,
     pub(super) duration_ms: u64,
     pub(super) artwork_url: Option<String>,
     audio_traits: Vec<String>,
@@ -62,6 +64,7 @@ impl QueueTrack {
             title,
             artist: String::new(),
             album: String::new(),
+            album_id: None,
             duration_ms: 0,
             artwork_url,
             audio_traits: Vec::new(),
@@ -77,6 +80,7 @@ impl QueueTrack {
             title: song.name.clone(),
             artist: song.artist_name.clone(),
             album: song.album_name.clone(),
+            album_id: song.album_id.clone(),
             duration_ms: song.duration_ms,
             artwork_url: song.artwork_url.clone(),
             audio_traits: song.audio_traits.clone(),
@@ -91,6 +95,8 @@ impl QueueTrack {
             title: track.title,
             artist: track.artist,
             album: track.album,
+            #[cfg(feature = "online")]
+            album_id: None,
             duration_ms: track.duration_ms,
             artwork_url: track.artwork_url,
             audio_traits: track.audio_traits,
