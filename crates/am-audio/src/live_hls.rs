@@ -27,6 +27,12 @@ pub trait LiveSegmentDecryptor: Send {
     fn decrypt(&mut self, segment: &LiveHlsSegment, data: &mut [u8]) -> Result<(), PlaybackError>;
 }
 
+enum Download {
+    Init(Vec<u8>),
+    Media(Vec<u8>),
+    End,
+}
+
 pub struct LiveHlsReader<S> {
     source: S,
     runtime: Handle,
@@ -109,10 +115,10 @@ impl<S: LiveHlsSource> LiveHlsReader<S> {
         Ok(())
     }
 
-    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, PlaybackError> {
+    async fn next_chunk(&mut self) -> Result<Download, PlaybackError> {
         while self.queue.is_empty() {
             if self.ended {
-                return Ok(None);
+                return Ok(Download::End);
             }
             tokio::time::sleep_until(self.refresh_at.into()).await;
             self.refresh().await?;
@@ -128,9 +134,16 @@ impl<S: LiveHlsSource> LiveHlsReader<S> {
             self.last_map = Some(uri.clone());
             // The same segment is still at the front until its media arrives.
             self.queue.front_mut().unwrap().discontinuity = false;
-            return Ok(Some(init));
+            return Ok(Download::Init(init));
         }
-        let mut data = self.source.download(&segment.uri).await?;
+        self.source
+            .download(&segment.uri)
+            .await
+            .map(Download::Media)
+    }
+
+    fn finish_media(&mut self, mut data: Vec<u8>) -> Result<Vec<u8>, PlaybackError> {
+        let segment = self.queue.front().expect("downloaded segment");
         if (self.has_drm || segment.encrypted)
             && let Some(decryptor) = &mut self.decryptor
         {
@@ -155,7 +168,7 @@ impl<S: LiveHlsSource> LiveHlsReader<S> {
             (self.on_change)(metadata);
         }
         self.queue.pop_front();
-        Ok(Some(data))
+        Ok(data)
     }
 
     async fn refill(&mut self) -> Result<Option<Vec<u8>>, PlaybackError> {
@@ -172,7 +185,12 @@ impl<S: LiveHlsSource> LiveHlsReader<S> {
                     // Keep the failed segment at the front across retries.
                     tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
                 }
-                result => return result,
+                // Only retry transport failures. A decryptor's error must
+                // survive even if it uses the generic AudioFailure variant.
+                Ok(Download::Media(data)) => return self.finish_media(data).map(Some),
+                Ok(Download::Init(init)) => return Ok(Some(init)),
+                Ok(Download::End) => return Ok(None),
+                Err(err) => return Err(err),
             }
         }
         unreachable!()
@@ -345,6 +363,166 @@ mod tests {
         .unwrap();
     }
 
+    /// Encode enough frames to complete FFmpeg probing within one segment.
+    fn encode_mono(
+        id: ffmpeg_next::codec::Id,
+        bit_rate: usize,
+        mut emit: impl FnMut(&[u8]),
+    ) -> usize {
+        use ffmpeg_next::{
+            ChannelLayout, Packet, codec, encoder, format::Sample, format::sample::Type, frame,
+        };
+
+        (*crate::FFMPEG_INIT).unwrap();
+        let codec = encoder::find(id).unwrap();
+        let mut encoder = codec::context::Context::new_with_codec(codec)
+            .encoder()
+            .audio()
+            .unwrap();
+        encoder.set_channel_layout(ChannelLayout::MONO);
+        encoder.set_rate(44100);
+        encoder.set_time_base((1, 44100));
+        encoder.set_format(Sample::F32(Type::Planar));
+        encoder.set_bit_rate(bit_rate);
+        let mut encoder = encoder.open_as(codec).unwrap();
+        let size = encoder.frame_size() as usize;
+        let mut packets = 0;
+        for i in 0..=32 {
+            if i == 32 {
+                encoder.send_eof().unwrap();
+            } else {
+                let mut frame = frame::Audio::new(encoder.format(), size, encoder.channel_layout());
+                frame.set_rate(44100);
+                frame.set_pts(Some((i * size) as i64));
+                for (j, sample) in frame.plane_mut::<f32>(0).iter_mut().enumerate() {
+                    *sample = ((i * size + j) as f32 * 0.05).sin() * 0.1;
+                }
+                encoder.send_frame(&frame).unwrap();
+            }
+            let mut packet = Packet::empty();
+            while encoder.receive_packet(&mut packet).is_ok() {
+                emit(packet.data().unwrap());
+                packets += 1;
+            }
+        }
+        assert!(packets >= 32);
+        packets * size
+    }
+
+    async fn read_eac3_until_end(
+        mut source: Windows,
+        decryptor: Option<Box<dyn LiveSegmentDecryptor>>,
+    ) -> Result<(), PlaybackError> {
+        use crate::{AudioDecoder, FfmpegDecoder};
+
+        let mut segment = Vec::new();
+        encode_mono(ffmpeg_next::codec::Id::EAC3, 192000, |data| {
+            segment.extend_from_slice(data)
+        });
+        source.downloads.push_front(("first", Ok(segment)));
+        let cancel = Arc::default();
+        let reader =
+            LiveHlsReader::new(source, false, decryptor, Arc::clone(&cancel), |_| {}).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let mut decoder = FfmpegDecoder::open_live(reader, cancel).unwrap();
+            assert!(decoder.info().is_eac3_codec());
+            let first = decoder.read_next_encoded_packet().unwrap().unwrap();
+            assert!(first.data.starts_with(&[0x0b, 0x77]));
+            while decoder.read_next_encoded_packet()?.is_some() {}
+            Ok(())
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn encoded_packets_preserve_network_error_after_retries() {
+        let error = PlaybackError::AudioFailure("HTTP 503".into());
+        let source = Windows {
+            manifests: [window(1, &["first", "failed"], false)].into(),
+            downloads: std::iter::repeat_n(("failed", Err(error.clone())), 4).collect(),
+        };
+        assert_eq!(read_eac3_until_end(source, None).await, Err(error));
+    }
+
+    #[tokio::test]
+    async fn encoded_packets_preserve_drm_and_decryptor_errors() {
+        struct RejectEncrypted(PlaybackError);
+        impl LiveSegmentDecryptor for RejectEncrypted {
+            fn decrypt(&mut self, _: &LiveHlsSegment, _: &mut [u8]) -> Result<(), PlaybackError> {
+                Err(self.0.clone())
+            }
+        }
+
+        let mut media = window(1, &["first", "protected"], false);
+        media.segments[1].encrypted = true;
+        let no_hook = Windows {
+            manifests: [media.clone()].into(),
+            downloads: VecDeque::new(),
+        };
+        assert_eq!(
+            read_eac3_until_end(no_hook, None).await,
+            Err(PlaybackError::UnsupportedLiveDrm)
+        );
+        for error in [
+            PlaybackError::DrmFailure("live segment rejected".into()),
+            PlaybackError::AudioFailure("invalid protected segment".into()),
+        ] {
+            let source = Windows {
+                manifests: [media.clone()].into(),
+                downloads: [("protected", Ok(vec![0; 16]))].into(),
+            };
+            let hook = RejectEncrypted(error.clone());
+            assert_eq!(
+                read_eac3_until_end(source, Some(Box::new(hook))).await,
+                Err(error)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn encoded_packets_reach_clean_eof_on_endlist() {
+        let source = Windows {
+            manifests: [window(1, &["first"], false)].into(),
+            downloads: VecDeque::new(),
+        };
+        assert_eq!(read_eac3_until_end(source, None).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn future_range_only_emits_when_its_segment_is_read() {
+        let mut media = window(10, &["first", "second", "third"], false);
+        media.segments[0].program_date_time = Some("2026-01-01T00:00:00Z".into());
+        media.segments[2].extinf_title = None;
+        media.apply_date_ranges(vec![vec![
+            ("START-DATE".into(), "2026-01-01T00:00:00.500Z".into()),
+            ("X-TITLE".into(), "New track".into()),
+        ]]);
+        let source = Windows {
+            manifests: [media].into(),
+            downloads: [
+                ("first", Ok(vec![1])),
+                ("second", Ok(vec![2])),
+                ("third", Ok(vec![3])),
+            ]
+            .into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut reader = LiveHlsReader::new(source, false, None, Arc::default(), move |m| {
+            tx.send(m.title).unwrap()
+        })
+        .unwrap();
+        tokio::task::spawn_blocking(move || {
+            for title in [Some("Show"), Some("New track"), None] {
+                reader.read_exact(&mut [0]).unwrap();
+                assert_eq!(rx.try_recv().ok().as_deref(), title);
+                assert!(rx.try_recv().is_err());
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn unchanged_range_cannot_replace_a_newer_title() {
         let mut media = window(10, &["first", "second", "third"], false);
@@ -437,55 +615,21 @@ mod tests {
     #[tokio::test]
     async fn leading_id3_and_adts_decode_through_non_seekable_avio() {
         use crate::{AudioDecoder, FfmpegDecoder};
-        use ffmpeg_next::{
-            ChannelLayout, Packet, codec, encoder, format::Sample, format::sample::Type, frame,
-        };
-
-        (*crate::FFMPEG_INIT).unwrap();
-        let codec = encoder::find(codec::Id::AAC).unwrap();
-        let mut encoder = codec::context::Context::new_with_codec(codec)
-            .encoder()
-            .audio()
-            .unwrap();
-        encoder.set_channel_layout(ChannelLayout::MONO);
-        encoder.set_rate(44100);
-        encoder.set_time_base((1, 44100));
-        encoder.set_format(Sample::F32(Type::Planar));
-        encoder.set_bit_rate(64000);
-        let mut encoder = encoder.open_as(codec).unwrap();
-        let size = encoder.frame_size() as usize;
         let mut segment = b"ID3\x04\0\0\0\0\0\x0eTIT2\0\0\0\x04\0\0\x03Air".to_vec();
-        let mut packets = 0;
-        for i in 0..=32 {
-            if i == 32 {
-                encoder.send_eof().unwrap();
-            } else {
-                let mut frame = frame::Audio::new(encoder.format(), size, encoder.channel_layout());
-                frame.set_rate(44100);
-                frame.set_pts(Some((i * size) as i64));
-                for (j, sample) in frame.plane_mut::<f32>(0).iter_mut().enumerate() {
-                    *sample = ((i * size + j) as f32 * 0.05).sin() * 0.1;
-                }
-                encoder.send_frame(&frame).unwrap();
-            }
-            let mut packet = Packet::empty();
-            while encoder.receive_packet(&mut packet).is_ok() {
-                // ADTS, AAC-LC, 44.1 kHz mono, no CRC.
-                let len = packet.size() + 7;
-                segment.extend_from_slice(&[
-                    0xff,
-                    0xf1,
-                    0x50,
-                    0x40 | (len >> 11) as u8,
-                    (len >> 3) as u8,
-                    ((len & 7) << 5) as u8 | 0x1f,
-                    0xfc,
-                ]);
-                segment.extend_from_slice(packet.data().unwrap());
-                packets += 1;
-            }
-        }
-        assert!(packets >= 32);
+        let expected_frames = encode_mono(ffmpeg_next::codec::Id::AAC, 64000, |data| {
+            // ADTS, AAC-LC, 44.1 kHz mono, no CRC.
+            let len = data.len() + 7;
+            segment.extend_from_slice(&[
+                0xff,
+                0xf1,
+                0x50,
+                0x40 | (len >> 11) as u8,
+                (len >> 3) as u8,
+                ((len & 7) << 5) as u8 | 0x1f,
+                0xfc,
+            ]);
+            segment.extend_from_slice(data);
+        });
         let source = Windows {
             manifests: [window(1, &["radio.aac"], false)].into(),
             downloads: [("radio.aac", Ok(segment))].into(),
@@ -506,7 +650,7 @@ mod tests {
                 frames += chunk.frames;
                 audible |= chunk.samples_s32.iter().any(|s| *s != 0);
             }
-            assert_eq!(frames, packets * size);
+            assert_eq!(frames, expected_frames);
             assert!(audible);
         })
         .await

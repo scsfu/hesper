@@ -180,6 +180,7 @@ pub fn parse_live_hls_playlist(playlist_url: &str, body: &str) -> LiveHlsWindow 
 
     let mut encrypted = false;
     let mut next_title = None;
+    let mut dated_ranges = Vec::new();
     let mut active_range: std::sync::Arc<[(String, String)]> = Default::default();
     let mut next_duration: Option<f64> = None;
     let mut next_discontinuity = false;
@@ -232,7 +233,12 @@ pub fn parse_live_hls_playlist(playlist_url: &str, body: &str) -> LiveHlsWindow 
         if let Some(val) = line.strip_prefix("#EXT-X-DATERANGE:") {
             let attrs = crate::editorial_video::parse_hls_attribute_list(val);
             if attrs.iter().any(|(k, _)| k.starts_with("X-")) {
-                active_range = attrs.into();
+                if attrs.iter().any(|(k, _)| k == "START-DATE") {
+                    dated_ranges.push(attrs);
+                } else {
+                    // Some stations omit START-DATE and tag the next song inline.
+                    active_range = attrs.into();
+                }
             }
             continue;
         }
@@ -272,13 +278,15 @@ pub fn parse_live_hls_playlist(playlist_url: &str, body: &str) -> LiveHlsWindow 
         }
     }
 
-    LiveHlsWindow {
+    let mut window = LiveHlsWindow {
         media_sequence,
         target_duration_secs,
         is_live: !saw_endlist,
         init_segment_uri,
         segments,
-    }
+    };
+    window.apply_date_ranges(dated_ranges);
+    window
 }
 
 fn resolve_uri(base: Option<&Url>, raw: &str) -> String {
@@ -384,6 +392,112 @@ shared.aac"#;
         let (fresh, _) = tracker.ingest_window(&parse_live_hls_playlist(base, &next));
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].media_sequence, 12);
+    }
+
+    fn range_titles(body: &str) -> Vec<Option<String>> {
+        parse_live_hls_playlist("https://radio.example/live.m3u8", body)
+            .segments
+            .into_iter()
+            .map(|s| {
+                s.date_range
+                    .iter()
+                    .find(|(k, _)| k == "X-TITLE")
+                    .map(|(_, v)| v.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn daterange_waits_for_segment_start_and_keeps_the_current_song() {
+        let body = r#"#EXTM3U
+#EXT-X-PROGRAM-DATE-TIME:2024-02-29T23:59:58.500Z
+#EXT-X-DATERANGE:ID="current",START-DATE="2024-02-29T23:59:57Z",X-TITLE="Now"
+#EXT-X-DATERANGE:ID="next",START-DATE="2024-03-01T01:00:00.250+01:00",X-TITLE="Next"
+#EXTINF:1.749,
+first.aac
+#EXTINF:0.001,
+second.aac
+#EXTINF:4,
+third.aac
+#EXT-X-PROGRAM-DATE-TIME:2024-03-01T00:00:12Z
+#EXTINF:4,
+fourth.aac"#;
+        assert_eq!(
+            range_titles(body),
+            [
+                Some("Now".into()),
+                Some("Now".into()),
+                Some("Next".into()),
+                Some("Next".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn daterange_uses_program_time_even_when_announced_out_of_order() {
+        let body = r#"#EXTM3U
+#EXT-X-DATERANGE:ID="later",START-DATE="2026-01-01T00:00:08Z",X-TITLE="Later"
+#EXT-X-DATERANGE:ID="first",START-DATE="2026-01-01T00:00:04Z",X-TITLE="First"
+#EXT-X-PROGRAM-DATE-TIME:2025-12-31T19:00:00-0500
+#EXTINF:4,
+a.aac
+#EXTINF:4,
+b.aac
+#EXT-X-DISCONTINUITY
+#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:07Z
+#EXTINF:1,
+c.aac
+#EXTINF:4,
+d.aac"#;
+        assert_eq!(
+            range_titles(body),
+            [
+                None,
+                Some("First".into()),
+                Some("First".into()),
+                Some("Later".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn daterange_never_guesses_an_absolute_start_from_wall_clock() {
+        let body = r#"#EXTM3U
+#EXT-X-DATERANGE:ID="future",START-DATE="2024-03-01T12:00:00Z",X-TITLE="Upcoming"
+#EXTINF:4,
+a.aac
+#EXT-X-DISCONTINUITY
+#EXT-X-PROGRAM-DATE-TIME:2024-03-01T11:59:59Z
+#EXT-X-DATERANGE:ID="invalid",START-DATE="-",X-TITLE="Bad"
+#EXTINF:1,
+b.aac
+#EXTINF:4,
+c.aac"#;
+        assert_eq!(range_titles(body), [None, None, Some("Upcoming".into())]);
+    }
+
+    #[test]
+    fn daterange_expires_at_duration_or_end_date_and_resets_on_discontinuity() {
+        let body = r#"#EXTM3U
+#EXT-X-DATERANGE:ID="a",START-DATE="2026-01-01T00:00:00Z",DURATION=4,X-TITLE="A"
+#EXT-X-DATERANGE:ID="b",START-DATE="2026-01-01T00:00:08Z",END-DATE="2026-01-01T00:00:12Z",X-TITLE="B"
+#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00Z
+#EXTINF:4,
+a.aac
+#EXTINF:4,
+gap.aac
+#EXT-X-DISCONTINUITY
+#EXTINF:4,
+unknown.aac
+#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:09Z
+#EXTINF:3,
+b.aac
+#EXTINF:4,
+end.aac"#;
+        assert_eq!(
+            range_titles(body),
+            [Some("A".into()), None, None, Some("B".into()), None]
+        );
     }
 
     #[test]
