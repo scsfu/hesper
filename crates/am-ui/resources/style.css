@@ -1599,14 +1599,31 @@ label.hesper-quality-badge-label {
   margin: 0px;
 }
 
+/* Clip the tint inside the outline so their alphas stay independent.
+ * The shared hover rule raises this same outline to 60%. */
+menubutton.hesper-quality-yellow > button,
+menubutton.hesper-quality-error > button {
+  --quality-outline: currentColor;
+  background-clip: padding-box;
+  border-color: alpha(currentColor, 0.40);
+}
+
 menubutton.hesper-quality-yellow > button {
-  background-color: var(--quality-warning, var(--hesper-secondary-container, transparent));
-  color: var(--quality-on-warning, var(--hesper-on-secondary-container, currentColor));
+  background-color: var(--quality-warning, alpha(currentColor, 0.14));
+  color: var(--quality-on-warning, #ffdd8c);
+}
+
+menubutton.hesper-quality-yellow > button:hover {
+  background-color: var(--quality-warning-hover, alpha(currentColor, 0.22));
 }
 
 menubutton.hesper-quality-error > button {
-  background-color: var(--quality-error, alpha(@error_color, 0.15));
+  background-color: var(--quality-error, alpha(currentColor, 0.14));
   color: var(--quality-on-error, @error_color);
+}
+
+menubutton.hesper-quality-error > button:hover {
+  background-color: var(--quality-error-hover, alpha(currentColor, 0.22));
 }
 
 .hesper-lyrics-toggle:checked {
