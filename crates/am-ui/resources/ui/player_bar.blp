@@ -194,7 +194,6 @@ template $HesperPlayerBar: Gtk.Box {
 
           child: Gtk.Box {
             orientation: horizontal;
-            spacing: 4;
             valign: fill;
 
             Gtk.Image quality_icon {
@@ -203,7 +202,7 @@ template $HesperPlayerBar: Gtk.Box {
               visible: false;
             }
 
-            Gtk.Box badge_label_slot {
+            $HesperBadgeLabelSlot badge_label_slot {
               valign: fill;
 
               Gtk.Label badge_label {

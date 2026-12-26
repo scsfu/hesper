@@ -532,6 +532,7 @@ mod imp {
 
         fn class_init(klass: &mut Self::Class) {
             HesperArtworkFrame::ensure_type();
+            crate::quality_badge_layout::HesperBadgeLabelSlot::ensure_type();
             klass.bind_template();
         }
 
@@ -546,8 +547,7 @@ mod imp {
             self.artwork_frame.set_fixed_size(56);
             self.track_trigger_slot
                 .set_layout_manager(Some(glib::Object::new::<TrackTriggerLayout>()));
-            self.badge_label_slot
-                .set_layout_manager(Some(glib::Object::new::<OpticalCenterLayout>()));
+            crate::quality_badge_layout::install(&self.quality_menu_button);
             // Center the digits and slash on the same axis as the badge.
             let mut child = self.time_display_box.first_child();
             while let Some(slot) = child {
@@ -1836,6 +1836,12 @@ mod tests {
                 crate::palette::sync_window_theme_class(&root, palette.is_dark);
                 provider.load_from_string(&crate::generate_palette_css(palette));
                 let expected = [dock, schemes.dark];
+                let ink = palette.lyric_active;
+                let cover = material_colors::color::Rgb::new(
+                    (ink.r * 255.0).round() as u8,
+                    (ink.g * 255.0).round() as u8,
+                    (ink.b * 255.0).round() as u8,
+                );
                 for badge in [
                     BitPerfectBadge::Inactive,
                     BitPerfectBadge::BitPerfect {
@@ -1851,7 +1857,7 @@ mod tests {
                             badge,
                             ..Default::default()
                         }),
-                        expected.map(|scheme| scheme.on_surface_variant)
+                        [dock.on_surface_variant, cover]
                     );
                 }
                 let warning = colors(PlaybackSnapshot {

@@ -9,6 +9,7 @@ pub mod i18n_ui;
 pub mod lyrics_page;
 pub mod palette;
 pub mod player_bar;
+mod quality_badge_layout;
 pub mod seek;
 pub mod window;
 

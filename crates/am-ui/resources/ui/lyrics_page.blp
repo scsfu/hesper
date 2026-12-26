@@ -134,7 +134,6 @@ template $HesperLyricsPage: Gtk.Widget {
 
                         child: Gtk.Box {
                           orientation: horizontal;
-                          spacing: 4;
                           valign: fill;
 
                           Gtk.Image quality_icon {
@@ -152,7 +151,7 @@ template $HesperLyricsPage: Gtk.Widget {
 
                             Gtk.StackPage {
                               name: "a";
-                              child: Gtk.Box {
+                              child: $HesperBadgeLabelSlot {
                                 Gtk.Label quality_label_a {
                                   label: "Idle";
                                   single-line-mode: true;
@@ -163,7 +162,7 @@ template $HesperLyricsPage: Gtk.Widget {
 
                             Gtk.StackPage {
                               name: "b";
-                              child: Gtk.Box {
+                              child: $HesperBadgeLabelSlot {
                                 Gtk.Label quality_label_b {
                                   label: "Idle";
                                   single-line-mode: true;

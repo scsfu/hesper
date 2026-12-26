@@ -1568,6 +1568,19 @@ menubutton.hesper-lyrics-quality-badge > button {
 menubutton.hesper-lyrics-quality-badge > button {
   min-height: 22px;
   padding: 0px 6px;
+  color: var(--hesper-lyric-active, white);
+}
+
+/* A normal badge draws its outline from the opaque foreground. Keep
+ * the fullscreen content's 60% alpha out of the border and hover fill. */
+menubutton.hesper-quality-neutral > button,
+menubutton.hesper-quality-green > button {
+  --quality-outline: currentColor;
+}
+
+menubutton.hesper-lyrics-quality-badge.hesper-quality-neutral > button > box,
+menubutton.hesper-lyrics-quality-badge.hesper-quality-green > button > box {
+  color: alpha(currentColor, 0.60);
 }
 
 menubutton.hesper-quality-button > button:hover,
@@ -1872,7 +1885,7 @@ button.hesper-lyrics-play-button image.hesper-triangle {
 .hesper-lyrics-track-subtitle {
   font-size: 14px;
   font-weight: 400;
-  color: alpha(var(--hesper-lyric-active, white), 0.70);
+  color: alpha(var(--hesper-lyric-active, white), 0.60);
 }
 
 .hesper-lyrics-artwork-frame.is-paused {

@@ -1444,6 +1444,7 @@ mod imp {
 
         fn class_init(klass: &mut Self::Class) {
             HesperArtworkFrame::ensure_type();
+            crate::quality_badge_layout::HesperBadgeLabelSlot::ensure_type();
             HesperTitleMarquee::ensure_type();
             HesperLyricsBody::ensure_type();
             HesperLyricsScene::ensure_type();
@@ -1459,13 +1460,7 @@ mod imp {
     impl ObjectImpl for HesperLyricsPage {
         fn constructed(&self) {
             self.parent_constructed();
-            for label in [&*self.quality_label_a, &*self.quality_label_b] {
-                if let Some(slot) = label.parent().and_downcast::<gtk::Box>() {
-                    slot.set_layout_manager(Some(glib::Object::new::<
-                        crate::player_bar::OpticalCenterLayout,
-                    >()));
-                }
-            }
+            crate::quality_badge_layout::install(&self.quality_badge_button);
             for row in [&*self.artist_row, &*self.album_row] {
                 row.set_layout_manager(Some(glib::Object::new::<MetaRowLayout>()));
             }
@@ -5228,7 +5223,7 @@ mod tests {
                         icon_b.center().y()
                     );
                     assert_eq!(label_b.x() - icon_b.x() - icon_b.width(), 6.0);
-                    assert!((label.color().alpha() - 0.70).abs() <= 0.005);
+                    assert!((label.color().alpha() - 0.60).abs() <= 0.005);
 
                     // Measure the rendered ink, not just the GtkImage allocation.
                     let snapshot = gtk::Snapshot::new();
@@ -5267,6 +5262,140 @@ mod tests {
 
             page.set_long_title_scroll(true);
             assert!(page.long_title_scroll());
+            host.close();
+        });
+    }
+
+    // Sample the content independently of the outline. Subpixel positions are
+    // significant here: an odd-height glyph on an even-height row may cover
+    // half a device pixel on each side. Measure at 1/8 px, with 50% coverage.
+    fn check_badge_ink(button: &gtk::MenuButton, icon: &gtk::Image, label: &gtk::Label) {
+        const SCALE: i32 = 8;
+        let row = button.child().unwrap();
+        let parent = row.parent().unwrap();
+        let origin = parent.compute_bounds(button).unwrap();
+        let snapshot = gtk::Snapshot::new();
+        parent.snapshot_child(&row, &snapshot);
+        let (w, h) = (button.width() * SCALE, button.height() * SCALE);
+        let mut mask = gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, w, h).unwrap();
+        {
+            let cr = gtk::cairo::Context::new(&mask).unwrap();
+            cr.scale(f64::from(SCALE), f64::from(SCALE));
+            cr.translate(f64::from(origin.x()), f64::from(origin.y()));
+            snapshot.to_node().unwrap().draw(&cr);
+        }
+        let stride = mask.stride() as usize;
+        let pixels = mask.data().unwrap();
+        let split = if icon.get_visible() {
+            (icon.compute_bounds(button).unwrap().bottom_right().x() + 2.0) * SCALE as f32
+        } else {
+            0.0
+        };
+        // Icon and label share the same color. The midpoint of their
+        // 4px gap partitions the mask without cutting any glyphs.
+        let mut rects = [[w, h, 0, 0]; 2];
+        let threshold = label.color().alpha() * 127.5;
+        for (y, line) in pixels.chunks_exact(stride).enumerate() {
+            for (x, &alpha) in line[..w as usize].iter().enumerate() {
+                if f32::from(alpha) < threshold {
+                    continue;
+                }
+                let (x, y) = (x as i32, y as i32);
+                let r = &mut rects[usize::from(x as f32 >= split)];
+                r[0] = r[0].min(x);
+                r[1] = r[1].min(y);
+                r[2] = r[2].max(x + 1);
+                r[3] = r[3].max(y + 1);
+            }
+        }
+        let first = usize::from(!icon.get_visible());
+        let pads =
+            rects.map(|[l, t, r, b]| [l, t, w - r, h - b].map(|v| v as f32 / SCALE as f32 - 1.0));
+        let case = format!(
+            "{} {}×{} insets {:?}",
+            label.text(),
+            button.width(),
+            button.height(),
+            &pads[first..]
+        );
+        for [_, top, _, bottom] in &pads[first..] {
+            assert!(*top + *bottom < (button.height() - 2) as f32, "{case}");
+            assert!((top - bottom).abs() < 1.0, "{case}");
+        }
+        assert!((pads[first][0] - pads[1][2]).abs() < 1.0, "{case}");
+    }
+
+    #[test]
+    fn quality_badge_painted_insets() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let bar = crate::HesperPlayerBar::new();
+            let page = HesperLyricsPage::new();
+            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            root.add_css_class("hesper-window");
+            root.add_css_class("hesper-dark");
+            root.append(&bar);
+            root.append(&page);
+            let css = gtk::CssProvider::new();
+            let palette =
+                crate::palette_pair_from_seed(material_colors::color::Rgb::new(118, 108, 42), &[])
+                    .dark;
+            css.load_from_string(&crate::generate_palette_css(&palette));
+            gtk::style_context_add_provider_for_display(
+                &root.display(),
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
+            );
+            let host = gtk::Window::builder().child(&root).build();
+            let imp = page.imp();
+            imp.quality_label_stack.set_transition_duration(0);
+            host.present();
+            let mut snap = playing_snapshot("badge-insets");
+            for (codec, hz) in [
+                ("EAC3", 48_000),
+                ("FLAC", 96_000),
+                ("ALAC", 48_000),
+                ("AAC", 44_100),
+            ] {
+                let track = snap.current_track.as_mut().unwrap();
+                track.codec = codec.into();
+                track.sample_rate_hz = hz;
+                page.bind_snapshot(&snap);
+                page.set_has_lyrics(true);
+                bar.bind_snapshot(&snap);
+                bar.allocate(1200, 86, -1, None);
+                check_badge_ink(
+                    bar.quality_menu_button(),
+                    &bar.imp().quality_icon,
+                    &bar.imp().badge_label,
+                );
+                let label = if imp.quality_label_slot_a.get() {
+                    &*imp.quality_label_a
+                } else {
+                    &*imp.quality_label_b
+                };
+                assert_eq!(label.text(), bar.compact_badge_text());
+                assert_eq!(imp.quality_icon.get_visible(), codec != "AAC");
+                for h in [800, 1000, 1080, 1200, 1440] {
+                    page.prepare_for_window_size(1920, h);
+                    page.allocate(1920, h, -1, None);
+                    check_badge_ink(page.quality_badge_button(), &imp.quality_icon, label);
+                }
+                let ink = palette.lyric_active;
+                for (widget, alpha) in [
+                    (imp.title_label.upcast_ref::<gtk::Widget>(), 1.0),
+                    (imp.subtitle_label.upcast_ref(), 0.6),
+                    (imp.album_label.upcast_ref(), 0.6),
+                    (imp.artist_icon.upcast_ref(), 0.4),
+                    (imp.album_icon.upcast_ref(), 0.4),
+                    (label.upcast_ref(), 0.6),
+                    (imp.quality_icon.upcast_ref(), 0.6),
+                ] {
+                    let color = widget.color();
+                    assert_eq!(color, gdk::RGBA::new(ink.r, ink.g, ink.b, alpha));
+                }
+            }
+            gtk::style_context_remove_provider_for_display(&root.display(), &css);
             host.close();
         });
     }
