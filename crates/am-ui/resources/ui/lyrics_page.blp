@@ -101,12 +101,11 @@ template $HesperLyricsPage: Gtk.Widget {
                       // 歌手
                       Gtk.Box artist_row {
                         orientation: horizontal;
-                        spacing: 4;
                         hexpand: true;
                         valign: center;
 
                         Gtk.Image artist_icon {
-                          icon-name: "audio-input-microphone-symbolic";
+                          icon-name: "hesper-mic-symbolic";
                           valign: center;
                           visible: false;
                           styles ["hesper-lyrics-meta-icon"]
@@ -179,13 +178,12 @@ template $HesperLyricsPage: Gtk.Widget {
                     // 专辑
                     Gtk.Box album_row {
                       orientation: horizontal;
-                      spacing: 4;
                       hexpand: true;
                       valign: center;
                       visible: false;
 
                       Gtk.Image album_icon {
-                        icon-name: "media-optical-symbolic";
+                        icon-name: "hesper-disc-3-symbolic";
                         valign: center;
                         visible: false;
                         styles ["hesper-lyrics-meta-icon"]

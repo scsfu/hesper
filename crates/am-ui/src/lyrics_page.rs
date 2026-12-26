@@ -788,7 +788,7 @@ mod controls_box_imp {
 mod meta_row_layout_imp {
     use super::*;
 
-    const META_ROW_SPACING: i32 = 4;
+    const META_ROW_SPACING: i32 = 6;
 
     /// Horizontally lays out `[icon, label]`, shifting the icon
     /// vertically to match the label's visible Pango `ink_rect` center (same optical
@@ -2878,8 +2878,9 @@ impl HesperLyricsPage {
         // PlayerData: gap-[0.5em], my-1 on both sides of the badge row.
         let em = (f64::from(height) * 14.0 / 1080.0).clamp(12.0, 16.0);
         let gap = if wide { (em * 0.5).round() as i32 } else { 6 };
-        // The reference layout uses 20px icons at its 14px base font.
-        let icon_size = (20.0 * em / 14.0).round() as i32;
+        // PlayerData sizes Lucide icons at 1em of the subtitle font.
+        // Both glyphs occupy 22 of the 24 viewBox units vertically.
+        let icon_size = (1.2 * em).round() as i32;
         for icon in [&*imp.artist_icon, &*imp.album_icon] {
             icon.set_visible(wide);
             icon.set_pixel_size(icon_size);
@@ -2890,7 +2891,16 @@ impl HesperLyricsPage {
             .set_margin_top(if wide { 4 } else { 0 });
         imp.quality_badge_button
             .set_margin_bottom(if wide { 4 } else { 0 });
+        // PlayerData uses a 1em line, 4.8px vertical padding and a 1px
+        // border. Reserve the total height so the icon fits inside the padding.
+        imp.quality_badge_button.set_height_request(if wide {
+            (em + 2.0 * (4.8 + 1.0)).round() as i32
+        } else {
+            -1
+        });
         for (label, factor, leading) in [
+            (&*imp.quality_label_a, 1.0, 1.0),
+            (&*imp.quality_label_b, 1.0, 1.0),
             (&*imp.title_label, 2.0, 1.25),
             (&*imp.subtitle_label, 1.2, 1.5),
             (&*imp.album_label, 1.2, 1.5),
@@ -4250,18 +4260,18 @@ mod tests {
                 let badge = imp.quality_badge_button.compute_bounds(&page).unwrap();
                 let album = imp.album_row.compute_bounds(&page).unwrap();
                 assert_eq!(album.x(), title.x());
-                assert_eq!(badge.height(), 24.0);
+                assert_eq!(badge.height(), (em + 11.6).round());
                 assert_eq!(album.y() - artist.y() - artist.height(), (em * 0.5).round());
                 for (label, icon) in [
                     (&*imp.subtitle_label, &*imp.artist_icon),
                     (&*imp.album_label, &*imp.album_icon),
                 ] {
                     let icon = icon.compute_bounds(&page).unwrap();
-                    let size = (20.0 * em / 14.0).round();
+                    let size = (1.2 * em).round();
                     assert_eq!((icon.width(), icon.height()), (size, size));
                     assert_eq!(
                         label.compute_bounds(&page).unwrap().x() - icon.x() - icon.width(),
-                        4.0
+                        6.0
                     );
                 }
                 assert_eq!(
@@ -5179,15 +5189,16 @@ mod tests {
             let host = gtk::Window::builder().child(&page).build();
             host.present();
 
-            for (artist, album) in [
-                ("Artist Name", "Album Title"),
-                ("gyjpq Melody", "Symphony gjpqy"),
-                ("周杰伦", "十一月的萧邦"),
+            for (height, artist, album) in [
+                (800, "Artist Name", "Album Title"),
+                (1080, "gyjpq Melody", "Symphony gjpqy"),
+                (1440, "周杰伦", "十一月的萧邦"),
             ] {
                 snap.current_track.as_mut().unwrap().artist = artist.to_string();
                 snap.current_track.as_mut().unwrap().album = album.to_string();
                 page.bind_snapshot(&snap);
-                page.allocate(1280, 800, -1, None);
+                page.prepare_for_window_size(1280, height);
+                page.allocate(1280, height, -1, None);
 
                 for (row, icon, label) in [
                     (&*imp.artist_row, &*imp.artist_icon, &*imp.subtitle_label),
@@ -5212,8 +5223,36 @@ mod tests {
                         "artist={artist} album={album}: icon_cy={} ink_mid={ink_mid}",
                         icon_b.center().y()
                     );
-                    assert_eq!(label_b.x() - icon_b.x() - icon_b.width(), 4.0);
+                    assert_eq!(label_b.x() - icon_b.x() - icon_b.width(), 6.0);
                     assert!((label.color().alpha() - 0.70).abs() <= 0.005);
+
+                    // Measure the rendered ink, not just the GtkImage allocation.
+                    let snapshot = gtk::Snapshot::new();
+                    row.snapshot_child(icon, &snapshot);
+                    let mut mask = gtk::cairo::ImageSurface::create(
+                        gtk::cairo::Format::A8,
+                        icon.width(),
+                        row.height(),
+                    )
+                    .unwrap();
+                    let cr = gtk::cairo::Context::new(&mask).unwrap();
+                    snapshot.to_node().unwrap().draw(&cr);
+                    drop(cr);
+                    let stride = mask.stride() as usize;
+                    let data = mask.data().unwrap();
+                    let threshold = (icon.color().alpha() * 127.5).round() as u8;
+                    let has_ink = |line: &[u8]| line.iter().any(|&a| a >= threshold);
+                    let top = data.chunks_exact(stride).position(has_ink).unwrap() as f32;
+                    let end = data.chunks_exact(stride).rposition(has_ink).unwrap() as f32 + 1.0;
+                    assert!(((end + top) * 0.5 - ink_mid).abs() <= 1.0);
+                    assert!((end - top - icon_b.height() * 22.0 / 24.0).abs() <= 1.1);
+                    // Outlined mic and disc cover about 22% and 30% of the square.
+                    let area = data.iter().map(|&a| f32::from(a)).sum::<f32>()
+                        / (255.0 * icon.color().alpha() * icon_b.width() * icon_b.height());
+                    assert!(
+                        (0.18..0.34).contains(&area),
+                        "unexpected icon weight: {area}"
+                    );
                 }
             }
 

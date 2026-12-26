@@ -1677,8 +1677,8 @@ mod tests {
 
                 let btn_b = btn.compute_bounds(&bar).unwrap();
                 assert!(
-                    (btn_b.height() - 24.0).abs() <= 0.5,
-                    "{case}: expected 24px capsule height, got {}px",
+                    (btn_b.height() - 22.0).abs() <= 0.5,
+                    "{case}: expected 22px badge height, got {}px",
                     btn_b.height()
                 );
 
@@ -1709,7 +1709,7 @@ mod tests {
                 }
                 assert!(
                     (ink_center_in_btn - capsule_center).abs() <= 0.5,
-                    "{case}: ink center ({ink_center_in_btn}) must match 24px capsule center ({capsule_center})"
+                    "{case}: ink center ({ink_center_in_btn}) must match 22px badge center ({capsule_center})"
                 );
             };
 
@@ -1772,7 +1772,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_capsules_share_neutral_output_and_semantic_warning_colors() {
+    fn quality_badges_use_playback_tones_on_both_surfaces() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1782,49 +1782,70 @@ mod tests {
             let page = crate::HesperLyricsPage::new();
             root.append(&bar);
             root.append(&page);
+            let display = gdk::Display::default().unwrap();
+            let provider = gtk::CssProvider::new();
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
+            );
+            let seed = material_colors::color::Rgb::new(118, 108, 42);
+            let palettes = crate::palette_pair_from_seed(seed, &[]);
+            let schemes = material_colors::theme::ThemeBuilder::with_source(seed)
+                .variant(material_colors::dynamic_color::Variant::TonalSpot)
+                .build()
+                .schemes;
             let colors = |snapshot: PlaybackSnapshot| {
                 bar.bind_snapshot(&snapshot);
                 page.bind_snapshot(&snapshot);
-                let dock = bar.quality_menu_button().first_child().unwrap().color();
-                let fullscreen = page.quality_badge_button().first_child().unwrap().color();
-                assert_eq!(dock, fullscreen);
-                dock
+                [bar.quality_menu_button(), page.quality_badge_button()].map(|button| {
+                    let color = button.first_child().unwrap().color();
+                    let [r, g, b] = [color.red(), color.green(), color.blue()]
+                        .map(|c| (c * 255.0).round() as u8);
+                    material_colors::color::Rgb::new(r, g, b)
+                })
             };
-            let neutral = colors(PlaybackSnapshot::default());
-            assert!(neutral.red() > 0.9 && neutral.alpha() > 0.8);
-            assert_eq!(neutral.red(), neutral.green());
-            assert_eq!(neutral.green(), neutral.blue());
-            for badge in [
-                BitPerfectBadge::BitPerfect {
-                    rate_hz: 96_000,
-                    bit_depth: 24,
-                },
-                BitPerfectBadge::AtmosRendered {
-                    renderer: "orender".into(),
-                },
+            for (palette, dock) in [
+                (&palettes.dark, schemes.dark),
+                (&palettes.light, schemes.light),
             ] {
-                assert_eq!(
-                    colors(PlaybackSnapshot {
-                        badge,
-                        ..Default::default()
-                    }),
-                    neutral
-                );
+                crate::palette::sync_window_theme_class(&root, palette.is_dark);
+                provider.load_from_string(&crate::generate_palette_css(palette));
+                let expected = [dock, schemes.dark];
+                for badge in [
+                    BitPerfectBadge::Inactive,
+                    BitPerfectBadge::BitPerfect {
+                        rate_hz: 96_000,
+                        bit_depth: 24,
+                    },
+                    BitPerfectBadge::AtmosRendered {
+                        renderer: "orender".into(),
+                    },
+                ] {
+                    assert_eq!(
+                        colors(PlaybackSnapshot {
+                            badge,
+                            ..Default::default()
+                        }),
+                        expected.map(|scheme| scheme.on_surface_variant)
+                    );
+                }
+                let warning = colors(PlaybackSnapshot {
+                    badge: BitPerfectBadge::NonBitPerfect {
+                        track_hz: 96_000,
+                        output_hz: 48_000,
+                        reason: am_core::NonBitPerfectReason::AllowedRatesNotConfigured,
+                    },
+                    ..Default::default()
+                });
+                assert_eq!(warning, expected.map(|scheme| scheme.on_tertiary_container));
+                let error = colors(PlaybackSnapshot {
+                    state: PlaybackState::Error(PlaybackError::AudioFailure("error".into())),
+                    ..Default::default()
+                });
+                assert_eq!(error, expected.map(|scheme| scheme.on_error_container));
             }
-            let warning = colors(PlaybackSnapshot {
-                badge: BitPerfectBadge::NonBitPerfect {
-                    track_hz: 96_000,
-                    output_hz: 48_000,
-                    reason: am_core::NonBitPerfectReason::AllowedRatesNotConfigured,
-                },
-                ..Default::default()
-            });
-            assert!(warning.red() > warning.green() && warning.green() > warning.blue());
-            let error = colors(PlaybackSnapshot {
-                state: PlaybackState::Error(PlaybackError::AudioFailure("error".into())),
-                ..Default::default()
-            });
-            assert!(error.red() > error.green() && error.green() < warning.green());
+            gtk::style_context_remove_provider_for_display(&display, &provider);
         });
     }
 
@@ -1910,8 +1931,8 @@ mod tests {
                     assert_eq!(icon_size(button), 16);
                     check(button, 38);
                 }
-                check(imp.queue_drawer_button.upcast_ref(), 34);
-                check(&volume, 34);
+                check(imp.queue_drawer_button.upcast_ref(), 36);
+                check(&volume, 36);
             }
 
             let page = crate::HesperLyricsPage::new();
@@ -2022,7 +2043,7 @@ mod tests {
             assert_eq!(art.x(), 12.0);
             // Adwaita paints 14px inside the native 16px view-list icon.
             assert!((paint.width() - 14.0).abs() < 0.01);
-            assert!((right - 22.0).abs() < 0.01, "queue inset={right}");
+            assert!((right - 23.0).abs() < 0.01, "queue inset={right}");
         });
     }
 
@@ -2050,6 +2071,8 @@ mod tests {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
             let win = gtk::Window::new();
+            win.add_css_class("hesper-window");
+            win.add_css_class("hesper-dark");
             let bar = HesperPlayerBar::new();
             let settings = gtk::Settings::default().unwrap();
             let original_theme = settings.gtk_icon_theme_name();
@@ -2116,10 +2139,10 @@ mod tests {
                 ]
                 .map(|child| tool_paint_span(tools, child));
                 let gaps = [0, 1, 2].map(|i| spans[i + 1].0 - spans[i].1);
-                assert!(
-                    gaps.iter().all(|gap| (18..=20).contains(gap)),
-                    "expected 19px painted gaps (±1px for glyph bearings), got {gaps:?}"
-                );
+                // Allow a pixel for the final digit's side bearing.
+                assert!((12..=14).contains(&gaps[0]), "painted gaps: {gaps:?}");
+                assert_eq!(&gaps[1..], &[14, 25]);
+                assert_eq!(vol_b.x() - quality_b.bottom_right().x(), 4.0);
                 let centers = [
                     ("left_btn", left_btn_b.center().y()),
                     ("left_art", left_art_b.center().y()),
@@ -2146,6 +2169,10 @@ mod tests {
                     ("volume_btn", vol_b.center().y()),
                     ("queue_btn", queue_b.center().y()),
                 ];
+                assert_eq!((vol_b.width(), vol_b.height()), (36.0, 36.0));
+                assert_eq!((queue_b.width(), queue_b.height()), (36.0, 36.0));
+                assert_eq!(queue_b.x() - vol_b.bottom_right().x(), 4.0);
+                assert_eq!(quality_b.height(), 22.0);
                 for (name, cy) in centers {
                     assert!(
                         (cy - expected_cy).abs() <= 0.5,

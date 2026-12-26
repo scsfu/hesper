@@ -148,21 +148,21 @@ template $HesperPlayerBar: Gtk.Box {
         }
       }
 
-      // 右栏：合并时间 (0:33 / 4:35) + Audio 胶囊 + 音量弹窗按钮 + 队列
+      // 右栏：合并时间 (0:33 / 4:35) + 音质徽章 + 音量弹窗按钮 + 队列
       [end]
       Gtk.Box controls_right_box {
         orientation: horizontal;
         halign: end;
         valign: center;
-        // Equal visible gaps: allow for the time's trailing bearing, the
-        // speaker's 9px inset and the list icon's 10px inset.
+        // The speaker already has a 10px inset. Keep its hover disc
+        // 4px clear of both the quality border and the queue disc.
         spacing: 0;
 
         Gtk.Box time_display_box {
           orientation: horizontal;
           spacing: 3;
           valign: center;
-          margin-end: 18;
+          margin-end: 12;
           styles ["hesper-time-display"]
 
           Gtk.Label position_label {
@@ -188,7 +188,7 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Audio Quality & Bit-Perfect Controls";
           focus-on-click: false;
           valign: center;
-          margin-end: 10;
+          margin-end: 4;
           styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
           child: Gtk.Box {
@@ -313,8 +313,9 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Volume 100% (scroll to adjust)";
           focus-on-click: false;
           valign: center;
-          width-request: 34;
-          height-request: 34;
+          width-request: 36;
+          height-request: 36;
+          margin-end: 4;
           styles ["flat", "circular", "hesper-icon-button", "hesper-volume-trigger"]
 
           popover: Gtk.Popover volume_popover {
@@ -373,8 +374,8 @@ template $HesperPlayerBar: Gtk.Box {
           tooltip-text: "Up Next & Playback History";
           focus-on-click: false;
           valign: center;
-          width-request: 34;
-          height-request: 34;
+          width-request: 36;
+          height-request: 36;
           styles ["flat", "circular", "hesper-icon-button", "hesper-drawer-toggle"]
         }
       }

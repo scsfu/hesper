@@ -400,10 +400,10 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
     } else {
         &schemes.light
     };
-    let popup = if palette.seed_argb == playback.seed_argb {
-        schemes.dark
+    let track = if palette.seed_argb == playback.seed_argb {
+        schemes
     } else {
-        tonal_spot(Rgb::from_u32(playback.seed_argb)).dark
+        tonal_spot(Rgb::from_u32(playback.seed_argb))
     };
     let tiers = surface_tiers(ui);
     let mut css = String::from(".hesper-window {\n");
@@ -435,7 +435,7 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
         ("hesper-chrome-bg", ui.surface_container),
         ("hesper-menu-bg", ui.surface_container_high),
         // Dark primary tone 20 pairs with the cover foreground (tone 88).
-        ("hesper-offset-bg", popup.on_primary),
+        ("hesper-offset-bg", track.dark.on_primary),
     ] {
         writeln!(
             css,
@@ -456,6 +456,35 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
         writeln!(css, "  --hesper-{name}: {};", format_css_rgba(color)).unwrap();
     }
     css.push_str("}\n");
+
+    // Browsing another album can change the window seed. Both badges
+    // belong to the playing track, and the lyrics backdrop stays dark.
+    for (selector, scheme) in [
+        (
+            "hesper-quality-button",
+            if playback.is_dark {
+                track.dark
+            } else {
+                track.light
+            },
+        ),
+        ("hesper-lyrics-quality-badge", track.dark),
+    ] {
+        writeln!(css, ".hesper-window menubutton.{selector} {{").unwrap();
+        for (role, color) in [
+            ("surface", scheme.surface_container_highest),
+            ("ink", scheme.on_surface_variant),
+            ("outline", scheme.outline_variant),
+            ("warning", scheme.tertiary_container),
+            ("on-warning", scheme.on_tertiary_container),
+            ("error", scheme.error_container),
+            ("on-error", scheme.on_error_container),
+        ] {
+            let rgba = format_css_rgba(rgb_to_rgba(color, 1.0));
+            writeln!(css, "  --quality-{role}: {rgba};").unwrap();
+        }
+        css.push_str("}\n");
+    }
     css
 }
 
@@ -664,7 +693,24 @@ mod tests {
                 assert_eq!(css_color(&css, variable), rgb_to_rgba(color, 1.0));
             }
         }
+        // The dock follows playback even while browsing a different album.
         let css = palette_css(&light, &pair.light);
+        let (dock, lyrics) = css
+            .split_once("menubutton.hesper-lyrics-quality-badge")
+            .unwrap();
+        for (rules, scheme) in [
+            (dock, expected.schemes.light),
+            (lyrics, expected.schemes.dark),
+        ] {
+            for (role, color) in [
+                ("--quality-surface", scheme.surface_container_highest),
+                ("--quality-outline", scheme.outline_variant),
+                ("--quality-warning", scheme.tertiary_container),
+                ("--quality-error", scheme.error_container),
+            ] {
+                assert_eq!(css_color(rules, role), rgb_to_rgba(color, 1.0));
+            }
+        }
         assert_eq!(
             css_color(&css, "--hesper-lyric-active"),
             pair.dark.lyric_active

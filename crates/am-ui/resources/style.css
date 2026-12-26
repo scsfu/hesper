@@ -1540,25 +1540,33 @@ scale.hesper-top-seek-scale.dragging trough slider {
   transform: scale(1);
 }
 
-/* Keep normal tiers neutral on both surfaces. Only warnings and errors use colour. */
+/* Keep the line box centered within the border. A vertical minimum lets
+ * the 18px waveform extend into the whitespace around the 12px label. */
 menubutton.hesper-quality-button > button,
 menubutton.hesper-lyrics-quality-badge > button {
-  border-radius: 9999px;
-  padding: 0px 7px;
-  min-height: 22px;
-  font-weight: 500;
+  border-radius: 6px;
+  min-width: 18px;
+  min-height: 20px;
+  padding: 0px 8px;
+  margin: 0;
   font-size: 12px;
+  font-weight: 400;
   line-height: 1;
-  color: alpha(white, 0.86);
-  border: 1px solid alpha(currentColor, 0.10);
+  color: var(--quality-ink, var(--hesper-on-surface-muted, currentColor));
+  border: 1px solid alpha(var(--quality-outline, currentColor), 0.30);
+  background-color: alpha(var(--quality-surface, currentColor), 0.38);
   box-shadow: none;
-  background-color: alpha(currentColor, 0.06);
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: border-color 120ms ease;
+}
+
+menubutton.hesper-lyrics-quality-badge > button {
+  min-height: 22px;
+  padding: 0px 6px;
 }
 
 menubutton.hesper-quality-button > button:hover,
 menubutton.hesper-lyrics-quality-badge > button:hover {
-  background-color: alpha(currentColor, 0.11);
+  border-color: alpha(var(--quality-outline, currentColor), 0.60);
 }
 
 label.hesper-quality-badge-label {
@@ -1568,23 +1576,13 @@ label.hesper-quality-badge-label {
 }
 
 menubutton.hesper-quality-yellow > button {
-  color: #f6c85c;
+  background-color: var(--quality-warning, var(--hesper-secondary-container, transparent));
+  color: var(--quality-on-warning, var(--hesper-on-secondary-container, currentColor));
 }
 
 menubutton.hesper-quality-error > button {
-  color: #ff958f;
-}
-
-.hesper-light .hesper-quality-button > button {
-  color: alpha(black, 0.76);
-}
-
-.hesper-light .hesper-quality-button.hesper-quality-yellow > button {
-  color: #7d4e00;
-}
-
-.hesper-light .hesper-quality-button.hesper-quality-error > button {
-  color: #a40e26;
+  background-color: var(--quality-error, alpha(@error_color, 0.15));
+  color: var(--quality-on-error, @error_color);
 }
 
 .hesper-lyrics-toggle:checked {

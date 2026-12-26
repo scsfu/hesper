@@ -2722,6 +2722,21 @@ impl HesperWindow {
         });
 
         let imp = window.imp();
+        // AdwToolbarView wraps both bar slots in GtkWindowHandle. Disable only
+        // the bottom wrapper's titlebar gestures, leaving the player's own
+        // buttons, sliders and touch handling untouched.
+        if let Some(handle) = imp
+            .player_bar_bin
+            .ancestor(gtk::WindowHandle::static_type())
+        {
+            for obj in handle.observe_controllers().snapshot() {
+                if (obj.is::<gtk::GestureDrag>() || obj.is::<gtk::GestureClick>())
+                    && let Some(gesture) = obj.downcast_ref::<gtk::Gesture>()
+                {
+                    gesture.set_propagation_phase(gtk::PropagationPhase::None);
+                }
+            }
+        }
         imp.split_view
             .set_min_sidebar_width(f64::from(SIDEBAR_WIDTH_PX));
         imp.split_view
@@ -12160,6 +12175,41 @@ mod tests {
     }
 
     #[test]
+    fn only_headers_allow_window_dragging() {
+        fn can_drag_window(widget: &gtk::Widget) -> bool {
+            std::iter::successors(widget.parent(), gtk::Widget::parent)
+                .filter(|parent| parent.is::<gtk::WindowHandle>())
+                .any(|handle| {
+                    handle
+                        .observe_controllers()
+                        .iter::<glib::Object>()
+                        .flatten()
+                        .filter_map(|obj| obj.downcast::<gtk::GestureDrag>().ok())
+                        .any(|drag| drag.propagation_phase() != gtk::PropagationPhase::None)
+                })
+        }
+
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperDragTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+            let imp = win.imp();
+            assert!(can_drag_window(imp.sidebar_title_label.upcast_ref()));
+            assert!(can_drag_window(imp.header_title.upcast_ref()));
+            assert!(!can_drag_window(imp.content_stack.upcast_ref()));
+            assert!(!can_drag_window(imp.sidebar_scroll.upcast_ref()));
+            assert!(!can_drag_window(imp.player_bar_bin.upcast_ref()));
+            let bar = win.player_bar();
+            assert!(!can_drag_window(bar.track_title_label().upcast_ref()));
+            assert!(!can_drag_window(bar.track_subtitle_label().upcast_ref()));
+            win.close();
+        });
+    }
+
+    #[test]
     fn player_bar_centers_transport_at_responsive_breakpoints() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -12282,7 +12332,7 @@ mod tests {
                 assert_eq!(icon_size, 16);
                 let icon_right =
                     icon.compute_bounds(player_bar).unwrap().center().x() + icon_size as f32 * 0.5;
-                assert_eq!(width as f32 - icon_right, 21.0);
+                assert_eq!(width as f32 - icon_right, 22.0);
                 let right_center_y = queue_bounds.y() + queue_bounds.height() / 2.0;
                 assert!(
                     (right_center_y - controls_center_y).abs() <= 0.5,
