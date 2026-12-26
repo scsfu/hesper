@@ -59,12 +59,13 @@ pub use seek::{
 pub use window::{
     ARTIST_BLUR_THUMBNAIL_PX, ARTIST_HERO_THUMBNAIL_PX, AlbumDetailViewModel,
     ArtistDetailViewModel, ArtistLatestReleaseViewModel, ArtistLink, BrowseCategoryTargetUi,
-    BrowseCategoryViewModel, BrowseDrilldownViewModel, CollectionViewModel, DiscoveryCardItem,
-    DiscoveryCardKind, DiscoveryShelfViewModel, EntityRatingKind, GenreChipViewModel, HesperWindow,
-    HomePageViewModel, LibraryTab, LibraryTrackRowMetadata, LibraryViewModel, NewPageViewModel,
-    RadioPageViewModel, SearchLandingViewModel, SearchMedia, SearchPage, SearchRequest,
-    SearchResultItem, SearchResultKind, SearchSection, SidebarPage, SidebarPlaylistItem,
-    TrackCreditGroup, TrackCredits, TrackListItem, TrackRowMetadata, UiAction, build_plain_toast,
+    BrowseCategoryViewModel, BrowseDrilldownViewModel, COLLECTION_ARTWORK_PX, CollectionViewModel,
+    DiscoveryCardItem, DiscoveryCardKind, DiscoveryShelfViewModel, EntityRatingKind,
+    GenreChipViewModel, HesperWindow, HomePageViewModel, LibraryTab, LibraryTrackRowMetadata,
+    LibraryViewModel, NewPageViewModel, RadioPageViewModel, SearchLandingViewModel, SearchMedia,
+    SearchPage, SearchRequest, SearchResultItem, SearchResultKind, SearchSection, SidebarPage,
+    SidebarPlaylistItem, TrackCreditGroup, TrackCredits, TrackListItem, TrackRowMetadata, UiAction,
+    build_plain_toast,
 };
 
 pub const RESOURCE_PREFIX: &str = "/io/github/scsfu/Hesper";
