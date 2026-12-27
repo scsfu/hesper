@@ -2,18 +2,26 @@ use super::*;
 
 // The ascender and fallback font depend on the actual first line. A mixed-script
 // probe over-trims Latin titles and misses accents extending above cap height.
-fn collection_title_trim(label: &gtk::Label, width: i32) -> f32 {
+fn collection_title_trim(label: &gtk::Label, width: i32) -> (i32, i32) {
     let layout = label.layout().copy();
     if width > 0 {
         layout.set_width(width.saturating_mul(gtk::pango::SCALE));
     }
     let (ink, logical) = layout.iter().line_extents();
     if ink.height() <= 0 {
-        return 0.0;
+        return (0, 0);
     }
     // Trim only whole empty pixels. A fractional translation can rasterize
     // the first row of antialiased glyphs above the square cover.
-    ((ink.y() - logical.y()).max(0) / gtk::pango::SCALE) as f32
+    let top = (ink.y() - logical.y()).max(0) / gtk::pango::SCALE;
+    // The following metadata row already has a two-pixel top margin.
+    let bottom = if layout.line_count() == 1 {
+        let trailing = logical.y() + logical.height() - ink.y() - ink.height();
+        trailing.max(0) / gtk::pango::SCALE
+    } else {
+        0
+    };
+    (top, bottom)
 }
 
 mod optical_top_align_layout_imp {
@@ -49,9 +57,17 @@ mod optical_top_align_layout_imp {
             if orientation == gtk::Orientation::Horizontal {
                 return (min, nat, -1, -1);
             }
-            let trim = child
+            let (top, bottom) = child
                 .downcast_ref::<gtk::Label>()
-                .map_or(0, |label| collection_title_trim(label, for_size) as i32);
+                .map_or((0, 0), |label| collection_title_trim(label, for_size));
+            let trim = if widget
+                .parent()
+                .is_some_and(|column| column.has_css_class("hesper-compact-metadata"))
+            {
+                top + bottom
+            } else {
+                top
+            };
             ((min - trim).max(1), (nat - trim).max(1), -1, -1)
         }
 
@@ -66,7 +82,7 @@ mod optical_top_align_layout_imp {
             let child_h = nat_h.max(min_h).max(1);
             let trim = child
                 .downcast_ref::<gtk::Label>()
-                .map_or(0.0, |label| collection_title_trim(label, width));
+                .map_or(0.0, |label| collection_title_trim(label, width).0 as f32);
             if trim > 1e-3 {
                 let transform =
                     gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(0.0, -trim));

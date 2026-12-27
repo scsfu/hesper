@@ -967,6 +967,177 @@ fn album_and_artist_descriptions_keep_the_header_clear_while_scrolling() {
     });
 }
 
+fn sample_playlist() -> CollectionViewModel {
+    CollectionViewModel {
+        id: "playlist".into(),
+        title: "Favorite Songs".into(),
+        subtitle: "Apple Music".into(),
+        description: None,
+        can_edit: None,
+        can_delete: None,
+        catalog_id: None,
+        is_favorite_songs: false,
+        artwork_url: None,
+        album: None,
+        tracks: vec![TrackListItem {
+            track_id: "123".into(),
+            title: "Long title ".repeat(12),
+            artist: "Long name ".repeat(12),
+            album: "Long album ".repeat(12),
+            duration_ms: 36_000_000,
+            codec: String::new(),
+            sample_rate_hz: 0,
+            bit_depth: 0,
+            is_playing: false,
+            is_current: false,
+            artwork_url: None,
+            queue_index: 0,
+            is_autoplay: false,
+            row_metadata: TrackRowMetadata {
+                explicit: true,
+                ..Default::default()
+            },
+        }],
+    }
+}
+
+#[test]
+fn playlist_header_keeps_single_line_metadata_tight() {
+    crate::run_gtk_test(|| {
+        crate::load_base_stylesheet();
+        let app = adw::Application::builder()
+            .application_id("io.github.scsfu.HesperPlaylistLayoutTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+        let imp = win.imp();
+        for (name, subtitle, desc) in [
+            ("我的歌单", "Apple Music 流行乐", "今天也要好好听歌。"),
+            ("My playlist", "Apple Music", "A short introduction"),
+        ] {
+            let playlist = CollectionViewModel {
+                title: name.into(),
+                subtitle: subtitle.into(),
+                description: Some(desc.into()),
+                ..sample_playlist()
+            };
+            win.present_loaded_collection(&playlist, SidebarPage::Collection);
+            let info = &imp.collection_info_scroll;
+            assert_eq!(info.vscrollbar_policy(), gtk::PolicyType::External);
+            assert_eq!(info.measure(gtk::Orientation::Vertical, 588).0, 0);
+            for width in [900, 500, 1280] {
+                win.set_track_columns_compact(width <= 650);
+                imp.collection_scroll.allocate(width, 760, -1, None);
+                imp.collection_scroll.allocate(width, 760, -1, None);
+                let column = &*imp.collection_meta_column;
+                assert_eq!(column.height(), imp.collection_artwork.height());
+                if width == 500 {
+                    continue;
+                }
+                assert!(!imp.collection_artist_links.get_visible());
+                assert_eq!(
+                    info.height(),
+                    imp.collection_metadata_flow
+                        .measure(gtk::Orientation::Vertical, column.width())
+                        .1
+                );
+                // Label bounds contain font leading. Measure the visible glyphs.
+                let ink = |label: &gtk::Label| {
+                    let b = label.compute_bounds(column).unwrap();
+                    let (i, _) = label.layout().pixel_extents();
+                    let y = b.y() + (label.layout_offsets().1 + i.y()) as f32;
+                    (y, y + i.height() as f32)
+                };
+                let title = ink(&imp.collection_title_label);
+                let meta =
+                    ink(&find_search_widget::<gtk::Label>(&*imp.collection_metadata_flow).unwrap());
+                let desc = ink(&imp.collection_description_label);
+                for gap in [meta.0 - title.1, desc.0 - meta.1] {
+                    assert!((8.0..=10.0).contains(&gap), "{name} gap {gap} at {width}");
+                }
+            }
+        }
+        win.close();
+    });
+}
+
+#[test]
+fn empty_playlist_keeps_header_and_clears_hint_when_tracks_arrive() {
+    crate::run_gtk_test(|| {
+        crate::load_base_stylesheet();
+        let app = adw::Application::builder()
+            .application_id("io.github.scsfu.HesperEmptyPlaylistTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+        let imp = win.imp();
+        let mut playlist = sample_playlist();
+        playlist.title = "Road trip".into();
+        playlist.description = Some("Songs for the road".into());
+        let tracks = std::mem::take(&mut playlist.tracks);
+        win.present_loaded_collection(&playlist, SidebarPage::UserPlaylist(playlist.id.clone()));
+        let hint = &imp.collection_empty_playlist;
+        assert_eq!(
+            imp.collection_stack.visible_child_name().as_deref(),
+            Some("loaded")
+        );
+        assert!(hint.get_visible() && imp.collection_tracks_list.first_child().is_none());
+        assert_eq!(imp.collection_title_label.text(), "Road trip");
+        assert_eq!(
+            imp.collection_description_label.text(),
+            "Songs for the road"
+        );
+        assert!(!imp.collection_play_all_btn.is_sensitive());
+        assert!(!imp.collection_shuffle_btn.is_sensitive());
+        assert!(!imp.collection_queue_all_btn.is_sensitive());
+        win.set_language(am_core::AppLanguage::ZhCn);
+        assert_eq!(hint.text(), "空播放列表");
+        win.set_language(am_core::AppLanguage::En);
+        assert_eq!(hint.text(), "Empty Playlist");
+        for width in [500, 1040] {
+            win.set_track_columns_compact(width <= 650);
+            imp.collection_scroll.allocate(width, 760, -1, None);
+            imp.collection_scroll.allocate(width, 760, -1, None);
+            let bounds = hint.compute_bounds(&*imp.collection_scroll).unwrap();
+            let header = imp
+                .collection_header
+                .compute_bounds(&*imp.collection_scroll)
+                .unwrap();
+            assert!((bounds.center().x() - header.center().x()).abs() <= 1.0);
+            assert!(bounds.y() > header.bottom_right().y());
+        }
+        win.append_collection_tracks("old", 0, &tracks);
+        win.append_collection_tracks(&playlist.id, 0, &[]);
+        assert!(hint.get_visible());
+        win.append_collection_tracks(&playlist.id, 0, &tracks);
+        assert!(!hint.get_visible());
+        assert!(
+            imp.collection_tracks_list
+                .row_at_index(0)
+                .unwrap()
+                .has_css_class("hesper-track-table-header")
+        );
+        win.set_collection(Some(&playlist));
+        assert!(hint.get_visible());
+        win.present_loaded_collection(&playlist, SidebarPage::PlaylistsFavorites);
+        assert!(!hint.get_visible());
+        playlist.is_favorite_songs = true;
+        win.set_collection(Some(&playlist));
+        assert!(!hint.get_visible());
+        playlist.is_favorite_songs = false;
+        playlist.album = Some(AlbumDetailViewModel::default());
+        win.set_collection(Some(&playlist));
+        assert!(!hint.get_visible());
+        win.set_collection(Some(&sample_playlist()));
+        assert!(!hint.get_visible() && imp.collection_play_all_btn.is_sensitive());
+        win.set_collection(None);
+        assert!(!hint.get_visible());
+        win.close();
+    });
+}
+
 #[test]
 fn collection_header_and_song_columns_align_at_tile_widths() {
     crate::run_gtk_test(|| {
@@ -977,37 +1148,7 @@ fn collection_header_and_song_columns_align_at_tile_widths() {
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();
         let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
-        let mut collection = CollectionViewModel {
-            id: "playlist".into(),
-            title: "Favorite Songs".into(),
-            subtitle: "Apple Music".into(),
-            description: None,
-            can_edit: None,
-            can_delete: None,
-            catalog_id: None,
-            is_favorite_songs: false,
-            artwork_url: None,
-            album: None,
-            tracks: vec![TrackListItem {
-                track_id: "123".into(),
-                title: "Long title ".repeat(12),
-                artist: "Long name ".repeat(12),
-                album: "Long album ".repeat(12),
-                duration_ms: 36_000_000,
-                codec: String::new(),
-                sample_rate_hz: 0,
-                bit_depth: 0,
-                is_playing: false,
-                is_current: false,
-                artwork_url: None,
-                queue_index: 0,
-                is_autoplay: false,
-                row_metadata: TrackRowMetadata {
-                    explicit: true,
-                    ..Default::default()
-                },
-            }],
-        };
+        let mut collection = sample_playlist();
         win.present_loaded_collection(&collection, SidebarPage::Collection);
         let imp = win.imp();
         assert_eq!(imp.collection_footer_meta.label(), "1 song · 10:00:00");

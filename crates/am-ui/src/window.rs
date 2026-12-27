@@ -457,6 +457,8 @@ mod imp {
         #[template_child]
         pub collection_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
+        pub collection_empty_playlist: TemplateChild<gtk::Label>,
+        #[template_child]
         pub collection_tracks_list: TemplateChild<gtk::ListBox>,
         #[template_child]
         pub collection_loading_spinner: TemplateChild<adw::Spinner>,
@@ -869,6 +871,7 @@ mod imp {
                 collection_shuffle_btn: Default::default(),
                 collection_queue_all_btn: Default::default(),
                 collection_more_btn: Default::default(),
+                collection_empty_playlist: Default::default(),
                 collection_tracks_list: Default::default(),
                 collection_loading_spinner: Default::default(),
                 artist_stack: Default::default(),
@@ -1204,10 +1207,13 @@ impl HesperWindow {
             container.set_margin_start(TRACK_TABLE_LIST_MARGIN_START);
             container.set_margin_end(TRACK_TABLE_LIST_MARGIN_END);
         }
-        imp.collection_footer
-            .set_margin_start(TRACK_TABLE_DIVIDER_START_IN_ROW);
-        imp.collection_footer
-            .set_margin_end(TRACK_TABLE_DIVIDER_END_IN_ROW);
+        for widget in [
+            imp.collection_footer.upcast_ref::<gtk::Widget>(),
+            imp.collection_empty_playlist.upcast_ref(),
+        ] {
+            widget.set_margin_start(TRACK_TABLE_DIVIDER_START_IN_ROW);
+            widget.set_margin_end(TRACK_TABLE_DIVIDER_END_IN_ROW);
+        }
         imp.collection_header
             .set_measure_overlay(&*imp.collection_header_content, true);
         imp.collection_header

@@ -917,6 +917,24 @@ mod detail_cache_tests {
         }))
     }
 
+    #[test]
+    fn empty_playlist_is_published_only_after_pagination_finishes() {
+        let DetailData::Collection(playlist) = playlist_detail() else {
+            unreachable!()
+        };
+        let key = DetailKey::Collection {
+            id: playlist.id.clone(),
+            kind: CatalogCollectionKind::Playlist,
+            library: true,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut progress = DetailProgressState::default();
+        send_collection_progress(&tx, &key, 1, &playlist, 0, &mut progress, false);
+        assert!(rx.is_empty());
+        send_collection_progress(&tx, &key, 1, &playlist, 0, &mut progress, true);
+        assert!(rx.try_recv().unwrap().progress.unwrap().initial);
+    }
+
     #[tokio::test]
     async fn legacy_artwork_is_resized_and_tinted_on_demand() {
         use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
@@ -1066,9 +1084,17 @@ fn send_collection_progress(
     collection: &am_api::amp::CatalogCollection,
     page_start: usize,
     progress: &mut DetailProgressState,
-    _complete: bool,
+    complete: bool,
 ) {
     debug_assert!(page_start <= collection.tracks.len());
+    // An empty first page can still have a next cursor. Keep the loading
+    // state until the first track arrives or the playlist is confirmed empty.
+    if !complete
+        && collection.kind == CatalogCollectionKind::Playlist
+        && collection.tracks.is_empty()
+    {
+        return;
+    }
     let start_index = progress.collection_rows_sent.min(collection.tracks.len());
     let initial = !progress.first_event_sent;
     let mut page = collection.clone();

@@ -846,6 +846,12 @@ button.hesper-category-card:focus:not(:focus-visible) {
   letter-spacing: -0.02em;
 }
 
+/* Single-row metadata already carries the font's leading. Keep the
+ * description's hit padding without adding it to the visible gap. */
+.hesper-compact-metadata .hesper-collection-description-row {
+  margin-top: -2px;
+}
+
 .hesper-collection-info {
   margin-left: -8px;
 }

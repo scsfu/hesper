@@ -1655,7 +1655,8 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           // 常规空间只显示原来的行。艺人或音质信息过长时，单独限制中段高度。
                                           Gtk.ScrolledWindow collection_info_scroll {
                                             hscrollbar-policy: never;
-                                            vscrollbar-policy: automatic;
+                                            vscrollbar-policy: external;
+                                            min-content-height: 0;
                                             overlay-scrolling: true;
                                             propagate-natural-height: true;
                                             styles ["hesper-collection-info"]
@@ -1815,6 +1816,17 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     spacing: 0;
                                     margin-start: 12;
                                     margin-end: 24;
+
+                                    Gtk.Label collection_empty_playlist {
+                                      visible: false;
+                                      label: "Empty Playlist";
+                                      halign: center;
+                                      valign: center;
+                                      vexpand: true;
+                                      margin-top: 24;
+                                      margin-bottom: 24;
+                                      styles ["heading", "dim-label"]
+                                    }
 
                                     Gtk.ListBox collection_tracks_list {
                                       selection-mode: none;

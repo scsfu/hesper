@@ -197,19 +197,34 @@ impl HesperWindow {
     // restores the preview. Keep the artists and audio badges reachable even
     // when a long list cannot fit between a single-line title and the actions.
     fn fit_collection_header(&self, width: i32) {
-        if width <= 0 {
-            return;
-        }
         let imp = self.imp();
         let info = &imp.collection_info_scroll;
         let column = &imp.collection_meta_column;
-        let height = imp.collection_artwork.height_request();
+        // An automatic scrollbar reserves its own minimum height even when
+        // there is nothing to scroll. Reset it before measuring a new page.
         info.set_max_content_height(-1);
         info.set_vscrollbar_policy(gtk::PolicyType::External);
+        let flow = &imp.collection_metadata_flow;
+        let compact = !imp.collection_artist_links.get_visible()
+            && flow.get_visible()
+            && (width <= 0 || flow.measure(gtk::Orientation::Horizontal, -1).1 <= width);
+        if compact != column.has_css_class("hesper-compact-metadata") {
+            if compact {
+                column.add_css_class("hesper-compact-metadata");
+            } else {
+                column.remove_css_class("hesper-compact-metadata");
+            }
+            imp.collection_title_slot.queue_resize();
+        }
+        if width <= 0 {
+            column.set_spacing(if compact { 0 } else { 6 });
+            return;
+        }
+        let height = imp.collection_artwork.height_request();
         for (title_lines, desc_lines, gap) in [(2, 2, 6), (2, 1, 3), (1, 2, 6), (1, 1, 2)] {
             imp.collection_title_label.set_lines(title_lines);
             imp.collection_description_label.set_lines(desc_lines);
-            column.set_spacing(gap);
+            column.set_spacing(if compact { 0 } else { gap });
             if column.measure(gtk::Orientation::Vertical, width).1 <= height {
                 return;
             }
@@ -604,6 +619,7 @@ impl HesperWindow {
         self.prune_dead_track_row_refs();
 
         let Some(col) = collection else {
+            imp.collection_empty_playlist.set_visible(false);
             *imp.current_collection_id.borrow_mut() = None;
             imp.current_collection_is_playlist.set(false);
             imp.current_collection_in_library.set(false);
@@ -688,6 +704,8 @@ impl HesperWindow {
         self.set_collection_footer(col);
 
         let has_tracks = !col.tracks.is_empty();
+        imp.collection_empty_playlist
+            .set_visible(!has_tracks && col.album.is_none() && !is_fav_playlist);
         imp.collection_play_all_btn.set_sensitive(has_tracks);
         imp.collection_shuffle_btn.set_sensitive(has_tracks);
         imp.collection_queue_all_btn.set_sensitive(has_tracks);
@@ -765,6 +783,7 @@ impl HesperWindow {
         if mapped_start != start_index {
             return;
         }
+        imp.collection_empty_playlist.set_visible(false);
         let album_number_width = if imp.current_collection_is_playlist.get() {
             None
         } else {
@@ -877,6 +896,7 @@ impl HesperWindow {
     pub fn set_collection_empty_state(&self, icon_name: &str, title: &str, description: &str) {
         let imp = self.imp();
         self.bind_album_motion(None);
+        imp.collection_empty_playlist.set_visible(false);
         *imp.current_collection_id.borrow_mut() = None;
         self.bind_static_artwork_url(&imp.collection_artwork, None);
         imp.collection_empty_status.set_icon_name(Some(icon_name));
@@ -890,6 +910,9 @@ impl HesperWindow {
     pub fn present_loaded_collection(&self, col: &CollectionViewModel, target_page: SidebarPage) {
         let imp = self.imp();
         self.set_collection(Some(col));
+        if target_page == SidebarPage::PlaylistsFavorites {
+            imp.collection_empty_playlist.set_visible(false);
+        }
         imp.browse_drilldown_scroll.vadjustment().set_value(0.0);
         let prev = imp.current_page.borrow().clone();
         match &target_page {

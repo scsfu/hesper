@@ -451,6 +451,7 @@ pub const CATALOG: &[(&str, &str)] = &[
         "Import Apple Music cookies or sign in via Account & Wrapper to view your Favorite Songs and personal playlists.",
         "登录或导入 Cookie，查看喜爱的歌曲和个人歌单。",
     ),
+    ("Empty Playlist", "空播放列表"),
     ("No Collection Selected", "未选择专辑或播放列表"),
     (
         "Select an album or playlist to view tracks.",
