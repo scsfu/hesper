@@ -1245,7 +1245,28 @@ impl BackendCoordinator {
             }
             #[cfg(feature = "online")]
             BackendAction::LoadMotion(request) => {
-                artwork::spawn_motion_task(request, self.cache_store.clone(), self.ui_tx.clone());
+                let album_id = match &request.source {
+                    am_ui::window::MotionSource::Lyrics { track_id } => self
+                        .queue_engine
+                        .current_track()
+                        .filter(|track| track.id == *track_id)
+                        .and_then(|track| track.album_id.clone()),
+                    _ => None,
+                };
+                let cached_url = album_id
+                    .as_deref()
+                    .and_then(|id| self.lib_cache.collection(id))
+                    .and_then(|collection| collection.album.as_ref())
+                    .and_then(|album| album.motion_artwork_url.clone());
+                artwork::spawn_motion_task(
+                    request,
+                    self.amp_client.clone(),
+                    self.storefront.clone(),
+                    album_id,
+                    cached_url,
+                    self.cache_store.clone(),
+                    self.ui_tx.clone(),
+                );
             }
             BackendAction::RequestArtworkThumbnail { url, target_px } => {
                 return self.request_artwork_thumbnail(url, target_px).await;

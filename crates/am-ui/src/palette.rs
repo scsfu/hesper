@@ -22,7 +22,7 @@ pub const LANG_CLASS_ZH: &str = "hesper-lang-zh";
 pub const LANG_CLASS_EN: &str = "hesper-lang-en";
 
 const MAX_QUANTIZE_DIMENSION: u32 = 128;
-const MAX_THUMBNAIL_PX: u32 = 800;
+const MAX_THUMBNAIL_PX: u32 = crate::ARTIST_HERO_THUMBNAIL_PX;
 
 /// 封面解码或色板提取错误。
 #[derive(Debug, thiserror::Error)]
@@ -632,7 +632,8 @@ mod tests {
             (640, 360, 640, (640, 360)),
             (800, 459, 704, (704, 404)),
             (64, 64, 128, (64, 64)),
-            (960, 540, crate::ARTIST_HERO_THUMBNAIL_PX, (800, 450)),
+            (1440, 720, crate::ARTIST_HERO_THUMBNAIL_PX, (1440, 720)),
+            (1600, 800, u32::MAX, (1440, 720)),
         ] {
             let encoded = make_synthetic_png(w, h, [255; 4], [0, 0, 0, 255]);
             let (image, palette) =

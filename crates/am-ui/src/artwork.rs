@@ -474,6 +474,13 @@ impl HesperArtworkFrame {
         }
     }
 
+    /// The blur overlay must be transparent until its own poster is ready.
+    pub(crate) fn hide_placeholder_icon(&self) {
+        if let Some(icon) = self.imp().fallback_image.get() {
+            icon.clear();
+        }
+    }
+
     /// 注入高分辨率或缩略封面纹理（传入 `None` 回落至占位图标）。
     pub fn set_texture(&self, texture: Option<&gdk::Texture>) {
         let imp = self.imp();
@@ -494,7 +501,16 @@ impl HesperArtworkFrame {
             imp.motion_fallback.replace(Some(poster));
             self.show_paintable(Some(video));
         } else if let Some(poster) = imp.motion_fallback.take() {
-            self.show_paintable(poster.as_ref().map(|t| t.upcast_ref()));
+            // A Hero video can arrive before its poster. Freeze its last frame
+            // until the poster arrives or this artist is unbound.
+            if poster.is_none()
+                && self.bottom_scrim_color().is_some()
+                && let Some(video) = self.picture().and_then(|pic| pic.paintable())
+            {
+                self.show_paintable(Some(&video.current_image()));
+            } else {
+                self.show_paintable(poster.as_ref().map(|t| t.upcast_ref()));
+            }
         }
     }
 

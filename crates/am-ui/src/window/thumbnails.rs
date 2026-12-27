@@ -1,5 +1,5 @@
-//! The cache owns decoded thumbnails. A mapped picture borrows a strong
-//! reference only while it is in (or just approaching) its scroll viewport.
+//! The cache owns decoded thumbnails. Cards hold a strong reference near
+//! the viewport. The current detail keeps its poster under the lyrics page.
 
 use super::*;
 
@@ -142,10 +142,6 @@ fn scroll_parents(frame: &HesperArtworkFrame) -> impl Iterator<Item = gtk::Scrol
     )
 }
 
-fn near_viewport(frame: &HesperArtworkFrame) -> bool {
-    in_viewport(frame, 128.0)
-}
-
 pub(super) fn in_viewport(frame: &HesperArtworkFrame, margin: f32) -> bool {
     if !frame.is_mapped() || frame.width() <= 0 || frame.height() <= 0 {
         return false;
@@ -167,6 +163,27 @@ pub(super) fn in_viewport(frame: &HesperArtworkFrame, margin: f32) -> bool {
 }
 
 impl HesperWindow {
+    fn needs_thumbnail(&self, frame: &HesperArtworkFrame) -> bool {
+        let imp = self.imp();
+        // Viewport checks run after paint. Dropping either Hero poster on
+        // scroll would expose a placeholder on the first frame back.
+        if frame == &*imp.artist_artwork || frame == &*imp.artist_blurred_artwork {
+            return frame.is_mapped() || self.detail_under_lyrics("artist");
+        }
+        if frame == &*imp.collection_artwork && self.detail_under_lyrics("collection") {
+            return true;
+        }
+        in_viewport(frame, 128.0)
+    }
+
+    // The main stack unmaps once the lyrics slide finishes. Its first frame
+    // on return is drawn before the next thumbnail refresh.
+    fn detail_under_lyrics(&self, page: &str) -> bool {
+        self.is_mapped()
+            && self.is_lyrics_open()
+            && self.imp().content_stack.visible_child_name().as_deref() == Some(page)
+    }
+
     pub(super) fn watch_thumbnail(&self, frame: &HesperArtworkFrame) {
         let weak = self.downgrade();
         frame.connect_map(move |frame| {
@@ -240,10 +257,10 @@ impl HesperWindow {
                     let Some(frame) = slot.frame.upgrade() else {
                         return false;
                     };
-                    let visible = near_viewport(&frame);
-                    if visible != slot.active {
-                        slot.active = visible;
-                        if visible {
+                    let needed = self.needs_thumbnail(&frame);
+                    if needed != slot.active {
+                        slot.active = needed;
+                        if needed {
                             self.load_thumbnail(&frame, key);
                         } else {
                             frame.set_texture(None);
@@ -266,7 +283,7 @@ impl HesperWindow {
 
     pub(super) fn bind_frame_to_url(&self, frame: &HesperArtworkFrame, url: &str, target_px: u32) {
         let key = ThumbKey::new(url, target_px);
-        let active = near_viewport(frame);
+        let active = self.needs_thumbnail(frame);
         if active {
             self.load_thumbnail(frame, &key);
         }
@@ -439,6 +456,77 @@ mod tests {
                 .contains(&px)
             );
         }
+    }
+
+    #[test]
+    fn artist_posters_survive_scrolling_out_and_back_after_cache_eviction() {
+        crate::run_gtk_test(|| {
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperHeroScrollTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(am_core::AtomicClockStore::new()));
+            let imp = win.imp();
+            let detail = ArtistDetailViewModel {
+                id: "1".into(),
+                name: "Artist".into(),
+                artwork_url: Some("hero.jpg".into()),
+                ..Default::default()
+            };
+            win.present_artist_detail(&detail);
+            // Make the page tall enough to scroll past the prefetch margin.
+            let page = imp.artist_hero.parent().and_downcast::<gtk::Box>().unwrap();
+            page.append(&gtk::Box::builder().height_request(3000).build());
+            let wait_for_viewport = |visible| {
+                glib::MainContext::default().block_on(async {
+                    for _ in 0..200 {
+                        if !imp.thumbnails.queued.get()
+                            && imp.artist_artwork.is_mapped()
+                            && in_viewport(&imp.artist_artwork, 128.0) == visible
+                        {
+                            return;
+                        }
+                        glib::timeout_future(Duration::from_millis(5)).await;
+                    }
+                    panic!("artist viewport did not settle");
+                });
+            };
+            win.present();
+            wait_for_viewport(true);
+            let pixels = glib::Bytes::from_owned(vec![255; 32]);
+            let poster = gdk::MemoryTexture::new(4, 2, gdk::MemoryFormat::R8g8b8a8, &pixels, 16);
+            let blur = &imp.artist_blurred_artwork;
+            let early_frame =
+                gdk::MemoryTexture::new(4, 2, gdk::MemoryFormat::R8g8b8a8, &pixels, 16);
+            blur.set_motion(Some(early_frame.upcast_ref()));
+            blur.set_motion(None);
+            assert_eq!(
+                blur.picture().unwrap().paintable().as_ref(),
+                Some(early_frame.upcast_ref())
+            );
+            for size in [ARTIST_HERO_THUMBNAIL_PX, ARTIST_BLUR_THUMBNAIL_PX] {
+                win.set_artwork_thumbnail("hero.jpg", size, poster.upcast_ref());
+            }
+            win.clear_thumbnail_cache();
+            win.set_artist_detail(Some(&detail));
+            let scroll = imp.artist_scroll.vadjustment();
+            for visible in [false, true] {
+                scroll.set_value(if visible { 0.0 } else { scroll.upper() });
+                wait_for_viewport(visible);
+                for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+                    assert_eq!(
+                        layer.picture().unwrap().paintable().as_ref(),
+                        Some(poster.upcast_ref())
+                    );
+                }
+            }
+            win.set_artist_detail(None);
+            for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+                assert!(layer.picture().unwrap().paintable().is_none());
+            }
+            win.close();
+        });
     }
 
     #[test]

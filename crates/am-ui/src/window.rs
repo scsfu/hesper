@@ -47,7 +47,7 @@ mod library_pagination;
 mod models;
 pub use models::*;
 mod motion;
-pub use motion::{MotionRequest, MotionVideoFrame};
+pub use motion::{MotionRequest, MotionSource, MotionVideoFrame};
 mod nav_row;
 mod queue_drag;
 mod queue_row;
@@ -82,7 +82,7 @@ use track_table::{
 pub use widgets::{DescriptionRowLayout, OpticalTopAlignLayout, SymbolicAspectIcon};
 
 pub const ARTIST_BLUR_THUMBNAIL_PX: u32 = 96;
-pub const ARTIST_HERO_THUMBNAIL_PX: u32 = 1200;
+pub const ARTIST_HERO_THUMBNAIL_PX: u32 = 1440;
 /// 艺人 Hero 封面默认偏上裁剪锚点（Apple Music 肖像构图约 0.21，避免人像头部被切掉）。
 const ARTIST_HERO_DEFAULT_FOCAL_Y: f32 = 0.21;
 const ARTIST_LATEST_COVER_PX: i32 = 156;
@@ -1161,6 +1161,7 @@ impl HesperWindow {
             &*imp.artist_artwork,
             &*imp.artist_blurred_artwork,
             &*imp.artist_latest_artwork,
+            imp.lyrics_page.cover_frame(),
         ] {
             window.watch_thumbnail(frame);
         }
@@ -1216,6 +1217,8 @@ impl HesperWindow {
                 (w > 0 && h > 0).then(|| gdk::Rectangle::new(0, 0, w, h))
             });
         for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+            // Scroll already blends the two layers. Never fade either through its placeholder.
+            artwork.set_transition_enabled(false);
             artwork.set_responsive_dimensions(
                 32,
                 32,
@@ -1225,6 +1228,7 @@ impl HesperWindow {
             );
             artwork.set_vertical_focal_point(ARTIST_HERO_DEFAULT_FOCAL_Y);
         }
+        imp.artist_blurred_artwork.hide_placeholder_icon();
         imp.artist_latest_artwork
             .set_fixed_size(ARTIST_LATEST_COVER_PX);
         window.set_signed_in(false);
@@ -1985,6 +1989,7 @@ impl HesperWindow {
     pub fn set_active_track_id(&self, track_id: Option<&str>) {
         let imp = self.imp();
         imp.lyrics_page.set_active_track_id(track_id);
+        self.bind_lyrics_motion(track_id);
         let library_id = track_id.and_then(|id| self.track_row_library_id(id));
         imp.lyrics_page.set_track_library_id(library_id.as_deref());
         let changed = imp

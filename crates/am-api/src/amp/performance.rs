@@ -173,7 +173,6 @@ impl<S: SecretStorage> AmpClient<S> {
         F: FnMut(&ArtistDetail),
     {
         let sf = normalize_storefront(storefront);
-        let lang = amp_locale_tag();
         let library_artist_id = library_artist_id.map(str::trim).filter(|id| !id.is_empty());
         let mut catalog_id = catalog_artist_id
             .map(str::trim)
@@ -189,10 +188,7 @@ impl<S: SecretStorage> AmpClient<S> {
         }
         let id = catalog_id
             .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
-        let catalog_url = format!(
-            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,editorialVideo,artistBio&l={lang}",
-            self.base_url
-        );
+        let catalog_url = self.catalog_artist_detail_url(sf, &id, false);
         let library_future = async {
             let mapped_id = if library_artist_id.is_none()
                 && self
@@ -227,13 +223,21 @@ impl<S: SecretStorage> AmpClient<S> {
         tokio::pin!(library_future);
         tokio::pin!(catalog_future);
         tokio::pin!(top_songs_future);
-        let mut catalog_json = None;
+        let mut detail = None;
         let mut library_albums = None;
         let mut top_songs = None;
-        while catalog_json.is_none() || library_albums.is_none() || top_songs.is_none() {
+        while detail.is_none() || library_albums.is_none() || top_songs.is_none() {
             tokio::select! {
-                result = &mut catalog_future, if catalog_json.is_none() => {
-                    catalog_json = Some(result?);
+                result = &mut catalog_future, if detail.is_none() => {
+                    let mut artist = parse_catalog_artist_detail_json(&result?, &id, vec![])?;
+                    // Only the separate top-songs request owns this section.
+                    artist.top_songs.clear();
+                    if artist.name == "Unknown Artist"
+                        && let Some(name) = fallback_name.take()
+                    {
+                        artist.name = name;
+                    }
+                    detail = Some(artist);
                 }
                 albums = &mut library_future, if library_albums.is_none() => {
                     library_albums = Some(albums);
@@ -245,34 +249,19 @@ impl<S: SecretStorage> AmpClient<S> {
                 }
             }
 
-            if let Some(json) = catalog_json.as_ref() {
-                let mut partial = parse_catalog_artist_detail_json(
-                    json,
-                    &id,
-                    library_albums.clone().unwrap_or_default(),
-                )?;
-                partial.top_songs = top_songs.clone().unwrap_or_default();
-                if partial.name == "Unknown Artist"
-                    && let Some(name) = fallback_name.as_ref()
-                {
-                    partial.name.clone_from(name);
+            if let Some(artist) = detail.as_mut() {
+                if let Some(albums) = library_albums.as_mut() {
+                    artist.library_albums.append(albums);
                 }
-                on_progress(&partial);
+                if let Some(songs) = top_songs.as_mut() {
+                    artist.top_songs.append(songs);
+                }
+                on_progress(artist);
             }
         }
-        let mut detail = parse_catalog_artist_detail_json(
-            catalog_json.as_ref().expect("catalog request completed"),
-            &id,
-            library_albums.expect("library request completed"),
-        )?;
-        detail.top_songs = top_songs.unwrap_or_default();
+        let mut detail = detail.expect("catalog request completed");
         if let Some(release) = detail.latest_release.as_mut() {
             release.in_library = self.catalog_album_is_in_library(&release.album.id).await;
-        }
-        if detail.name == "Unknown Artist"
-            && let Some(name) = fallback_name
-        {
-            detail.name = name;
         }
         on_progress(&detail);
         Ok(detail)
@@ -428,6 +417,7 @@ mod tests {
                     target.starts_with("/v1/catalog/us/artists/123?")
                         && target.contains("views=latest-release")
                         && target.contains("editorialVideo")
+                        && target.contains("platform=web")
                         && !target.contains("top-songs")
                 })
                 .unwrap();
@@ -452,7 +442,12 @@ mod tests {
                     serde_json::json!({"data": [{
                         "id": "123",
                         "type": "artists",
-                        "attributes": {"name": "Artist", "genreNames": []}
+                        "attributes": {
+                            "name": "Artist",
+                            "editorialVideo": {
+                                "motionArtistSingular16x9": {"video": "https://example.com/hero.m3u8"}
+                            }
+                        }
                     }]}),
                 ),
             ];
@@ -484,6 +479,10 @@ mod tests {
         let mut progress = Vec::new();
         let detail = amp
             .fetch_artist_detail_progressive("us", None, Some("123"), |detail| {
+                assert_eq!(
+                    detail.motion_artwork_url.as_deref(),
+                    Some("https://example.com/hero.m3u8")
+                );
                 progress.push(detail.top_songs.len());
             })
             .await
