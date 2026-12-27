@@ -305,6 +305,7 @@ pub struct NewPageData {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RadioPageData {
     pub hero_artwork_url: Option<String>,
+    pub hero_artwork_size: Option<(u32, u32)>,
     pub description: Option<String>,
     pub shelves: Vec<DiscoveryShelf>,
 }

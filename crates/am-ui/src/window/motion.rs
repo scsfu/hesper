@@ -600,6 +600,12 @@ impl HesperWindow {
                 sharp.present(win.motion_frame(&source), frame.texture);
                 if let Some((texture, a, b)) = frame.hero {
                     blur.present(&imp.artist_blurred_artwork, texture);
+                    // Lock framing once, even if later scenes fade through black.
+                    if imp.motion.luminance.borrow().is_none()
+                        && imp.artist_artwork.video_inset() == Some(0.0)
+                    {
+                        win.apply_artist_framing(&a);
+                    }
                     imp.motion.luminance.replace(Some((a, b)));
                     win.sync_content_header_foreground();
                 }
@@ -731,7 +737,7 @@ mod tests {
             let frame = |is_artist: bool| {
                 MotionVideoFrame::new(Duration::ZERO, 16, 9, 64, vec![255; 16 * 9 * 4], is_artist)
             };
-            assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.21);
+            assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.0);
             artist.frames.try_send(frame(true)).unwrap();
             let current = |art: &HesperArtworkFrame| art.picture().unwrap().paintable();
             wait_until(|| current(&imp.artist_artwork).is_some());
@@ -747,7 +753,7 @@ mod tests {
             );
             assert!(imp.content_header.has_css_class("on-light"));
             for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-                assert_eq!(layer.vertical_focal_point(), 0.36);
+                assert_eq!(layer.vertical_focal_point(), 0.0);
                 assert_eq!(layer.picture().unwrap().opacity(), 0.0);
             }
             wait_until(|| imp.artist_artwork.picture().unwrap().opacity() == 1.0);
@@ -761,7 +767,7 @@ mod tests {
             );
             win.set_motion_artwork(false);
             assert!(artist.cancel.load(Ordering::Acquire) && artist.frames.is_closed());
-            assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.21);
+            assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.0);
             assert_eq!(current(&imp.artist_artwork), Some(poster.clone().upcast()));
             win.set_motion_artwork(true);
             let restarted = rx.try_recv().unwrap();

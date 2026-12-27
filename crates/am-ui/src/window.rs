@@ -26,7 +26,7 @@ use crate::dialogs::{
 use crate::lyrics_page::{HesperLyricsPage, TrackMenuCapabilities};
 use crate::palette::{
     ArtworkLuminance, DynamicCssManager, PalettePair, default_palette_for_scheme, luminance,
-    page_background, sync_window_language_class, sync_window_theme_class,
+    page_surfaces, sync_window_language_class, sync_window_theme_class,
 };
 use crate::player_bar::{
     HesperPlayerBar, OpticalCenterLayout, format_duration_ms, repeat_mode_icon_name,
@@ -473,9 +473,7 @@ mod imp {
         #[template_child]
         pub artist_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
-        pub artist_hero: TemplateChild<gtk::Box>,
-        #[template_child]
-        pub artist_media: TemplateChild<gtk::Overlay>,
+        pub artist_hero: TemplateChild<gtk::Overlay>,
         #[template_child]
         pub artist_scroll_shade: TemplateChild<gtk::Box>,
         #[template_child]
@@ -892,7 +890,6 @@ mod imp {
                 artist_stack: Default::default(),
                 artist_stage: Default::default(),
                 artist_gradient: Default::default(),
-                artist_media: Default::default(),
                 artist_scroll: Default::default(),
                 artist_hero: Default::default(),
                 artist_scroll_shade: Default::default(),
@@ -2090,9 +2087,9 @@ impl HesperWindow {
             return;
         }
         *imp.global_palette.borrow_mut() = Some(palette.clone());
-        let page = page_background(palette);
+        let (page, surface) = page_surfaces(palette);
         imp.page_luminance.set(luminance(page.r, page.g, page.b));
-        let scrim = gdk::RGBA::new(page.r, page.g, page.b, 1.0);
+        let scrim = gdk::RGBA::new(surface.r, surface.g, surface.b, 1.0);
         imp.artist_artwork.set_bottom_scrim_color(Some(scrim));
         imp.artist_blurred_artwork
             .set_bottom_scrim_color(Some(scrim));
@@ -2401,6 +2398,7 @@ impl HesperWindow {
                         let win_weak = window.downgrade();
                         glib::idle_add_local_once(move || {
                             if let Some(win) = win_weak.upgrade() {
+                                win.sync_artist_width(page_size as i32);
                                 win.sync_artist_highlights_layout(
                                     page_size as i32 - 2 * TRACK_TABLE_CONTENT_MARGIN,
                                 );
@@ -2408,6 +2406,7 @@ impl HesperWindow {
                             }
                         });
                     } else {
+                        window.sync_artist_width(page_size as i32);
                         window.sync_artist_highlights_layout(
                             page_size as i32 - 2 * TRACK_TABLE_CONTENT_MARGIN,
                         );
@@ -2896,7 +2895,10 @@ impl HesperWindow {
 
         let brightness = if over_artist {
             // The artist stage stays dark, including under light window chrome.
-            let background = 18.0 / 255.0;
+            let background = imp.artist_artwork.bottom_scrim_color().map_or_else(
+                || imp.page_luminance.get(),
+                |c| luminance(c.red(), c.green(), c.blue()),
+            );
             self.artist_header_luminance(background)
                 .unwrap_or(background)
         } else {

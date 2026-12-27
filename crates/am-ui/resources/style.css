@@ -979,10 +979,6 @@ button.hesper-collection-play:hover {
   opacity: 0.50;
 }
 
-.hesper-collection-audio-badge > :first-child {
-  transform: translateY(0.5px);
-}
-
 flowbox.hesper-collection-metadata-flow > flowboxchild {
   padding: 0px;
   margin: 0px;
@@ -1069,20 +1065,20 @@ button.hesper-full-lyrics:hover label {
 }
 
 .hesper-artist-stage {
-  --hesper-page-bg: #121212;
-  --hesper-page-fill: #121212;
+  --hesper-page-bg: var(--hesper-surface);
+  --hesper-page-fill: var(--hesper-surface);
   --window-fg-color: var(--hesper-on-surface);
   color: var(--hesper-on-surface);
   background-color: var(--hesper-page-bg);
 }
 
 /* The backdrop occupies the viewport behind the entire scrolling page.
- * Fading its opacity always reveals the same neutral base. */
+ * Fading its opacity always reveals the same dark M3 surface. */
 .hesper-artist-gradient {
   background-image: radial-gradient(ellipse 105% 115% at 50% 5%,
-    mix(var(--hesper-surface-tint), #121212, 0.60),
-    mix(var(--hesper-secondary-container), #121212, 0.40) 55%,
-    #121212);
+    mix(var(--hesper-surface-tint), var(--hesper-surface), 0.60),
+    mix(var(--hesper-secondary-container), var(--hesper-surface), 0.40) 55%,
+    var(--hesper-surface));
 }
 
 .hesper-artist-avatar {
@@ -1092,7 +1088,7 @@ button.hesper-full-lyrics:hover label {
 }
 
 .hesper-artist-hero.is-cinematic {
-  background-image: linear-gradient(to bottom, black 45%, var(--hesper-page-bg) 80%);
+  background-image: linear-gradient(to bottom, var(--hesper-secondary-container) 64%, var(--hesper-surface) 100%);
 }
 
 .hesper-artist-scroll-shade {
@@ -3203,6 +3199,13 @@ button.hesper-search-open:hover {
 }
 
 .hesper-search-play-hint {
+  opacity: 0;
+}
+
+/* Keep the action slots allocated. The shared track menu transition fades
+ * them in on pointer entry or keyboard focus without shifting the title. */
+.hesper-search-hit:not(:hover) button.hesper-track-menu:not(:focus-visible),
+.hesper-search-results > row:not(:hover) button.hesper-search-add:not(:focus-visible) {
   opacity: 0;
 }
 

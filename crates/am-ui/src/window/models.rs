@@ -444,6 +444,7 @@ pub struct BrowseDrilldownViewModel {
     pub title: String,
     pub subtitle: String,
     pub hero_artwork_url: Option<String>,
+    pub hero_artwork_size: Option<(u32, u32)>,
     pub description: Option<String>,
     pub shelves: Vec<DiscoveryShelfViewModel>,
     pub songs: Vec<TrackListItem>,

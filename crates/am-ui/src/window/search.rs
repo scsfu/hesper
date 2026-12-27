@@ -730,6 +730,7 @@ impl HesperWindow {
                 SearchResultKind::Artist => unreachable!(),
             };
             let add = search_action_button("list-add-symbolic", am_core::tr("Add to Library"));
+            add.add_css_class("hesper-search-add");
             let mut membership = imp.search.membership.borrow_mut();
             let state = membership.entry((item.kind, id)).or_default();
             add.set_visible(!state.saved.unwrap_or(saved));
@@ -1018,6 +1019,60 @@ mod tests {
             (hits[0].kind, hits[1].kind, hits[2].kind, hits[3].kind),
             (Album, Song, Artist, Playlist)
         );
+    }
+
+    #[test]
+    fn search_actions_fade_per_hit_and_keep_song_menus_visible() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperSearchHoverTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(am_core::AtomicClockStore::new()));
+            win.set_signed_in(true);
+            let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let songs = [item(Song, "1"), item(Song, "2")];
+            let hits = songs.each_ref().map(|song| {
+                let hit = win.search_hit(SearchHit::Item(song), UiAction::OpenSearchResult);
+                body.append(&hit);
+                hit
+            });
+            let list = gtk::ListBox::new();
+            list.add_css_class("hesper-search-results");
+            win.append_catalog_result_rows(&list, &songs, UiAction::OpenSearchResult);
+            body.append(&list);
+            // Set the initial state before mapping to sample the endpoints of the fade.
+            hits[1].set_state_flags(gtk::StateFlags::PRELIGHT, false);
+            list.row_at_index(1)
+                .unwrap()
+                .set_state_flags(gtk::StateFlags::PRELIGHT, false);
+            let host = gtk::Window::builder().child(&body).build();
+            host.present();
+            body.allocate(560, 400, -1, None);
+            let painted = |button: &gtk::Widget| {
+                assert!(button.width() > 0 && button.is_focusable());
+                let snapshot = gtk::Snapshot::new();
+                button.parent().unwrap().snapshot_child(button, &snapshot);
+                snapshot.to_node().is_some()
+            };
+            let membership = win.imp().search.membership.borrow();
+            for (index, song) in songs.iter().enumerate() {
+                let hovered = index == 1;
+                let buttons = &membership[&(Song, song.id.clone())].buttons;
+                assert_eq!(buttons.len(), 2);
+                for button in buttons {
+                    let add = button.upgrade().unwrap();
+                    let more = add.next_sibling().unwrap();
+                    let top = add.parent().unwrap().parent() == Some(hits[index].clone().upcast());
+                    assert_eq!(painted(add.upcast_ref()), hovered);
+                    assert_eq!(painted(&more), hovered || !top);
+                }
+            }
+            host.close();
+            win.close();
+        });
     }
 
     #[test]

@@ -1,25 +1,19 @@
 use super::*;
 
-// The ascender and fallback font depend on the actual first line. A mixed-script
-// probe over-trims Latin titles and misses accents extending above cap height.
+// Round the complete ink bounds outwards, including descenders on the last
+// wrapped line. This centers the ink to within half a pixel while keeping
+// the first painted row flush with the cover on an integer pixel boundary.
 fn collection_title_trim(label: &gtk::Label, width: i32) -> (i32, i32) {
     let layout = label.layout().copy();
     if width > 0 {
         layout.set_width(width.saturating_mul(gtk::pango::SCALE));
     }
-    let (ink, logical) = layout.iter().line_extents();
+    let (ink, logical) = layout.pixel_extents();
     if ink.height() <= 0 {
         return (0, 0);
     }
-    // Trim only whole empty pixels. A fractional translation can rasterize
-    // the first row of antialiased glyphs above the square cover.
-    let top = (ink.y() - logical.y()).max(0) / gtk::pango::SCALE;
-    let bottom = if layout.line_count() == 1 {
-        let trailing = logical.y() + logical.height() - ink.y() - ink.height();
-        trailing.max(0) / gtk::pango::SCALE
-    } else {
-        0
-    };
+    let top = (ink.y() - logical.y()).max(0);
+    let bottom = (logical.y() + logical.height() - ink.y() - ink.height()).max(0);
     (top, bottom)
 }
 

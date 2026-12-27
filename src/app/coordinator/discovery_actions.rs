@@ -471,6 +471,7 @@ impl BackendCoordinator {
                                 title: dd_outcome.title,
                                 subtitle,
                                 hero_artwork_url: page.hero_artwork_url,
+                                hero_artwork_size: page.hero_artwork_size,
                                 description: page.description,
                                 shelves: ui_shelves,
                                 songs: ui_songs,

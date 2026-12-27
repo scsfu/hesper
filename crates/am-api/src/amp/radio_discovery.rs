@@ -111,35 +111,28 @@ fn destination(raw: &str) -> Option<(String, BrowseCategoryTarget)> {
     Some((id, target))
 }
 
-// A single-show tile can override the show's own artwork. Ordinary stations
-// also have 4:1 brand banners, but retain their regular square station cards.
+// Evaluate the single-show tile and the show's own art together. On ties
+// prefer the editor's tile. A 4:1 banner is the only option on CN show rails.
 pub(super) fn show_cover_url(tile: Option<&Value>, show: &Value) -> Option<String> {
-    tile.and_then(wide_cover_url)
-        .or_else(|| wide_cover_url(show))
-}
-
-fn wide_cover_url(attrs: &Value) -> Option<String> {
-    let render = |art: &Value| {
-        if !artwork_obj_is_wide(art) {
-            return None;
-        }
-        format_artwork_url_wh(non_empty_str(art.get("url"))?, 800, 459)
-    };
-    if let Some(art) = attrs
-        .get("artwork")
-        .filter(|a| non_empty_str(a.get("url")).is_some())
-    {
-        return render(art);
-    }
-    [
-        "storeFlowcase",
-        "subscriptionCover",
-        "subscriptionHero",
-        "superHeroWide",
-    ]
-    .into_iter()
-    .filter_map(|key| attrs["editorialArtwork"].get(key))
-    .find_map(render)
+    tile.into_iter()
+        .chain([show])
+        .flat_map(|attrs| {
+            attrs.get("artwork").into_iter().chain(
+                attrs["editorialArtwork"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|art| art.values()),
+            )
+        })
+        .filter(|art| artwork_obj_is_wide(art))
+        .filter_map(|art| {
+            let distance = (artwork_obj_aspect_ratio(art)? - 68.0 / 39.0).abs();
+            // The CDN's bb mode would return just 800×200 for a 4:1 original.
+            let url = format_artwork_url_crop(non_empty_str(art.get("url"))?, 800, 459, "sr")?;
+            Some((distance, url))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, url)| url)
 }
 
 pub(super) fn links(node: &Value, hero: bool) -> impl Iterator<Item = DiscoveryItem> + '_ {
@@ -171,7 +164,7 @@ pub(super) fn links(node: &Value, hero: bool) -> impl Iterator<Item = DiscoveryI
             let wide = if hero {
                 wide_artwork_url(Some(attrs), None)
             } else if is_show {
-                wide_cover_url(attrs)
+                show_cover_url(None, attrs)
             } else {
                 None
             };
@@ -229,7 +222,7 @@ impl<S: SecretStorage> AmpClient<S> {
     }
 }
 
-fn banner_url(attrs: &Value) -> Option<String> {
+fn banner_artwork(attrs: &Value) -> Option<(String, (u32, u32))> {
     [
         "/uber/masterArt",
         "/editorialArtwork/subscriptionHero",
@@ -240,12 +233,21 @@ fn banner_url(attrs: &Value) -> Option<String> {
     .into_iter()
     .filter_map(|path| attrs.pointer(path))
     .filter(|art| artwork_obj_is_wide(art))
-    .find_map(|art| format_artwork_url_wh(non_empty_str(art.get("url"))?, 1200, 300))
+    .find_map(|art| {
+        let width = u32::try_from(art["width"].as_u64()?).ok()?;
+        let height = u32::try_from(art["height"].as_u64()?).ok()?;
+        let target_height = (1200.0 * f64::from(height) / f64::from(width)).round() as u32;
+        let url = format_artwork_url_wh(non_empty_str(art.get("url"))?, 1200, target_height)?;
+        Some((url, (width, height)))
+    })
 }
 
 fn read_header(page: &mut RadioPageData, attrs: &Value) {
-    if page.hero_artwork_url.is_none() {
-        page.hero_artwork_url = banner_url(attrs);
+    if page.hero_artwork_url.is_none()
+        && let Some((url, size)) = banner_artwork(attrs)
+    {
+        page.hero_artwork_url = Some(url);
+        page.hero_artwork_size = Some(size);
     }
     if page.description.is_none() {
         page.description = ["standard", "short"].into_iter().find_map(|key| {
@@ -423,26 +425,47 @@ mod tests {
         let shelf = &page.shelves[0];
         assert!(!shelf.is_hero);
         assert_eq!(shelf.items.len(), 5);
-        for item in &shelf.items[..3] {
+        for item in &shelf.items[..4] {
             assert!(item.has_wide_artwork);
             assert_eq!(
                 item.artwork_url.as_deref(),
-                Some("https://example.org/show/800x459bb.jpg")
+                Some("https://example.org/show/800x459sr.jpg")
             );
         }
-        assert!(!shelf.items[3].has_wide_artwork);
         assert!(!shelf.items[4].has_wide_artwork);
-        assert_eq!(
-            shelf.items[3].artwork_url.as_deref(),
-            Some("https://example.org/show/600x600bb.jpg")
-        );
         for artwork in [
             art(1349, 1000),
             art(1000, 0),
             json!({"url":"https://example.org/show"}),
         ] {
-            assert!(wide_cover_url(&json!({"artwork":artwork})).is_none());
+            assert!(show_cover_url(None, &json!({"artwork":artwork})).is_none());
         }
+    }
+
+    #[test]
+    fn radio_show_art_matches_the_rail_across_tile_and_show_fields() {
+        let tile = json!({
+            "artwork":{"width":4320,"height":1080,"url":"https://example.org/banner"},
+            "editorialArtwork":{
+                "storeFlowcase":{"width":1600,"height":900,"url":"https://example.org/tile"},
+                "broken":{"width":680,"height":390,"url":"invalid"}
+            }
+        });
+        let show = json!({"editorialArtwork":{
+            "anotherWideField":{"width":2040,"height":1170,"url":"https://example.org/show"}
+        }});
+        assert_eq!(
+            show_cover_url(Some(&tile), &show).as_deref(),
+            Some("https://example.org/show")
+        );
+        assert_eq!(
+            show_cover_url(None, &tile).as_deref(),
+            Some("https://example.org/tile")
+        );
+        assert_eq!(
+            show_cover_url(None, &json!({"artwork":tile["artwork"]})).as_deref(),
+            Some("https://example.org/banner")
+        );
     }
 
     #[test]
@@ -567,6 +590,7 @@ mod tests {
             Some("https://example.org/banner/1200x300bb.jpg")
         );
         assert_eq!(page.description.as_deref(), Some("First & second"));
+        assert_eq!(page.hero_artwork_size, Some((4320, 1080)));
         root["resources"]["multirooms"]["1"]["attributes"]["editorialNotes"]["standard"] =
             json!("  ");
         assert_eq!(
@@ -600,8 +624,9 @@ mod tests {
         assert_eq!(page.description.as_deref(), Some("Host"));
         assert_eq!(
             page.hero_artwork_url.as_deref(),
-            Some("https://example.org/host/1200x300bb.jpg")
+            Some("https://example.org/host/1200x500bb.jpg")
         );
+        assert_eq!(page.hero_artwork_size, Some((4320, 1800)));
         assert!(parse_curator_grouping(&root, "3").description.is_none());
     }
 

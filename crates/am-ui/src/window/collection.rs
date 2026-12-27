@@ -1,5 +1,14 @@
 use super::*;
 
+// Keep the row's natural height and the button's hit area. The ink offset
+// depends on each string's accents, descenders and fallback fonts.
+fn centered_label(label: &gtk::Label) -> gtk::Box {
+    let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    slot.set_layout_manager(Some(glib::Object::new::<OpticalCenterLayout>()));
+    slot.append(label);
+    slot
+}
+
 pub(super) struct CollectionPendingRows {
     collection_id: String,
     album_number_width: Option<i32>,
@@ -112,7 +121,7 @@ impl HesperWindow {
                     .valign(gtk::Align::Center)
                     .build();
                 sep.add_css_class("hesper-collection-meta-sep");
-                cell.append(&sep);
+                cell.append(&centered_label(&sep));
             }
             flow.insert(&cell, -1);
             if let Some(child) = cell.parent().and_downcast::<gtk::FlowBoxChild>() {
@@ -128,7 +137,7 @@ impl HesperWindow {
                 .valign(gtk::Align::Center)
                 .build();
             lbl.add_css_class("hesper-collection-meta-item");
-            append_entry(lbl.upcast_ref(), item_idx);
+            append_entry(centered_label(&lbl).upcast_ref(), item_idx);
             item_idx += 1;
         }
 
@@ -146,7 +155,7 @@ impl HesperWindow {
                 .single_line_mode(true)
                 .valign(gtk::Align::Center)
                 .build();
-            item.append(&label);
+            item.append(&centered_label(&label));
 
             append_entry(item.upcast_ref(), item_idx);
             item_idx += 1;
@@ -445,7 +454,7 @@ impl HesperWindow {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         let button = gtk::Button::builder()
-            .child(&label)
+            .child(&centered_label(&label))
             .focus_on_click(false)
             .css_classes(["flat", "hesper-album-artist"])
             .tooltip_text(title)
@@ -459,7 +468,7 @@ impl HesperWindow {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         row.append(&button);
         if !separator.is_empty() {
-            row.append(&gtk::Label::new(Some(separator)));
+            row.append(&centered_label(&gtk::Label::new(Some(separator))));
         }
         let links = &self.imp().collection_artist_links;
         links.insert(&row, -1);

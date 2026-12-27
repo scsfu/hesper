@@ -206,23 +206,30 @@ impl HesperWindow {
             header.add_css_class("hesper-radio-header");
             if let Some(url) = banner {
                 let artwork = HesperArtworkFrame::new();
-                artwork.set_responsive_dimensions(160, 1200, 40, 300, Some(4.0));
+                let aspect = vm
+                    .hero_artwork_size
+                    .filter(|&(w, h)| w > h && h > 0)
+                    .map_or(4.0, |(w, h)| f64::from(w) / f64::from(h));
+                artwork.set_banner_dimensions(aspect, 360);
                 artwork.add_css_class("hesper-wide-hero-art");
-                artwork.set_valign(gtk::Align::Start);
                 self.watch_thumbnail(&artwork);
                 self.bind_frame_to_url(&artwork, url, 1200);
                 header.append(&artwork);
             }
             if let Some(text) = description {
-                let intro = gtk::Label::builder()
-                    .label(text)
-                    .xalign(0.0)
-                    .wrap(true)
-                    .wrap_mode(gtk::pango::WrapMode::WordChar)
-                    .width_chars(1)
-                    .max_width_chars(80)
-                    .build();
-                header.append(&intro);
+                let paragraphs = gtk::Box::new(gtk::Orientation::Vertical, 8);
+                for paragraph in text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+                    let label = gtk::Label::builder()
+                        .label(paragraph)
+                        .xalign(0.0)
+                        .wrap(true)
+                        .wrap_mode(gtk::pango::WrapMode::WordChar)
+                        .width_chars(1)
+                        .max_width_chars(80)
+                        .build();
+                    paragraphs.append(&label);
+                }
+                header.append(&paragraphs);
             }
             imp.browse_drilldown_shelves_box.append(&header);
         }
@@ -422,9 +429,6 @@ impl HesperWindow {
                 thumb.set_valign(gtk::Align::Start);
             } else if is_wide {
                 thumb.set_responsive_dimensions(160, art_w, 1, art_h, Some(WIDE_ARTWORK_ASPECT));
-                if geometry == CardGeometry::WideRadio {
-                    thumb.set_picture_fit(gtk::ContentFit::Contain);
-                }
                 thumb.set_halign(gtk::Align::Fill);
                 thumb.set_valign(gtk::Align::Start);
             } else {

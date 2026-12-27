@@ -310,6 +310,11 @@ impl HesperWindow {
         let thumbs = &self.imp().thumbnails;
         let mut cache = thumbs.cache.borrow_mut();
         if let Some(hit) = cache.get(key) {
+            if frame == &*self.imp().artist_artwork
+                && let Some(profile) = &hit.luminance
+            {
+                self.apply_artist_framing(profile);
+            }
             frame.set_texture(Some(&hit.texture));
             return;
         }
@@ -370,6 +375,12 @@ impl HesperWindow {
         let thumbs = &imp.thumbnails;
         let key = ThumbKey::new(url, target_px);
         thumbs.pending.borrow_mut().remove(&key);
+        if target_px == ARTIST_HERO_THUMBNAIL_PX
+            && imp.artist_artwork_url.borrow().as_deref() == Some(url)
+            && let Some(profile) = &luminance
+        {
+            self.apply_artist_framing(profile);
+        }
         let bytes = texture.width() as usize * texture.height() as usize * 4;
         thumbs.cache.borrow_mut().insert(
             key.clone(),

@@ -28,10 +28,13 @@ mod imp {
         pub target_height_px: Cell<i32>,
         pub fill_allocation: Cell<bool>,
         pub aspect_ratio_wh: Cell<Option<f64>>,
+        pub max_height_px: Cell<Option<i32>>,
         pub vertical_offset_px: Cell<f32>,
         pub vertical_overscan_px: Cell<i32>,
         pub vertical_focal_point: Cell<f32>,
         pub motion_focal_point: Cell<f32>,
+        pub video_inset: Cell<Option<f32>>,
+        pub video_blur: Cell<Option<f32>>,
         pub bottom_scrim_color: Cell<Option<gdk::RGBA>>,
     }
 
@@ -49,10 +52,13 @@ mod imp {
                 target_height_px: Cell::new(52),
                 fill_allocation: Cell::new(false),
                 aspect_ratio_wh: Cell::new(None),
+                max_height_px: Cell::new(None),
                 vertical_offset_px: Cell::new(0.0),
                 vertical_overscan_px: Cell::new(0),
                 vertical_focal_point: Cell::new(0.5),
                 motion_focal_point: Cell::new(0.5),
+                video_inset: Cell::new(None),
+                video_blur: Cell::new(None),
                 bottom_scrim_color: Cell::new(None),
             }
         }
@@ -139,6 +145,7 @@ mod imp {
                             return (h, h, -1, -1);
                         }
                         let h = ((for_size as f64) / ratio).round().max(min_h) as i32;
+                        let h = self.max_height_px.get().map_or(h, |limit| h.min(limit));
                         return (h, h, -1, -1);
                     }
                     let min = self.min_height_px.get().max(1);
@@ -215,19 +222,12 @@ mod imp {
                     draw(video.upcast_ref(), true);
                 }
             };
-            // 使用单层 `push_mask(Alpha)` 将 Hero 底图自身 alpha 平滑渐隐至 0（并在底边提前 2px 归零），
+            // 使用 `push_mask(Alpha)` 将 Hero 底图自身 alpha 平滑渐隐至 0（并在底边提前 2px 归零），
             // 彻底根除 GskVulkanRenderer 在 1.5x 分数缩放下对重叠 TextureNode + LinearGradientNode
             // 施加半像素裁剪时产生的 Porter-Duff 混色 1px 灰框（左/右/底 90° 直角细线）。
             if scrim.is_some() && w > 0.0 && h > 0.0 {
                 let bleed_rect = gtk::graphene::Rect::new(-1.0, -1.0, w + 2.0, h + 2.0);
                 let fade_end = (h - 2.0).max(1.0);
-                // A full-aspect video has no controls over the frame. Keep
-                // it opaque until the bottom 18%, where it meets the stage.
-                let origin = if self.aspect_ratio_wh.get().is_some() {
-                    0.67 * fade_end
-                } else {
-                    0.0
-                };
                 let white_a = |a: f32| gdk::RGBA::new(1.0, 1.0, 1.0, a);
                 let mask_stops = [
                     gtk::gsk::ColorStop::new(0.00, white_a(1.0)),
@@ -243,15 +243,64 @@ mod imp {
                 // GTK4 `push_mask(Alpha)` 约定：第 1 段（push_mask → 首次 pop）为 Mask，
                 // 第 2 段（首次 pop → 二次 pop）为 Source（真实歌手照片子控件）。
                 snapshot.push_mask(gtk::gsk::MaskMode::Alpha);
-                snapshot.append_linear_gradient(
-                    &bleed_rect,
-                    &gtk::graphene::Point::new(0.0, origin),
-                    &gtk::graphene::Point::new(0.0, fade_end),
-                    &mask_stops,
-                );
+                if self.video_inset.get().is_some() {
+                    // Project Apple's oversized masks onto the clipped media.
+                    // The existing low-resolution blur texture supplies the soft
+                    // edges, so this needs no live compositor or snapshot blur.
+                    let mobile = w <= 483.0;
+                    let cy = if mobile {
+                        -0.03 * 2.2 * h
+                    } else {
+                        -0.13 * 3.0 * h
+                    };
+                    let center = gtk::graphene::Point::new(w * 0.5, cy);
+                    let gradient = |rx, ry, alpha: [f32; 4]| {
+                        let stops = [0.0, 0.53, 0.61, 0.74];
+                        let colors: [_; 4] = std::array::from_fn(|i| {
+                            gtk::gsk::ColorStop::new(stops[i], white_a(alpha[i]))
+                        });
+                        snapshot.append_radial_gradient(
+                            &bleed_rect,
+                            &center,
+                            rx,
+                            ry,
+                            0.0,
+                            1.0,
+                            &colors,
+                        );
+                    };
+                    if let Some(blur) = self.video_blur.get() {
+                        let (rx, ry) = if mobile {
+                            (1.12 * w, 0.56 * 2.2 * h)
+                        } else {
+                            (0.8 * w, 0.6 * 3.0 * h)
+                        };
+                        gradient(rx, ry, [blur, blur, 0.1 + 0.9 * blur, 0.92 + 0.08 * blur]);
+                        snapshot.pop();
+                        snapshot.push_mask(gtk::gsk::MaskMode::Alpha);
+                    }
+                    let (rx, ry) = if mobile {
+                        (1.12 * w, 0.56 * 2.2 * h)
+                    } else {
+                        (1.6 * w, 0.65 * 3.0 * h)
+                    };
+                    // Fade fully into the M3 base by the last two rows. The
+                    // website extends its mask into the shelf below the image.
+                    gradient(rx, ry.min((fade_end - cy) / 0.74), [1.0, 1.0, 0.905, 0.0]);
+                } else {
+                    snapshot.append_linear_gradient(
+                        &bleed_rect,
+                        &gtk::graphene::Point::new(0.0, 0.0),
+                        &gtk::graphene::Point::new(0.0, fade_end),
+                        &mask_stops,
+                    );
+                }
                 snapshot.pop();
                 draw_artwork(snapshot);
                 snapshot.pop();
+                if self.video_inset.get().is_some() && self.video_blur.get().is_some() {
+                    snapshot.pop();
+                }
             } else {
                 draw_artwork(snapshot);
             }
@@ -268,17 +317,13 @@ mod imp {
             let size = picture
                 .and_then(|p| p.paintable())
                 .map(|p| (p.intrinsic_width(), p.intrinsic_height()));
-            // A cinematic hero must never zoom to create parallax overscan.
-            // Limit travel to the space already available above/below it.
-            let mut overscan = self.vertical_overscan_px.get();
-            if overscan > 0
-                && picture.is_some_and(|p| p.content_fit() == gtk::ContentFit::Contain)
-                && let Some((w, h)) = size
-                && w > 0
-            {
-                let scaled = (width as f32 * h as f32 / w as f32).round() as i32;
-                overscan = overscan.min((scaled - height).max(0));
+            if let Some(inset) = self.video_inset.get().filter(|v| *v > 0.0) {
+                // GtkPicture covers this taller box proportionally. Center the
+                // active picture in the clip, trimming encoded bars on both sides.
+                let full = (height as f32 / (1.0 - 2.0 * inset)).ceil() as i32;
+                return (full, (height - full) as f32 * 0.5);
             }
+            let overscan = self.vertical_overscan_px.get();
             super::compute_vertical_cover_layout(
                 width,
                 height,
@@ -354,6 +399,28 @@ impl HesperArtworkFrame {
         glib::Object::new()
     }
 
+    /// None for non-video art, otherwise the fraction occupied by each black bar.
+    pub(crate) fn set_video_inset(&self, inset: Option<f32>) {
+        if self.imp().video_inset.replace(inset) != inset {
+            self.queue_allocate();
+            self.queue_draw();
+        }
+    }
+
+    pub(crate) fn video_inset(&self) -> Option<f32> {
+        self.imp().video_inset.get()
+    }
+
+    pub(crate) fn set_video_blur(&self, alpha: Option<f32>) {
+        if self.imp().video_blur.replace(alpha) != alpha {
+            self.queue_draw();
+        }
+    }
+
+    pub(crate) fn video_blur(&self) -> Option<f32> {
+        self.imp().video_blur.get()
+    }
+
     pub(crate) fn set_vertical_parallax(&self, offset: f32, overscan: i32) {
         let overscan = overscan.max(0);
         let offset = offset.clamp(0.0, overscan as f32);
@@ -422,6 +489,7 @@ impl HesperArtworkFrame {
         let imp = self.imp();
         imp.fill_allocation.set(false);
         imp.aspect_ratio_wh.set(None);
+        imp.max_height_px.set(None);
         imp.min_width_px.set(clamped_w);
         imp.target_width_px.set(clamped_w);
         imp.min_height_px.set(clamped_h);
@@ -451,6 +519,7 @@ impl HesperArtworkFrame {
         let nh = nat_h.max(mh);
         let imp = self.imp();
         imp.fill_allocation.set(true);
+        imp.max_height_px.set(None);
         imp.aspect_ratio_wh
             .set(aspect_ratio_wh.filter(|r| r.is_finite() && *r > 0.1));
         imp.min_width_px.set(mw);
@@ -467,6 +536,15 @@ impl HesperArtworkFrame {
         self.queue_resize();
     }
 
+    /// Keep the full row width even when the image reaches its height limit.
+    pub(crate) fn set_banner_dimensions(&self, aspect: f64, max_height: i32) {
+        self.set_responsive_dimensions(160, 1200, 40, max_height, Some(aspect));
+        self.imp().max_height_px.set(Some(max_height));
+        self.set_halign(gtk::Align::Fill);
+        self.set_hexpand(true);
+        self.set_valign(gtk::Align::Start);
+    }
+
     /// Set after sizing when a logo or text-bearing cover must remain uncropped.
     pub(crate) fn set_picture_fit(&self, fit: gtk::ContentFit) {
         if let Some(picture) = self.imp().picture.get() {
@@ -481,6 +559,7 @@ impl HesperArtworkFrame {
         let imp = self.imp();
         imp.fill_allocation.set(false);
         imp.aspect_ratio_wh.set(None);
+        imp.max_height_px.set(None);
         if let Some(pic) = imp.picture.get() {
             pic.set_content_fit(gtk::ContentFit::Cover);
         }

@@ -855,6 +855,75 @@ fn track_table_menu_picks_up_favorite_and_library_changes() {
 }
 
 #[test]
+fn album_header_centers_ink_with_six_pixel_row_gaps() {
+    crate::run_gtk_test(|| {
+        crate::load_base_stylesheet();
+        let app = adw::Application::builder()
+            .application_id("io.github.scsfu.HesperAlbumInkTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+        let imp = win.imp();
+        let column = &*imp.collection_meta_column;
+        for (title, artist, genre) in [
+            ("Álbum", "Ariana Grande", "K-Pop"),
+            ("我喜欢的音乐", "伯贤", "流行"),
+            (
+                "An album with a long title that wraps onto a second line",
+                "Herbert von Karajan",
+                "Classical",
+            ),
+        ] {
+            let album = CollectionViewModel {
+                title: title.into(),
+                album: Some(AlbumDetailViewModel {
+                    artists: vec![ArtistLink {
+                        id: "12345".into(),
+                        name: Some(artist.into()),
+                        is_library: false,
+                    }],
+                    genre: Some(genre.into()),
+                    year: Some("2025".into()),
+                    ..Default::default()
+                }),
+                ..sample_playlist()
+            };
+            win.present_loaded_collection(&album, SidebarPage::Collection);
+            for width in [900, 1280] {
+                imp.collection_scroll.allocate(width, 760, -1, None);
+                imp.collection_scroll.allocate(width, 760, -1, None);
+                let rows: [&gtk::Widget; 3] = [
+                    imp.collection_title_slot.upcast_ref(),
+                    imp.collection_artist_links.upcast_ref(),
+                    imp.collection_metadata_flow.upcast_ref(),
+                ];
+                let mut previous_bottom = None;
+                for row in rows {
+                    let bounds = row.compute_bounds(column).unwrap();
+                    if let Some(bottom) = previous_bottom {
+                        assert_eq!(bounds.y() - bottom, 6.0);
+                    }
+                    previous_bottom = Some(bounds.bottom_right().y());
+                    let label = find_search_widget::<gtk::Label>(row).unwrap();
+                    let ink = label.layout().extents().0;
+                    let mid = label.compute_bounds(column).unwrap().y()
+                        + label.layout_offsets().1 as f32
+                        + (ink.y() as f32 + ink.height() as f32 * 0.5) / gtk::pango::SCALE as f32;
+                    assert!(
+                        (mid - bounds.center().y()).abs() <= 0.51,
+                        "{width}px, {:?}: ink {mid}, row {}",
+                        label.label(),
+                        bounds.center().y()
+                    );
+                }
+            }
+        }
+        win.close();
+    });
+}
+
+#[test]
 fn album_metadata_keeps_mixed_scripts_on_the_same_baseline() {
     crate::run_gtk_test(|| {
         crate::load_base_stylesheet();
@@ -889,11 +958,11 @@ fn album_metadata_keeps_mixed_scripts_on_the_same_baseline() {
         win.render_collection_metadata_flow(&["流派".into(), "2024".into()], &["lossless".into()]);
         let flow = &imp.collection_metadata_flow;
         let cell = |index| flow.child_at_index(index).unwrap().child().unwrap();
-        let genre = cell(0).first_child().and_downcast::<gtk::Label>().unwrap();
-        let year = cell(1).first_child().and_downcast::<gtk::Label>().unwrap();
+        let genre = find_search_widget::<gtk::Label>(&cell(0)).unwrap();
+        let year = find_search_widget::<gtk::Label>(&cell(1)).unwrap();
         let icon = cell(2).first_child().unwrap().first_child().unwrap();
-        let badge = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
-        let dot = cell(0).last_child().and_downcast::<gtk::Label>().unwrap();
+        let badge = find_search_widget::<gtk::Label>(&icon.next_sibling().unwrap()).unwrap();
+        let dot = find_search_widget::<gtk::Label>(&cell(0).last_child().unwrap()).unwrap();
         badge.set_label(
             CollectionAudioBadgeKind::Lossless.label_for(am_core::ResolvedLanguage::ZhCn),
         );
@@ -3691,14 +3760,8 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                 && let Some(cell) = fb_child.child().and_downcast::<gtk::Box>()
                 && let Some(first) = cell.first_child()
             {
-                if let Some(lbl) = first.downcast_ref::<gtk::Label>() {
-                    rendered_items.push(lbl.label().to_string());
-                } else if let Some(badge_box) = first.downcast_ref::<gtk::Box>()
-                    && let Some(icon) = badge_box
-                        .first_child()
-                        .and_downcast::<SymbolicAspectIcon>()
-                    && let Some(lbl) = icon.next_sibling().and_downcast::<gtk::Label>()
-                {
+                let lbl = find_search_widget::<gtk::Label>(&first).unwrap();
+                if let Some(icon) = first.first_child().and_downcast::<SymbolicAspectIcon>() {
                     let (iw, _, _, _) = icon.measure(gtk::Orientation::Horizontal, -1);
                     let (ih, _, _, _) = icon.measure(gtk::Orientation::Vertical, -1);
                     assert!(
@@ -3707,6 +3770,8 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                         icon.icon_name()
                     );
                     rendered_badges.push((icon.icon_name(), lbl.label().to_string(), iw, ih));
+                } else {
+                    rendered_items.push(lbl.label().to_string());
                 }
             }
         }
@@ -8762,7 +8827,7 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
             find_search_widget::<gtk::Picture>(&program_art)
                 .unwrap()
                 .content_fit(),
-            gtk::ContentFit::Contain
+            gtk::ContentFit::Cover
         );
         let title = find_search_widget::<gtk::Label>(&body.last_child().unwrap()).unwrap();
         assert_eq!(title.text(), "Title program");
@@ -8886,23 +8951,70 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
         let intro = "A host & guests <on air> ".repeat(8);
         win.present_browse_drilldown(&BrowseDrilldownViewModel {
             title: "Show".into(),
+            subtitle: "广播节目".into(),
             hero_artwork_url: Some("https://example.org/hero.jpg".into()),
-            description: Some(intro.clone()),
+            hero_artwork_size: Some((4320, 1800)),
+            description: Some(format!("{intro}\n\n Another\nline ")),
             shelves: vec![shelf("Episodes", false, vec![replay])],
             ..Default::default()
         });
+        let heading = &*imp.browse_drilldown_title_label;
+        let subtitle = &*imp.browse_drilldown_subtitle_label;
+        assert_eq!(
+            heading.next_sibling().as_ref(),
+            Some(subtitle.upcast_ref::<gtk::Widget>())
+        );
+        assert!(subtitle.has_css_class("caption") && subtitle.has_css_class("dim-label"));
         let header = imp.browse_drilldown_shelves_box.first_child().unwrap();
         assert!(header.has_css_class("hesper-radio-header"));
         let banner = header
             .first_child()
             .and_downcast::<HesperArtworkFrame>()
             .unwrap();
-        let text = header.last_child().and_downcast::<gtk::Label>().unwrap();
+        let paragraphs = header.last_child().unwrap();
+        let text = paragraphs
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .unwrap();
+        let second = text.next_sibling().and_downcast::<gtk::Label>().unwrap();
         assert_eq!(text.text(), intro.trim());
         assert!(text.wraps() && !text.uses_markup());
-        for width in [500, 1120] {
+        assert_eq!(second.text(), "Another\nline");
+        assert_eq!(
+            banner.picture().unwrap().content_fit(),
+            gtk::ContentFit::Cover
+        );
+        let shelves = &*imp.browse_drilldown_shelves_box;
+        for width in [500, 1120, 1480, 2080] {
             imp.content_stack.allocate(width, 800, -1, None);
-            assert!(banner.width() > 0 && (banner.width() - banner.height() * 4).abs() <= 2);
+            let title_bounds = heading.compute_bounds(shelves).unwrap();
+            let sub_bounds = subtitle.compute_bounds(shelves).unwrap();
+            assert_eq!(
+                sub_bounds.x() - title_bounds.x() - title_bounds.width(),
+                12.0
+            );
+            let baseline = |label: &gtk::Label| {
+                label.compute_bounds(shelves).unwrap().y()
+                    + label.layout_offsets().1 as f32
+                    + label.layout().baseline() as f32 / gtk::pango::SCALE as f32
+            };
+            assert!((baseline(heading) - baseline(subtitle)).abs() <= 1.0);
+            assert_eq!(banner.width(), shelves.width());
+            assert_eq!(
+                banner.height(),
+                ((banner.width() as f64 / 2.4).round() as i32).min(360)
+            );
+            let image = banner.compute_bounds(shelves).unwrap();
+            let first = text.compute_bounds(shelves).unwrap();
+            let last = second.compute_bounds(shelves).unwrap();
+            let next = header
+                .next_sibling()
+                .unwrap()
+                .compute_bounds(shelves)
+                .unwrap();
+            assert_eq!(first.y() - image.y() - image.height(), 12.0);
+            assert_eq!(last.y() - first.y() - first.height(), 8.0);
+            assert_eq!(next.y() - last.y() - last.height(), 24.0);
         }
         let replay_rail =
             find_search_widget::<CoverRail>(&*imp.browse_drilldown_shelves_box).unwrap();

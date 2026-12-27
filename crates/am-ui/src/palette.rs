@@ -57,7 +57,34 @@ const LUMINANCE_BANDS: usize = 24;
 #[derive(Clone, Debug)]
 pub struct ArtworkLuminance {
     aspect_ratio: f32,
+    pub(crate) letterbox_inset: f32,
     bands: [(f32, f32); LUMINANCE_BANDS],
+}
+
+// Sample a few columns per row on the decoder thread. A fade to black,
+// one-sided shadow or dark scene without clear edges isn't a letterbox.
+fn letterbox_inset(rgba: &image::RgbaImage) -> f32 {
+    let (width, height) = rgba.dimensions();
+    if height < 24 || width <= height {
+        return 0.0;
+    }
+    let step = (width / 48).max(1) as usize;
+    let black = |y: &u32| {
+        (0..width).step_by(step).all(|x| {
+            let [r, g, b, a] = rgba.get_pixel(x, *y).0;
+            a >= 250 && r.max(g).max(b) <= 8
+        })
+    };
+    let limit = height / 3;
+    let top = (0..limit).take_while(black).count() as u32;
+    if top < height / 16 || top == limit {
+        return 0.0;
+    }
+    let bottom = (height - limit..height).rev().take_while(black).count() as u32;
+    if top.abs_diff(bottom) > (height / 100).max(1) || bottom == limit {
+        return 0.0;
+    }
+    top.min(bottom) as f32 / height as f32
 }
 
 impl ArtworkLuminance {
@@ -79,6 +106,7 @@ impl ArtworkLuminance {
         });
         Self {
             aspect_ratio: width as f32 / height as f32,
+            letterbox_inset: letterbox_inset(rgba),
             bands,
         }
     }
@@ -95,9 +123,14 @@ impl ArtworkLuminance {
         header_height: f32,
         focal_y: f32,
         background: f32,
+        inset: f32,
     ) -> f32 {
-        let focal = focal_y.clamp(0.0, 1.0);
-        let base_h = height + overscan;
+        let focal = if inset > 0.0 {
+            0.5
+        } else {
+            focal_y.clamp(0.0, 1.0)
+        };
+        let base_h = height / (1.0 - 2.0 * inset) + overscan;
         let cover_height = base_h.max(width / self.aspect_ratio);
         let crop_top = crate::artwork::vertical_cover_top(
             cover_height - height,
@@ -528,8 +561,18 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
     css
 }
 
-pub(crate) fn page_background(palette: &DynamicPalette) -> RgbaColor {
-    compute_surface_tiers(palette).page_bg
+/// The artist stage uses the dark role even under light window chrome.
+pub(crate) fn page_surfaces(palette: &DynamicPalette) -> (RgbaColor, RgbaColor) {
+    let schemes = surface_schemes(Rgb::from_u32(palette.seed_argb));
+    let page = if palette.is_dark {
+        &schemes.dark
+    } else {
+        &schemes.light
+    };
+    (
+        rgb_to_rgba(page.surface, 1.0),
+        rgb_to_rgba(schemes.dark.surface, 1.0),
+    )
 }
 
 /// 可复用的单一 `gtk::CssProvider` 管理器，防止频繁换肤时叠加重复 Provider。
@@ -1007,6 +1050,21 @@ mod tests {
             win.close();
             gtk::style_context_remove_provider_for_display(&badge.display(), &css.provider);
         });
+    }
+
+    #[test]
+    fn artist_framing_removes_only_paired_black_bars_at_source_resolution() {
+        let profile = |top: u32, end: u32| {
+            let image = image::RgbaImage::from_fn(320, 180, |_, y| {
+                let level = if (top..end).contains(&y) { 24 } else { 0 };
+                image::Rgba([level, level, level, 255])
+            });
+            ArtworkLuminance::from_rgba(&image).letterbox_inset
+        };
+        assert_eq!(profile(47, 133), 47.0 / 180.0);
+        assert_eq!(profile(0, 180), 0.0);
+        assert_eq!(profile(47, 180), 0.0);
+        assert_eq!(profile(0, 0), 0.0);
     }
 
     #[test]
