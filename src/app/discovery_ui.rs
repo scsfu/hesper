@@ -734,7 +734,21 @@ pub(super) fn search_results_to_ui(
         .iter()
         .filter_map(|(ui, api)| results.next_offsets.get(api).map(|offset| (*ui, *offset)))
         .collect();
+    let section_order = results
+        .section_order
+        .into_iter()
+        .filter_map(|section| {
+            if section == ApiSection::Top {
+                return Some(SearchSection::Top);
+            }
+            SEARCH_SECTIONS
+                .iter()
+                .find(|(_, api)| *api == section)
+                .map(|(ui, _)| *ui)
+        })
+        .collect();
     SearchPage {
+        section_order,
         items: out,
         top,
         media,

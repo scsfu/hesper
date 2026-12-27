@@ -18,14 +18,14 @@ pub enum SearchSection {
 }
 
 impl SearchSection {
-    const ORDER: [Self; 11] = [
+    const FALLBACK_ORDER: [Self; 11] = [
         Self::Top,
         Self::Artists,
         Self::Albums,
         Self::Songs,
         Self::Playlists,
-        Self::Stations,
         Self::RadioEpisodes,
+        Self::Stations,
         Self::RadioShows,
         Self::Curators,
         Self::Categories,
@@ -81,6 +81,7 @@ pub struct SearchMedia {
 
 #[derive(Default, Debug)]
 pub struct SearchPage {
+    pub section_order: Vec<SearchSection>,
     pub items: Vec<SearchResultItem>,
     pub top: Vec<(SearchResultKind, String)>,
     pub media: HashMap<SearchSection, Vec<SearchMedia>>,
@@ -88,6 +89,18 @@ pub struct SearchPage {
 }
 
 impl SearchPage {
+    fn sections(&self) -> impl Iterator<Item = SearchSection> + '_ {
+        self.section_order
+            .iter()
+            .copied()
+            .chain(
+                SearchSection::FALLBACK_ORDER
+                    .into_iter()
+                    .filter(|s| !self.section_order.contains(s)),
+            )
+            .filter(|&s| self.has(s))
+    }
+
     fn top_hits(&self, query: &str) -> Vec<SearchResultItem> {
         let mut seen = HashSet::new();
         let mut hits = Vec::new();
@@ -313,10 +326,8 @@ impl HesperWindow {
     fn show_search_overview(&self, page: SearchPage) {
         let imp = self.imp();
         clear_box_children(&imp.search_results_cards_box);
-        for section in SearchSection::ORDER {
-            if page.has(section) {
-                self.append_search_section(&page, section, false);
-            }
+        for section in page.sections() {
+            self.append_search_section(&page, section, false);
         }
         *imp.search.overview.borrow_mut() = page;
         imp.search_results_scroll.vadjustment().set_value(0.0);
@@ -592,11 +603,28 @@ mod tests {
         })
         .collect();
         SearchPage {
+            section_order: Vec::new(),
             items,
             media,
             top: vec![(Artist, "artist".into()), (Song, "2".into())],
             next: HashMap::from([(SearchSection::Songs, 8)]),
         }
+    }
+
+    #[test]
+    fn overview_respects_explicit_order_and_keeps_unranked_groups() {
+        use SearchSection::{RadioEpisodes, Stations, Top};
+        let mut page = overview();
+        assert!(
+            page.sections().position(|s| s == RadioEpisodes)
+                < page.sections().position(|s| s == Stations)
+        );
+        page.section_order = vec![Top, Stations, RadioEpisodes];
+        assert_eq!(
+            page.sections().take(3).collect::<Vec<_>>(),
+            [Top, Stations, RadioEpisodes]
+        );
+        assert_eq!(page.sections().count(), 11);
     }
 
     #[test]
@@ -678,7 +706,7 @@ mod tests {
                 rx.try_recv().unwrap()
             };
             assert!(matches!(
-                click_first_card(&shelves[5]),
+                click_first_card(&shelves[6]),
                 UiAction::OpenDiscoveryItem(card) if card.kind == DiscoveryCardKind::Station
             ));
             assert!(matches!(

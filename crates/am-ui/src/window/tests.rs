@@ -2703,8 +2703,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
             "preview_only row must render Preview badge"
         );
 
-        let indicator = win.imp().track_row_indicators.borrow()["123"][0]
-            .upgrade()
+        let indicator = find_search_widget::<crate::HesperEqIndicator>(&search_row)
             .expect("preview song playback indicator");
         let cover_overlay = indicator
             .parent()
@@ -2723,10 +2722,9 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
         track.title = "Test Track & Echo [Preview]".to_owned();
         win.bind_playback_snapshot(&preview);
         assert!(indicator_visible());
-        assert_eq!(
-            indicator.icon_name().as_deref(),
-            Some("media-playback-pause-symbolic")
-        );
+        assert_eq!(indicator.icon_name().as_deref(), Some(crate::TRACK_PLAYING_EQ_ICON));
+        assert!(indicator.is_playing());
+        assert!(!indicator.is_animating(), "hidden search rows must not tick");
         // 验证双态未登录默认启动页为 New，且窄屏平铺预算 <= 500px，冷启动未触碰用户导航标记
         assert!(!win.has_user_navigated());
         assert_eq!(
@@ -2736,6 +2734,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
         win.navigate_to(SidebarPage::Search);
         win.present();
         win.allocate(1200, 800, -1, None);
+        assert!(indicator.is_animating());
         win.refresh_thumbnails();
         win.set_artwork_thumbnail(preview_art_url, thumbnail_bucket_px(40, 40), &big_tex);
 
@@ -2751,18 +2750,19 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
         preview.state = PlaybackState::Paused;
         win.bind_playback_snapshot(&preview);
         assert!(indicator_visible());
-        assert_eq!(
-            indicator.icon_name().as_deref(),
-            Some("media-playback-start-symbolic")
-        );
+        assert_eq!(indicator.icon_name().as_deref(), Some(crate::TRACK_PLAYING_EQ_ICON));
+        assert!(!indicator.is_playing() && !indicator.is_animating());
+        preview.state = PlaybackState::Playing;
+        win.bind_playback_snapshot(&preview);
+        assert!(indicator.is_playing() && indicator.is_animating());
         preview.state = PlaybackState::Idle;
         win.bind_playback_snapshot(&preview);
-        assert!(!indicator_visible());
+        assert!(!indicator_visible() && !indicator.is_animating());
         preview.state = PlaybackState::Playing;
         win.bind_playback_snapshot(&preview);
         assert!(indicator_visible());
         win.set_active_track_id(playing_snap.current_track.as_ref().map(|t| t.track_id.as_str()));
-        assert!(!indicator_visible());
+        assert!(!indicator_visible() && !indicator.is_animating());
         win.bind_playback_snapshot(&playing_snap);
         assert_eq!(
             cover_overlay.child().as_ref(),

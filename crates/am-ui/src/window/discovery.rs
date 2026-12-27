@@ -84,7 +84,7 @@ impl HesperWindow {
             let row = build_track_list_row(
                 track,
                 self,
-                self.create_track_row_thumb(&track.track_id, track.artwork_url.as_deref()),
+                self.create_track_row_thumb(&track.track_id, track.artwork_url.as_deref(), false),
                 UiAction::PlayNewChartSongs { start_index: idx },
             );
             imp.new_top_songs_list.append(&row);
@@ -188,7 +188,7 @@ impl HesperWindow {
             let row = build_track_list_row(
                 track,
                 self,
-                self.create_track_row_thumb(&track.track_id, track.artwork_url.as_deref()),
+                self.create_track_row_thumb(&track.track_id, track.artwork_url.as_deref(), false),
                 UiAction::PlayDrilldownSongs { start_index: idx },
             );
             imp.browse_drilldown_songs_list.append(&row);
@@ -256,7 +256,8 @@ impl HesperWindow {
                     }
                 }
                 self.register_track_row_widget(&item.id, row.upcast_ref());
-                let thumb = self.create_track_row_thumb(&item.id, item.artwork_url.as_deref());
+                let thumb =
+                    self.create_track_row_thumb(&item.id, item.artwork_url.as_deref(), true);
                 row.add_prefix(&thumb);
             } else if item.artwork_url.is_some() {
                 let thumb =
