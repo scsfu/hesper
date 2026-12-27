@@ -4042,6 +4042,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                     is_wide_hero: false,
                     items: vec![
                         DiscoveryCardItem {
+                            badge: None,
                             id: "pl.hero1".to_string(),
                             kind: DiscoveryCardKind::Playlist,
                             title: "Weekly Hero Selection".to_string(),
@@ -4052,6 +4053,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                             has_wide_artwork: false,
                         },
                         DiscoveryCardItem {
+                            badge: None,
                             id: "pl.hero2".to_string(),
                             kind: DiscoveryCardKind::Playlist,
                             title: "Square Hero Composite".to_string(),
@@ -4069,6 +4071,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                     is_hero: false,
                     is_wide_hero: false,
                     items: vec![DiscoveryCardItem {
+                        badge: None,
                         id: "ra.u-1".to_string(),
                         kind: DiscoveryCardKind::Station,
                         title: "My Personal Station".to_string(),
@@ -4341,6 +4344,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                 is_wide_hero: true,
                 items: vec![
                     DiscoveryCardItem {
+                        badge: None,
                         id: "999".to_string(),
                         kind: DiscoveryCardKind::Album,
                         title: "Wide Feature".to_string(),
@@ -4351,6 +4355,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                         has_wide_artwork: true,
                     },
                     DiscoveryCardItem {
+                        badge: None,
                         id: "1000".to_string(),
                         kind: DiscoveryCardKind::Playlist,
                         title: "Square Only Feature".to_string(),
@@ -4431,6 +4436,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                 is_hero: false,
                 is_wide_hero: false,
                 items: vec![DiscoveryCardItem {
+                    badge: None,
                     id: "ra.686227433".to_string(),
                     kind: DiscoveryCardKind::Station,
                     title: "Pure Hits".to_string(),
@@ -7836,6 +7842,7 @@ fn square_cards_match_size_and_pitch_across_home_new_radio_and_albums() {
         let make_discovery = |prefix: &str| -> Vec<DiscoveryCardItem> {
             (0..20)
                 .map(|idx| DiscoveryCardItem {
+                    badge: None,
                     id: format!("{prefix}.{idx}"),
                     kind: DiscoveryCardKind::Album,
                     title: format!("Square Card {idx}"),
@@ -8388,6 +8395,179 @@ fn search_page_aligns_bar_below_close_row_and_uses_cover_grid_cards() {
 }
 
 #[test]
+fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
+    crate::run_gtk_test(|| {
+        crate::load_base_stylesheet();
+        let app = adw::Application::builder()
+            .application_id("io.github.scsfu.HesperRadioLayoutTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+        let imp = win.imp();
+        let card = |id: &str, kind| DiscoveryCardItem {
+            badge: None,
+            id: id.into(),
+            kind,
+            title: format!("Title {id}"),
+            subtitle: String::new(),
+            artwork_url: None,
+            is_library: false,
+            has_portrait_artwork: false,
+            has_wide_artwork: false,
+        };
+        let shelf = |id: &str, hero, items| DiscoveryShelfViewModel {
+            id: id.into(),
+            title: id.into(),
+            is_hero: hero,
+            is_wide_hero: hero,
+            items,
+        };
+        let show = BrowseCategoryTargetUi::RadioShow("show".into());
+        let mut hero = card("show", DiscoveryCardKind::Browse(show.clone()));
+        hero.has_wide_artwork = true;
+        hero.badge = Some("推荐单集".into());
+        hero.subtitle = "Episode description".into();
+        let rooms = (0..7)
+            .map(|i| {
+                let id = i.to_string();
+                card(
+                    &id,
+                    DiscoveryCardKind::Browse(BrowseCategoryTargetUi::Room(id.clone())),
+                )
+            })
+            .collect();
+        let episode = card("episode", DiscoveryCardKind::RadioEpisode(None));
+        let mut unlabelled = card("station", DiscoveryCardKind::Station);
+        unlabelled.has_wide_artwork = true;
+        win.set_signed_in(true);
+        win.set_radio_data(&RadioPageViewModel {
+            signed_in: true,
+            shelves: vec![
+                shelf("Featured", true, vec![hero, unlabelled, episode]),
+                shelf("Explore More", false, rooms),
+            ],
+            status_message: String::new(),
+        });
+        win.navigate_to(SidebarPage::Radio);
+        let rail = find_search_widget::<CoverRail>(&*imp.radio_shelves_box).unwrap();
+        assert!(rail.wide());
+        let feature = rail.first_child().and_downcast::<gtk::Button>().unwrap();
+        let body = feature.child().unwrap();
+        let caption = body.first_child().unwrap();
+        let labels: Vec<_> = std::iter::successors(caption.first_child(), WidgetExt::next_sibling)
+            .map(|w| w.downcast::<gtk::Label>().unwrap().text())
+            .collect();
+        assert_eq!(labels, ["推荐单集", "Title show", "Episode description"]);
+        let art = body.last_child().unwrap();
+        assert!(art.has_css_class("hesper-wide-hero-art"));
+        let unlabelled = feature
+            .next_sibling()
+            .unwrap()
+            .first_child()
+            .unwrap()
+            .last_child()
+            .unwrap();
+        assert!(unlabelled.has_css_class("hesper-wide-hero-art"));
+        let episode = rail.last_child().and_downcast::<gtk::Button>().unwrap();
+        let fallback = episode.child().unwrap().last_child().unwrap();
+        assert!(
+            fallback
+                .first_child()
+                .unwrap()
+                .has_css_class("hesper-wide-composite-banner")
+        );
+        let links = find_search_widget::<gtk::FlowBox>(&*imp.radio_shelves_box).unwrap();
+        assert!(links.is_homogeneous());
+        let room = links
+            .child_at_index(0)
+            .unwrap()
+            .child()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        assert!(room.has_css_class("hesper-radio-room"));
+        assert_eq!(
+            room.child()
+                .unwrap()
+                .last_child()
+                .and_downcast::<gtk::Image>()
+                .unwrap()
+                .icon_name()
+                .as_deref(),
+            Some("go-next-symbolic")
+        );
+        for (width, count) in [(500, 2), (1120, 3)] {
+            imp.content_stack.allocate(width, 800, -1, None);
+            imp.content_stack.allocate(width, 800, -1, None);
+            assert!(art.height() > 0);
+            assert_eq!(art.width(), (art.height() * 68 + 19) / 39);
+            assert_eq!(art.height(), fallback.height());
+            assert_eq!(
+                art.compute_bounds(&rail).unwrap().y(),
+                unlabelled.compute_bounds(&rail).unwrap().y()
+            );
+            let bounds = |i| {
+                links
+                    .child_at_index(i)
+                    .unwrap()
+                    .compute_bounds(&links)
+                    .unwrap()
+            };
+            assert_eq!(bounds(0).y(), bounds(count - 1).y());
+            assert!(bounds(count).y() > bounds(0).y());
+            assert!((bounds(0).width() - bounds(count - 1).width()).abs() <= 1.0);
+        }
+        let rx = win.action_receiver();
+        while rx.try_recv().is_ok() {}
+        feature.emit_clicked();
+        assert!(
+            matches!(rx.try_recv(), Ok(UiAction::OpenBrowseCategory { target, .. }) if target == show)
+        );
+        episode.emit_clicked();
+        assert!(
+            matches!(rx.try_recv(), Ok(UiAction::OpenRadioEpisode { title, url: None, .. }) if title == "Title episode")
+        );
+        room.emit_clicked();
+        assert!(
+            matches!(rx.try_recv(), Ok(UiAction::OpenBrowseCategory { target: BrowseCategoryTargetUi::Room(id), .. }) if id == "0")
+        );
+
+        let stations = (0..8)
+            .map(|i| card(&format!("ra.{i}"), DiscoveryCardKind::Station))
+            .collect();
+        win.present_browse_drilldown(&BrowseDrilldownViewModel {
+            title: "Test Room".into(),
+            shelves: vec![shelf("Stations", false, stations)],
+            ..Default::default()
+        });
+        let grid = imp
+            .browse_drilldown_shelves_box
+            .first_child()
+            .and_downcast::<CoverGrid>()
+            .unwrap();
+        let station = grid.first_child().and_downcast::<gtk::Button>().unwrap();
+        imp.content_stack.allocate(500, 800, -1, None);
+        let cover = station.child().unwrap().first_child().unwrap();
+        assert!(cover.width() > 0);
+        assert_eq!(cover.width(), cover.height());
+        assert!(
+            grid.last_child()
+                .unwrap()
+                .compute_bounds(&grid)
+                .unwrap()
+                .y()
+                > 0.0
+        );
+        while rx.try_recv().is_ok() {}
+        station.emit_clicked();
+        assert!(
+            matches!(rx.try_recv(), Ok(UiAction::OpenDiscoveryItem(item)) if item.kind == DiscoveryCardKind::Station && item.id == "ra.0")
+        );
+        win.close();
+    });
+}
+
+#[test]
 fn new_wide_hero_scrolls_with_square_artwork_height_and_gaps() {
     crate::run_gtk_test(|| {
         crate::load_base_stylesheet();
@@ -8405,6 +8585,7 @@ fn new_wide_hero_scrolls_with_square_artwork_height_and_gaps() {
         };
 
         let make_wide = |idx: usize, has_wide: bool| DiscoveryCardItem {
+            badge: None,
             id: format!("w-{idx}"),
             kind: DiscoveryCardKind::Album,
             title: format!("Featured Release {idx} With A Long Title To Exercise Ellipsis"),
@@ -8415,6 +8596,7 @@ fn new_wide_hero_scrolls_with_square_artwork_height_and_gaps() {
             has_wide_artwork: has_wide,
         };
         let make_sq = |idx: usize| DiscoveryCardItem {
+            badge: None,
             id: format!("a-{idx}"),
             kind: DiscoveryCardKind::Album,
             title: format!("Top Album {idx}"),

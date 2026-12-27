@@ -3591,6 +3591,8 @@ fn detail_prefetch_for_open(action: UiAction) -> Option<UiAction> {
                 DiscoveryCardKind::Playlist => SearchResultKind::Playlist,
                 DiscoveryCardKind::Song
                 | DiscoveryCardKind::Station
+                | DiscoveryCardKind::Browse(_)
+                | DiscoveryCardKind::RadioEpisode(_)
                 | DiscoveryCardKind::AppleMusic(_) => return None,
             };
             (

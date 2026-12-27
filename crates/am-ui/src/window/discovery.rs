@@ -4,11 +4,30 @@ use super::*;
 const CATEGORY_ARTWORK_ASPECT: f64 = 16.0 / 9.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CardGeometry {
+pub(super) enum CardGeometry<'a> {
     GridSquare,
     HeroPoster,
     HeroSquareComposite,
-    WideHero,
+    WideHero {
+        radio_badge: Option<&'a str>,
+        composite: bool,
+    },
+}
+
+fn discovery_action(item: &DiscoveryCardItem) -> UiAction {
+    match &item.kind {
+        DiscoveryCardKind::Browse(target) => UiAction::OpenBrowseCategory {
+            title: item.title.clone(),
+            target: target.clone(),
+        },
+        DiscoveryCardKind::RadioEpisode(url) => UiAction::OpenRadioEpisode {
+            title: item.title.clone(),
+            subtitle: item.subtitle.clone(),
+            url: url.clone(),
+        },
+        DiscoveryCardKind::AppleMusic(url) => UiAction::OpenAppleMusic(url.clone()),
+        _ => UiAction::OpenDiscoveryItem(item.clone()),
+    }
 }
 
 impl HesperWindow {
@@ -94,23 +113,16 @@ impl HesperWindow {
         imp.new_top_albums_section
             .set_visible(!vm.top_albums.is_empty());
         if !vm.top_albums.is_empty() {
-            self.append_horizontal_discovery_cards(
-                imp.new_top_albums_box.upcast_ref(),
-                &vm.top_albums,
-                false,
-                false,
-            );
+            self.append_square_discovery_cards(imp.new_top_albums_box.upcast_ref(), &vm.top_albums);
         }
 
         clear_box_children(imp.new_top_playlists_box.upcast_ref());
         imp.new_top_playlists_section
             .set_visible(!vm.top_playlists.is_empty());
         if !vm.top_playlists.is_empty() {
-            self.append_horizontal_discovery_cards(
+            self.append_square_discovery_cards(
                 imp.new_top_playlists_box.upcast_ref(),
                 &vm.top_playlists,
-                false,
-                false,
             );
         }
 
@@ -167,7 +179,7 @@ impl HesperWindow {
         }
     }
 
-    /// 绑定并推入 Search 分类下钻详情页（Curator / Editorial Grouping / Genre Charts）。
+    /// 绑定并推入搜索类别或广播下钻详情页。
     pub fn present_browse_drilldown(&self, vm: &BrowseDrilldownViewModel) {
         self.begin_detail_request();
         let imp = self.imp();
@@ -179,7 +191,22 @@ impl HesperWindow {
             .set_visible(!vm.subtitle.trim().is_empty());
 
         clear_box_children(&imp.browse_drilldown_shelves_box);
-        self.populate_discovery_shelves(&imp.browse_drilldown_shelves_box, &vm.shelves);
+        // A room is a single collection. Use the page title and let the
+        // station grid wrap instead of adding a duplicate heading and rail.
+        if let [shelf] = vm.shelves.as_slice()
+            && !shelf.items.is_empty()
+            && shelf
+                .items
+                .iter()
+                .all(|item| item.kind == DiscoveryCardKind::Station)
+        {
+            let grid: CoverGrid = glib::Object::new();
+            grid.add_css_class("hesper-cover-grid");
+            self.append_square_discovery_cards(grid.upcast_ref(), &shelf.items);
+            imp.browse_drilldown_shelves_box.append(&grid);
+        } else {
+            self.populate_discovery_shelves(&imp.browse_drilldown_shelves_box, &vm.shelves);
+        }
 
         clear_list_box(&imp.browse_drilldown_songs_list);
         imp.browse_drilldown_songs_section
@@ -360,7 +387,7 @@ impl HesperWindow {
         artwork_url: Option<&str>,
         title: &str,
         subtitle: &str,
-        geometry: CardGeometry,
+        geometry: CardGeometry<'_>,
         make_action: F,
     ) -> gtk::Button
     where
@@ -375,26 +402,29 @@ impl HesperWindow {
         artwork_url: Option<&str>,
         title: &str,
         subtitle: &str,
-        geometry: CardGeometry,
+        geometry: CardGeometry<'_>,
         make_action: F,
     ) -> (gtk::Button, HesperArtworkFrame)
     where
         F: Fn() -> UiAction + 'static,
     {
         let (art_w, art_h, art_css, max_chars) = match geometry {
-            CardGeometry::GridSquare => (COVER_CARD_PX, COVER_CARD_PX, "hesper-cover-card-art", 18),
+            CardGeometry::GridSquare => (COVER_CARD_PX, COVER_CARD_PX, "hesper-cover-card-art", 1),
             CardGeometry::HeroPoster => (224, 298, "hesper-hero-card-art", 22),
             CardGeometry::HeroSquareComposite => (224, 224, "hesper-hero-composite-art", 20),
-            CardGeometry::WideHero => (
+            CardGeometry::WideHero {
+                composite: true, ..
+            } => (175, 175, "hesper-wide-composite-art", 1),
+            CardGeometry::WideHero { .. } => (
                 WIDE_ARTWORK_WIDTH,
                 WIDE_ARTWORK_HEIGHT,
                 "hesper-wide-hero-art",
-                32,
+                1,
             ),
         };
 
         let is_grid = geometry == CardGeometry::GridSquare;
-        let is_wide_hero = geometry == CardGeometry::WideHero;
+        let is_wide_hero = matches!(geometry, CardGeometry::WideHero { .. });
         let is_flexible = is_grid || is_wide_hero;
         let is_composite = geometry == CardGeometry::HeroSquareComposite;
         let card_box = gtk::Box::new(gtk::Orientation::Vertical, if is_composite { 0 } else { 8 });
@@ -408,55 +438,68 @@ impl HesperWindow {
         }
 
         let thumb = self.create_bound_thumb_dimensions(artwork_url, art_w, art_h, art_css);
-        if is_grid {
-            thumb.set_responsive_dimensions(
-                COVER_MIN_SIDE,
-                art_w,
-                COVER_MIN_SIDE,
-                art_h,
-                Some(1.0),
-            );
-            thumb.set_halign(gtk::Align::Fill);
-            thumb.set_valign(gtk::Align::Start);
-        } else if is_wide_hero {
-            thumb.set_responsive_dimensions(160, art_w, 1, art_h, Some(WIDE_ARTWORK_ASPECT));
-            thumb.set_halign(gtk::Align::Fill);
-            thumb.set_valign(gtk::Align::Start);
+        let localized_sub =
+            am_core::translate_ui_text(subtitle, am_core::active_language()).unwrap_or(subtitle);
+        if let CardGeometry::WideHero {
+            composite: true, ..
+        } = geometry
+        {
+            card_box.append(&Self::wide_square_banner(&thumb, title, localized_sub));
         } else {
-            thumb.set_halign(gtk::Align::Start);
+            if is_grid {
+                thumb.set_responsive_dimensions(
+                    COVER_MIN_SIDE,
+                    art_w,
+                    COVER_MIN_SIDE,
+                    art_h,
+                    Some(1.0),
+                );
+                thumb.set_halign(gtk::Align::Fill);
+                thumb.set_valign(gtk::Align::Start);
+            } else if is_wide_hero {
+                thumb.set_responsive_dimensions(160, art_w, 1, art_h, Some(WIDE_ARTWORK_ASPECT));
+                thumb.set_halign(gtk::Align::Fill);
+                thumb.set_valign(gtk::Align::Start);
+            } else {
+                thumb.set_halign(gtk::Align::Start);
+            }
+            card_box.append(&thumb);
         }
-        card_box.append(&thumb);
-
         let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
         if is_composite {
             text_box.add_css_class("hesper-hero-composite-footer");
         }
 
-        let title_lbl = gtk::Label::new(Some(title));
-        title_lbl.set_xalign(0.0);
-        title_lbl.set_halign(gtk::Align::Fill);
-        title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        title_lbl.set_single_line_mode(true);
-        title_lbl.set_width_chars(1);
-        title_lbl.set_max_width_chars(if is_flexible { 1 } else { max_chars });
-        title_lbl.add_css_class("hesper-card-title");
-        text_box.append(&title_lbl);
-
-        if !subtitle.trim().is_empty() {
-            let localized_sub = am_core::translate_ui_text(subtitle, am_core::active_language())
-                .unwrap_or(subtitle);
-            let sub_lbl = gtk::Label::new(Some(localized_sub));
-            sub_lbl.set_xalign(0.0);
-            sub_lbl.set_halign(gtk::Align::Fill);
-            sub_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            sub_lbl.set_single_line_mode(true);
-            sub_lbl.set_width_chars(1);
-            sub_lbl.set_max_width_chars(if is_flexible { 1 } else { max_chars });
-            sub_lbl.add_css_class("hesper-card-subtitle");
-            text_box.append(&sub_lbl);
+        let append_label = |text: &str, class: &str| {
+            let label = gtk::Label::builder()
+                .label(text)
+                .xalign(0.0)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .width_chars(1)
+                .max_width_chars(max_chars)
+                .build();
+            label.add_css_class(class);
+            text_box.append(&label);
+        };
+        // Reserve all three caption lines on radio, including cards with
+        // missing metadata, so the artwork remains aligned across the rail.
+        let radio_badge = match geometry {
+            CardGeometry::WideHero { radio_badge, .. } => radio_badge,
+            _ => None,
+        };
+        if let Some(badge) = radio_badge {
+            append_label(badge, "hesper-wide-composite-badge");
         }
-
-        card_box.append(&text_box);
+        append_label(title, "hesper-card-title");
+        if radio_badge.is_some() || !subtitle.trim().is_empty() {
+            append_label(localized_sub, "hesper-card-subtitle");
+        }
+        if radio_badge.is_some() {
+            card_box.prepend(&text_box);
+        } else {
+            card_box.append(&text_box);
+        }
 
         let btn = gtk::Button::builder()
             .focus_on_click(false)
@@ -480,7 +523,12 @@ impl HesperWindow {
         btn.add_css_class("hesper-cover-card");
         match geometry {
             CardGeometry::GridSquare => {}
-            CardGeometry::HeroPoster | CardGeometry::WideHero => {
+            CardGeometry::WideHero {
+                composite: true, ..
+            } => {
+                btn.add_css_class("hesper-cover-card-wide-composite");
+            }
+            CardGeometry::HeroPoster | CardGeometry::WideHero { .. } => {
                 btn.add_css_class("hesper-cover-card-hero");
             }
             CardGeometry::HeroSquareComposite => {
@@ -569,11 +617,7 @@ impl HesperWindow {
         btn
     }
 
-    fn build_wide_square_composite_card(&self, item: &DiscoveryCardItem) -> gtk::Button {
-        let outer = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        outer.set_halign(gtk::Align::Fill);
-        outer.set_hexpand(true);
-
+    fn wide_square_banner(thumb: &HesperArtworkFrame, title: &str, subtitle: &str) -> gtk::Box {
         let banner_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         banner_wrap.set_layout_manager(Some(glib::Object::new::<cover_grid::WideBannerLayout>()));
         banner_wrap.set_halign(gtk::Align::Fill);
@@ -587,30 +631,21 @@ impl HesperWindow {
         banner.set_vexpand(true);
         banner.add_css_class("hesper-wide-composite-banner");
 
-        let thumb = self.create_bound_thumb_dimensions(
-            item.artwork_url.as_deref(),
-            175,
-            175,
-            "hesper-wide-composite-art",
-        );
         // The artwork slot must shrink with the 68:39 banner. A fixed
         // 175px thumbnail overflows the banner on smaller screens.
         thumb.set_responsive_size(COVER_MIN_SIDE, 175);
         thumb.set_halign(gtk::Align::Fill);
         thumb.set_valign(gtk::Align::Fill);
         let slot = gtk::AspectFrame::new(0.0, 0.5, 1.0, false);
-        slot.set_child(Some(&thumb));
+        slot.set_child(Some(thumb));
         banner.append(&slot);
 
         let meta_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
         meta_box.set_hexpand(true);
         meta_box.set_valign(gtk::Align::Center);
 
-        let localized_item_subtitle =
-            am_core::translate_ui_text(&item.subtitle, am_core::active_language())
-                .unwrap_or(&item.subtitle);
-        if !localized_item_subtitle.trim().is_empty() {
-            let badge_lbl = gtk::Label::new(Some(localized_item_subtitle));
+        if !subtitle.trim().is_empty() {
+            let badge_lbl = gtk::Label::new(Some(subtitle));
             badge_lbl.set_xalign(0.0);
             badge_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             badge_lbl.set_single_line_mode(true);
@@ -619,7 +654,7 @@ impl HesperWindow {
             meta_box.append(&badge_lbl);
         }
 
-        let inner_title = gtk::Label::new(Some(&item.title));
+        let inner_title = gtk::Label::new(Some(title));
         inner_title.set_xalign(0.0);
         inner_title.set_wrap(true);
         inner_title.set_lines(2);
@@ -630,97 +665,80 @@ impl HesperWindow {
 
         banner.append(&meta_box);
         banner_wrap.append(&banner);
-        outer.append(&banner_wrap);
-
-        let caption_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        let caption_title = gtk::Label::new(Some(&item.title));
-        caption_title.set_xalign(0.0);
-        caption_title.set_halign(gtk::Align::Fill);
-        caption_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        caption_title.set_single_line_mode(true);
-        caption_title.set_width_chars(1);
-        caption_title.set_max_width_chars(1);
-        caption_title.add_css_class("hesper-card-title");
-        caption_box.append(&caption_title);
-
-        if !localized_item_subtitle.trim().is_empty() {
-            let caption_sub = gtk::Label::new(Some(localized_item_subtitle));
-            caption_sub.set_xalign(0.0);
-            caption_sub.set_halign(gtk::Align::Fill);
-            caption_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            caption_sub.set_single_line_mode(true);
-            caption_sub.set_width_chars(1);
-            caption_sub.set_max_width_chars(1);
-            caption_sub.add_css_class("hesper-card-subtitle");
-            caption_box.append(&caption_sub);
-        }
-        outer.append(&caption_box);
-
-        let btn = gtk::Button::builder()
-            .child(&outer)
-            .focus_on_click(false)
-            .halign(gtk::Align::Fill)
-            .valign(gtk::Align::Start)
-            .hexpand(true)
-            .build();
-        btn.add_css_class("flat");
-        btn.add_css_class("hesper-cover-card");
-        btn.add_css_class("hesper-cover-card-wide-composite");
-
-        let tx_btn = self.imp().action_tx.clone();
-        let item_clone = item.clone();
-        if let Some(prefetch) = detail_prefetch_for_open(UiAction::OpenDiscoveryItem(item.clone()))
-        {
-            self.wire_detail_prefetch(&btn, move || Some(prefetch.clone()));
-        }
-        btn.connect_clicked(move |_| {
-            let _ = tx_btn.try_send(UiAction::OpenDiscoveryItem(item_clone.clone()));
-        });
-        self.attach_discovery_card_context_menu(&btn, item);
-        btn
+        banner_wrap
     }
 
-    fn append_horizontal_discovery_cards(
+    fn append_square_discovery_cards(&self, container: &gtk::Box, items: &[DiscoveryCardItem]) {
+        for item in items {
+            self.append_discovery_card(container, item, CardGeometry::GridSquare);
+        }
+    }
+
+    fn append_discovery_card(
         &self,
         container: &gtk::Box,
-        items: &[DiscoveryCardItem],
-        is_hero: bool,
-        is_wide_hero: bool,
+        item: &DiscoveryCardItem,
+        geometry: CardGeometry<'_>,
     ) {
-        for item in items {
-            if is_wide_hero && !item.has_wide_artwork {
-                container.append(&self.build_wide_square_composite_card(item));
-                continue;
-            }
-            let geom = if is_wide_hero {
-                CardGeometry::WideHero
-            } else if is_hero {
-                if item.has_portrait_artwork {
-                    CardGeometry::HeroPoster
-                } else {
-                    CardGeometry::HeroSquareComposite
-                }
-            } else {
-                CardGeometry::GridSquare
-            };
-            let action = match &item.kind {
-                DiscoveryCardKind::AppleMusic(url) => UiAction::OpenAppleMusic(url.clone()),
-                _ => UiAction::OpenDiscoveryItem(item.clone()),
-            };
-            let btn = self.build_cover_card_button(
-                item.artwork_url.as_deref(),
-                &item.title,
-                &item.subtitle,
-                geom,
-                move || action.clone(),
-            );
-            if matches!(item.kind, DiscoveryCardKind::AppleMusic(_)) {
+        let action = discovery_action(item);
+        let btn = self.build_cover_card_button(
+            item.artwork_url.as_deref(),
+            &item.title,
+            &item.subtitle,
+            geometry,
+            move || action.clone(),
+        );
+        match item.kind {
+            DiscoveryCardKind::AppleMusic(_) => {
                 btn.set_tooltip_text(Some(am_core::tr("Open in Apple Music")));
-            } else {
-                self.attach_discovery_card_context_menu(&btn, item);
             }
-            container.append(&btn);
+            DiscoveryCardKind::Browse(_) | DiscoveryCardKind::RadioEpisode(_) => {}
+            _ => self.attach_discovery_card_context_menu(&btn, item),
         }
+        container.append(&btn);
+    }
+
+    fn radio_room_links(&self, items: &[DiscoveryCardItem]) -> gtk::FlowBox {
+        let links = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(true)
+            .column_spacing(12)
+            .row_spacing(12)
+            .min_children_per_line(2)
+            .max_children_per_line(3)
+            .build();
+        for item in items {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let label = gtk::Label::builder()
+                .label(&item.title)
+                .xalign(0.0)
+                .hexpand(true)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .width_chars(1)
+                .max_width_chars(1)
+                .build();
+            row.append(&label);
+            let arrow = gtk::Image::from_icon_name("go-next-symbolic");
+            arrow.add_css_class("dim-label");
+            row.append(&arrow);
+            let btn = gtk::Button::builder()
+                .child(&row)
+                .css_classes(["flat", "hesper-radio-room"])
+                .focus_on_click(false)
+                .hexpand(true)
+                .build();
+            let tx = self.imp().action_tx.clone();
+            let action = discovery_action(item);
+            btn.connect_clicked(move |_| {
+                let _ = tx.try_send(action.clone());
+            });
+            links.insert(&btn, -1);
+            if let Some(child) = btn.parent() {
+                child.set_focusable(false);
+            }
+        }
+        links
     }
 
     fn populate_discovery_shelves(
@@ -744,66 +762,29 @@ impl HesperWindow {
             title_lbl.add_css_class("hesper-shelf-title");
             section.append(&title_lbl);
 
-            // "Explore More" consists of text links with no cover art.
             if shelf.items.iter().all(|item| {
-                matches!(item.kind, DiscoveryCardKind::AppleMusic(_))
-                    && item.artwork_url.is_none()
-                    && item.subtitle.is_empty()
+                matches!(
+                    item.kind,
+                    DiscoveryCardKind::Browse(BrowseCategoryTargetUi::Room(_))
+                )
             }) {
-                let links = gtk::FlowBox::builder()
-                    .selection_mode(gtk::SelectionMode::None)
-                    .column_spacing(6)
-                    .row_spacing(6)
-                    .min_children_per_line(1)
-                    .build();
-                for item in &shelf.items {
-                    let DiscoveryCardKind::AppleMusic(url) = &item.kind else {
-                        continue;
-                    };
-                    let btn = gtk::Button::builder()
-                        .label(&item.title)
-                        .focus_on_click(false)
-                        .tooltip_text(am_core::tr("Open in Apple Music"))
-                        .build();
-                    let tx = self.imp().action_tx.clone();
-                    let url = url.clone();
-                    btn.connect_clicked(move |_| {
-                        let _ = tx.try_send(UiAction::OpenAppleMusic(url.clone()));
-                    });
-                    links.insert(&btn, -1);
-                }
-                section.append(&links);
+                section.append(&self.radio_room_links(&shelf.items));
                 container.append(&section);
                 continue;
             }
-            let scroll = if shelf.is_wide_hero {
-                let rail = CoverRail::new();
-                rail.set_wide(true);
-                self.append_horizontal_discovery_cards(
-                    rail.upcast_ref(),
-                    &shelf.items,
-                    shelf.is_hero,
-                    true,
-                );
-                let scroll = gtk::ScrolledWindow::builder()
-                    .hscrollbar_policy(gtk::PolicyType::External)
-                    .vscrollbar_policy(gtk::PolicyType::Never)
-                    .propagate_natural_height(true)
-                    .child(&rail)
-                    .build();
-                rail.bind_scrolled_window(&scroll);
-                scroll
-            } else if shelf.is_hero {
+            let scroll = if shelf.is_hero && !shelf.is_wide_hero {
                 let row_box = gtk::Box::new(
                     gtk::Orientation::Horizontal,
                     cover_grid::COVER_CARD_COLUMN_SPACING,
                 );
-                self.append_horizontal_discovery_cards(
-                    &row_box,
-                    &shelf.items,
-                    shelf.is_hero,
-                    false,
-                );
+                for item in &shelf.items {
+                    let geometry = if item.has_portrait_artwork {
+                        CardGeometry::HeroPoster
+                    } else {
+                        CardGeometry::HeroSquareComposite
+                    };
+                    self.append_discovery_card(&row_box, item, geometry);
+                }
                 gtk::ScrolledWindow::builder()
                     .hscrollbar_policy(gtk::PolicyType::External)
                     .vscrollbar_policy(gtk::PolicyType::Never)
@@ -812,12 +793,19 @@ impl HesperWindow {
                     .build()
             } else {
                 let rail = CoverRail::new();
-                self.append_horizontal_discovery_cards(
-                    rail.upcast_ref(),
-                    &shelf.items,
-                    false,
-                    false,
-                );
+                rail.set_wide(shelf.is_wide_hero);
+                let radio = container == &*self.imp().radio_shelves_box;
+                for item in &shelf.items {
+                    let geometry = if shelf.is_wide_hero {
+                        CardGeometry::WideHero {
+                            radio_badge: radio.then(|| item.badge.as_deref().unwrap_or_default()),
+                            composite: !item.has_wide_artwork,
+                        }
+                    } else {
+                        CardGeometry::GridSquare
+                    };
+                    self.append_discovery_card(rail.upcast_ref(), item, geometry);
+                }
                 let scroll = gtk::ScrolledWindow::builder()
                     .hscrollbar_policy(gtk::PolicyType::External)
                     .vscrollbar_policy(gtk::PolicyType::Never)

@@ -113,8 +113,7 @@ pub struct SearchMedia {
     /// On-demand track stations and live audio streams are playable in-app.
     pub playable: bool,
     pub is_live: bool,
-    /// Present when this entry is an `apple-curators` page openable in-app.
-    pub curator_id: Option<String>,
+    pub browse_target: Option<BrowseCategoryTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -472,7 +471,7 @@ fn add_media(root: &Value, raw: &Value, kind: SearchSection, out: &mut CatalogSe
         RecordLabels => &mut out.record_labels,
         Top | Songs | Artists | Albums | Playlists => return,
     };
-    if let Some(media) = parse_media(root, item, target == Stations)
+    if let Some(media) = parse_media(root, item, target)
         && !dest.iter().any(|m| m.id == media.id)
     {
         dest.push(media);
@@ -492,7 +491,7 @@ fn add_related_radio_show(root: &Value, raw: &Value, out: &mut CatalogSearchResu
     }
 }
 
-fn parse_media(root: &Value, item: &Value, station: bool) -> Option<SearchMedia> {
+fn parse_media(root: &Value, item: &Value, section: SearchSection) -> Option<SearchMedia> {
     let attrs = item.get("attributes")?;
     let id = non_empty_str(item.get("id"))?.to_owned();
     let item_type = non_empty_str(item.get("type"));
@@ -500,13 +499,21 @@ fn parse_media(root: &Value, item: &Value, station: bool) -> Option<SearchMedia>
         .pointer("/relationships/catalog/data/0")
         .map(|node| resolve_map_node(root, node))
         .and_then(|c| c.get("attributes"));
-    let url = non_empty_str(attrs.get("url"))
-        .or_else(|| non_empty_str(catalog.and_then(|a| a.get("url"))))
-        .and_then(|url| url::Url::parse(url).ok())
-        .filter(|url| url.scheme() == "https" && url.host_str() == Some("music.apple.com"))
-        .map(Into::into);
-    let curator_id = (item_type == Some("apple-curators")).then(|| id.clone());
-    let is_live = station && is_live_station(item);
+    let raw = non_empty_str(attrs.get("url"))
+        .or_else(|| non_empty_str(catalog.and_then(|a| a.get("url"))));
+    let browse_target = if section == SearchSection::RadioShows {
+        radio_discovery::show_target(raw, &id)
+    } else if item_type == Some("apple-curators") {
+        Some(BrowseCategoryTarget::Curator(id.clone()))
+    } else {
+        None
+    };
+    let url = raw.and_then(radio_discovery::music_url);
+    let is_live = section == SearchSection::Stations && is_live_station(item);
+    let station = matches!(
+        section,
+        SearchSection::Stations | SearchSection::RadioEpisodes
+    );
     Some(SearchMedia {
         id,
         title: non_empty_str(attrs.get("name"))?.to_owned(),
@@ -520,7 +527,7 @@ fn parse_media(root: &Value, item: &Value, station: bool) -> Option<SearchMedia>
         url,
         playable: is_live || (station && is_playable_on_demand_station(item)),
         is_live,
-        curator_id,
+        browse_target,
     })
 }
 
@@ -703,17 +710,26 @@ mod tests {
         assert_eq!(r.playlists[1].id, "pl.top");
         assert_eq!(r.stations.len(), 1);
         assert!(r.stations[0].playable);
-        assert!(r.stations[0].curator_id.is_none());
+        assert!(r.stations[0].browse_target.is_none());
         assert_eq!(r.radio_episodes.len(), 1);
         assert!(!r.radio_episodes[0].playable);
         assert_eq!(r.radio_shows.len(), 1);
         assert_eq!(r.radio_shows[0].subtitle, "Host A");
-        assert_eq!(r.radio_shows[0].curator_id.as_deref(), Some("1009001"));
+        assert_eq!(
+            r.radio_shows[0].browse_target,
+            Some(BrowseCategoryTarget::Curator("1009001".into()))
+        );
         assert_eq!(r.curators.len(), 2);
-        assert!(r.curators[0].curator_id.is_none());
-        assert_eq!(r.curators[1].curator_id.as_deref(), Some("1668001"));
+        assert!(r.curators[0].browse_target.is_none());
+        assert_eq!(
+            r.curators[1].browse_target,
+            Some(BrowseCategoryTarget::Curator("1668001".into()))
+        );
         assert_eq!(r.categories.len(), 1);
-        assert_eq!(r.categories[0].curator_id.as_deref(), Some("1558001"));
+        assert_eq!(
+            r.categories[0].browse_target,
+            Some(BrowseCategoryTarget::Curator("1558001".into()))
+        );
         assert_eq!(r.record_labels.len(), 1);
         assert_eq!(r.record_labels[0].title, "Example Records");
         assert_eq!(

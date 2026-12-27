@@ -343,12 +343,15 @@ pub enum DiscoveryCardKind {
     Playlist,
     Artist,
     Station,
+    Browse(BrowseCategoryTargetUi),
+    RadioEpisode(Option<String>),
     AppleMusic(String),
 }
 
 /// 发现页货架（Home / New / Radio / Drilldown）卡片视图模型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryCardItem {
+    pub badge: Option<String>,
     pub id: String,
     pub kind: DiscoveryCardKind,
     pub title: String,
@@ -369,9 +372,11 @@ pub struct DiscoveryShelfViewModel {
     pub items: Vec<DiscoveryCardItem>,
 }
 
-/// Search 分类卡片下钻路由目标。
+/// 搜索类别、广播房间及节目的下钻目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowseCategoryTargetUi {
+    Room(String),
+    RadioShow(String),
     Curator(String),
     Grouping(String),
     Charts { genre_id: Option<String> },
@@ -429,7 +434,7 @@ pub struct SearchLandingViewModel {
     pub status_message: String,
 }
 
-/// Search 分类下钻（Curator / Grouping / Charts）详情页视图模型。
+/// 搜索类别与广播下钻详情页视图模型。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BrowseDrilldownViewModel {
     pub title: String,
@@ -587,6 +592,11 @@ pub enum UiAction {
     ClearQueue,
     SearchSubmitted(SearchRequest),
     OpenAppleMusic(String),
+    OpenRadioEpisode {
+        title: String,
+        subtitle: String,
+        url: Option<String>,
+    },
     OpenSearchResult(SearchResultItem),
     RestoreDetail {
         history_id: u64,
@@ -1018,6 +1028,7 @@ impl fmt::Debug for UiAction {
                 f.debug_tuple("SearchSubmitted").field(request).finish()
             }
             Self::OpenAppleMusic(_) => f.write_str("OpenAppleMusic"),
+            Self::OpenRadioEpisode { .. } => f.write_str("OpenRadioEpisode"),
             Self::LoadHome { force } => f.debug_struct("LoadHome").field("force", force).finish(),
             Self::LoadNew { force, genre_id } => f
                 .debug_struct("LoadNew")
