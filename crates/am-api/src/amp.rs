@@ -21,6 +21,7 @@ mod credits;
 mod live_radio;
 #[path = "amp/performance.rs"]
 mod performance;
+mod radio_discovery;
 mod search;
 pub use credits::{CreditArtist, CreditGroup, SongCredits};
 pub use live_radio::LiveRadioAsset;
@@ -220,7 +221,7 @@ pub struct GenreSummary {
 }
 
 /// 发现页/推荐货架统一条目类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveryItemKind {
     Song,
     Album,
@@ -228,6 +229,9 @@ pub enum DiscoveryItemKind {
     Artist,
     Station,
     LiveStation,
+    RadioEpisode(String),
+    RadioShow(String),
+    RadioLink(String),
 }
 
 /// 发现页/推荐货架单张卡片或单曲条目。
@@ -509,6 +513,8 @@ pub enum AmpError {
     Parse(String),
     #[error("未找到目标曲目：{0}")]
     NotFound(String),
+    #[error("暂不支持受 DRM 保护的直播电台")]
+    UnsupportedLiveDrm,
     #[error("当前播放列表权限不允许此操作：{0}")]
     PermissionDenied(String),
 }
@@ -539,6 +545,7 @@ impl AmpError {
             }
             Self::Auth(_) => "Apple Music 鉴权失败，请检查账号登录状态".to_string(),
             Self::NotFound(_) => "未找到目标曲目、歌单或电台".to_string(),
+            Self::UnsupportedLiveDrm => self.to_string(),
             Self::PermissionDenied(_) => "当前播放列表为只读或不允许此操作".to_string(),
             Self::ApiStatus { status, .. } => {
                 format!("Apple Music 服务返回异常状态（HTTP {status}）")
@@ -931,7 +938,7 @@ impl<S: SecretStorage> AmpClient<S> {
         })
     }
 
-    /// 从 `editorial/groupings?name=radio` 拉取直播与点播电台货架，过滤视频与电台回放。
+    /// 从 `editorial/groupings?name=radio` 拉取广播货架，保留节目与单集的官网入口。
     pub async fn fetch_radio_discovery(
         &self,
         storefront: &str,
@@ -959,7 +966,23 @@ impl<S: SecretStorage> AmpClient<S> {
             .append_pair("platform", "web");
 
         let ed_json = self.get_json_with_auth(ed_url.as_str(), false).await?;
-        let shelves = parse_editorial_groupings_map_json(&ed_json, true);
+        let mut shelves = parse_editorial_groupings_map_json(&ed_json, true);
+        // Some storefronts publish no live shelf. Query their own catalog,
+        // without pinning station IDs or borrowing another region's lineup.
+        if !shelves
+            .iter()
+            .flat_map(|s| &s.items)
+            .any(|i| i.kind == DiscoveryItemKind::LiveStation)
+        {
+            match self
+                .search_page(sf, "FM", false, Some(SearchSection::Stations), 0, 25)
+                .await
+            {
+                Ok(page) => radio_discovery::supplement_live(&mut shelves, page.stations),
+                Err(err @ AmpError::Auth(_)) => return Err(err),
+                Err(_) => {} // An optional shelf must not hide the editorial page.
+            }
+        }
         Ok(dedup_editorial_radio_shelves(shelves))
     }
 
@@ -4933,7 +4956,7 @@ enum HeroArtMode {
 fn parse_discovery_item(
     root: &Value,
     raw: &Value,
-    stations_only: bool,
+    radio_page: bool,
     hero_mode: HeroArtMode,
 ) -> Option<DiscoveryItem> {
     let node = resolve_map_node(root, raw);
@@ -4945,7 +4968,10 @@ fn parse_discovery_item(
     if !is_audio_only_resource_type(res_type) {
         return None;
     }
-    if stations_only && res_type != "stations" {
+    if radio_page
+        && non_empty_str(node.pointer("/attributes/mediaKind"))
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("audio"))
+    {
         return None;
     }
     let id = node
@@ -4969,6 +4995,25 @@ fn parse_discovery_item(
         }
         HeroArtMode::Standard => (extract_item_artwork_url(root, node, 600), false, false),
     };
+
+    if radio_page && let Some(kind) = radio_discovery::media_kind(node, res_type) {
+        let attrs = &node["attributes"];
+        let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
+        return Some(DiscoveryItem {
+            id,
+            kind,
+            title: non_empty_str(attrs.get("name"))?.to_owned(),
+            subtitle: non_empty_str(attrs.get("showHostName"))
+                .or_else(|| non_empty_str(attrs.pointer("/editorialNotes/short")))
+                .unwrap_or_default()
+                .to_owned(),
+            artwork_url,
+            has_portrait_artwork,
+            has_wide_artwork,
+            song: None,
+            is_library: false,
+        });
+    }
 
     match res_type {
         "stations" => {
@@ -5355,11 +5400,16 @@ fn editorial_node_title(attrs: &Value) -> Option<String> {
 fn collect_editorial_items_into(
     root: &Value,
     elem_node: &Value,
-    stations_only: bool,
+    radio_page: bool,
     hero_mode: HeroArtMode,
     seen_item_ids: &mut HashSet<String>,
     items: &mut Vec<DiscoveryItem>,
 ) {
+    if radio_page {
+        items.extend(
+            radio_discovery::links(elem_node).filter(|item| seen_item_ids.insert(item.id.clone())),
+        );
+    }
     let badge = elem_node
         .pointer("/attributes/designBadge")
         .and_then(Value::as_str)
@@ -5370,10 +5420,14 @@ fn collect_editorial_items_into(
         .and_then(Value::as_array)
     {
         for entry in contents {
-            if let Some(mut item) = parse_discovery_item(root, entry, stations_only, hero_mode)
+            if let Some(mut item) = parse_discovery_item(root, entry, radio_page, hero_mode)
                 && seen_item_ids.insert(item.id.clone())
             {
-                if hero_mode == HeroArtMode::WideHero
+                if radio_page
+                    && let Some(tag) = non_empty_str(elem_node.pointer("/attributes/designTag"))
+                {
+                    item.subtitle = tag.to_owned();
+                } else if hero_mode == HeroArtMode::WideHero
                     && let Some(b) = badge
                 {
                     item.subtitle = b.to_string();
@@ -5388,7 +5442,7 @@ fn collect_editorial_element(
     root: &Value,
     elem_id: &str,
     elem_node: &Value,
-    stations_only: bool,
+    radio_page: bool,
     seen_shelf_ids: &mut HashSet<String>,
     shelves: &mut Vec<DiscoveryShelf>,
 ) {
@@ -5403,7 +5457,7 @@ fn collect_editorial_element(
         .and_then(Value::as_str)
         .unwrap_or("");
     let is_hero = matches!(elem_kind, "316" | "317" | "322");
-    let is_wide_hero = is_hero && !stations_only;
+    let is_wide_hero = is_hero && !radio_page;
     let hero_mode = if is_wide_hero {
         HeroArtMode::WideHero
     } else if is_hero {
@@ -5416,7 +5470,7 @@ fn collect_editorial_element(
     collect_editorial_items_into(
         root,
         elem_node,
-        stations_only,
+        radio_page,
         hero_mode,
         &mut seen_item_ids,
         &mut items,
@@ -5450,7 +5504,7 @@ fn collect_editorial_element(
                 collect_editorial_items_into(
                     root,
                     sub,
-                    stations_only,
+                    radio_page,
                     hero_mode,
                     &mut seen_item_ids,
                     &mut items,
@@ -5462,7 +5516,17 @@ fn collect_editorial_element(
     }
 
     if !items.is_empty() {
-        let title = editorial_node_title(attrs).unwrap_or_else(|| "Featured".to_string());
+        let title = editorial_node_title(attrs).unwrap_or_else(|| {
+            if radio_page
+                && items
+                    .iter()
+                    .all(|item| item.kind == DiscoveryItemKind::LiveStation)
+            {
+                "Live Radio".to_string()
+            } else {
+                "Featured".to_string()
+            }
+        });
         shelves.push(DiscoveryShelf {
             id: elem_id.to_string(),
             title,
@@ -5473,12 +5537,12 @@ fn collect_editorial_element(
     }
 
     for (sid, sub) in sub_named_shelves {
-        collect_editorial_element(root, &sid, sub, stations_only, seen_shelf_ids, shelves);
+        collect_editorial_element(root, &sid, sub, radio_page, seen_shelf_ids, shelves);
     }
 }
 
 /// 解析 `/v1/editorial/{sf}/groupings?...&format[resources]=map` 货架列表（父级容器聚合同组单卡，剔除空/全视频货架，并对顶部 Hero 与后续同名条目去重）。
-pub fn parse_editorial_groupings_map_json(v: &Value, stations_only: bool) -> Vec<DiscoveryShelf> {
+pub fn parse_editorial_groupings_map_json(v: &Value, radio_page: bool) -> Vec<DiscoveryShelf> {
     let mut shelves = Vec::new();
     let mut seen_shelf_ids = HashSet::new();
 
@@ -5508,7 +5572,7 @@ pub fn parse_editorial_groupings_map_json(v: &Value, stations_only: bool) -> Vec
                                     v,
                                     cid,
                                     child,
-                                    stations_only,
+                                    radio_page,
                                     &mut seen_shelf_ids,
                                     &mut shelves,
                                 );
@@ -5534,7 +5598,7 @@ pub fn parse_editorial_groupings_map_json(v: &Value, stations_only: bool) -> Vec
                     v,
                     key,
                     node,
-                    stations_only,
+                    radio_page,
                     &mut seen_shelf_ids,
                     &mut shelves,
                 );
@@ -5543,7 +5607,7 @@ pub fn parse_editorial_groupings_map_json(v: &Value, stations_only: bool) -> Vec
     }
 
     // 3. 若顶部宽版 Hero 中的条目与下方具名货架（如「2026 热门歌曲」）重复且剔除后仍有独有编辑精选，则剥离重复条目
-    if !stations_only && shelves.len() >= 2 && shelves[0].is_wide_hero {
+    if !radio_page && shelves.len() >= 2 && shelves[0].is_wide_hero {
         let later_ids: HashSet<String> = shelves[1..]
             .iter()
             .flat_map(|s| s.items.iter().map(|it| it.id.clone()))
@@ -5605,7 +5669,13 @@ pub fn parse_recent_radio_stations_json(v: &Value) -> Vec<DiscoveryItem> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|raw| parse_discovery_item(v, raw, true, HeroArtMode::Standard))
+                .filter_map(|raw| parse_discovery_item(v, raw, false, HeroArtMode::Standard))
+                .filter(|item| {
+                    matches!(
+                        item.kind,
+                        DiscoveryItemKind::LiveStation | DiscoveryItemKind::Station
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -8218,7 +8288,7 @@ track_gr128.m3u8
     }
 
     #[test]
-    fn parses_editorial_map_for_new_and_radio_skipping_videos_and_episodes() {
+    fn radio_keeps_episode_and_album_while_new_still_skips_replays() {
         let json: Value = serde_json::from_str(
             r#"{
                 "data": [{"id": "grp-1", "type": "groupings"}],
@@ -8280,7 +8350,7 @@ track_gr128.m3u8
                         "ra.ep": {
                             "id": "ra.ep",
                             "type": "stations",
-                            "attributes": {"name": "Show Episode", "isLive": false, "kind": "streaming", "streamingRadioSubType": "Episode", "playParams": {"format": "stream"}}
+                            "attributes": {"name": "Show Episode", "url":"https://music.apple.com/us/station/demo/ra.ep", "isLive": false, "kind": "streaming", "streamingRadioSubType": "Episode", "playParams": {"format": "stream"}}
                         }
                     },
                     "albums": {
@@ -8305,8 +8375,13 @@ track_gr128.m3u8
 
         let radio_shelves = parse_editorial_groupings_map_json(&json, true);
         assert_eq!(radio_shelves.len(), 1);
-        assert_eq!(radio_shelves[0].items.len(), 1);
+        assert_eq!(radio_shelves[0].items.len(), 3);
         assert_eq!(radio_shelves[0].items[0].id, "ra.ok");
+        assert!(matches!(
+            radio_shelves[0].items[1].kind,
+            DiscoveryItemKind::RadioEpisode(_)
+        ));
+        assert_eq!(radio_shelves[0].items[2].kind, DiscoveryItemKind::Album);
     }
 
     #[test]

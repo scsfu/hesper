@@ -342,7 +342,7 @@ fn discovery_item_to_ui(
     if let Some(ref song) = item.song {
         song_cache.insert(song.id.clone(), QueueTrack::from_catalog_song(song));
     }
-    let kind = match item.kind {
+    let kind = match &item.kind {
         DiscoveryItemKind::Song => DiscoveryCardKind::Song,
         DiscoveryItemKind::Album => {
             let map = if item.is_library {
@@ -363,6 +363,9 @@ fn discovery_item_to_ui(
             DiscoveryCardKind::Playlist
         }
         DiscoveryItemKind::Artist => DiscoveryCardKind::Artist,
+        DiscoveryItemKind::RadioEpisode(url)
+        | DiscoveryItemKind::RadioShow(url)
+        | DiscoveryItemKind::RadioLink(url) => DiscoveryCardKind::AppleMusic(url.clone()),
         DiscoveryItemKind::Station | DiscoveryItemKind::LiveStation => DiscoveryCardKind::Station,
     };
     DiscoveryCardItem {
@@ -373,7 +376,21 @@ fn discovery_item_to_ui(
         },
         kind,
         title: item.title.clone(),
-        subtitle: item.subtitle.clone(),
+        subtitle: match &item.kind {
+            DiscoveryItemKind::LiveStation
+                if item.subtitle.is_empty() || item.subtitle == "LIVE" =>
+            {
+                "Live Radio".to_owned()
+            }
+            DiscoveryItemKind::LiveStation => {
+                format!("{} · {}", am_core::tr("Live Radio"), item.subtitle)
+            }
+            DiscoveryItemKind::RadioEpisode(_) if item.subtitle.is_empty() => {
+                "Radio Episodes".to_owned()
+            }
+            DiscoveryItemKind::RadioShow(_) if item.subtitle.is_empty() => "Radio Shows".to_owned(),
+            _ => item.subtitle.clone(),
+        },
         artwork_url: item.artwork_url.clone(),
         is_library: item.is_library,
         has_portrait_artwork: item.has_portrait_artwork,
@@ -518,11 +535,11 @@ pub(super) fn radio_data_to_ui(
         .iter()
         .map(|s| discovery_shelf_to_ui(s, preview_mode, song_cache, search_kinds, lib_kinds))
         .collect();
-    let station_count: usize = shelves.iter().map(|s| s.items.len()).sum();
+    let count = shelves.len();
     RadioPageViewModel {
         signed_in,
         shelves,
-        status_message: am_core::format_count(am_core::CountUnit::Stations, station_count),
+        status_message: am_core::format_count(am_core::CountUnit::Shelves, count),
     }
 }
 
@@ -734,7 +751,21 @@ pub(super) fn search_results_to_ui(
         .iter()
         .filter_map(|(ui, api)| results.next_offsets.get(api).map(|offset| (*ui, *offset)))
         .collect();
+    let section_order = results
+        .section_order
+        .into_iter()
+        .filter_map(|section| {
+            if section == ApiSection::Top {
+                return Some(SearchSection::Top);
+            }
+            SEARCH_SECTIONS
+                .iter()
+                .find(|(_, api)| *api == section)
+                .map(|(ui, _)| *ui)
+        })
+        .collect();
     SearchPage {
+        section_order,
         items: out,
         top,
         media,
@@ -885,5 +916,41 @@ pub(super) fn artist_detail_to_ui(
             .iter()
             .map(|alb| collection_summary_to_search_item(alb, Some(SearchResultKind::Album)))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radio_cards_keep_station_queue_ids_separate_from_live_and_web_destinations() {
+        let card = |kind| {
+            discovery_item_to_ui(
+                &DiscoveryItem {
+                    id: "ra.demo".into(),
+                    kind,
+                    title: "Example".into(),
+                    subtitle: String::new(),
+                    artwork_url: None,
+                    has_portrait_artwork: false,
+                    has_wide_artwork: false,
+                    song: None,
+                    is_library: false,
+                },
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+            )
+        };
+        let station = card(DiscoveryItemKind::Station);
+        assert_eq!(station.kind, DiscoveryCardKind::Station);
+        assert_eq!(station.id, "ra.demo");
+        let live = card(DiscoveryItemKind::LiveStation);
+        assert_eq!(live.kind, DiscoveryCardKind::Station);
+        assert_eq!(am_core::live_station_id(&live.id), Some("ra.demo"));
+        let url = "https://music.apple.com/us/station/demo/ra.demo";
+        let episode = card(DiscoveryItemKind::RadioEpisode(url.into()));
+        assert_eq!(episode.kind, DiscoveryCardKind::AppleMusic(url.into()));
     }
 }

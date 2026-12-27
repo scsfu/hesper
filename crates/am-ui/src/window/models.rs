@@ -336,13 +336,14 @@ pub struct CollectionViewModel {
 }
 
 /// 发现页卡片资源类型（对齐 Apple Music 纯音频目录、直播与点播电台）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveryCardKind {
     Song,
     Album,
     Playlist,
     Artist,
     Station,
+    AppleMusic(String),
 }
 
 /// 发现页货架（Home / New / Radio / Drilldown）卡片视图模型。

@@ -3,6 +3,7 @@ use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SearchSection {
+    Top,
     Songs,
     Artists,
     Albums,
@@ -34,6 +35,7 @@ impl SearchSection {
 
     fn group(self) -> &'static str {
         match self {
+            Self::Top => "top",
             Self::Songs => "song",
             Self::Artists => "artist",
             Self::Albums => "album",
@@ -49,6 +51,7 @@ impl SearchSection {
 
     fn resource(self, library: bool) -> Option<&'static str> {
         Some(match (self, library) {
+            (Self::Top, _) => return None,
             (Self::Songs, false) => "songs",
             (Self::Artists, false) => "artists",
             (Self::Albums, false) => "albums",
@@ -76,6 +79,7 @@ impl SearchSection {
     /// sent, and plural kebab-case resource keys otherwise. Accept both.
     fn response_keys(self, library: bool) -> &'static [&'static str] {
         match (self, library) {
+            (Self::Top, false) => &["top", "topResults"],
             (Self::Songs, false) => &["song", "songs"],
             (Self::Artists, false) => &["artist", "artists"],
             (Self::Albums, false) => &["album", "albums"],
@@ -115,6 +119,7 @@ pub struct SearchMedia {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CatalogSearchResults {
+    pub section_order: Vec<SearchSection>,
     pub songs: Vec<CatalogSong>,
     pub albums: Vec<CatalogCollectionSummary>,
     pub playlists: Vec<CatalogCollectionSummary>,
@@ -245,6 +250,28 @@ pub(super) fn parse_search_results_json(
     } else {
         &SearchSection::RESOURCES
     };
+    // JSON object key order is unrelated to the web client's section ranking.
+    if !library {
+        for field in ["order", "rawOrder"] {
+            for key in v["meta"]["results"][field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if let Some(section) = std::iter::once(Top)
+                    .chain(SearchSection::RESOURCES)
+                    .find(|s| s.response_keys(false).contains(&key))
+                    && !out.section_order.contains(&section)
+                {
+                    out.section_order.push(section);
+                }
+            }
+            if !out.section_order.is_empty() {
+                break;
+            }
+        }
+    }
     let has_explicit_curator_group = !library && pages.get("curator").is_some();
     for &kind in sections {
         let keys = kind.response_keys(library);
@@ -273,6 +300,7 @@ pub(super) fn parse_search_results_json(
         }
         let primary_data = primary_page.get("data").and_then(Value::as_array);
         match kind {
+            Top => continue, // Ranked hits are resolved after all typed pages.
             Songs => {
                 out.songs = if library {
                     parse_library_songs_page_json(primary_page, offset, limit)?.items
@@ -420,7 +448,7 @@ fn parse_top(v: &Value, top: &[Value], out: &mut CatalogSearchResults) {
     }
 }
 
-fn is_radio_episode(item: &Value) -> bool {
+pub(super) fn is_radio_episode(item: &Value) -> bool {
     let attrs = &item["attributes"];
     non_empty_str(attrs.get("episodeNumber")).is_some()
         || attrs["episodeNumber"].is_number()
@@ -442,7 +470,7 @@ fn add_media(root: &Value, raw: &Value, kind: SearchSection, out: &mut CatalogSe
         Curators => &mut out.curators,
         Categories => &mut out.categories,
         RecordLabels => &mut out.record_labels,
-        Songs | Artists | Albums | Playlists => return,
+        Top | Songs | Artists | Albums | Playlists => return,
     };
     if let Some(media) = parse_media(root, item, target == Stations)
         && !dest.iter().any(|m| m.id == media.id)
@@ -501,6 +529,35 @@ mod tests {
     use super::*;
     use SearchSection::*;
     use serde_json::json;
+
+    #[test]
+    fn catalog_section_order_tracks_server_ranking_and_falls_back_to_raw_order() {
+        let parse = |meta| {
+            parse_search_results_json(
+                &json!({"results":{}, "meta":{"results":meta}}),
+                false,
+                0,
+                10,
+            )
+            .unwrap()
+            .section_order
+        };
+        assert_eq!(
+            parse(
+                json!({"order":["top","radio_episode","music_video","station","station"],"rawOrder":["station","radio_episode"]})
+            ),
+            [Top, RadioEpisodes, Stations]
+        );
+        assert_eq!(
+            parse(json!({"order":["station","radio_episode"]})),
+            [Stations, RadioEpisodes]
+        );
+        assert_eq!(
+            parse(json!({"rawOrder":["artists","radio-episodes","stations"]})),
+            [Artists, RadioEpisodes, Stations]
+        );
+        assert!(parse(json!({})).is_empty());
+    }
 
     #[test]
     fn scopes_and_page_types_are_encoded_independently() {

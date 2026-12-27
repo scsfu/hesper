@@ -2382,7 +2382,12 @@ impl HesperWindow {
         self.create_bound_thumb_dimensions(artwork_url, size_px, size_px, css_class)
     }
 
-    fn create_track_row_thumb(&self, track_id: &str, artwork_url: Option<&str>) -> gtk::Overlay {
+    fn create_track_row_thumb(
+        &self,
+        track_id: &str,
+        artwork_url: Option<&str>,
+        wave: bool,
+    ) -> gtk::Overlay {
         let art = self.create_bound_thumb(artwork_url, 40, "hesper-drawer-thumb");
         let thumb = gtk::Overlay::builder()
             .child(&art)
@@ -2390,7 +2395,7 @@ impl HesperWindow {
             .build();
         let indicator = crate::HesperEqIndicator::new();
         indicator.add_css_class("hesper-track-row-playback");
-        self.register_track_row_indicator(track_id, &indicator, false);
+        self.register_track_row_indicator(track_id, &indicator, wave);
         thumb.add_overlay(&indicator);
         thumb
     }
@@ -3584,7 +3589,9 @@ fn detail_prefetch_for_open(action: UiAction) -> Option<UiAction> {
                 DiscoveryCardKind::Album => SearchResultKind::Album,
                 DiscoveryCardKind::Artist => SearchResultKind::Artist,
                 DiscoveryCardKind::Playlist => SearchResultKind::Playlist,
-                DiscoveryCardKind::Song | DiscoveryCardKind::Station => return None,
+                DiscoveryCardKind::Song
+                | DiscoveryCardKind::Station
+                | DiscoveryCardKind::AppleMusic(_) => return None,
             };
             (
                 SearchResultItem {

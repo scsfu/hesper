@@ -192,7 +192,7 @@ impl HesperWindow {
                 show_suggest_less: true,
             }),
             DiscoveryCardKind::Station => Some(EntityContextTarget::Station { item: item.clone() }),
-            DiscoveryCardKind::Song => None,
+            DiscoveryCardKind::Song | DiscoveryCardKind::AppleMusic(_) => None,
         }
     }
 
