@@ -1541,6 +1541,21 @@ fn collection_header_and_song_columns_align_at_tile_widths() {
                         .compute_bounds(&*imp.collection_meta_column)
                         .unwrap();
                     assert_eq!(more.x() - text.bottom_right().x(), 6.0);
+                    for label in [
+                        &*imp.collection_description_label,
+                        &*imp.collection_description_more_label,
+                    ] {
+                        let attrs = label.layout().attributes().unwrap();
+                        let height = attrs
+                            .iterator()
+                            .get(gtk::pango::AttrType::LineHeight)
+                            .unwrap();
+                        let factor = height
+                            .downcast_ref::<gtk::pango::AttrFloat>()
+                            .unwrap()
+                            .value();
+                        assert!((factor - 1.20).abs() < 0.001);
+                    }
                 }
                 let snap = gtk::Snapshot::new();
                 imp.collection_title_slot
@@ -3854,7 +3869,20 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
             Some(UiAction::LoadArtistTopSongs { artist_id, catalog_id, request: action_request, .. })
                 if artist_id == artist_detail.id && catalog_id == "1001" && action_request == request
         ));
-        assert!(win.set_artist_top_songs(&artist_detail.id, request, Some(&loaded_tracks)));
+        assert!(win.set_artist_top_songs_page(&artist_detail.id, request, 0, true, Some(&loaded_tracks[..1])));
+        let more = win.imp().artist_load_more.get().unwrap();
+        assert!(more.get_visible());
+        more.emit_clicked();
+        assert!(!more.is_sensitive());
+        assert!(matches!(win.action_receiver().try_recv().ok(),
+            Some(UiAction::LoadArtistTopSongs { request: id, .. }) if id == request));
+        assert!(win.set_artist_top_songs_page(&artist_detail.id, request, 1, true, None));
+        assert!(more.is_sensitive());
+        assert_eq!(count_rows(&table), 2);
+        win.present_artist_detail(&artist_detail);
+        assert_eq!(win.imp().artist_top_songs_request.get(), request);
+        assert!(win.set_artist_top_songs_page(&artist_detail.id, request, 1, false, Some(&loaded_tracks[1..])));
+        assert!(!more.get_visible());
         assert_eq!(count_rows(&table), 1 + loaded_tracks.len());
         let play = actions.first_child().and_downcast::<gtk::Button>().unwrap();
         let shuffle = actions.last_child().and_downcast::<gtk::Button>().unwrap();
@@ -3870,7 +3898,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
             button.child().unwrap().last_child().and_downcast::<gtk::Label>().unwrap().label()
         };
         win.set_language(am_core::AppLanguage::ZhCn);
-        assert_eq!(win.imp().header_title.title(), "热门歌曲");
+        assert_eq!(win.imp().header_title.title(), "歌曲排行");
         assert_eq!(button_label(&play), "播放");
         assert_eq!(button_label(&shuffle), "随机播放");
         win.set_language(am_core::AppLanguage::En);

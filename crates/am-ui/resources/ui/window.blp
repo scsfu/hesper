@@ -691,10 +691,10 @@ template $HesperWindow: Adw.ApplicationWindow {
                                   spacing: 12;
                                   margin-top: 6;
                                   margin-bottom: 24;
-                                  margin-start: 36;
-                                  margin-end: 36;
 
                                   Gtk.Label search_section_title {
+                                    margin-start: 36;
+                                    margin-end: 36;
                                     xalign: 0;
                                     styles ["hesper-shelf-title"]
                                   }
@@ -1908,52 +1908,66 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                             Gtk.StackPage {
                               name: "loaded";
-                              child: Gtk.ScrolledWindow artist_scroll {
+                              child: Gtk.Overlay artist_stage {
+                                styles ["hesper-artist-stage"]
+
+                                Gtk.Box artist_gradient {
+                                  can-target: false;
+                                  opacity: 0.0;
+                                  styles ["hesper-artist-gradient"]
+                                }
+
+                                [overlay]
+                                Gtk.ScrolledWindow artist_scroll {
                                   vexpand: true;
                                   hscrollbar-policy: never;
-                                    styles ["hesper-main-scroll", "hesper-artist-surface"]
+                                  styles ["hesper-main-scroll", "hesper-artist-surface"]
 
                                   Gtk.Box {
                                     orientation: vertical;
                                     spacing: 0;
 
-                                    Gtk.Overlay artist_hero {
+                                    Gtk.Box artist_hero {
+                                      orientation: vertical;
                                       vexpand: false;
                                       valign: start;
                                       overflow: hidden;
                                       styles ["hesper-artist-hero"]
 
-                                      $HesperArtworkFrame artist_artwork {
-                                        hexpand: true;
-                                        vexpand: false;
-                                        halign: fill;
-                                        valign: fill;
-                                        styles ["hesper-artist-artwork"]
-                                      }
-
-                                      [overlay]
-                                      $HesperArtworkFrame artist_blurred_artwork {
-                                        hexpand: true;
-                                        vexpand: false;
-                                        halign: fill;
-                                        valign: fill;
-                                        can-target: false;
-                                        opacity: 0.0;
-                                        styles ["hesper-artist-artwork"]
-                                      }
-
-                                      [overlay]
-                                      Gtk.Box artist_scroll_shade {
-                                        hexpand: true;
+                                      Gtk.Overlay artist_media {
                                         vexpand: true;
-                                        halign: fill;
-                                        valign: fill;
-                                        can-target: false;
-                                        opacity: 0.0;
-                                        styles ["hesper-artist-scroll-shade"]
+
+                                        $HesperArtworkFrame artist_artwork {
+                                          hexpand: true;
+                                          vexpand: false;
+                                          halign: fill;
+                                          valign: fill;
+                                          styles ["hesper-artist-artwork"]
+                                        }
+
+                                        [overlay]
+                                        $HesperArtworkFrame artist_blurred_artwork {
+                                          hexpand: true;
+                                          vexpand: false;
+                                          halign: fill;
+                                          valign: fill;
+                                          can-target: false;
+                                          opacity: 0.0;
+                                          styles ["hesper-artist-artwork"]
+                                        }
+
+                                        [overlay]
+                                        Gtk.Box artist_scroll_shade {
+                                          hexpand: true;
+                                          vexpand: true;
+                                          halign: fill;
+                                          valign: fill;
+                                          can-target: false;
+                                          opacity: 0.0;
+                                          styles ["hesper-artist-scroll-shade"]
+                                        }
                                       }
 
-                                      [overlay]
                                       Gtk.Box artist_hero_controls {
                                         orientation: vertical;
                                         halign: fill;
@@ -2255,6 +2269,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       }
                                     }
                                   }
+                                }
                               };
                             }
                           }

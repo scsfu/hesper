@@ -2,6 +2,8 @@
 
 use super::*;
 
+const ARTIST_OPTIONAL_TIMEOUT: Duration = Duration::from_millis(2500);
+
 impl<S: SecretStorage> AmpClient<S> {
     /// Fetch a complete catalog collection while publishing each relationship
     /// page. `start` is the page's index in the accumulated result. The final
@@ -187,7 +189,7 @@ impl<S: SecretStorage> AmpClient<S> {
         }
         let id = catalog_id
             .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
-        let catalog_url = self.catalog_artist_detail_url(sf, &id, false);
+        let catalog_url = self.catalog_artist_detail_url(sf, &id);
         let library_future = async {
             let mapped_id = if library_artist_id.is_none()
                 && self
@@ -215,15 +217,20 @@ impl<S: SecretStorage> AmpClient<S> {
             }
         };
         let catalog_future = self.get_json_with_auth(&catalog_url, false);
-        // The individual top-songs view is already used and contract-tested by
-        // the discovery flow. Fetch it alongside the aggregate artist views so
-        // a slow catalog response does not serialize the most visible section.
-        let top_songs_future = self.fetch_artist_top_songs(sf, &id, 12);
+        // The aggregate view can serve the preview even if the dedicated
+        // ranking is unavailable. Neither path follows the ranking cursor.
+        let top_songs_future = tokio::time::timeout(
+            ARTIST_OPTIONAL_TIMEOUT,
+            self.fetch_artist_top_songs_page(sf, &id, 12, None),
+        );
         let core = async {
             let (catalog, songs) = tokio::join!(catalog_future, top_songs_future);
             let mut artist = parse_catalog_artist_detail_json(&catalog?, &id, vec![])?;
-            // A missing optional view must not block the rest of the page.
-            artist.top_songs = songs.unwrap_or_default();
+            if let Ok(Ok(page)) = songs
+                && !page.tracks.is_empty()
+            {
+                artist.top_songs = page.tracks;
+            }
             if artist.name == "Unknown Artist"
                 && let Some(name) = fallback_name
             {
@@ -232,11 +239,19 @@ impl<S: SecretStorage> AmpClient<S> {
             on_progress(&artist);
             Ok::<_, AmpError>(artist)
         };
-        let (detail, library_albums) = tokio::join!(core, library_future);
+        let (detail, albums) = tokio::join!(
+            core,
+            tokio::time::timeout(ARTIST_OPTIONAL_TIMEOUT, library_future)
+        );
         let mut detail = detail?;
-        detail.library_albums = library_albums;
+        detail.library_albums = albums.unwrap_or_default();
         if let Some(release) = detail.latest_release.as_mut() {
-            release.in_library = self.catalog_album_is_in_library(&release.album.id).await;
+            release.in_library = tokio::time::timeout(
+                ARTIST_OPTIONAL_TIMEOUT,
+                self.catalog_album_is_in_library(&release.album.id),
+            )
+            .await
+            .unwrap_or(false);
         }
         Ok(detail)
     }
@@ -360,6 +375,25 @@ mod tests {
 
     #[tokio::test]
     async fn artist_top_songs_fetches_concurrently_and_publishes_progress() {
+        check_artist_preview(Ranking::Available).await;
+    }
+
+    #[tokio::test]
+    async fn artist_preview_uses_embedded_songs_when_ranking_is_empty_failed_or_stalled() {
+        for response in [Ranking::Empty, Ranking::Failed, Ranking::Stalled] {
+            check_artist_preview(response).await;
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Ranking {
+        Available,
+        Empty,
+        Failed,
+        Stalled,
+    }
+
+    async fn check_artist_preview(response: Ranking) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -392,7 +426,7 @@ mod tests {
                         && target.contains("views=latest-release")
                         && target.contains("editorialVideo")
                         && target.contains("platform=web")
-                        && !target.contains("top-songs")
+                        && target.contains("top-songs")
                 })
                 .unwrap();
 
@@ -401,7 +435,7 @@ mod tests {
             let replies = [
                 (
                     top_songs,
-                    serde_json::json!({"data": [{
+                    serde_json::json!({"next": "/v1/catalog/us/artists/123/view/top-songs?offset=12", "data": [{
                         "id": "song-1",
                         "type": "songs",
                         "attributes": {
@@ -416,6 +450,10 @@ mod tests {
                     serde_json::json!({"data": [{
                         "id": "123",
                         "type": "artists",
+                        "views": {"top-songs": {"data": [{
+                            "id": "embedded", "type": "songs",
+                            "attributes": {"name": "Fallback", "artistName": "Artist", "durationInMillis": 60000}
+                        }]}},
                         "attributes": {
                             "name": "Artist",
                             "editorialVideo": {
@@ -427,9 +465,17 @@ mod tests {
             ];
             // Return the catalog first, reproducing the former incomplete
             // layout while the separate top-songs view was still pending.
-            for (index, json) in replies.into_iter().rev() {
+            for (index, mut json) in replies.into_iter().rev() {
                 if index == top_songs {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    match response {
+                        Ranking::Available => tokio::time::sleep(Duration::from_millis(30)).await,
+                        Ranking::Empty => json = serde_json::json!({"data":[]}),
+                        Ranking::Failed => {
+                            requests[index].0.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                            continue;
+                        }
+                        Ranking::Stalled => std::future::pending::<()>().await,
+                    }
                 }
                 let body = json.to_string();
                 requests[index]
@@ -456,19 +502,34 @@ mod tests {
         let auth = Arc::new(AuthSessionManager::new(developer, Arc::new(GuestStore)));
         let amp = AmpClient::with_base_url(http, auth, base_url);
         let mut progress = Vec::new();
-        let detail = amp
-            .fetch_artist_detail_progressive("us", None, Some("123"), |detail| {
+        let detail = tokio::time::timeout(
+            Duration::from_secs(3),
+            amp.fetch_artist_detail_progressive("us", None, Some("123"), |detail| {
                 assert_eq!(
                     detail.motion_artwork_url.as_deref(),
                     Some("https://example.com/hero.m3u8")
                 );
                 progress.push(detail.top_songs.len());
-            })
-            .await
-            .unwrap();
+            }),
+        )
+        .await
+        .expect("optional ranking must release the preview within 3 seconds")
+        .unwrap();
 
-        server.await.unwrap();
+        if matches!(response, Ranking::Stalled) {
+            server.abort();
+        } else {
+            server.await.unwrap();
+        }
         assert_eq!(detail.top_songs.len(), 1);
+        assert_eq!(
+            detail.top_songs[0].id,
+            if matches!(response, Ranking::Available) {
+                "song-1"
+            } else {
+                "embedded"
+            }
+        );
         assert_eq!(progress, [1]);
     }
 }

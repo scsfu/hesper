@@ -3608,6 +3608,79 @@ mod tests {
     }
 
     #[test]
+    fn player_text_crossfades_on_tracks_stations_and_live_metadata_only_when_changed() {
+        crate::run_gtk_test(|| {
+            let bar = crate::player_bar::HesperPlayerBar::new();
+            let imp = bar.imp();
+            let settings = bar.settings();
+            let animations = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            let window = gtk::Window::builder()
+                .child(&bar)
+                .default_width(1200)
+                .build();
+            bar.bind_snapshot(&playing_snapshot("song-a"));
+            window.present();
+            bar.allocate(1200, 86, -1, None);
+
+            let cover = imp
+                .artwork_frame
+                .picture()
+                .unwrap()
+                .parent()
+                .and_downcast::<gtk::Stack>()
+                .unwrap();
+            assert_eq!(cover.transition_duration(), 200);
+            for stack in [&*imp.title_stack, &*imp.subtitle_stack] {
+                assert_eq!(stack.transition_type(), gtk::StackTransitionType::Crossfade);
+                assert_eq!(stack.transition_duration(), cover.transition_duration());
+            }
+            let reveal = &imp.subtitle_revealer;
+            let fade = reveal.child().and_downcast::<gtk::Revealer>().unwrap();
+            assert_eq!(reveal.transition_duration(), cover.transition_duration());
+            assert_eq!(fade.transition_duration(), cover.transition_duration());
+
+            let mut next = playing_snapshot("song-b");
+            for (id, title, artist) in [
+                ("song-b", "Another song", "Singer"),
+                ("live:ra.1", "Station A", "Host A"),
+                ("live:ra.2", "Station B", "Host B"),
+                ("live:ra.2", "Now playing", "New singer"),
+            ] {
+                let old_title = bar.track_title_label().clone();
+                let old_subtitle = bar.track_subtitle_label().clone();
+                let track = next.current_track.as_mut().unwrap();
+                track.track_id = id.into();
+                track.title = title.into();
+                track.artist = artist.into();
+                track.album.clear();
+                bar.bind_snapshot(&next);
+                assert!(imp.title_stack.is_transition_running());
+                assert!(imp.subtitle_stack.is_transition_running());
+                assert_ne!(bar.track_title_label(), &old_title);
+                assert_ne!(bar.track_subtitle_label(), &old_subtitle);
+                let current_title = bar.track_title_label().clone();
+                let current_subtitle = bar.track_subtitle_label().clone();
+                bar.bind_snapshot(&next);
+                assert_eq!(bar.track_title_label(), &current_title);
+                assert_eq!(bar.track_subtitle_label(), &current_subtitle);
+                assert_eq!(current_title.label(), title);
+                assert_eq!(current_subtitle.label(), artist);
+            }
+            next.current_track.as_mut().unwrap().artist.clear();
+            bar.bind_snapshot(&next);
+            assert!(!reveal.reveals_child() && !fade.reveals_child());
+            assert_eq!(bar.track_subtitle_label().label(), "New singer");
+            next.current_track.as_mut().unwrap().artist = "Back on air".into();
+            bar.bind_snapshot(&next);
+            assert!(reveal.reveals_child() && fade.reveals_child());
+            assert_eq!(bar.track_subtitle_label().label(), "Back on air");
+            window.close();
+            settings.set_gtk_enable_animations(animations);
+        });
+    }
+
+    #[test]
     fn live_radio_replaces_seek_controls_updates_metadata_and_restores_on_demand() {
         crate::run_gtk_test(|| {
             let page = HesperLyricsPage::new();
@@ -3708,7 +3781,7 @@ mod tests {
             let cover = bar.imp().artwork_frame.compute_bounds(&bar).unwrap();
             assert!((title.center().y() - cover.center().y()).abs() <= 0.5);
             for (label, quality, gap, alpha) in [
-                (&*bar.imp().live_label, bar.quality_menu_button(), 6.0, 1.0),
+                (&*bar.imp().live_label, bar.quality_menu_button(), 8.0, 1.0),
                 (
                     &*page.imp().live_label,
                     page.quality_badge_button(),

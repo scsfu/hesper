@@ -216,6 +216,12 @@ impl BackendCoordinator {
                                 }
                             }
                             DetailData::Artist(_) | DetailData::EmptyFavorites => {
+                                if matches!(detail.data, DetailData::Artist(_))
+                                    && let Some(load) =
+                                        self.lib_cache.detail_in_flight.get_mut(&outcome.key)
+                                {
+                                    load.artist_preview = Some(detail.clone());
+                                }
                                 publish_detail(
                                     &mut self.lib_cache,
                                     &outcome.key,
@@ -956,16 +962,32 @@ impl BackendCoordinator {
     ) -> LoopStep {
         #[cfg(feature = "online")]
         {
-            if let Some(task) = self.lib_cache.artist_top_songs_load.take() {
-                task.abort();
-            }
             if let Some(amp) = self.amp_client.as_ref() {
-                self.lib_cache.artist_top_songs = Some(ArtistTopSongsPage {
-                    artist_id: artist_id.clone(),
-                    request,
-                    name: artist_name,
-                    tracks: Vec::new(),
-                });
+                let cursor = if let Some(page) = self
+                    .lib_cache
+                    .artist_top_songs
+                    .as_ref()
+                    .filter(|p| p.artist_id == artist_id && p.request == request)
+                {
+                    if self.lib_cache.artist_top_songs_load.is_some()
+                        || (page.next.is_none() && !page.tracks.is_empty())
+                    {
+                        return LoopStep::SelectAgain;
+                    }
+                    page.next.clone()
+                } else {
+                    if let Some(task) = self.lib_cache.artist_top_songs_load.take() {
+                        task.abort();
+                    }
+                    self.lib_cache.artist_top_songs = Some(ArtistTopSongsPage {
+                        artist_id: artist_id.clone(),
+                        request,
+                        name: artist_name,
+                        tracks: Vec::new(),
+                        next: None,
+                    });
+                    None
+                };
                 let (amp, storefront, backend) = (
                     Arc::clone(amp),
                     self.storefront.clone(),
@@ -973,7 +995,12 @@ impl BackendCoordinator {
                 );
                 self.lib_cache.artist_top_songs_load = Some(tokio::spawn(async move {
                     let result = amp
-                        .fetch_artist_top_songs(&storefront, &catalog_id, 25)
+                        .fetch_artist_top_songs_page(
+                            &storefront,
+                            &catalog_id,
+                            25,
+                            cursor.as_deref(),
+                        )
                         .await;
                     let _ = backend
                         .send(BackendAction::ArtistTopSongsReady {
@@ -991,6 +1018,8 @@ impl BackendCoordinator {
         let _ = self.ui_tx.try_send(UiUpdate::ArtistTopSongsLoaded {
             artist_id,
             request,
+            start: 0,
+            has_more: false,
             result: Err(None),
         });
         LoopStep::FinishIteration
@@ -1001,7 +1030,7 @@ impl BackendCoordinator {
         &mut self,
         artist_id: String,
         request: u64,
-        result: Result<Vec<am_api::amp::CatalogSong>, AmpError>,
+        result: Result<am_api::amp::ArtistSongPage, AmpError>,
     ) -> LoopStep {
         let Some(page) = self
             .lib_cache
@@ -1012,8 +1041,14 @@ impl BackendCoordinator {
             return LoopStep::SelectAgain;
         };
         self.lib_cache.artist_top_songs_load.take();
+        let start = page.tracks.len();
         let result = match result {
-            Ok(tracks) => {
+            Ok(batch) => {
+                let seen: std::collections::HashSet<_> =
+                    page.tracks.iter().map(|t| &t.id).collect();
+                let mut tracks = batch.tracks;
+                tracks.retain(|t| !seen.contains(&t.id));
+                page.next = batch.next.filter(|_| !tracks.is_empty());
                 self.search_song_cache.extend(
                     tracks
                         .iter()
@@ -1026,9 +1061,11 @@ impl BackendCoordinator {
                 let rows = tracks
                     .iter()
                     .enumerate()
-                    .map(|(idx, track)| catalog_song_to_track_list_item(idx, track, current))
+                    .map(|(idx, track)| {
+                        catalog_song_to_track_list_item(start + idx, track, current)
+                    })
                     .collect();
-                page.tracks = tracks;
+                page.tracks.extend(tracks);
                 Ok(rows)
             }
             Err(error) => Err(error.is_auth_expired().then(|| error.user_toast_message())),
@@ -1038,6 +1075,8 @@ impl BackendCoordinator {
             .send(UiUpdate::ArtistTopSongsLoaded {
                 artist_id,
                 request,
+                start,
+                has_more: page.next.is_some() || result.is_err(),
                 result,
             })
             .await;

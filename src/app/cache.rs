@@ -82,6 +82,7 @@ async fn fetch_ready_detail(
     library_artist_id: Option<String>,
     artwork_sources: &ArtworkSources,
     signed_in: bool,
+    prefetch: bool,
     progress_tx: Option<&tokio::sync::mpsc::Sender<DetailFetchOutcome>>,
     progress_sequence: u64,
 ) -> Result<ReadyDetail, AmpError> {
@@ -129,7 +130,7 @@ async fn fetch_ready_detail(
     // details only warm the encoded source. The UI requests its own sizes.
     let (_, (favorites, artist_favorite, collection_favorite)) = tokio::join!(
         async {
-            if !progress.first_event_sent && artwork_sources.store.is_some() {
+            if (prefetch || !progress.first_event_sent) && artwork_sources.store.is_some() {
                 tokio::join!(
                     artwork_sources.warm(amp, cover_url),
                     artwork_sources.warm(amp, hero_url),
@@ -442,6 +443,9 @@ pub(super) struct CachedDetail {
 pub(super) struct DetailLoad {
     pub(super) sequence: u64,
     prefetch: bool,
+    // A click can arrive after a hover prefetch has already published the
+    // artist's core, while library/favorite enrichment is still pending.
+    pub(super) artist_preview: Option<ReadyDetail>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -502,6 +506,12 @@ impl OnlineLibraryCache {
     /// Return usable detail data even when stale so the UI can render it while a
     /// background refresh runs. Data older than the maximum stale age is evicted.
     pub(super) fn get_detail_swr(&mut self, key: &DetailKey) -> Option<(ReadyDetail, bool)> {
+        if let Some(load) = self.detail_in_flight.get_mut(key)
+            && let Some(preview) = &load.artist_preview
+        {
+            load.prefetch = false;
+            return Some((preview.clone(), false));
+        }
         let cached = self.details.get_mut(key)?;
         let age = cached.fetched_at.elapsed();
         if age >= DETAIL_CACHE_MAX_AGE {
@@ -839,7 +849,16 @@ impl OnlineLibraryCache {
         };
         let artwork_sources = Arc::clone(&self.artwork_sources);
         let signed_in = self.detail_signed_in;
-        let publish_progress = !prefetch && !force_refresh;
+        let artist = matches!(
+            key,
+            DetailKey::Artist(_)
+                | DetailKey::LibraryArtist(_)
+                | DetailKey::Related {
+                    kind: SearchResultKind::Artist,
+                    ..
+                }
+        );
+        let publish_progress = !force_refresh && (!prefetch || artist);
         let task = tokio::spawn(async move {
             let result = fetch_ready_detail(
                 &amp,
@@ -849,6 +868,7 @@ impl OnlineLibraryCache {
                 library_artist_id,
                 &artwork_sources,
                 signed_in,
+                prefetch,
                 publish_progress.then_some(&tx),
                 sequence,
             )
@@ -868,6 +888,7 @@ impl OnlineLibraryCache {
             DetailLoad {
                 sequence,
                 prefetch,
+                artist_preview: None,
                 task,
             },
         );
@@ -1023,6 +1044,7 @@ mod detail_cache_tests {
             DetailLoad {
                 sequence: 1,
                 prefetch: false,
+                artist_preview: None,
                 task,
             },
         );
@@ -1048,6 +1070,43 @@ mod detail_cache_tests {
             streamed: false,
             progress_rows_sent: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn artist_preview_survives_a_busy_channel_and_a_click_after_hover() {
+        let mut cache = OnlineLibraryCache::default();
+        let key = DetailKey::Artist("504189".into());
+        let artist = am_api::amp::parse_catalog_artist_detail_json(
+            &r#"{"data":[{"id":"504189","attributes":{"name":"Karajan"}}]}"#
+                .parse()
+                .unwrap(),
+            "504189",
+            vec![],
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let permit = tx.reserve().await.unwrap();
+        let mut progress = DetailProgressState::default();
+        send_artist_progress(&tx, &key, 1, &artist, &mut progress);
+        assert!(progress.first_event_sent);
+        drop(permit);
+        drop(tx);
+        let preview = rx.recv().await.unwrap().result.unwrap();
+        cache.detail_in_flight.insert(
+            key.clone(),
+            DetailLoad {
+                sequence: 1,
+                prefetch: true,
+                artist_preview: Some(preview),
+                task: tokio::spawn(std::future::pending()),
+            },
+        );
+        let (ready, stale) = cache.get_detail_swr(&key).unwrap();
+        assert!(matches!(ready.data, DetailData::Artist(a) if *a == artist));
+        assert!(!ready.complete && !stale);
+        assert!(!cache.detail_in_flight[&key].prefetch);
+        assert!(!cache.details.contains_key(&key));
+        cache.cancel_detail(&key);
     }
 
     #[test]
@@ -1130,27 +1189,35 @@ fn send_artist_progress(
     progress: &mut DetailProgressState,
 ) {
     let initial = !progress.first_event_sent;
-    if tx
-        .try_send(DetailFetchOutcome {
-            key: key.clone(),
-            sequence,
-            result: Ok(ReadyDetail {
-                data: DetailData::Artist(Arc::new(detail.clone())),
-                extras: Arc::new(DetailExtras::default()),
-                complete: false,
-                streamed: true,
-                progress_rows_sent: 0,
-            }),
+    let outcome = DetailFetchOutcome {
+        key: key.clone(),
+        sequence,
+        result: Ok(ReadyDetail {
+            data: DetailData::Artist(Arc::new(detail.clone())),
+            extras: Arc::new(DetailExtras::default()),
             complete: false,
-            progress: Some(DetailProgress {
-                start_index: 0,
-                initial,
-            }),
-        })
-        .is_ok()
-    {
-        progress.first_event_sent = true;
+            streamed: true,
+            progress_rows_sent: 0,
+        }),
+        complete: false,
+        progress: Some(DetailProgress {
+            start_index: 0,
+            initial,
+        }),
+    };
+    match tx.try_send(outcome) {
+        Ok(()) => {}
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(outcome)) => {
+            // This is the only preview. Don't drop it behind a burst of
+            // collection pages. The receiver checks the load sequence.
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(outcome).await;
+            });
+        }
     }
+    progress.first_event_sent = true;
 }
 
 #[cfg(feature = "online")]
@@ -1410,6 +1477,7 @@ pub(super) struct ArtistTopSongsPage {
     pub(super) request: u64,
     pub(super) name: String,
     pub(super) tracks: Vec<CatalogSong>,
+    pub(super) next: Option<String>,
 }
 
 #[derive(Default)]

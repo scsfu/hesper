@@ -11,7 +11,7 @@ use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
 use gtk4::{CompositeTemplate, gdk, glib, prelude::*};
 
-use crate::artwork::HesperArtworkFrame;
+use crate::artwork::{ARTWORK_CROSSFADE_MS, HesperArtworkFrame};
 use crate::badges::{BadgeDetails, BadgeTone, describe_badge, describe_playback_error};
 use crate::seek::{SeekScaleController, SmoothClockSampler};
 use crate::window::UiAction;
@@ -358,6 +358,41 @@ impl OpticalCenterLayout {
     }
 }
 
+// Keep the outgoing label intact for GtkStack's native crossfade. Only
+// switch pages when the displayed string changes, never on clock updates.
+struct TrackText<'a> {
+    stack: &'a gtk::Stack,
+    current: &'a gtk::Label,
+    next: &'a gtk::Label,
+}
+
+impl<'a> TrackText<'a> {
+    fn new(stack: &'a gtk::Stack, a: &'a gtk::Label, b: &'a gtk::Label) -> Self {
+        let (current, next) = if stack.visible_child().as_ref() == Some(b.upcast_ref()) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        Self {
+            stack,
+            current,
+            next,
+        }
+    }
+
+    fn update(self, text: &str) {
+        if self.current.label() == text {
+            return;
+        }
+        if self.stack.is_mapped() {
+            self.next.set_label(text);
+            self.stack.set_visible_child(self.next);
+        } else {
+            self.current.set_label(text);
+        }
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -379,11 +414,19 @@ mod imp {
         #[template_child]
         pub track_meta_box: TemplateChild<gtk::Box>,
         #[template_child]
+        pub title_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
         pub track_title_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub track_title_alt: TemplateChild<gtk::Label>,
         #[template_child]
         pub subtitle_revealer: TemplateChild<gtk::Revealer>,
         #[template_child]
+        pub subtitle_stack: TemplateChild<gtk::Stack>,
+        #[template_child]
         pub track_subtitle_label: TemplateChild<gtk::Label>,
+        #[template_child]
+        pub track_subtitle_alt: TemplateChild<gtk::Label>,
         #[template_child]
         pub transport_buttons_box: TemplateChild<gtk::Box>,
         #[template_child]
@@ -478,9 +521,13 @@ mod imp {
                 track_info_box: Default::default(),
                 artwork_frame: Default::default(),
                 track_meta_box: Default::default(),
+                title_stack: Default::default(),
                 track_title_label: Default::default(),
+                track_title_alt: Default::default(),
                 subtitle_revealer: Default::default(),
+                subtitle_stack: Default::default(),
                 track_subtitle_label: Default::default(),
+                track_subtitle_alt: Default::default(),
                 transport_buttons_box: Default::default(),
                 shuffle_button: Default::default(),
                 prev_button: Default::default(),
@@ -556,6 +603,8 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             self.artwork_frame.set_fixed_size(56);
+            self.title_stack
+                .set_transition_duration(ARTWORK_CROSSFADE_MS);
             self.track_trigger_slot
                 .set_layout_manager(Some(glib::Object::new::<TrackTriggerLayout>()));
             crate::quality_badge_layout::install(&self.quality_menu_button);
@@ -915,8 +964,9 @@ impl HesperPlayerBar {
         let imp = self.imp();
         self.refresh_badge();
         if imp.current_track_id.borrow().is_none() {
-            imp.track_title_label.set_label(am_core::tr("Not Playing"));
-            imp.track_subtitle_label
+            self.track_title_label()
+                .set_label(am_core::tr("Not Playing"));
+            self.track_subtitle_label()
                 .set_label(am_core::tr("Select a track or import cookies"));
         }
         let controls = imp.controls.get();
@@ -1142,7 +1192,7 @@ impl HesperPlayerBar {
         }
 
         if let Some(track) = &snap.current_track {
-            imp.track_title_label.set_label(&track.title);
+            self.title_text().update(&track.title);
             let subtitle = match (track.artist.trim(), track.album.trim()) {
                 (artist, "") => artist.to_owned(),
                 ("", album) => album.to_owned(),
@@ -1151,13 +1201,13 @@ impl HesperPlayerBar {
             // Keep the outgoing text until it has faded away. A new artist
             // can reverse a running transition without collapsing the row.
             if !subtitle.is_empty() {
-                imp.track_subtitle_label.set_label(&subtitle);
+                self.subtitle_text().update(&subtitle);
             }
             imp.subtitle_revealer.set_reveal_child(!subtitle.is_empty());
         } else {
-            imp.track_title_label.set_label(am_core::tr("Not Playing"));
-            imp.track_subtitle_label
-                .set_label(am_core::tr("Select a track or import cookies"));
+            self.title_text().update(am_core::tr("Not Playing"));
+            self.subtitle_text()
+                .update(am_core::tr("Select a track or import cookies"));
             imp.subtitle_revealer.set_reveal_child(true);
             imp.has_valid_clock_sample.set(false);
         }
@@ -1299,8 +1349,9 @@ impl HesperPlayerBar {
             self.remove_css_class("is-compact");
         }
         imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
-        imp.track_subtitle_label
-            .set_margin_top(if compact { 2 } else { 4 });
+        for label in [&*imp.track_subtitle_label, &*imp.track_subtitle_alt] {
+            label.set_margin_top(if compact { 2 } else { 4 });
+        }
     }
 
     pub fn quality_options_box(&self) -> &gtk::Box {
@@ -1327,12 +1378,30 @@ impl HesperPlayerBar {
         &self.imp().track_meta_box
     }
 
+    fn title_text(&self) -> TrackText<'_> {
+        let imp = self.imp();
+        TrackText::new(
+            &imp.title_stack,
+            &imp.track_title_label,
+            &imp.track_title_alt,
+        )
+    }
+
+    fn subtitle_text(&self) -> TrackText<'_> {
+        let imp = self.imp();
+        TrackText::new(
+            &imp.subtitle_stack,
+            &imp.track_subtitle_label,
+            &imp.track_subtitle_alt,
+        )
+    }
+
     pub fn track_title_label(&self) -> &gtk::Label {
-        &self.imp().track_title_label
+        self.title_text().current
     }
 
     pub fn track_subtitle_label(&self) -> &gtk::Label {
-        &self.imp().track_subtitle_label
+        self.subtitle_text().current
     }
 
     pub fn position_label(&self) -> &gtk::Label {

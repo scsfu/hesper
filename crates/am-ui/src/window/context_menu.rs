@@ -1784,8 +1784,7 @@ mod tests {
                 ]
             );
             assert_zero_separators(&track_actions);
-            // Outside /library/songs (e.g., Catalog / Playlist / Search pages), tracks retain Go to Artist, Go to Album,
-            // Suggest Less (when unfavorited), and Copy Link (when public catalog ID exists), while still omitting Copy Embed Code.
+            // Search omits navigation even with both links available. Home retains both.
             win.set_signed_in(true);
             win.navigate_to(SidebarPage::Search);
             let catalog_song_with_nav = track_table::TrackMenuTarget {
@@ -1822,14 +1821,21 @@ mod tests {
                     "Create Station",
                     "Favorite",
                     "Suggest Less",
-                    "Go to Artist",
-                    "Go to Album",
                     "View Credits",
                     "Copy Link",
                 ]
             );
             assert!(!catalog_labels.contains(&"Copy Embed Code".to_string()));
             assert_zero_separators(&track_actions);
+            win.navigate_to(SidebarPage::Home);
+            win.open_track_menu_at(
+                None,
+                gdk::Rectangle::new(10, 10, 1, 1),
+                &catalog_song_with_nav,
+            );
+            let home_labels = collect_box_labels(&track_actions);
+            assert!(home_labels.contains(&"Go to Artist".into()));
+            assert!(home_labels.contains(&"Go to Album".into()));
             win.navigate_to(SidebarPage::LibrarySongs);
             win.open_track_menu_at(None, gdk::Rectangle::new(10, 10, 1, 1), &nonpublic_track);
             let credits_button = track_actions

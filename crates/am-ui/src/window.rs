@@ -467,9 +467,15 @@ mod imp {
         #[template_child]
         pub artist_stack: TemplateChild<gtk::Stack>,
         #[template_child]
+        pub artist_stage: TemplateChild<gtk::Overlay>,
+        #[template_child]
+        pub artist_gradient: TemplateChild<gtk::Box>,
+        #[template_child]
         pub artist_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
-        pub artist_hero: TemplateChild<gtk::Overlay>,
+        pub artist_hero: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_media: TemplateChild<gtk::Overlay>,
         #[template_child]
         pub artist_scroll_shade: TemplateChild<gtk::Box>,
         #[template_child]
@@ -639,6 +645,7 @@ mod imp {
         pub artist_top_songs_page: RefCell<Option<gtk::Box>>,
         pub artist_top_songs_scroll: RefCell<Option<gtk::ScrolledWindow>>,
         pub artist_top_songs_table: RefCell<Option<gtk::ListBox>>,
+        pub artist_load_more: OnceCell<gtk::Button>,
         pub artist_top_songs_artist_label: RefCell<Option<gtk::Label>>,
         pub artist_top_songs_actions: RefCell<Option<gtk::Box>>,
         pub artist_top_songs_status: RefCell<Option<gtk::Label>>,
@@ -883,6 +890,9 @@ mod imp {
                 collection_tracks_list: Default::default(),
                 collection_loading_spinner: Default::default(),
                 artist_stack: Default::default(),
+                artist_stage: Default::default(),
+                artist_gradient: Default::default(),
+                artist_media: Default::default(),
                 artist_scroll: Default::default(),
                 artist_hero: Default::default(),
                 artist_scroll_shade: Default::default(),
@@ -984,6 +994,7 @@ mod imp {
                 artist_top_songs_page: RefCell::new(None),
                 artist_top_songs_scroll: RefCell::new(None),
                 artist_top_songs_table: RefCell::new(None),
+                artist_load_more: OnceCell::new(),
                 artist_top_songs_artist_label: RefCell::new(None),
                 artist_top_songs_actions: RefCell::new(None),
                 artist_top_songs_status: RefCell::new(None),
@@ -1170,6 +1181,8 @@ impl HesperWindow {
         let header_height_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
         header_height_group.add_widget(&*imp.sidebar_header);
         header_height_group.add_widget(&*imp.content_header);
+        imp.artist_stage
+            .set_measure_overlay(&*imp.artist_scroll, true);
         for frame in [
             &*imp.collection_artwork,
             &*imp.artist_artwork,
@@ -2152,6 +2165,8 @@ impl HesperWindow {
                 let palette = entry.1.for_scheme(is_dark).clone();
                 cache.push_back(entry);
                 palette
+            } else if stack == &imp.artist_stack {
+                crate::palette::neutral_artist_palette(is_dark)
             } else {
                 default_palette_for_scheme(is_dark)
             }
@@ -2879,12 +2894,13 @@ impl HesperWindow {
         imp.header_title.set_opacity(0.0);
         imp.header_title.set_visible(false);
 
-        let background = imp.page_luminance.get();
         let brightness = if over_artist {
+            // The artist stage stays dark, including under light window chrome.
+            let background = 18.0 / 255.0;
             self.artist_header_luminance(background)
                 .unwrap_or(background)
         } else {
-            background
+            imp.page_luminance.get()
         };
         // A small dead band avoids changing the foreground repeatedly near a threshold.
         if imp.content_header.has_css_class("on-light") {

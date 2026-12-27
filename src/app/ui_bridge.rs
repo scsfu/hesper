@@ -1146,8 +1146,8 @@ pub(super) fn wire_glib_event_loops(
                     );
                     win.set_status_text(&format!("Loaded artist {}", detail.name));
                 }
-                UiUpdate::ArtistTopSongsLoaded { artist_id, request, result } => {
-                    if win.set_artist_top_songs(&artist_id, request, result.as_deref().ok()) {
+                UiUpdate::ArtistTopSongsLoaded { artist_id, request, start, has_more, result } => {
+                    if win.set_artist_top_songs_page(&artist_id, request, start, has_more, result.as_deref().ok()) {
                         match result {
                             Ok(tracks) => state_upd.borrow().request_track_row_sync(
                                 &backend_for_updates, tracks.into_iter().map(|track| track.track_id), false,

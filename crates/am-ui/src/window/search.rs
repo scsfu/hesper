@@ -89,6 +89,30 @@ pub struct SearchPage {
     pub next: HashMap<SearchSection, u32>,
 }
 
+impl SearchResultItem {
+    pub(super) fn search_track<'a>(
+        &'a self,
+        fallback: &'a TrackRowMetadata,
+    ) -> track_table::TrackTableRow<'a> {
+        let track = self.track_row.as_ref();
+        let album = track.map_or("", |r| r.album.as_str());
+        let artist = self
+            .subtitle
+            .strip_suffix(album)
+            .and_then(|s| s.strip_suffix(" — "))
+            .unwrap_or(&self.subtitle);
+        track_table::TrackTableRow {
+            track_id: &self.id,
+            title: &self.title,
+            artist,
+            album,
+            duration_ms: self.duration_ms,
+            artwork_url: self.artwork_url.as_deref(),
+            metadata: track.map_or(fallback, |r| &r.row_metadata),
+        }
+    }
+}
+
 enum SearchHit<'a> {
     Item(&'a SearchResultItem),
     Station(&'a SearchMedia, SearchSection),
@@ -349,6 +373,13 @@ impl HesperWindow {
         imp.search.section.set(Some(section));
         imp.search.shown.borrow_mut().clear();
         imp.search_section_title.set_label(section.title());
+        let (left, right) = if section == SearchSection::Songs {
+            (TRACK_TABLE_LIST_MARGIN_START, TRACK_TABLE_LIST_MARGIN_END)
+        } else {
+            (TRACK_TABLE_CONTENT_MARGIN, TRACK_TABLE_CONTENT_MARGIN)
+        };
+        imp.search_section_body.set_margin_start(left);
+        imp.search_section_body.set_margin_end(right);
         clear_box_children(&imp.search_section_body);
         self.append_search_section(&page, section, true);
         self.set_search_next(page.next.get(&section).copied());
@@ -441,19 +472,24 @@ impl HesperWindow {
             .cloned()
             .collect();
         if section == SearchSection::Songs {
-            let new_list = || {
-                gtk::ListBox::builder()
-                    .selection_mode(gtk::SelectionMode::None)
-                    .css_classes(["hesper-search-results"])
-                    .build()
-            };
             if full {
                 let list = existing.and_downcast::<gtk::ListBox>().unwrap_or_else(|| {
-                    let list = new_list();
+                    let list = gtk::ListBox::builder()
+                        .selection_mode(gtk::SelectionMode::None)
+                        .css_classes(["hesper-track-table"])
+                        .build();
+                    self.append_track_table_header(&list);
                     container.append(&list);
                     list
                 });
-                self.append_catalog_result_rows(&list, &items, action);
+                let fallback = TrackRowMetadata::default();
+                for item in &items {
+                    list.append(&self.build_track_table_row(
+                        item.search_track(&fallback),
+                        TrackTableLayout::SearchSongs,
+                        action(item.clone()),
+                    ));
+                }
             } else {
                 let grid: CoverGrid = glib::Object::builder()
                     .property("min-column-width", 408)
@@ -461,7 +497,10 @@ impl HesperWindow {
                     .property("column-spacing", 24)
                     .build();
                 for block in items.chunks(3).take(2) {
-                    let list = new_list();
+                    let list = gtk::ListBox::builder()
+                        .selection_mode(gtk::SelectionMode::None)
+                        .css_classes(["hesper-search-results"])
+                        .build();
                     self.append_catalog_result_rows(&list, block, action);
                     grid.append(&list);
                 }
@@ -498,6 +537,54 @@ impl HesperWindow {
         }
     }
 
+    pub(super) fn search_result_cover(
+        &self,
+        row: &impl IsA<gtk::Widget>,
+        art: &impl IsA<gtk::Widget>,
+        track_id: &str,
+        play: UiAction,
+    ) -> gtk::Button {
+        self.register_track_row_widget(track_id, row.as_ref());
+        let cover = gtk::Overlay::builder().child(art).build();
+        let hover = gtk::Image::builder()
+            .icon_name("media-playback-start-symbolic")
+            .pixel_size(16)
+            .can_target(false)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .css_classes(["hesper-track-row-playback", "hesper-search-play-hint"])
+            .build();
+        cover.add_overlay(&hover);
+        let indicator = crate::HesperEqIndicator::new();
+        indicator.add_css_class("hesper-track-row-playback");
+        self.register_track_row_indicator(track_id, &indicator, true);
+        cover.add_overlay(&indicator);
+        self.search_play_button(&cover, track_id, play)
+    }
+
+    pub(super) fn search_play_button(
+        &self,
+        cover: &impl IsA<gtk::Widget>,
+        track_id: &str,
+        play: UiAction,
+    ) -> gtk::Button {
+        let button = gtk::Button::builder()
+            .child(cover)
+            .valign(gtk::Align::Center)
+            .focus_on_click(false)
+            .tooltip_text(am_core::tr("Play"))
+            .css_classes(["flat", "hesper-search-open", "hesper-search-play"])
+            .build();
+        let weak = self.downgrade();
+        let id = track_id.to_owned();
+        button.connect_clicked(move |_| {
+            if let Some(win) = weak.upgrade() {
+                win.mark_track_loading(&id);
+                win.emit_action(play.clone());
+            }
+        });
+        button
+    }
+
     fn search_hit(&self, hit: SearchHit<'_>, action: fn(SearchResultItem) -> UiAction) -> gtk::Box {
         // Keep the primary hit and its actions as sibling buttons. A menu
         // click must never also play the track or navigate to the detail.
@@ -524,7 +611,15 @@ impl HesperWindow {
         if is_artist {
             art.add_css_class("hesper-search-avatar");
         }
-        body.append(&art);
+        let open = if let SearchHit::Item(item) = hit
+            && item.kind == SearchResultKind::Song
+        {
+            row.append(&self.search_result_cover(&row, &art, &item.id, open));
+            item.search_track(&TrackRowMetadata::default()).open_album()
+        } else {
+            body.append(&art);
+            open
+        };
         let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
         text.set_valign(gtk::Align::Center);
         text.set_hexpand(true);
@@ -604,26 +699,8 @@ impl HesperWindow {
         group.add_css_class("hesper-search-actions");
         group.set_valign(gtk::Align::Center);
         let imp = self.imp();
-        let is_song = item.kind == SearchResultKind::Song;
-        let track = item.track_row.as_ref();
-        let metadata = track.map(|r| &r.row_metadata);
-        let track_target = is_song.then(|| {
-            let album = track.map_or("", |r| r.album.as_str());
-            let artist = item
-                .subtitle
-                .strip_suffix(album)
-                .and_then(|s| s.strip_suffix(" — "))
-                .unwrap_or(&item.subtitle);
-            self.track_menu_target(&track_table::TrackTableRow {
-                track_id: &item.id,
-                title: &item.title,
-                artist,
-                album,
-                duration_ms: item.duration_ms,
-                artwork_url: item.artwork_url.as_deref(),
-                metadata: metadata.unwrap_or(&TrackRowMetadata::default()),
-            })
-        });
+        let track_target = (item.kind == SearchResultKind::Song)
+            .then(|| self.track_menu_target(&item.search_track(&TrackRowMetadata::default())));
         if imp.signed_in.get()
             && !imp.search_library.is_active()
             && item.kind != SearchResultKind::Artist
@@ -835,6 +912,21 @@ mod tests {
         }
     }
 
+    fn song_with_album(song: &str, album: &str) -> SearchResultItem {
+        SearchResultItem {
+            subtitle: "Artist — Record".into(),
+            duration_ms: Some(185_000),
+            track_row: Some(LibraryTrackRowMetadata {
+                album: "Record".into(),
+                row_metadata: TrackRowMetadata {
+                    album_id: Some(album.into()),
+                    ..Default::default()
+                },
+            }),
+            ..item(Song, song)
+        }
+    }
+
     fn overview() -> SearchPage {
         let mut items: Vec<_> = (0..8).map(|id| item(Song, &id.to_string())).collect();
         items.extend([
@@ -956,6 +1048,7 @@ mod tests {
                 (SearchSection::Albums, "album".into()),
                 (SearchSection::Playlists, "playlist".into()),
             ];
+            page.items[2] = song_with_album("2", "100");
             page.in_library.insert((Album, "album".into()), true);
             page.in_library.insert((Song, "7".into()), true);
             assert!(win.complete_search(request.into_bytes(), Ok(page)));
@@ -984,7 +1077,21 @@ mod tests {
             assert_eq!(song.valign(), gtk::Align::Center);
             assert_eq!(add(0).icon_name().as_deref(), Some("list-add-symbolic"));
             assert!(add(0).get_visible());
-            let primary = rows[0].first_child().unwrap().compute_bounds(&top).unwrap();
+            let cover = rows[0].first_child().and_downcast::<gtk::Button>().unwrap();
+            let overlay = cover.child().and_downcast::<gtk::Overlay>().unwrap();
+            let hint = overlay
+                .child()
+                .unwrap()
+                .next_sibling()
+                .and_downcast::<gtk::Image>()
+                .unwrap();
+            assert_eq!(
+                hint.icon_name().as_deref(),
+                Some("media-playback-start-symbolic")
+            );
+            assert!(!hint.can_target());
+            let title = cover.next_sibling().and_downcast::<gtk::Button>().unwrap();
+            let primary = title.compute_bounds(&top).unwrap();
             let actions = song.compute_bounds(&top).unwrap();
             assert_eq!(actions.x() - primary.x() - primary.width(), 12.0);
             assert!((actions.center().y() - primary.center().y()).abs() <= 1.0);
@@ -992,6 +1099,15 @@ mod tests {
             assert!(!add(3).get_visible());
             assert!(add(4).get_visible());
             while rx.try_recv().is_ok() {}
+            cover.emit_clicked();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenSearchResult(i)) if i.kind == Song && i.id == "2")
+            );
+            title.emit_clicked();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenSearchResult(i)) if i.kind == Album && i.id == "100" && i.subtitle == "Artist")
+            );
+            assert!(rx.try_recv().is_err());
             add(0).emit_clicked();
             assert_eq!(
                 rx.try_recv().unwrap(),
@@ -1139,7 +1255,9 @@ mod tests {
             assert!(
                 !win.complete_search(catalog.request_id.into_bytes(), Ok(SearchPage::default()))
             );
-            assert!(win.complete_search(library.request_id.into_bytes(), Ok(overview())));
+            let mut page = overview();
+            page.items[0] = song_with_album("0", "l.record");
+            assert!(win.complete_search(library.request_id.into_bytes(), Ok(page)));
             let shelves: Vec<_> = std::iter::successors(
                 imp.search_results_cards_box.first_child(),
                 WidgetExt::next_sibling,
@@ -1265,6 +1383,9 @@ mod tests {
             assert_eq!(title_label.ellipsize(), gtk::pango::EllipsizeMode::End);
             let mut suffix_stack = vec![header.last_child().unwrap()];
             while let Some(node) = suffix_stack.pop() {
+                if let Some(label) = node.downcast_ref::<gtk::Label>() {
+                    assert_ne!(label.text().as_str(), format_duration_ms(185_000));
+                }
                 if let Ok(btn) = node.clone().downcast::<gtk::Button>() {
                     assert_ne!(
                         btn.icon_name().as_deref(),
@@ -1301,8 +1422,18 @@ mod tests {
                 "long and short song rows must share exact height"
             );
             while rx.try_recv().is_ok() {}
-            first.row_at_index(0).unwrap().activate();
-            assert!(matches!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(hit)) if hit.id == "0"));
+            first_prefix
+                .downcast_ref::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(hit)) if hit.kind == Song && hit.id == "0")
+            );
+            song_row.activate();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(hit)) if hit.kind == Album && hit.id == "l.record" && hit.subtitle == "Artist")
+            );
+            assert!(rx.try_recv().is_err());
             shelves[3]
                 .first_child()
                 .and_downcast::<gtk::Button>()
@@ -1314,7 +1445,47 @@ mod tests {
                 .first_child()
                 .and_downcast::<gtk::ListBox>()
                 .unwrap();
-            assert!(list.row_at_index(7).is_some());
+            assert!(list.has_css_class("hesper-track-table"));
+            assert!(
+                list.row_at_index(0)
+                    .unwrap()
+                    .has_css_class("hesper-track-table-header")
+            );
+            assert!(list.row_at_index(8).is_some() && list.row_at_index(9).is_none());
+            let row = list.row_at_index(1).unwrap();
+            let grid = row
+                .child()
+                .unwrap()
+                .last_child()
+                .and_downcast::<gtk::Grid>()
+                .unwrap();
+            for (column, expected) in [(3, "Artist"), (4, "Record")] {
+                let label = grid
+                    .child_at(column, 0)
+                    .unwrap()
+                    .first_child()
+                    .and_downcast::<gtk::Label>()
+                    .unwrap();
+                assert_eq!(label.text().as_str(), expected);
+            }
+            let time = grid.child_at(5, 0).and_downcast::<gtk::Label>().unwrap();
+            assert_eq!(time.text().as_str(), format_duration_ms(185_000));
+            grid.child_at(1, 0)
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(hit)) if hit.kind == Song && hit.id == "0")
+            );
+            row.emit_activate();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenLibraryItem(hit)) if hit.kind == Album && hit.id == "l.record")
+            );
+            list.row_at_index(2).unwrap().emit_activate();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenTrackRelated { track_id, kind: Album, .. }) if track_id == "1")
+            );
+            assert!(rx.try_recv().is_err());
             imp.search_more.emit_clicked();
             let more = request();
             assert_eq!((more.section, more.offset), (Some(SearchSection::Songs), 8));
@@ -1327,7 +1498,7 @@ mod tests {
                     ..Default::default()
                 })
             ));
-            assert!(list.row_at_index(8).is_some() && list.row_at_index(9).is_none());
+            assert!(list.row_at_index(9).is_some() && list.row_at_index(10).is_none());
             imp.search_more.emit_clicked();
             let pending = request();
             win.navigate_back();

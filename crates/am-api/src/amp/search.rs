@@ -700,7 +700,8 @@ mod tests {
         // Sanitized fixture modeled directly after live cn storefront `with=serverBubbles` response.
         let data = json!({"results":{
             "song":{"groupId":"song","next":"/v1/catalog/cn/search?groups=song&offset=20&term=chill&types=activities,albums,apple-curators,artists,curators,playlists,record-labels,songs,stations","data":[
-                {"id":"1","type":"songs","attributes":{"name":"Calm Track","artistName":"Artist A","albumName":"Album A"}}
+                {"id":"1","type":"songs","attributes":{"name":"Calm Track","artistName":"Artist A","albumName":"Album A"},
+                 "relationships":{"albums":{"data":[{"id":"10","type":"albums"}]}}}
             ]},
             "album":{"groupId":"album","data":[
                 {"id":"10","type":"albums","attributes":{"name":"Night Album","artistName":"Artist A"}}
@@ -766,6 +767,7 @@ mod tests {
         }});
         let r = parse_search_results_json(&data, false, 0, 20).unwrap();
         assert_eq!(r.songs.len(), 1);
+        assert_eq!(r.songs[0].album_id.as_deref(), Some("10"));
         assert_eq!(r.albums.len(), 1);
         assert_eq!(r.artists.len(), 1);
         assert_eq!(r.playlists.len(), 2);
@@ -879,8 +881,10 @@ mod tests {
     fn library_preserves_navigation_and_playback_ids() {
         let data = json!({"results":{
             "library-songs":{"next":"/v1/me/library/search?offset=7","data":[
-                {"id":"i.a","attributes":{"name":"Mapped","playParams":{"catalogId":"42"}}},
-                {"id":"i.b","attributes":{"name":"Personal"}}
+                {"id":"i.a","attributes":{"name":"Mapped","playParams":{"catalogId":"42"}},
+                 "relationships":{"catalog":{"data":[{"id":"42","relationships":{"albums":{"data":[{"id":"99"}]}}}]}}},
+                {"id":"i.b","attributes":{"name":"Personal"},
+                 "relationships":{"albums":{"data":[{"id":"l.1"}]}}}
             ]},
             "library-albums":{"data":[{"id":"l.1","attributes":{"name":"Album"},"relationships":{"catalog":{"data":[{"id":"99"}]}}}]},
             "library-playlists":{"data":[{"id":"p.1","attributes":{"name":"Mix"}}]},
@@ -890,7 +894,9 @@ mod tests {
         let r = parse_search_results_json(&data, true, 5, 2).unwrap();
         assert_eq!(r.songs[0].id, "42");
         assert_eq!(r.songs[0].library_id.as_deref(), Some("i.a"));
+        assert_eq!(r.songs[0].album_id.as_deref(), Some("99"));
         assert_eq!(r.songs[1].id, "i.b");
+        assert_eq!(r.songs[1].album_id.as_deref(), Some("l.1"));
         assert_eq!(r.albums[0].id, "l.1");
         assert_eq!(r.albums[0].catalog_id.as_deref(), Some("99"));
         assert_eq!(r.playlists[0].id, "p.1");

@@ -1005,7 +1005,7 @@ flowbox.hesper-collection-metadata-flow > flowboxchild {
 .hesper-collection-description {
   font-size: 13px;
   font-weight: 400;
-  line-height: 1.38;
+  line-height: 1.20;
   color: var(--window-fg-color);
   opacity: 0.72;
 }
@@ -1017,7 +1017,7 @@ flowbox.hesper-collection-metadata-flow > flowboxchild {
 label.hesper-collection-description-more {
   font-size: 12.5px;
   font-weight: 600;
-  line-height: 1.38;
+  line-height: 1.20;
   color: var(--accent-color);
 }
 
@@ -1068,11 +1068,21 @@ button.hesper-full-lyrics:hover label {
   background-image: none;
 }
 
-.hesper-artist-hero.is-avatar {
-  background-image: radial-gradient(ellipse 88% 100% at 50% 10%,
-    mix(var(--hesper-surface-tint), #17171b, 0.48),
-    mix(var(--hesper-secondary-container), #17171b, 0.54) 60%,
-    var(--hesper-page-bg));
+.hesper-artist-stage {
+  --hesper-page-bg: #121212;
+  --hesper-page-fill: #121212;
+  --window-fg-color: var(--hesper-on-surface);
+  color: var(--hesper-on-surface);
+  background-color: var(--hesper-page-bg);
+}
+
+/* The backdrop occupies the viewport behind the entire scrolling page.
+ * Fading its opacity always reveals the same neutral base. */
+.hesper-artist-gradient {
+  background-image: radial-gradient(ellipse 105% 115% at 50% 5%,
+    mix(var(--hesper-surface-tint), #121212, 0.60),
+    mix(var(--hesper-secondary-container), #121212, 0.40) 55%,
+    #121212);
 }
 
 .hesper-artist-avatar {
@@ -1082,7 +1092,7 @@ button.hesper-full-lyrics:hover label {
 }
 
 .hesper-artist-hero.is-cinematic {
-  background-image: linear-gradient(to bottom, black 46%, mix(black, var(--hesper-page-bg), 0.16) 80%, var(--hesper-page-bg));
+  background-image: linear-gradient(to bottom, black 45%, var(--hesper-page-bg) 80%);
 }
 
 .hesper-artist-scroll-shade {
@@ -1097,6 +1107,12 @@ button.hesper-full-lyrics:hover label {
 .hesper-artist-surface {
   background-color: var(--hesper-page-bg);
   background-image: none;
+}
+
+.hesper-artist-stage .hesper-artist-surface,
+.hesper-artist-stage .hesper-artist-surface > viewport,
+.hesper-artist-stage .hesper-artist-surface > viewport > box {
+  background: transparent;
 }
 
 .hesper-artist-hero-controls {
@@ -2901,8 +2917,10 @@ button.hesper-track-column-link label,
   font-weight: 400;
 }
 
-.hesper-light .hesper-artist-track-subtitle {
-  color: rgba(22, 22, 28, 0.65);
+.hesper-artist-stage .hesper-artist-track-subtitle,
+.hesper-artist-stage .hesper-track-duration,
+.hesper-artist-stage .hesper-track-number {
+  color: alpha(var(--hesper-on-surface), 0.72);
 }
 
 /* 没有封面的专辑行由序号列撑到网格高度，保持各列共同居中。 */
@@ -3182,6 +3200,21 @@ button.hesper-search-open:hover {
   border: none;
   background: transparent;
   box-shadow: none;
+}
+
+.hesper-search-play-hint {
+  opacity: 0;
+}
+
+.hesper-search-hit:hover:not(.is-active-track) .hesper-search-play-hint,
+.hesper-song-action-row:hover:not(.is-active-track) .hesper-search-play-hint,
+.hesper-search-hit:not(.is-active-track) button.hesper-search-play:focus-visible .hesper-search-play-hint,
+.hesper-song-action-row:not(.is-active-track) button.hesper-search-play:focus-visible .hesper-search-play-hint {
+  opacity: 1;
+}
+
+.hesper-search-hit .hesper-track-row-playback {
+  border-radius: 10px;
 }
 
 .hesper-search-hit:hover {

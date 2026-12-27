@@ -320,20 +320,16 @@ impl HesperWindow {
                     }
                 }
             }
-            self.register_track_row_widget(&item.id, row.upcast_ref());
-            let thumb = self.create_track_row_thumb(&item.id, item.artwork_url.as_deref(), true);
-            row.add_prefix(&thumb);
+            let art =
+                self.create_bound_thumb(item.artwork_url.as_deref(), 40, "hesper-drawer-thumb");
+            row.add_prefix(&self.search_result_cover(
+                &row,
+                &art,
+                &item.id,
+                make_action(item.clone()),
+            ));
 
             let suffix = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            if let Some(dur) = item.duration_ms {
-                let dur_label = gtk::Label::builder()
-                    .label(format_duration_ms(dur))
-                    .valign(gtk::Align::Center)
-                    .build();
-                dur_label.add_css_class("caption");
-                dur_label.add_css_class("dim-label");
-                suffix.append(&dur_label);
-            }
             if item.preview_only {
                 let badge = gtk::Label::builder()
                     .label(am_core::tr("Preview"))
@@ -349,13 +345,13 @@ impl HesperWindow {
             suffix.append(&self.search_row_actions(&row, item));
             row.add_suffix(&suffix);
 
-            if let Some(prefetch) = detail_prefetch_for_open(make_action(item.clone())) {
+            let open = item.search_track(&TrackRowMetadata::default()).open_album();
+            if let Some(prefetch) = detail_prefetch_for_open(open.clone()) {
                 self.wire_detail_prefetch(&row, move || Some(prefetch.clone()));
             }
             let tx_row = tx.clone();
-            let item_row = item.clone();
             row.connect_activated(move |_| {
-                let _ = tx_row.try_send(make_action(item_row.clone()));
+                let _ = tx_row.try_send(open.clone());
             });
 
             list.append(&row);

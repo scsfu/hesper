@@ -267,6 +267,7 @@ enum TrackMenuEntry {
 #[derive(Copy, Clone)]
 pub(super) enum TrackTableLayout {
     Songs,
+    SearchSongs,
     ArtistTopSongs,
     Album { number: usize, width: i32 },
     Compact,
@@ -307,7 +308,7 @@ impl TrackGridColumns {
 
     const fn for_layout(layout: TrackTableLayout) -> Self {
         match layout {
-            TrackTableLayout::Songs => Self::catalog(true),
+            TrackTableLayout::Songs | TrackTableLayout::SearchSongs => Self::catalog(true),
             TrackTableLayout::ArtistTopSongs => Self::catalog(false),
             TrackTableLayout::Album { .. } => Self {
                 lead: LEAD_COLUMN,
@@ -345,6 +346,42 @@ pub(super) struct TrackTableRow<'a> {
     pub duration_ms: Option<u64>,
     pub artwork_url: Option<&'a str>,
     pub metadata: &'a TrackRowMetadata,
+}
+
+impl TrackTableRow<'_> {
+    // A missing relationship can be resolved from the song ID by the backend.
+    pub(super) fn open_album(&self) -> UiAction {
+        if let Some(album_id) = self
+            .metadata
+            .album_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            let item = SearchResultItem {
+                id: album_id.to_owned(),
+                kind: SearchResultKind::Album,
+                title: self.album.to_owned(),
+                subtitle: self.artist.to_owned(),
+                artwork_url: self.artwork_url.map(str::to_owned),
+                audio_traits: Vec::new(),
+                duration_ms: None,
+                preview_only: false,
+                track_row: None,
+            };
+            if album_id.starts_with("l.") {
+                UiAction::OpenLibraryItem(item)
+            } else {
+                UiAction::OpenSearchResult(item)
+            }
+        } else {
+            UiAction::OpenTrackRelated {
+                track_id: self.track_id.to_owned(),
+                kind: SearchResultKind::Album,
+                title: self.album.to_owned(),
+                artist: self.artist.to_owned(),
+            }
+        }
+    }
 }
 
 impl<'a> From<&'a TrackListItem> for TrackTableRow<'a> {
@@ -599,7 +636,13 @@ impl HesperWindow {
         if compact {
             grid.add_css_class("hesper-artist-track-content");
         }
-        grid.attach(&cover, columns.lead, 0, 1, 1);
+        let search = matches!(layout, TrackTableLayout::SearchSongs);
+        if search {
+            let play = self.search_play_button(&cover, track.track_id, activate_action.clone());
+            grid.attach(&play, columns.lead, 0, 1, 1);
+        } else {
+            grid.attach(&cover, columns.lead, 0, 1, 1);
+        }
         let motion = gtk::EventControllerMotion::new();
         motion.set_propagation_phase(gtk::PropagationPhase::Capture);
         let menu_open = Rc::new(Cell::new(false));
@@ -758,7 +801,9 @@ impl HesperWindow {
             grid.attach(&cell, columns.song, 0, 1, 1);
         } else if matches!(
             layout,
-            TrackTableLayout::Songs | TrackTableLayout::ArtistTopSongs
+            TrackTableLayout::Songs
+                | TrackTableLayout::SearchSongs
+                | TrackTableLayout::ArtistTopSongs
         ) {
             title.set_valign(gtk::Align::Center);
             let cell = self.track_column_cell(&title, TrackColumnSpec::Song);
@@ -770,11 +815,19 @@ impl HesperWindow {
         }
 
         if let Some(artist_column) = columns.artist {
-            let artist = self.build_track_column(&track, SearchResultKind::Artist);
+            let artist = if search {
+                self.track_column_cell(&track_column_label(track.artist), TrackColumnSpec::Artist)
+            } else {
+                self.build_track_column(&track, SearchResultKind::Artist)
+            };
             grid.attach(&artist, artist_column, 0, 1, 1);
         }
         if let Some(album_column) = columns.album {
-            let album = self.build_track_column(&track, SearchResultKind::Album);
+            let album = if search {
+                self.track_column_cell(&track_column_label(track.album), TrackColumnSpec::Album)
+            } else {
+                self.build_track_column(&track, SearchResultKind::Album)
+            };
             self.register_album_column(album.upcast_ref());
             grid.attach(&album, album_column, 0, 1, 1);
         }
@@ -825,7 +878,7 @@ impl HesperWindow {
                     || current_catalog_id.as_deref() == Some(first.id.as_str())
             });
             if track.metadata.artists.len() <= 1 || points_to_current_artist {
-                // 艺人详情页 / 艺人热门歌曲内指向当前艺人的曲目行不再展示冗余的“前往艺人”
+                // 艺人详情页 / 艺人歌曲排行内指向当前艺人的曲目行不再展示冗余的“前往艺人”
                 target.artist_action = None;
             }
         }
@@ -852,9 +905,14 @@ impl HesperWindow {
         let tx = self.imp().action_tx.clone();
         let win_weak = self.downgrade();
         let clicked_track_id = track.track_id.to_owned();
-        let activate = gio::SimpleAction::new("play", None);
+        let (name, activate_action) = if search {
+            ("open-album", track.open_album())
+        } else {
+            ("play", activate_action)
+        };
+        let activate = gio::SimpleAction::new(name, None);
         activate.connect_activate(move |_, _| {
-            if let Some(win) = win_weak.upgrade() {
+            if !search && let Some(win) = win_weak.upgrade() {
                 win.mark_track_loading(&clicked_track_id);
             }
             let _ = tx.try_send(activate_action.clone());
@@ -862,7 +920,7 @@ impl HesperWindow {
         let actions = gio::SimpleActionGroup::new();
         actions.add_action(&activate);
         row.insert_action_group("track", Some(&actions));
-        row.set_action_name(Some("track.play"));
+        row.set_action_name(Some(&format!("track.{name}")));
         row
     }
 
@@ -1017,7 +1075,9 @@ impl HesperWindow {
                 });
                 overlay.set_child(Some(&number));
             }
-            TrackTableLayout::Songs | TrackTableLayout::ArtistTopSongs => {
+            TrackTableLayout::Songs
+            | TrackTableLayout::SearchSongs
+            | TrackTableLayout::ArtistTopSongs => {
                 let cover = self.create_bound_thumb(
                     track.artwork_url,
                     PLAYLIST_COVER_WIDTH,
@@ -1225,33 +1285,8 @@ impl HesperWindow {
         } else {
             None
         };
-        let album_action = if let Some(album_id) = track.metadata.album_id.as_deref() {
-            let item = SearchResultItem {
-                id: album_id.to_owned(),
-                kind: SearchResultKind::Album,
-                title: track.album.to_owned(),
-                subtitle: track.artist.to_owned(),
-                artwork_url: track.artwork_url.map(str::to_owned),
-                audio_traits: Vec::new(),
-                duration_ms: None,
-                preview_only: false,
-                track_row: None,
-            };
-            Some(if album_id.starts_with("l.") {
-                UiAction::OpenLibraryItem(item)
-            } else {
-                UiAction::OpenSearchResult(item)
-            })
-        } else if !track.album.trim().is_empty() {
-            Some(UiAction::OpenTrackRelated {
-                track_id: track.track_id.to_owned(),
-                kind: SearchResultKind::Album,
-                title: track.album.to_owned(),
-                artist: track.artist.to_owned(),
-            })
-        } else {
-            None
-        };
+        let album_action = (track.metadata.album_id.is_some() || !track.album.trim().is_empty())
+            .then(|| track.open_album());
         TrackMenuTarget {
             id: track.track_id.to_owned(),
             fallback_library_id: track.metadata.library_id.clone().or_else(|| {
@@ -1745,8 +1780,7 @@ impl TrackMenu {
         self.suggest_less_label
             .set_label(am_core::tr("Suggest Less"));
         // 资料库-歌曲页（/library/songs）严格保留官网 8 项（置顶、删除、添加到歌单、插播、最后播放、创建电台、收藏/取消收藏、查看制作人员）；
-        // 目录歌曲/歌单/搜索/专辑等页面按官网补齐「前往艺人」「前往专辑」「减少推荐（未收藏时）」「拷贝链接（有公开目录 ID 时）」，
-        // 且已加入资料库的目录曲目同样保留上述常用项（始终不显示无意义的「拷贝嵌入代码」）。
+        // 搜索结果行本身已打开专辑，菜单不另列前往艺人或专辑。
         self.suggest_less_btn
             .set_visible(!guest && !favorite && (!in_library || !is_library_songs_page));
         self.library.set_label(if in_library {
@@ -1759,12 +1793,14 @@ impl TrackMenu {
         } else {
             "list-add-symbolic"
         }));
+        let show_navigation = !is_library_songs_page
+            && !matches!(*win.imp().current_page.borrow(), SidebarPage::Search);
         self.artist_label.set_label(am_core::tr("Go to Artist"));
         self.artist_btn
-            .set_visible(!guest && !is_library_songs_page && target.artist_action.is_some());
+            .set_visible(show_navigation && target.artist_action.is_some());
         self.album_label.set_label(am_core::tr("Go to Album"));
         self.album_btn
-            .set_visible(!guest && !is_library_songs_page && target.album_action.is_some());
+            .set_visible(show_navigation && target.album_action.is_some());
         self.credits_label.set_label(am_core::tr("View Credits"));
         self.copy_label.set_label(am_core::tr("Copy Link"));
         self.copy_btn
@@ -2125,6 +2161,10 @@ mod column_layout_tests {
     fn table_headers_and_rows_use_the_same_column_positions() {
         let songs = TrackGridColumns::catalog(true);
         assert_eq!(songs, TrackGridColumns::for_layout(TrackTableLayout::Songs));
+        assert_eq!(
+            songs,
+            TrackGridColumns::for_layout(TrackTableLayout::SearchSongs)
+        );
 
         let artist_top_songs = TrackGridColumns::catalog(false);
         assert_eq!(

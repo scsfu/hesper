@@ -130,7 +130,14 @@ impl HesperWindow {
     pub(super) fn sync_artist_hero_height(&self, viewport_height: f64) -> bool {
         let imp = self.imp();
         let hero = &imp.artist_hero;
-        let mut height = artist_hero_target_height(viewport_height);
+        // A motion hero requests its native 16:9 height for the allocated width,
+        // plus the natural height of the controls below it. Only a static
+        // editorial photo should be cropped to make room above the fold.
+        let mut height = if hero.has_css_class("is-cinematic") {
+            -1
+        } else {
+            artist_hero_target_height(viewport_height)
+        };
         if imp.artist_avatar.get_visible() {
             height = height.clamp(380, 520);
             let side = (height - 264).clamp(112, 232);
@@ -150,21 +157,39 @@ impl HesperWindow {
     pub(super) fn sync_artist_scroll(&self) {
         let imp = self.imp();
         let offset = imp.artist_scroll.vadjustment().value();
-        let height = f64::from(imp.artist_hero.height_request().max(ARTIST_HERO_MIN_HEIGHT));
+        let avatar = imp.artist_avatar.get_visible();
+        let cinematic = imp.artist_hero.has_css_class("is-cinematic");
+        let height = if cinematic {
+            f64::from(imp.artist_artwork.height().max(1))
+        } else {
+            f64::from(imp.artist_hero.height_request().max(ARTIST_HERO_MIN_HEIGHT))
+        };
         let progress = (offset / height).clamp(0.0, 1.0);
         let ease = |value: f64| {
             let t = value.clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        let parallax = (progress * f64::from(ARTIST_HERO_PARALLAX_PX)) as f32;
+        // Fade the stationary backdrop, not just the moving portrait header.
+        imp.artist_gradient
+            .set_opacity(if avatar { 1.0 - ease(progress) } else { 0.0 });
+        let overscan = if cinematic {
+            0
+        } else {
+            ARTIST_HERO_PARALLAX_PX
+        };
+        let parallax = (progress * f64::from(overscan)) as f32;
         for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-            artwork.set_vertical_parallax(parallax, ARTIST_HERO_PARALLAX_PX);
+            artwork.set_vertical_parallax(parallax, overscan);
         }
         imp.artist_blurred_artwork
             .set_opacity(ease(progress / 0.68));
         imp.artist_scroll_shade
             .set_opacity(ease((progress - 0.10) / 0.90));
-        let controls = 1.0 - ease(progress / 0.88);
+        let controls = if cinematic {
+            1.0 - ease((offset - height) / f64::from(imp.artist_hero_controls.height().max(1)))
+        } else {
+            1.0 - ease(progress / 0.88)
+        };
         imp.artist_hero_controls.set_opacity(controls);
         imp.artist_hero_controls.set_can_target(controls > 0.0);
         self.sync_content_header_foreground();
@@ -451,6 +476,21 @@ impl HesperWindow {
             table.add_css_class("hesper-track-table");
             scroll.set_child(Some(&content));
             content.append(&table);
+            let more = gtk::Button::builder()
+                .label(am_core::tr("Show More Results"))
+                .halign(gtk::Align::Center)
+                .focus_on_click(false)
+                .visible(false)
+                .build();
+            let weak = self.downgrade();
+            more.connect_clicked(move |button| {
+                if let Some(win) = weak.upgrade() {
+                    button.set_sensitive(false);
+                    win.request_artist_songs();
+                }
+            });
+            content.append(&more);
+            imp.artist_load_more.set(more).unwrap();
             page.append(&scroll);
             imp.content_stack.add_named(&page, Some("artist_top_songs"));
             *imp.artist_top_songs_page.borrow_mut() = Some(page);
@@ -477,7 +517,18 @@ impl HesperWindow {
 
         let request = imp.artist_top_songs_request.get().wrapping_add(1);
         imp.artist_top_songs_request.set(request);
-        self.render_artist_top_songs(&artist_id, request, &[], Some("Loading top songs…"));
+        imp.artist_load_more.get().unwrap().set_visible(false);
+        self.render_artist_top_songs(&artist_id, request, 0, &[], Some("Loading top songs…"));
+        self.request_artist_songs();
+    }
+
+    fn request_artist_songs(&self) {
+        let imp = self.imp();
+        let Some(artist_id) = imp.current_artist_id.borrow().clone() else {
+            return;
+        };
+        let request = imp.artist_top_songs_request.get();
+        let artist_name = imp.artist_title_label.label().to_string();
         if let Some(catalog_id) = imp.current_artist_catalog_id.borrow().clone() {
             self.emit_action(UiAction::LoadArtistTopSongs {
                 artist_id,
@@ -496,18 +547,45 @@ impl HesperWindow {
         request: u64,
         tracks: Option<&[TrackListItem]>,
     ) -> bool {
+        self.set_artist_top_songs_page(artist_id, request, 0, false, tracks)
+    }
+
+    pub fn set_artist_top_songs_page(
+        &self,
+        artist_id: &str,
+        request: u64,
+        start: usize,
+        has_more: bool,
+        tracks: Option<&[TrackListItem]>,
+    ) -> bool {
         let imp = self.imp();
         if imp.artist_top_songs_request.get() != request
             || imp.current_artist_id.borrow().as_deref() != Some(artist_id)
         {
             return false;
         }
+        if let Some(more) = imp.artist_load_more.get() {
+            more.set_visible(has_more);
+            more.set_sensitive(true);
+            more.set_label(am_core::tr(if tracks.is_none() {
+                "Retry Loading"
+            } else {
+                "Show More Results"
+            }));
+        }
         let status = match tracks {
+            _ if start != 0 => None,
             None => Some("Top songs could not be loaded."),
             Some([]) => Some("No top songs available."),
             Some(_) => None,
         };
-        self.render_artist_top_songs(artist_id, request, tracks.unwrap_or_default(), status);
+        self.render_artist_top_songs(
+            artist_id,
+            request,
+            start,
+            tracks.unwrap_or_default(),
+            status,
+        );
         true
     }
 
@@ -515,24 +593,27 @@ impl HesperWindow {
         &self,
         artist_id: &str,
         request: u64,
+        start: usize,
         tracks: &[TrackListItem],
         status: Option<&'static str>,
     ) {
         let imp = self.imp();
         if let Some(actions) = imp.artist_top_songs_actions.borrow().as_ref() {
-            actions.set_sensitive(!tracks.is_empty());
+            actions.set_sensitive(start > 0 || !tracks.is_empty());
         }
         if let Some(label) = imp.artist_top_songs_status.borrow().as_ref() {
             label.set_visible(status.is_some());
             label.set_label(status.map(am_core::tr).unwrap_or_default());
         }
         if let Some(table) = imp.artist_top_songs_table.borrow().as_ref() {
-            clear_list_box(table);
-            self.prune_dead_thumb_slots();
-            self.prune_track_table_widgets();
-            self.prune_dead_track_row_refs();
-            if !tracks.is_empty() {
-                self.append_artist_top_songs_header(table);
+            if start == 0 {
+                clear_list_box(table);
+                self.prune_dead_thumb_slots();
+                self.prune_track_table_widgets();
+                self.prune_dead_track_row_refs();
+                if !tracks.is_empty() {
+                    self.append_artist_top_songs_header(table);
+                }
             }
             for (track_index, track) in tracks.iter().enumerate() {
                 table.append(&self.build_track_table_row(
@@ -542,14 +623,14 @@ impl HesperWindow {
                         artist_id: artist_id.to_owned(),
                         request,
                         shuffle: false,
-                        track_index: Some(track_index),
+                        track_index: Some(start + track_index),
                     },
                 ));
             }
         }
     }
 
-    /// 更新艺人详情页（资料库内专辑 + 热门歌曲 + Catalog 专辑 + 单曲）。
+    /// 更新艺人详情页（资料库内专辑 + 歌曲排行 + Catalog 专辑 + 单曲）。
     pub fn set_artist_detail(&self, detail: Option<&ArtistDetailViewModel>) {
         let imp = self.imp();
         self.bind_artist_motion(detail.and_then(|d| d.motion_artwork_url.as_deref()));
@@ -590,7 +671,31 @@ impl HesperWindow {
         imp.artist_artwork
             .set_opacity(if avatar { 0.0 } else { 1.0 });
         imp.artist_blurred_artwork.set_visible(!avatar);
-        let cinematic = artist.motion_artwork_url.is_some();
+        imp.artist_scroll_shade.set_visible(!avatar);
+        let cinematic = !avatar && artist.motion_artwork_url.is_some();
+        // Keep a single set of accessible, connected controls. On a video
+        // they participate in normal layout and cannot cover the subject.
+        let controls = imp.artist_hero_controls.get();
+        let below_media = controls.parent().as_ref() == Some(imp.artist_hero.upcast_ref());
+        if cinematic != below_media {
+            if cinematic {
+                imp.artist_media.remove_overlay(&controls);
+                imp.artist_hero.append(&controls);
+            } else {
+                imp.artist_hero.remove(&controls);
+                imp.artist_media.add_overlay(&controls);
+            }
+        }
+        if cinematic != imp.artist_hero.has_css_class("is-cinematic") {
+            let (min_h, ratio) = if cinematic {
+                (24, Some(16.0 / 9.0))
+            } else {
+                (ARTIST_HERO_MIN_HEIGHT - 2, None)
+            };
+            for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+                artwork.set_responsive_dimensions(32, 32, min_h, min_h, ratio);
+            }
+        }
         for (class, enabled) in [("is-avatar", avatar), ("is-cinematic", cinematic)] {
             if enabled {
                 imp.artist_hero.add_css_class(class);
@@ -603,8 +708,13 @@ impl HesperWindow {
         } else {
             gtk::Align::End
         });
-        imp.artist_hero_controls
-            .set_margin_top(if avatar { 64 } else { 0 });
+        controls.set_margin_top(if avatar {
+            64
+        } else if cinematic {
+            12
+        } else {
+            0
+        });
         self.sync_artist_hero_height(viewport_h);
         self.sync_artist_scroll();
         *imp.current_artist_id.borrow_mut() = Some(artist.id.clone());
@@ -775,7 +885,14 @@ impl HesperWindow {
     /// 绑定并导航至艺人详情页，将上一页压入 `nav_history` 返回栈（保留当前侧边栏高亮）。
     pub fn present_artist_detail(&self, detail: &ArtistDetailViewModel) {
         let imp = self.imp();
+        // Late library/favorite enrichment must not reset an open chart.
+        let keep_chart = *imp.current_page.borrow() == SidebarPage::ArtistTopSongs
+            && imp.current_artist_id.borrow().as_ref() == Some(&detail.id)
+            && imp.content_stack.visible_child_name().as_deref() == Some("artist_top_songs");
         self.set_artist_detail(Some(detail));
+        if keep_chart {
+            return;
+        }
         imp.browse_drilldown_scroll.vadjustment().set_value(0.0);
         let prev = imp.current_page.borrow().clone();
         if prev == SidebarPage::ArtistTopSongs {
@@ -809,8 +926,8 @@ impl HesperWindow {
         if imp.artist_avatar.get_visible() {
             // The toolbar sits over the dark palette gradient, never the
             // unscaled source portrait.
-            let shade = imp.artist_scroll_shade.opacity() as f32;
-            return Some(0.3 + shade * (background - 0.3));
+            let tint = imp.artist_gradient.opacity() as f32;
+            return Some(background + tint * (0.3 - background));
         }
         let allocated_height = imp.artist_artwork.height();
         let height = if allocated_height > 1 {
@@ -820,7 +937,12 @@ impl HesperWindow {
         } as f32;
         let width = imp.artist_artwork.width().max(1) as f32;
         let progress = (scroll / height).clamp(0.0, 1.0);
-        let overscan = (ARTIST_HERO_PARALLAX_PX as f32).min(height - 1.0);
+        let cinematic = imp.artist_hero.has_css_class("is-cinematic");
+        let overscan = if cinematic {
+            0.0
+        } else {
+            (ARTIST_HERO_PARALLAX_PX as f32).min(height - 1.0)
+        };
         let header_height = imp.content_header.height().max(32) as f32;
         let focal_y = imp.artist_artwork.vertical_focal_point();
         let sample = |profile: &ArtworkLuminance| {
@@ -851,7 +973,9 @@ impl HesperWindow {
             };
         let blurred = imp.artist_blurred_artwork.opacity() as f32;
         let image = sharp_luminance + (blurred_luminance - sharp_luminance) * blurred;
-        let fade_progress = ((scroll + header_height * 0.5) / height - 0.45) / 0.55;
+        let fade_start = if cinematic { 0.82 } else { 0.45 };
+        let fade_progress =
+            ((scroll + header_height * 0.5) / height - fade_start) / (1.0 - fade_start);
         let fade_progress = fade_progress.clamp(0.0, 1.0);
         let gradient = fade_progress * fade_progress * (3.0 - 2.0 * fade_progress);
         let shade = imp.artist_scroll_shade.opacity() as f32;
@@ -874,5 +998,73 @@ impl HesperWindow {
             show_go_to_artist: false,
             show_suggest_less: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artist_stage_keeps_controls_below_uncropped_video_and_fades_avatar_backdrop() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperArtistStageTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(am_core::AtomicClockStore::new()));
+            let imp = win.imp();
+            let poster = "https://example.com/preview.jpg";
+            win.present_artist_detail(&ArtistDetailViewModel {
+                id: "1".into(),
+                name: "Artist".into(),
+                motion_artwork_url: Some("https://example.com/hero.m3u8".into()),
+                artwork_url: Some(poster.into()),
+                logo_url: Some("https://example.com/logo.png".into()),
+                ..Default::default()
+            });
+            let current = || imp.global_palette.borrow().clone().unwrap();
+            let dark = current().is_dark;
+            assert_eq!(current(), crate::palette::neutral_artist_palette(dark));
+            let preview =
+                crate::palette_pair_from_seed(material_colors::color::Rgb::new(198, 65, 106), &[]);
+            win.set_detail_artwork_palette(poster, preview.clone());
+            let other =
+                crate::palette_pair_from_seed(material_colors::color::Rgb::new(25, 180, 100), &[]);
+            win.set_detail_artwork_palette("https://example.com/portrait.jpg", other.clone());
+            win.set_palette_pair(Some(other));
+            assert_eq!(&current(), preview.for_scheme(dark));
+
+            let scroll = imp.artist_scroll.vadjustment();
+            for (width, viewport) in [(480, 900.0), (1280, 500.0), (1600, 820.0)] {
+                scroll.configure(0.0, 0.0, 2400.0, 1.0, 100.0, viewport);
+                let hero = &*imp.artist_hero;
+                let (height, _, _, _) = hero.measure(gtk::Orientation::Vertical, width);
+                hero.allocate(width, height, -1, None);
+                let video = imp.artist_artwork.compute_bounds(hero).unwrap();
+                let controls = imp.artist_hero_controls.compute_bounds(hero).unwrap();
+                assert_eq!(video.width(), width as f32);
+                assert_eq!(video.height(), width as f32 * 9.0 / 16.0);
+                assert!(controls.y() >= video.y() + video.height());
+                scroll.set_value(f64::from(video.height()) * 0.9);
+                assert_eq!(imp.artist_hero_controls.opacity(), 1.0);
+            }
+            win.present_artist_detail(&ArtistDetailViewModel {
+                id: "2".into(),
+                avatar_only: true,
+                ..Default::default()
+            });
+            assert_eq!(imp.artist_gradient.parent(), imp.artist_scroll.parent());
+            scroll.configure(0.0, 0.0, 2000.0, 1.0, 100.0, 760.0);
+            let height = f64::from(imp.artist_hero.height_request());
+            for (fraction, opacity) in [(0.0, 1.0), (0.5, 0.5), (1.0, 0.0), (2.0, 0.0), (0.0, 1.0)]
+            {
+                scroll.set_value(height * fraction);
+                assert!((imp.artist_gradient.opacity() - opacity).abs() < 0.01);
+            }
+            win.close();
+        });
     }
 }

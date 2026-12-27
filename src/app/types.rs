@@ -264,7 +264,7 @@ pub(super) enum BackendAction {
     ArtistTopSongsReady {
         artist_id: String,
         request: u64,
-        result: Result<Vec<CatalogSong>, AmpError>,
+        result: Result<am_api::amp::ArtistSongPage, AmpError>,
     },
     PlayArtistTopSongs {
         artist_id: String,
@@ -749,6 +749,8 @@ pub(super) enum UiUpdate {
     ArtistTopSongsLoaded {
         artist_id: String,
         request: u64,
+        start: usize,
+        has_more: bool,
         result: Result<Vec<TrackListItem>, Option<String>>,
     },
     DetailFailed {

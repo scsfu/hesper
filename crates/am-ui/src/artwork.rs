@@ -10,6 +10,9 @@ use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, prelude::*};
 
+/// Keep playback text and the cover/placeholder crossfade on the same timeline.
+pub(crate) const ARTWORK_CROSSFADE_MS: u32 = 200;
+
 mod imp {
     use super::*;
 
@@ -74,6 +77,7 @@ mod imp {
 
             let stack = gtk::Stack::new();
             stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+            stack.set_transition_duration(ARTWORK_CROSSFADE_MS);
             stack.set_hexpand(true);
             stack.set_vexpand(true);
 
@@ -217,6 +221,13 @@ mod imp {
             if scrim.is_some() && w > 0.0 && h > 0.0 {
                 let bleed_rect = gtk::graphene::Rect::new(-1.0, -1.0, w + 2.0, h + 2.0);
                 let fade_end = (h - 2.0).max(1.0);
+                // A full-aspect video has no controls over the frame. Keep
+                // it opaque until the bottom 18%, where it meets the stage.
+                let origin = if self.aspect_ratio_wh.get().is_some() {
+                    0.67 * fade_end
+                } else {
+                    0.0
+                };
                 let white_a = |a: f32| gdk::RGBA::new(1.0, 1.0, 1.0, a);
                 let mask_stops = [
                     gtk::gsk::ColorStop::new(0.00, white_a(1.0)),
@@ -234,7 +245,7 @@ mod imp {
                 snapshot.push_mask(gtk::gsk::MaskMode::Alpha);
                 snapshot.append_linear_gradient(
                     &bleed_rect,
-                    &gtk::graphene::Point::new(0.0, 0.0),
+                    &gtk::graphene::Point::new(0.0, origin),
                     &gtk::graphene::Point::new(0.0, fade_end),
                     &mask_stops,
                 );

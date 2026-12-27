@@ -145,7 +145,7 @@ pub fn decode_thumbnail_rgba_with_palette(
         return None;
     }
     let palette = extract_palette
-        .then(|| extract_theme(&decoded).ok())
+        .then(|| extract_theme(&decoded, target_px == crate::ARTIST_HERO_THUMBNAIL_PX).ok())
         .flatten();
     let resized = if decoded.width() <= size && decoded.height() <= size {
         decoded
@@ -222,15 +222,23 @@ pub fn extract_playback_artwork(
 }
 
 fn extract_palette_from_decoded(decoded: &DynamicImage) -> Result<PalettePair, PaletteError> {
-    let mut pair = extract_theme(decoded)?;
+    let mut pair = extract_theme(decoded, false)?;
     let stops = crate::auto_palette::dominant(decoded);
     pair.dark.fluid_stops = stops;
     pair.light.fluid_stops = stops;
     Ok(pair)
 }
 
+const NEUTRAL_ARTIST_SEED: Rgb = Rgb::new(128, 128, 128);
+
+pub(crate) fn neutral_artist_palette(is_dark: bool) -> DynamicPalette {
+    static NEUTRAL: std::sync::LazyLock<PalettePair> =
+        std::sync::LazyLock::new(|| palette_pair_from_seed(NEUTRAL_ARTIST_SEED, &[]));
+    NEUTRAL.for_scheme(is_dark).clone()
+}
+
 // Detail thumbnails need only the theme. Avoid clustering them for Isolation.
-fn extract_theme(decoded: &DynamicImage) -> Result<PalettePair, PaletteError> {
+fn extract_theme(decoded: &DynamicImage, artist: bool) -> Result<PalettePair, PaletteError> {
     if decoded.width() == 0 || decoded.height() == 0 {
         return Err(PaletteError::EmptyImage);
     }
@@ -260,9 +268,27 @@ fn extract_theme(decoded: &DynamicImage) -> Result<PalettePair, PaletteError> {
         return Err(PaletteError::EmptyImage);
     }
 
+    // A monochrome photo can have a few colored pixels from JPEG noise.
+    // Ignore near-black letterboxing when estimating the colored fraction.
+    if artist {
+        let mut visible = 0;
+        let mut colored = 0;
+        for pixel in pixels {
+            let high = pixel.red.max(pixel.green).max(pixel.blue);
+            let low = pixel.red.min(pixel.green).min(pixel.blue);
+            if high > 16 && low < 240 {
+                visible += 1;
+                colored += i32::from(high - low > 12);
+            }
+        }
+        if colored * 50 <= visible {
+            return Ok(palette_pair_from_seed(NEUTRAL_ARTIST_SEED, &[]));
+        }
+    }
     let quant = QuantizerCelebi::quantize(pixels, 128);
-    // Score supplies its own fallback when all colors fail the chroma filter.
-    let seed = Score::score(&quant.color_to_count, None, None, None)[0];
+    // Preserve Score's default blue fallback for playback and collections.
+    let fallback = artist.then_some(NEUTRAL_ARTIST_SEED);
+    let seed = Score::score(&quant.color_to_count, None, fallback, None)[0];
     Ok(palette_pair_from_seed(seed, &[]))
 }
 
@@ -277,15 +303,21 @@ pub struct SurfaceTierColors {
     pub playerbar_border: RgbaColor,
 }
 
-fn tonal_spot(seed: Rgb) -> material_colors::theme::Schemes {
+fn surface_schemes(seed: Rgb) -> material_colors::theme::Schemes {
+    // TonalSpot adds chroma even to a perfectly gray source.
+    let variant = if seed.red == seed.green && seed.green == seed.blue {
+        Variant::Monochrome
+    } else {
+        Variant::TonalSpot
+    };
     ThemeBuilder::with_source(seed)
-        .variant(Variant::TonalSpot)
+        .variant(variant)
         .build()
         .schemes
 }
 
 fn scheme_for(palette: &DynamicPalette) -> Scheme {
-    let pair = tonal_spot(Rgb::from_u32(palette.seed_argb));
+    let pair = surface_schemes(Rgb::from_u32(palette.seed_argb));
     if palette.is_dark {
         pair.dark
     } else {
@@ -336,7 +368,7 @@ pub fn palette_pair_from_seed(seed: Rgb, scored_accents: &[Rgb]) -> PalettePair 
 }
 
 fn palette_pair_with_ink(seed: Rgb, scored_accents: &[Rgb], ink: Rgb) -> PalettePair {
-    let schemes = tonal_spot(seed);
+    let schemes = surface_schemes(seed);
     let stops =
         std::array::from_fn(|i| rgb_to_rgba(scored_accents.get(i).copied().unwrap_or(seed), 1.0));
     let dark = build_dynamic_palette(seed, &schemes.dark, true, stops, ink);
@@ -387,21 +419,8 @@ pub fn generate_palette_css(palette: &DynamicPalette) -> String {
     palette_css(palette, palette)
 }
 
-fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
+fn write_surface_roles(css: &mut String, ui: &Scheme, track: &Scheme) {
     use std::fmt::Write;
-    let schemes = tonal_spot(Rgb::from_u32(palette.seed_argb));
-    let ui = if palette.is_dark {
-        &schemes.dark
-    } else {
-        &schemes.light
-    };
-    let track = if palette.seed_argb == playback.seed_argb {
-        schemes
-    } else {
-        tonal_spot(Rgb::from_u32(playback.seed_argb))
-    };
-    let tiers = surface_tiers(ui);
-    let mut css = String::from(".hesper-window {\n");
     for (name, color) in [
         ("accent-bg-color", ui.primary),
         ("accent-fg-color", ui.on_primary),
@@ -430,7 +449,7 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
         ("hesper-chrome-bg", ui.surface_container),
         ("hesper-menu-bg", ui.surface_container_high),
         // Dark primary tone 20 pairs with the cover foreground (tone 88).
-        ("hesper-offset-bg", track.dark.on_primary),
+        ("hesper-offset-bg", track.on_primary),
     ] {
         writeln!(
             css,
@@ -439,6 +458,24 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
         )
         .unwrap();
     }
+}
+
+fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
+    use std::fmt::Write;
+    let schemes = surface_schemes(Rgb::from_u32(palette.seed_argb));
+    let ui = if palette.is_dark {
+        &schemes.dark
+    } else {
+        &schemes.light
+    };
+    let track = if palette.seed_argb == playback.seed_argb {
+        schemes
+    } else {
+        surface_schemes(Rgb::from_u32(playback.seed_argb))
+    };
+    let tiers = surface_tiers(ui);
+    let mut css = String::from(".hesper-window {\n");
+    write_surface_roles(&mut css, ui, &track.dark);
     for (name, color) in [
         ("page-bg", tiers.page_bg),
         ("page-glow", tiers.page_glow),
@@ -451,6 +488,14 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
         writeln!(css, "  --hesper-{name}: {};", format_css_rgba(color)).unwrap();
     }
     css.push_str("}\n");
+
+    // The artist content is always on a dark canvas. Limit dark roles to
+    // its subtree so the dock, sidebar and other pages keep their own theme.
+    if !palette.is_dark {
+        css.push_str(".hesper-window .hesper-artist-stage {\n");
+        write_surface_roles(&mut css, &schemes.dark, &track.dark);
+        css.push_str("}\n");
+    }
 
     // The dock is painted on the visible page's surface. Only fullscreen
     // lyrics use the playing artwork independently of navigation.
@@ -713,7 +758,7 @@ mod tests {
             .split_once("menubutton.hesper-lyrics-quality-badge")
             .unwrap();
         for (rules, scheme) in [
-            (dock, tonal_spot(Rgb::from_u32(light.seed_argb)).light),
+            (dock, surface_schemes(Rgb::from_u32(light.seed_argb)).light),
             (lyrics, expected.schemes.dark),
         ] {
             for (role, color) in [
@@ -775,7 +820,7 @@ mod tests {
                 let quality = bar.quality_menu_button();
                 assert!(quality.has_css_class("hesper-quality-neutral"));
                 assert_eq!(bar.compact_badge_text(), am_core::tr("Audio"));
-                let scheme = tonal_spot(Rgb::from_u32(palette.seed_argb));
+                let scheme = surface_schemes(Rgb::from_u32(palette.seed_argb));
                 let expected = if dark { scheme.dark } else { scheme.light }.on_surface_variant;
                 for label in [&*imp.live_label, &*imp.badge_label] {
                     let c = label.color();
@@ -962,6 +1007,44 @@ mod tests {
             win.close();
             gtk::style_context_remove_provider_for_display(&badge.display(), &css.provider);
         });
+    }
+
+    #[test]
+    fn artist_thumbnail_keeps_grays_neutral_and_scores_colored_preview_frames() {
+        let from_hero = |png: &[u8]| {
+            decode_thumbnail_rgba_with_palette(png, crate::ARTIST_HERO_THUMBNAIL_PX, true)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        for gray in [
+            [0, 0, 0, 255],
+            [26, 24, 17, 255],
+            [147, 142, 145, 255],
+            [255; 4],
+        ] {
+            let pair = from_hero(&make_synthetic_png(128, 72, [0, 0, 0, 255], gray));
+            assert_eq!(pair.dark, neutral_artist_palette(true));
+            let css = generate_palette_css(&pair.light);
+            let (_, stage) = css
+                .split_once(".hesper-window .hesper-artist-stage")
+                .unwrap();
+            for role in [
+                "--hesper-surface-tint",
+                "--hesper-secondary-container",
+                "--hesper-on-surface",
+            ] {
+                let color = css_color(stage, role);
+                assert_eq!(color.r, color.g);
+                assert_eq!(color.g, color.b);
+            }
+            assert!(css_color(stage, "--hesper-on-surface").r > 0.8);
+            assert!(css_color(&css, "--hesper-on-surface").r < 0.3);
+        }
+
+        let preview = make_synthetic_png(128, 72, [0, 0, 0, 255], [198, 65, 106, 255]);
+        let pair = from_hero(&preview);
+        assert_eq!(pair.dark.seed_argb, Rgb::new(198, 65, 106).as_argb_u32());
     }
 
     #[test]

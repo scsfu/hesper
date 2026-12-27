@@ -59,35 +59,73 @@ template $HesperPlayerBar: Gtk.Box {
             valign: center;
             spacing: 0;
 
-            Gtk.Label track_title_label {
-              label: "Not Playing";
+            Gtk.Stack title_stack {
+              transition-type: crossfade;
+              hhomogeneous: false;
               hexpand: true;
-              xalign: 0.0;
-              width-chars: 6;
-              ellipsize: end;
-              single-line-mode: true;
-              styles ["hesper-bar-title"]
-            }
 
-            Gtk.Revealer subtitle_revealer {
-              reveal-child: true;
-              transition-type: slide_down;
-              transition-duration: 170;
-
-              Gtk.Revealer subtitle_fade {
-                reveal-child: bind subtitle_revealer.reveal-child;
-                transition-type: crossfade;
-                transition-duration: 170;
-
-                Gtk.Label track_subtitle_label {
-                  margin-top: 4;
-                  label: "Select a track or import cookies";
+              Gtk.StackPage {
+                child: Gtk.Label track_title_label {
+                  label: "Not Playing";
                   hexpand: true;
                   xalign: 0.0;
                   width-chars: 6;
                   ellipsize: end;
                   single-line-mode: true;
-                  styles ["hesper-bar-subtitle"]
+                  styles ["hesper-bar-title"]
+                };
+              }
+              Gtk.StackPage {
+                child: Gtk.Label track_title_alt {
+                  hexpand: true;
+                  xalign: 0.0;
+                  width-chars: 6;
+                  ellipsize: end;
+                  single-line-mode: true;
+                  styles ["hesper-bar-title"]
+                };
+              }
+            }
+
+            Gtk.Revealer subtitle_revealer {
+              reveal-child: true;
+              transition-type: slide_down;
+              transition-duration: bind title_stack.transition-duration;
+
+              Gtk.Revealer subtitle_fade {
+                reveal-child: bind subtitle_revealer.reveal-child;
+                transition-type: crossfade;
+                transition-duration: bind title_stack.transition-duration;
+
+                Gtk.Stack subtitle_stack {
+                  transition-duration: bind title_stack.transition-duration;
+                  transition-type: crossfade;
+                  hhomogeneous: false;
+                  hexpand: true;
+
+                  Gtk.StackPage {
+                    child: Gtk.Label track_subtitle_label {
+                      margin-top: 4;
+                      label: "Select a track or import cookies";
+                      hexpand: true;
+                      xalign: 0.0;
+                      width-chars: 6;
+                      ellipsize: end;
+                      single-line-mode: true;
+                      styles ["hesper-bar-subtitle"]
+                    };
+                  }
+                  Gtk.StackPage {
+                    child: Gtk.Label track_subtitle_alt {
+                      margin-top: 4;
+                      hexpand: true;
+                      xalign: 0.0;
+                      width-chars: 6;
+                      ellipsize: end;
+                      single-line-mode: true;
+                      styles ["hesper-bar-subtitle"]
+                    };
+                  }
                 }
               }
             }
@@ -200,7 +238,7 @@ template $HesperPlayerBar: Gtk.Box {
         }
 
         Gtk.Box badge_group {
-          spacing: 6;
+          spacing: 8;
           valign: center;
           visible: bind quality_menu_button.visible;
 

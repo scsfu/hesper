@@ -135,6 +135,11 @@ pub struct LibraryArtistSummary {
     pub artwork_url: Option<String>,
 }
 
+pub struct ArtistSongPage {
+    pub tracks: Vec<CatalogSong>,
+    pub next: Option<String>,
+}
+
 /// 艺人详情页完整数据（兼顾个人资料库专辑与目录热门单曲/专辑/单曲）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtistDetail {
@@ -1415,11 +1420,10 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(tracks)
     }
 
-    fn catalog_artist_detail_url(&self, sf: &str, id: &str, include_top_songs: bool) -> String {
-        let top_songs = if include_top_songs { "top-songs," } else { "" };
+    fn catalog_artist_detail_url(&self, sf: &str, id: &str) -> String {
         let lang = amp_locale_tag();
         format!(
-            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,{top_songs}full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,editorialVideo,artistBio&l={lang}&platform=web",
+            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,editorialVideo,artistBio&l={lang}&platform=web",
             self.base_url
         )
     }
@@ -1447,7 +1451,7 @@ impl<S: SecretStorage> AmpClient<S> {
         }
         let cid = cat_id
             .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
-        let cat_url = self.catalog_artist_detail_url(sf, &cid, true);
+        let cat_url = self.catalog_artist_detail_url(sf, &cid);
         let (cat_json, library_albums) =
             tokio::join!(self.get_json_with_auth(&cat_url, false), async {
                 let mapped_library_id = if library_artist_id.is_none()
@@ -1487,48 +1491,70 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(detail)
     }
 
-    /// 获取艺人 Top Songs 视图中的全部曲目，保留服务端顺序。
-    pub async fn fetch_artist_top_songs(
+    /// Read one chart page. The preview must never follow a cursor, since
+    /// some classical artists have thousands of recordings in this view.
+    pub async fn fetch_artist_top_songs_page(
         &self,
         storefront: &str,
         artist_id: &str,
         limit: u32,
-    ) -> Result<Vec<CatalogSong>, AmpError> {
+        cursor: Option<&str>,
+    ) -> Result<ArtistSongPage, AmpError> {
         let sf = normalize_storefront(storefront);
         let artist_id = artist_id.trim();
         if artist_id.is_empty() || !artist_id.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(AmpError::NotFound(artist_id.to_owned()));
         }
         let path = format!("/v1/catalog/{sf}/artists/{artist_id}/view/top-songs");
-        let lang = amp_locale_tag();
-        let limit = limit.clamp(1, 100);
-        let mut next = Some(format!(
-            "{path}?limit={limit}&include=artists,albums&extend=extendedAssetUrls&l={lang}"
-        ));
+        let valid = |page: &str| page.split_once('?').is_some_and(|(p, _)| p == path);
+        let page = match cursor {
+            Some(page) if valid(page) => page.to_owned(),
+            Some(_) => return Err(AmpError::Parse("Invalid artist top songs next link".into())),
+            None => format!(
+                "{path}?limit={}&include=artists,albums&extend=extendedAssetUrls&l={}",
+                limit.clamp(1, 100),
+                amp_locale_tag()
+            ),
+        };
+        let json = self
+            .get_json_with_auth(&format!("{}{page}", self.base_url), false)
+            .await?;
+        let mut tracks = parse_song_list_data_json(&json);
+        let mut seen = HashSet::new();
+        tracks.retain(|track| seen.insert(track.id.clone()));
+        // A bad continuation must not discard songs already parsed.
+        let next = non_empty_str(json.get("next"))
+            .filter(|next| !tracks.is_empty() && *next != page && valid(next))
+            .map(ToOwned::to_owned);
+        Ok(ArtistSongPage { tracks, next })
+    }
+
+    /// Fetch a complete ranking only when the caller explicitly needs it.
+    pub async fn fetch_artist_top_songs(
+        &self,
+        storefront: &str,
+        artist_id: &str,
+        limit: u32,
+    ) -> Result<Vec<CatalogSong>, AmpError> {
         let mut visited = HashSet::new();
         let mut seen = HashSet::new();
         let mut tracks = Vec::new();
-        while let Some(page) = next.take() {
-            if !visited.insert(page.clone()) {
-                return Err(AmpError::Parse("Repeated artist top songs page".into()));
-            }
-            let json = self
-                .get_json_with_auth(&format!("{}{page}", self.base_url), false)
+        let mut cursor = None;
+        loop {
+            let page = self
+                .fetch_artist_top_songs_page(storefront, artist_id, limit, cursor.as_deref())
                 .await?;
+            let start = tracks.len();
             tracks.extend(
-                parse_song_list_data_json(&json)
+                page.tracks
                     .into_iter()
                     .filter(|track| seen.insert(track.id.clone())),
             );
-            next = non_empty_str(json.get("next"))
-                .map(|next| {
-                    if next.split_once('?').is_some_and(|(p, _)| p == path) {
-                        Ok(next.to_owned())
-                    } else {
-                        Err(AmpError::Parse("Invalid artist top songs next link".into()))
-                    }
-                })
-                .transpose()?;
+            let Some(next) = page.next else { break };
+            if start == tracks.len() || !visited.insert(next.clone()) {
+                break;
+            }
+            cursor = Some(next);
         }
         Ok(tracks)
     }
@@ -4465,12 +4491,12 @@ pub fn parse_catalog_artist_detail_json(
     let motion_focal_y_permille = preview.and_then(extract_artwork_focal_y_permille);
     let motion_artwork_url = motion.map(|asset| asset.video_hls_url);
     let artwork = attrs.and_then(|a| a.get("artwork"));
+    // Exclude originalFlowcaseBrick promotional tiles, even if very wide.
     let wide = [
         "/editorialArtwork/staticDetailHero",
         "/editorialArtwork/subscriptionHero",
         "/editorialArtwork/storeFlowcase",
         "/editorialArtwork/superHeroWide",
-        "/editorialArtwork/originalFlowcaseBrick",
     ]
     .into_iter()
     .filter_map(|path| attrs?.pointer(path))
@@ -7030,6 +7056,22 @@ track_gr128.m3u8
         assert_eq!(
             avatar.artwork_url.as_deref(),
             Some("https://example.com/avatar/600x600.jpg")
+        );
+    }
+
+    #[test]
+    fn artist_promo_brick_is_not_a_detail_hero() {
+        let payload = serde_json::json!({"data": [{"id": "504189", "attributes": {
+            "artwork": {"url": "https://example.org/avatar/{w}x{h}.jpg", "width": 1719, "height": 1719},
+            "editorialArtwork": {
+                "originalFlowcaseBrick": {"url": "https://example.org/promo.jpg", "width": 1778, "height": 600}
+            }
+        }}]});
+        let artist = parse_catalog_artist_detail_json(&payload, "504189", vec![]).unwrap();
+        assert!(artist.avatar_only);
+        assert_eq!(
+            artist.artwork_url.as_deref(),
+            Some("https://example.org/avatar/600x600.jpg")
         );
     }
 
