@@ -192,7 +192,10 @@ impl HesperWindow {
                 show_suggest_less: true,
             }),
             DiscoveryCardKind::Station => Some(EntityContextTarget::Station { item: item.clone() }),
-            DiscoveryCardKind::Song | DiscoveryCardKind::AppleMusic(_) => None,
+            DiscoveryCardKind::Song
+            | DiscoveryCardKind::Browse(_)
+            | DiscoveryCardKind::RadioEpisode(_)
+            | DiscoveryCardKind::AppleMusic(_) => None,
         }
     }
 
@@ -1955,6 +1958,7 @@ mod tests {
                 gdk::Rectangle::new(10, 10, 1, 1),
                 EntityContextTarget::Station {
                     item: DiscoveryCardItem {
+                        badge: None,
                         id: "ra.12345".into(),
                         kind: DiscoveryCardKind::Station,
                         title: "Pop Station".into(),

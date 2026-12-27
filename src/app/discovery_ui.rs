@@ -363,12 +363,13 @@ fn discovery_item_to_ui(
             DiscoveryCardKind::Playlist
         }
         DiscoveryItemKind::Artist => DiscoveryCardKind::Artist,
-        DiscoveryItemKind::RadioEpisode(url)
-        | DiscoveryItemKind::RadioShow(url)
-        | DiscoveryItemKind::RadioLink(url) => DiscoveryCardKind::AppleMusic(url.clone()),
+        DiscoveryItemKind::RadioEpisode(url) => DiscoveryCardKind::RadioEpisode(url.clone()),
+        DiscoveryItemKind::Browse(target) => DiscoveryCardKind::Browse(browse_target_to_ui(target)),
+        DiscoveryItemKind::RadioLink(url) => DiscoveryCardKind::AppleMusic(url.clone()),
         DiscoveryItemKind::Station | DiscoveryItemKind::LiveStation => DiscoveryCardKind::Station,
     };
     DiscoveryCardItem {
+        badge: item.badge.clone(),
         id: if item.kind == DiscoveryItemKind::LiveStation {
             am_core::live_track_id(&item.id)
         } else {
@@ -388,7 +389,9 @@ fn discovery_item_to_ui(
             DiscoveryItemKind::RadioEpisode(_) if item.subtitle.is_empty() => {
                 "Radio Episodes".to_owned()
             }
-            DiscoveryItemKind::RadioShow(_) if item.subtitle.is_empty() => "Radio Shows".to_owned(),
+            DiscoveryItemKind::Browse(
+                BrowseCategoryTarget::RadioShow(_) | BrowseCategoryTarget::Curator(_),
+            ) if item.subtitle.is_empty() => "Radio Shows".to_owned(),
             _ => item.subtitle.clone(),
         },
         artwork_url: item.artwork_url.clone(),
@@ -454,6 +457,7 @@ fn collection_summary_to_discovery_card(
     };
     search_kinds.insert(col.id.clone(), sk);
     DiscoveryCardItem {
+        badge: None,
         id: col.id.clone(),
         kind,
         title: col.name.clone(),
@@ -544,20 +548,26 @@ pub(super) fn radio_data_to_ui(
 }
 
 #[cfg(feature = "online")]
-fn browse_category_to_ui(cat: &BrowseCategory) -> BrowseCategoryViewModel {
-    let target = match &cat.target {
+fn browse_target_to_ui(target: &BrowseCategoryTarget) -> BrowseCategoryTargetUi {
+    match target {
+        BrowseCategoryTarget::Room(id) => BrowseCategoryTargetUi::Room(id.clone()),
+        BrowseCategoryTarget::RadioShow(id) => BrowseCategoryTargetUi::RadioShow(id.clone()),
         BrowseCategoryTarget::Curator(id) => BrowseCategoryTargetUi::Curator(id.clone()),
         BrowseCategoryTarget::Grouping(id) => BrowseCategoryTargetUi::Grouping(id.clone()),
         BrowseCategoryTarget::Charts { genre_id } => BrowseCategoryTargetUi::Charts {
             genre_id: genre_id.clone(),
         },
-    };
+    }
+}
+
+#[cfg(feature = "online")]
+fn browse_category_to_ui(cat: &BrowseCategory) -> BrowseCategoryViewModel {
     BrowseCategoryViewModel {
         id: cat.id.clone(),
         name: cat.name.clone(),
         artwork_url: cat.artwork_url.clone(),
         bg_color: cat.bg_color.clone(),
-        target,
+        target: browse_target_to_ui(&cat.target),
     }
 }
 
@@ -741,7 +751,7 @@ pub(super) fn search_results_to_ui(
                     artwork_url: m.artwork_url,
                     url: m.url,
                     playable: m.playable,
-                    curator_id: m.curator_id,
+                    browse_target: m.browse_target.as_ref().map(browse_target_to_ui),
                 })
                 .collect(),
         )
@@ -928,6 +938,7 @@ mod tests {
         let card = |kind| {
             discovery_item_to_ui(
                 &DiscoveryItem {
+                    badge: None,
                     id: "ra.demo".into(),
                     kind,
                     title: "Example".into(),
@@ -950,7 +961,17 @@ mod tests {
         assert_eq!(live.kind, DiscoveryCardKind::Station);
         assert_eq!(am_core::live_station_id(&live.id), Some("ra.demo"));
         let url = "https://music.apple.com/us/station/demo/ra.demo";
-        let episode = card(DiscoveryItemKind::RadioEpisode(url.into()));
-        assert_eq!(episode.kind, DiscoveryCardKind::AppleMusic(url.into()));
+        let episode = card(DiscoveryItemKind::RadioEpisode(Some(url.into())));
+        assert_eq!(
+            episode.kind,
+            DiscoveryCardKind::RadioEpisode(Some(url.into()))
+        );
+        let room = card(DiscoveryItemKind::Browse(BrowseCategoryTarget::Room(
+            "123".into(),
+        )));
+        assert_eq!(
+            room.kind,
+            DiscoveryCardKind::Browse(BrowseCategoryTargetUi::Room("123".into()))
+        );
     }
 }

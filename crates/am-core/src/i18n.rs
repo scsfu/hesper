@@ -353,6 +353,10 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Searching…", "搜索中…"),
     ("Search failed", "搜索失败"),
     ("Press Enter to try again.", "按回车键重试。"),
+    (
+        "No compatible audio is available for this episode. Hesper can’t play DRM-protected radio streams.",
+        "此单集没有可用的兼容音源。Hesper 暂不支持受 DRM 保护的广播流。",
+    ),
     ("Open in Apple Music", "在 Apple Music 中打开"),
     ("No Results Found", "未找到匹配结果"),
     (

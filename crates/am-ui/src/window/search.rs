@@ -76,7 +76,7 @@ pub struct SearchMedia {
     pub artwork_url: Option<String>,
     pub url: Option<String>,
     pub playable: bool,
-    pub curator_id: Option<String>,
+    pub browse_target: Option<BrowseCategoryTargetUi>,
 }
 
 #[derive(Default, Debug)]
@@ -502,8 +502,19 @@ impl HesperWindow {
     }
 
     fn search_media_card(&self, item: &SearchMedia, section: SearchSection) -> gtk::Button {
-        let action = if item.playable && section == SearchSection::Stations {
+        let apple_music_url = || {
+            item.url
+                .as_deref()
+                .filter(|u| u.starts_with("https://music.apple.com/"))
+                .map(str::to_owned)
+        };
+        let action = if item.playable
+            && matches!(
+                section,
+                SearchSection::Stations | SearchSection::RadioEpisodes
+            ) {
             UiAction::OpenDiscoveryItem(DiscoveryCardItem {
+                badge: None,
                 id: item.id.clone(),
                 kind: DiscoveryCardKind::Station,
                 title: item.title.clone(),
@@ -513,23 +524,24 @@ impl HesperWindow {
                 has_portrait_artwork: false,
                 has_wide_artwork: false,
             })
-        } else if let Some(curator_id) = item.curator_id.as_deref() {
+        } else if section == SearchSection::RadioEpisodes {
+            UiAction::OpenRadioEpisode {
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
+                url: apple_music_url(),
+            }
+        } else if let Some(target) = &item.browse_target {
             UiAction::OpenBrowseCategory {
                 title: item.title.clone(),
-                target: BrowseCategoryTargetUi::Curator(curator_id.to_owned()),
+                target: target.clone(),
             }
         } else {
-            let url = item
-                .url
-                .as_deref()
-                .filter(|u| u.starts_with("https://music.apple.com/"))
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    format!(
-                        "https://music.apple.com/search?term={}",
-                        glib::Uri::escape_string(&item.title, None, false)
-                    )
-                });
+            let url = apple_music_url().unwrap_or_else(|| {
+                format!(
+                    "https://music.apple.com/search?term={}",
+                    glib::Uri::escape_string(&item.title, None, false)
+                )
+            });
             UiAction::OpenAppleMusic(url)
         };
         let external = matches!(action, UiAction::OpenAppleMusic(_));
@@ -583,11 +595,11 @@ mod tests {
         ]
         .into_iter()
         .map(|section| {
-            let curator_id = matches!(
+            let browse_target = matches!(
                 section,
                 SearchSection::RadioShows | SearchSection::Curators | SearchSection::Categories
             )
-            .then(|| format!("c-{section:?}"));
+            .then(|| BrowseCategoryTargetUi::Curator(format!("c-{section:?}")));
             (
                 section,
                 vec![SearchMedia {
@@ -597,7 +609,7 @@ mod tests {
                     artwork_url: None,
                     url: None,
                     playable: section == SearchSection::Stations,
-                    curator_id,
+                    browse_target,
                 }],
             )
         })
@@ -705,6 +717,31 @@ mod tests {
                 btn.emit_clicked();
                 rx.try_recv().unwrap()
             };
+            assert!(matches!(
+                click_first_card(&shelves[5]),
+                UiAction::OpenRadioEpisode { url: None, .. }
+            ));
+            let mut media = SearchMedia {
+                id: "ra.example".into(),
+                title: "Episode".into(),
+                subtitle: String::new(),
+                artwork_url: None,
+                url: None,
+                playable: true,
+                browse_target: None,
+            };
+            win.search_media_card(&media, SearchSection::RadioEpisodes)
+                .emit_clicked();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenDiscoveryItem(card)) if card.kind == DiscoveryCardKind::Station && card.id == "ra.example")
+            );
+            media.browse_target = Some(BrowseCategoryTargetUi::RadioShow("123".into()));
+            media.playable = false;
+            win.search_media_card(&media, SearchSection::RadioShows)
+                .emit_clicked();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenBrowseCategory {target: BrowseCategoryTargetUi::RadioShow(id), ..}) if id == "123")
+            );
             assert!(matches!(
                 click_first_card(&shelves[6]),
                 UiAction::OpenDiscoveryItem(card) if card.kind == DiscoveryCardKind::Station

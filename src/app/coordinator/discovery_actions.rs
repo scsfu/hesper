@@ -921,6 +921,8 @@ impl BackendCoordinator {
                 DiscoveryCardKind::Album
                 | DiscoveryCardKind::Playlist
                 | DiscoveryCardKind::Artist
+                | DiscoveryCardKind::Browse(_)
+                | DiscoveryCardKind::RadioEpisode(_)
                 | DiscoveryCardKind::AppleMusic(_) => {}
                 DiscoveryCardKind::Station
                     if self.library_signed_in && am_core::is_live_track_id(&item.id) =>
@@ -992,6 +994,15 @@ impl BackendCoordinator {
                 .await;
             tokio::spawn(async move {
                 let res = match target {
+                    BrowseCategoryTargetUi::Room(id) => amp_bg
+                        .fetch_radio_room(&sf, &id)
+                        .await
+                        .map(|shelves| (shelves, Vec::new(), String::new())),
+                    BrowseCategoryTargetUi::RadioShow(id) => {
+                        amp_bg.fetch_radio_show(&sf, &id).await.map(|shelves| {
+                            (shelves, Vec::new(), am_core::tr("Radio Shows").to_owned())
+                        })
+                    }
                     BrowseCategoryTargetUi::Curator(cid) => amp_bg
                         .fetch_curator_drilldown(&sf, &cid)
                         .await
@@ -1015,6 +1026,7 @@ impl BackendCoordinator {
                                         .albums
                                         .into_iter()
                                         .map(|a| DiscoveryItem {
+                                            badge: None,
                                             id: a.id,
                                             kind: DiscoveryItemKind::Album,
                                             title: a.name,
@@ -1038,6 +1050,7 @@ impl BackendCoordinator {
                                         .playlists
                                         .into_iter()
                                         .map(|p| DiscoveryItem {
+                                            badge: None,
                                             id: p.id,
                                             kind: DiscoveryItemKind::Playlist,
                                             title: p.name,

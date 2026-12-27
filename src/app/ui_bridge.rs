@@ -112,21 +112,13 @@ pub(super) fn wire_glib_event_loops(
                         win.complete_search(id, Err(am_core::tr("Search failed").to_owned()));
                     }
                 }
-                UiAction::OpenAppleMusic(url) => {
-                    if url.starts_with("https://music.apple.com/") {
-                        let weak = win.downgrade();
-                        gtk::UriLauncher::new(&url).launch(
-                            Some(&win),
-                            gtk::gio::Cancellable::NONE,
-                            move |result| {
-                                if let Err(e) = result
-                                    && let Some(win) = weak.upgrade()
-                                {
-                                    win.show_toast(e.message());
-                                }
-                            },
-                        );
-                    }
+                UiAction::OpenAppleMusic(url) => launch_apple_music(&win, &url),
+                UiAction::OpenRadioEpisode {
+                    title,
+                    subtitle,
+                    url,
+                } => {
+                    present_radio_episode(&win, &title, &subtitle, url);
                 }
                 UiAction::RestoreDetail {
                     history_id,
@@ -1537,6 +1529,53 @@ pub(super) fn wire_glib_event_loops(
         }
         glib::ControlFlow::Continue
     });
+}
+
+fn launch_apple_music(win: &HesperWindow, url: &str) {
+    if !url.starts_with("https://music.apple.com/") {
+        return;
+    }
+    let weak = win.downgrade();
+    gtk::UriLauncher::new(url).launch(Some(win), gtk::gio::Cancellable::NONE, move |result| {
+        if let Err(e) = result
+            && let Some(win) = weak.upgrade()
+        {
+            win.show_toast(e.message());
+        }
+    });
+}
+
+fn present_radio_episode(win: &HesperWindow, title: &str, subtitle: &str, url: Option<String>) {
+    let info = am_core::tr(
+        "No compatible audio is available for this episode. Hesper can’t play DRM-protected radio streams.",
+    );
+    let body = if subtitle.is_empty() {
+        info.to_owned()
+    } else {
+        format!(
+            "{}\n\n{info}",
+            am_core::translate_ui_text(subtitle, am_core::active_language()).unwrap_or(subtitle)
+        )
+    };
+    let dialog = adw::AlertDialog::builder()
+        .heading(title)
+        .heading_use_markup(false)
+        .body(&body)
+        .body_use_markup(false)
+        .build();
+    dialog.add_css_class("hesper-m3-dialog");
+    dialog.add_response("close", am_core::tr("Close"));
+    dialog.set_close_response("close");
+    if let Some(url) = url.filter(|u| u.starts_with("https://music.apple.com/")) {
+        dialog.add_response("open", am_core::tr("Open in Apple Music"));
+        let weak = win.downgrade();
+        dialog.connect_response(Some("open"), move |_, _| {
+            if let Some(win) = weak.upgrade() {
+                launch_apple_music(&win, &url);
+            }
+        });
+    }
+    dialog.present(Some(win));
 }
 
 fn present_sleep_timer_dialog(

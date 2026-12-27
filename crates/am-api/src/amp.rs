@@ -195,9 +195,11 @@ pub struct CatalogCollection {
     pub is_favorite_songs: bool,
 }
 
-/// 搜索空态分类卡片的跳转目标。
+/// 搜索分类与广播编辑卡片的下钻目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowseCategoryTarget {
+    Room(String),
+    RadioShow(String),
     Curator(String),
     Grouping(String),
     Charts { genre_id: Option<String> },
@@ -229,14 +231,15 @@ pub enum DiscoveryItemKind {
     Artist,
     Station,
     LiveStation,
-    RadioEpisode(String),
-    RadioShow(String),
+    RadioEpisode(Option<String>),
+    Browse(BrowseCategoryTarget),
     RadioLink(String),
 }
 
 /// 发现页/推荐货架单张卡片或单曲条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryItem {
+    pub badge: Option<String>,
     pub id: String,
     pub kind: DiscoveryItemKind,
     pub title: String,
@@ -938,7 +941,7 @@ impl<S: SecretStorage> AmpClient<S> {
         })
     }
 
-    /// 从 `editorial/groupings?name=radio` 拉取广播货架，保留节目与单集的官网入口。
+    /// 从 `editorial/groupings?name=radio` 拉取广播货架，保留节目下钻和单集播放信息。
     pub async fn fetch_radio_discovery(
         &self,
         storefront: &str,
@@ -1039,7 +1042,8 @@ impl<S: SecretStorage> AmpClient<S> {
             self.base_url
         );
         let json = self.get_json_with_auth(&url, false).await?;
-        Ok(parse_editorial_groupings_map_json(&json, false))
+        // Radio show curators also contain episode stations and related hosts.
+        Ok(parse_editorial_groupings_map_json(&json, true))
     }
 
     /// Search 分类卡片下钻（Apple Curator 多货架优先，无分组时平滑回退到推荐歌单列表）。
@@ -1062,6 +1066,7 @@ impl<S: SecretStorage> AmpClient<S> {
         let items = pls
             .into_iter()
             .map(|p| DiscoveryItem {
+                badge: None,
                 id: p.id,
                 kind: DiscoveryItemKind::Playlist,
                 title: p.name,
@@ -4706,26 +4711,33 @@ fn extract_hero_item_artwork_url(root: &Value, item: &Value) -> (Option<String>,
     (extract_item_artwork_url(root, item, 600), false)
 }
 
+fn wide_artwork_url(attrs: Option<&Value>, catalog_attrs: Option<&Value>) -> Option<String> {
+    [
+        "/editorialArtwork/superHeroWide",
+        "/editorialArtwork/subscriptionHero",
+        "/editorialArtwork/storeFlowcase",
+        "/editorialArtwork/subscriptionCover",
+        "/artwork",
+    ]
+    .into_iter()
+    .flat_map(|path| {
+        [attrs, catalog_attrs]
+            .into_iter()
+            .flatten()
+            .filter_map(move |a| a.pointer(path))
+    })
+    .filter(|art| artwork_obj_is_wide(art))
+    .find_map(|art| format_artwork_url_crop(non_empty_str(art.get("url"))?, 800, 459, "sr"))
+}
+
 fn extract_wide_hero_item_artwork_url(root: &Value, item: &Value) -> (Option<String>, bool) {
     let attrs = item.get("attributes");
     let catalog_attrs = item
         .pointer("/relationships/catalog/data/0")
         .map(|c| resolve_map_node(root, c))
         .and_then(|c| c.get("attributes"));
-    let wide_candidates = [
-        attrs.and_then(|a| a.pointer("/editorialArtwork/subscriptionHero")),
-        catalog_attrs.and_then(|a| a.pointer("/editorialArtwork/subscriptionHero")),
-        attrs.and_then(|a| a.pointer("/editorialArtwork/superHeroWide")),
-        catalog_attrs.and_then(|a| a.pointer("/editorialArtwork/superHeroWide")),
-        attrs.and_then(|a| a.pointer("/editorialArtwork/subscriptionCover")),
-        catalog_attrs.and_then(|a| a.pointer("/editorialArtwork/subscriptionCover")),
-    ];
-    for cand in wide_candidates.into_iter().flatten() {
-        if let Some(tpl) = non_empty_str(cand.get("url"))
-            && artwork_obj_is_wide(cand)
-        {
-            return (format_artwork_url_crop(tpl, 800, 459, "sr"), true);
-        }
+    if let Some(url) = wide_artwork_url(attrs, catalog_attrs) {
+        return (Some(url), true);
     }
     // 无专属横幅编辑图时保留完整 1:1 方图并标记 has_wide_artwork=false，禁止将方形封面硬裁成宽幅横图
     (extract_item_artwork_url(root, item, 600), false)
@@ -4996,10 +5008,11 @@ fn parse_discovery_item(
         HeroArtMode::Standard => (extract_item_artwork_url(root, node, 600), false, false),
     };
 
-    if radio_page && let Some(kind) = radio_discovery::media_kind(node, res_type) {
+    if radio_page && let Some(kind) = radio_discovery::media_kind(node, res_type, &id) {
         let attrs = &node["attributes"];
         let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
         return Some(DiscoveryItem {
+            badge: None,
             id,
             kind,
             title: non_empty_str(attrs.get("name"))?.to_owned(),
@@ -5036,6 +5049,7 @@ fn parse_discovery_item(
                 .to_string();
             let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
+                badge: None,
                 id,
                 kind: if live {
                     DiscoveryItemKind::LiveStation
@@ -5066,6 +5080,7 @@ fn parse_discovery_item(
             let (art_opt, has_portrait_artwork, has_wide_artwork) = resolve_art();
             let artwork_url = art_opt.or_else(|| song.artwork_url.clone());
             Some(DiscoveryItem {
+                badge: None,
                 id: song.id.clone(),
                 kind: DiscoveryItemKind::Song,
                 title,
@@ -5091,6 +5106,7 @@ fn parse_discovery_item(
                 .to_string();
             let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
+                badge: None,
                 id,
                 kind: DiscoveryItemKind::Album,
                 title,
@@ -5118,6 +5134,7 @@ fn parse_discovery_item(
                 .to_string();
             let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
+                badge: None,
                 id,
                 kind: DiscoveryItemKind::Playlist,
                 title,
@@ -5145,6 +5162,7 @@ fn parse_discovery_item(
                 .to_string();
             let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
+                badge: None,
                 id,
                 kind: DiscoveryItemKind::Artist,
                 title,
@@ -5407,7 +5425,8 @@ fn collect_editorial_items_into(
 ) {
     if radio_page {
         items.extend(
-            radio_discovery::links(elem_node).filter(|item| seen_item_ids.insert(item.id.clone())),
+            radio_discovery::links(elem_node, hero_mode == HeroArtMode::WideHero)
+                .filter(|item| seen_item_ids.insert(item.id.clone())),
         );
     }
     let badge = elem_node
@@ -5423,10 +5442,19 @@ fn collect_editorial_items_into(
             if let Some(mut item) = parse_discovery_item(root, entry, radio_page, hero_mode)
                 && seen_item_ids.insert(item.id.clone())
             {
-                if radio_page
-                    && let Some(tag) = non_empty_str(elem_node.pointer("/attributes/designTag"))
-                {
-                    item.subtitle = tag.to_owned();
+                if radio_page {
+                    if let Some(tag) = non_empty_str(elem_node.pointer("/attributes/designTag")) {
+                        item.subtitle = tag.to_owned();
+                    }
+                    if hero_mode == HeroArtMode::WideHero {
+                        item.badge = badge.map(str::to_owned);
+                        if !item.has_wide_artwork
+                            && let Some(url) = wide_artwork_url(elem_node.get("attributes"), None)
+                        {
+                            item.artwork_url = Some(url);
+                            item.has_wide_artwork = true;
+                        }
+                    }
                 } else if hero_mode == HeroArtMode::WideHero
                     && let Some(b) = badge
                 {
@@ -5457,11 +5485,8 @@ fn collect_editorial_element(
         .and_then(Value::as_str)
         .unwrap_or("");
     let is_hero = matches!(elem_kind, "316" | "317" | "322");
-    let is_wide_hero = is_hero && !radio_page;
-    let hero_mode = if is_wide_hero {
+    let hero_mode = if is_hero {
         HeroArtMode::WideHero
-    } else if is_hero {
-        HeroArtMode::PortraitHero
     } else {
         HeroArtMode::Standard
     };
@@ -5531,7 +5556,7 @@ fn collect_editorial_element(
             id: elem_id.to_string(),
             title,
             is_hero,
-            is_wide_hero,
+            is_wide_hero: is_hero,
             items,
         });
     }
@@ -5639,13 +5664,7 @@ pub fn dedup_editorial_radio_shelves(editorial_shelves: Vec<DiscoveryShelf>) -> 
             .filter(|it| seen_items.insert(it.id.clone()))
             .collect();
         if !items.is_empty() {
-            shelves.push(DiscoveryShelf {
-                id: shelf.id,
-                title: shelf.title,
-                is_hero: shelf.is_hero,
-                is_wide_hero: false,
-                items,
-            });
+            shelves.push(DiscoveryShelf { items, ..shelf });
         }
     }
     RadioPageData { shelves }

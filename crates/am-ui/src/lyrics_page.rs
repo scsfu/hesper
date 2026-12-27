@@ -5670,7 +5670,9 @@ mod tests {
                 ctx.iteration(false);
             }
             page.allocate(1280, 800, -1, None);
-            if let Some(anim) = page.imp().poster_anim.borrow().clone() {
+            // skip() synchronously emits done, which borrows poster_anim mutably.
+            let poster_anim = page.imp().poster_anim.borrow().clone();
+            if let Some(anim) = poster_anim {
                 anim.skip();
             }
             page.allocate(1280, 800, -1, None);

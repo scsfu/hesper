@@ -3180,6 +3180,25 @@ button.hesper-shelf-pager-btn:focus:not(:focus-visible) {
   box-shadow: 0px 2px 10px rgba(0, 0, 0, 0.28);
 }
 
+button.hesper-radio-room {
+  min-width: 144px;
+  min-height: 28px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  background-color: alpha(currentColor, 0.06);
+  font-size: 14px;
+  font-weight: 600;
+  transition: background-color 140ms ease, transform 140ms ease;
+}
+
+button.hesper-radio-room:hover {
+  background-color: alpha(currentColor, 0.095);
+}
+
+button.hesper-radio-room:active {
+  transform: scale(0.98);
+}
+
 button.hesper-genre-chip {
   padding: 4px 12px;
   border-radius: 999px;
