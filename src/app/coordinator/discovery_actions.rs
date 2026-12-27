@@ -920,7 +920,8 @@ impl BackendCoordinator {
                 }
                 DiscoveryCardKind::Album
                 | DiscoveryCardKind::Playlist
-                | DiscoveryCardKind::Artist => {}
+                | DiscoveryCardKind::Artist
+                | DiscoveryCardKind::AppleMusic(_) => {}
                 DiscoveryCardKind::Station
                     if self.library_signed_in && am_core::is_live_track_id(&item.id) =>
                 {

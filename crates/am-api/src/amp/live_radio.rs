@@ -54,12 +54,21 @@ fn live_assets_url(base: &str, station: &Value) -> Result<Url, AmpError> {
     Ok(url)
 }
 
-fn parse_live_asset(response: &Value) -> Result<LiveRadioAsset, AmpError> {
+fn parse_live_asset(
+    response: &Value,
+    catalog_drm: Option<&Value>,
+) -> Result<LiveRadioAsset, AmpError> {
     let (attrs, url) = response["data"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|asset| asset.get("attributes"))
+        .chain(
+            response["results"]["assets"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
         .filter(|attrs| attrs["preview"] != true && attrs["isPreview"] != true)
         .find_map(|attrs| {
             non_empty_str(attrs.get("hlsUrl"))
@@ -67,10 +76,14 @@ fn parse_live_asset(response: &Value) -> Result<LiveRadioAsset, AmpError> {
                 .map(|url| (attrs, url))
         })
         .ok_or_else(|| AmpError::Parse("直播电台缺少 HLS 地址".into()))?;
-    // Missing or malformed DRM flags must never default to clear playback.
-    let has_drm = attrs["hasDrm"]
-        .as_bool()
-        .ok_or_else(|| AmpError::Parse("直播电台缺少有效的 hasDrm 标记".into()))?;
+    // Web assets can contain only a URL. Require an explicit flag from the
+    // station or asset, and never downgrade a protected stream to clear.
+    let has_drm = match (catalog_drm, attrs.get("hasDrm")) {
+        (Some(Value::Bool(true)), _) | (_, Some(Value::Bool(true))) => true,
+        (None | Some(Value::Bool(false)), Some(Value::Bool(false)))
+        | (Some(Value::Bool(false)), None) => false,
+        _ => return Err(AmpError::Parse("直播电台缺少有效的 hasDrm 标记".into())),
+    };
     if !Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) {
         return Err(AmpError::Parse("无效的直播电台 HLS 地址".into()));
     }
@@ -109,9 +122,13 @@ impl<S: SecretStorage> AmpClient<S> {
         if !is_live_station(station) {
             return Ok(None);
         }
+        let catalog_drm = station.pointer("/attributes/playParams/hasDrm");
+        if catalog_drm == Some(&Value::Bool(true)) {
+            return Err(AmpError::UnsupportedLiveDrm);
+        }
         let url = live_assets_url(&self.base_url, station)?;
         let response = self.get_json_for_session(&session, url.as_str()).await?;
-        parse_live_asset(&response).map(Some)
+        parse_live_asset(&response, catalog_drm).map(Some)
     }
 }
 
@@ -221,11 +238,33 @@ mod tests {
             let asset = parse_live_asset(&json!({"data":[
                 {"attributes":{"isPreview":true,"hlsUrl":"https://example.com/preview.m3u8","hasDrm":false}},
                 {"type":"assets", "attributes":{"url":"https://example.com/live.m3u8?signature=test","hasDrm":has_drm}}
-            ]})).unwrap();
+            ]}), None).unwrap();
             assert_eq!(asset.has_drm, has_drm);
             assert!(asset.url.contains("/live.m3u8"));
             assert!(!format!("{asset:?}").contains("signature"));
         }
+    }
+
+    #[test]
+    fn web_assets_use_explicit_catalog_drm_and_reject_unknown_flags() {
+        let response = json!({"results":{"assets":[
+            {"preview":true,"url":"https://example.test/preview.m3u8"},
+            {"url":"https://example.test/live.m3u8"}
+        ]}});
+        for flag in [true, false] {
+            let asset = parse_live_asset(&response, Some(&json!(flag))).unwrap();
+            assert_eq!(asset.has_drm, flag);
+            assert!(asset.url.ends_with("/live.m3u8"));
+        }
+        assert!(parse_live_asset(&response, None).is_err());
+        assert!(parse_live_asset(&response, Some(&json!("false"))).is_err());
+        let encrypted =
+            json!({"results":{"assets":[{"url":"https://example.test/live.m3u8", "hasDrm":true}]}});
+        assert!(
+            parse_live_asset(&encrypted, Some(&json!(false)))
+                .unwrap()
+                .has_drm
+        );
     }
 
     #[test]
@@ -237,7 +276,7 @@ mod tests {
             json!({"preview":true,"hlsUrl":"https://example.com/preview.m3u8","hasDrm":false}),
         ] {
             assert!(matches!(
-                parse_live_asset(&json!({"data":[{"attributes":attrs}]})),
+                parse_live_asset(&json!({"data":[{"attributes":attrs}]}), None),
                 Err(AmpError::Parse(_))
             ));
         }

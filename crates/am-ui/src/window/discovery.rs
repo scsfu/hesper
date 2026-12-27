@@ -122,7 +122,7 @@ impl HesperWindow {
             .set_visible_child_name(if is_empty { "empty" } else { "content" });
     }
 
-    /// 绑定并渲染「广播（Radio — 直播与点播）」热门电台与风格电台货架。
+    /// 渲染广播页的直播、点播、节目及编辑推荐。
     pub fn set_radio_data(&self, vm: &RadioPageViewModel) {
         let imp = self.imp();
         self.prune_dead_thumb_slots();
@@ -703,15 +703,22 @@ impl HesperWindow {
             } else {
                 CardGeometry::GridSquare
             };
-            let item_clone = item.clone();
+            let action = match &item.kind {
+                DiscoveryCardKind::AppleMusic(url) => UiAction::OpenAppleMusic(url.clone()),
+                _ => UiAction::OpenDiscoveryItem(item.clone()),
+            };
             let btn = self.build_cover_card_button(
                 item.artwork_url.as_deref(),
                 &item.title,
                 &item.subtitle,
                 geom,
-                move || UiAction::OpenDiscoveryItem(item_clone.clone()),
+                move || action.clone(),
             );
-            self.attach_discovery_card_context_menu(&btn, item);
+            if matches!(item.kind, DiscoveryCardKind::AppleMusic(_)) {
+                btn.set_tooltip_text(Some(am_core::tr("Open in Apple Music")));
+            } else {
+                self.attach_discovery_card_context_menu(&btn, item);
+            }
             container.append(&btn);
         }
     }
@@ -737,6 +744,38 @@ impl HesperWindow {
             title_lbl.add_css_class("hesper-shelf-title");
             section.append(&title_lbl);
 
+            // "Explore More" consists of text links with no cover art.
+            if shelf.items.iter().all(|item| {
+                matches!(item.kind, DiscoveryCardKind::AppleMusic(_))
+                    && item.artwork_url.is_none()
+                    && item.subtitle.is_empty()
+            }) {
+                let links = gtk::FlowBox::builder()
+                    .selection_mode(gtk::SelectionMode::None)
+                    .column_spacing(6)
+                    .row_spacing(6)
+                    .min_children_per_line(1)
+                    .build();
+                for item in &shelf.items {
+                    let DiscoveryCardKind::AppleMusic(url) = &item.kind else {
+                        continue;
+                    };
+                    let btn = gtk::Button::builder()
+                        .label(&item.title)
+                        .focus_on_click(false)
+                        .tooltip_text(am_core::tr("Open in Apple Music"))
+                        .build();
+                    let tx = self.imp().action_tx.clone();
+                    let url = url.clone();
+                    btn.connect_clicked(move |_| {
+                        let _ = tx.try_send(UiAction::OpenAppleMusic(url.clone()));
+                    });
+                    links.insert(&btn, -1);
+                }
+                section.append(&links);
+                container.append(&section);
+                continue;
+            }
             let scroll = if shelf.is_wide_hero {
                 let rail = CoverRail::new();
                 rail.set_wide(true);

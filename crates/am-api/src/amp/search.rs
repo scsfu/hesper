@@ -448,7 +448,7 @@ fn parse_top(v: &Value, top: &[Value], out: &mut CatalogSearchResults) {
     }
 }
 
-fn is_radio_episode(item: &Value) -> bool {
+pub(super) fn is_radio_episode(item: &Value) -> bool {
     let attrs = &item["attributes"];
     non_empty_str(attrs.get("episodeNumber")).is_some()
         || attrs["episodeNumber"].is_number()

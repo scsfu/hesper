@@ -315,6 +315,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("All Genres", "全部流派"),
     ("Featured", "精选"),
     ("On-Demand Radio", "点播电台"),
+    ("Live Radio", "直播电台"),
     ("Library Playlist", "资料库播放列表"),
     ("Retry Loading", "重新加载"),
     ("Preview", "试听"),

@@ -48,7 +48,9 @@ pub(super) fn live_source(
                     }
                 })
                 .map_err(|err| {
-                    if err.is_auth_expired() {
+                    if matches!(err, am_api::amp::AmpError::UnsupportedLiveDrm) {
+                        PlaybackError::UnsupportedLiveDrm
+                    } else if err.is_auth_expired() {
                         PlaybackError::AuthExpired(err.user_toast_message())
                     } else {
                         PlaybackError::AudioFailure(err.user_toast_message())
