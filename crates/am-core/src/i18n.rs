@@ -454,7 +454,7 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Empty Playlist", "空播放列表"),
     (
         "Right-click a song or album and choose “Add to Playlist”.",
-        "右键点按歌曲或专辑，然后选择「添加到歌单」。",
+        "右键点按任意歌曲或专辑，然后选择“添加到播放列表”。",
     ),
     ("No Collection Selected", "未选择专辑或播放列表"),
     (
@@ -475,7 +475,6 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Play Top Songs", "播放歌曲排行"),
     ("Latest Release", "最新发布"),
     ("Explicit", "儿童不宜"),
-    ("In Your Library", "资料库中"),
     ("Singles & EPs", "单曲与 EP"),
     ("Appears On", "参与作品"),
     ("No Content Found", "未找到内容"),

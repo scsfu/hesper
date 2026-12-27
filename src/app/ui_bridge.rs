@@ -1027,7 +1027,9 @@ pub(super) fn wire_glib_event_loops(
                         if let Some(lv) = win.lyrics_view() {
                             lv.set_lyrics(None);
                         }
-                        win.set_artwork_texture(None);
+                        // Keep the bar's outgoing cover until this session
+                        // delivers ArtworkLoaded or ArtworkCleared.
+                        win.lyrics_page().set_artwork_texture(None);
                         win.set_active_track_id(Some(&track_id));
                     }
                     win.set_playback_position_ms(seek_ms, duration_ms);
@@ -1241,6 +1243,7 @@ pub(super) fn wire_glib_event_loops(
                         match gdk::Texture::from_bytes(&gbytes) {
                             Ok(tex) => win.set_artwork_texture(Some(&tex)),
                             Err(e) => {
+                                win.set_artwork_texture(None);
                                 warn!(target: "hesper::app", track_id = %track_id, error = %e, "封面解码为 gdk::Texture 失败");
                             }
                         }

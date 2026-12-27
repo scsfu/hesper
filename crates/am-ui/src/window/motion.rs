@@ -601,10 +601,10 @@ impl HesperWindow {
                 if let Some((texture, a, b)) = frame.hero {
                     blur.present(&imp.artist_blurred_artwork, texture);
                     // Lock framing once, even if later scenes fade through black.
-                    if imp.motion.luminance.borrow().is_none()
-                        && imp.artist_artwork.video_inset() == Some(0.0)
-                    {
-                        win.apply_artist_framing(&a);
+                    if imp.motion.luminance.borrow().is_none() {
+                        for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+                            layer.set_motion_inset(a.letterbox_inset);
+                        }
                     }
                     imp.motion.luminance.replace(Some((a, b)));
                     win.sync_content_header_foreground();
@@ -734,11 +734,24 @@ mod tests {
                     win.motion_scale()
                 )
             );
-            let frame = |is_artist: bool| {
-                MotionVideoFrame::new(Duration::ZERO, 16, 9, 64, vec![255; 16 * 9 * 4], is_artist)
-            };
+            let frame =
+                || MotionVideoFrame::new(Duration::ZERO, 16, 9, 64, vec![255; 16 * 9 * 4], false);
             assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.0);
-            artist.frames.try_send(frame(true)).unwrap();
+            let boxed = image::RgbaImage::from_fn(96, 54, |_, y| {
+                let v = if (14..40).contains(&y) { 255 } else { 0 };
+                image::Rgba([v, v, v, 255])
+            });
+            artist
+                .frames
+                .try_send(MotionVideoFrame::new(
+                    Duration::ZERO,
+                    96,
+                    54,
+                    96 * 4,
+                    boxed.into_raw(),
+                    true,
+                ))
+                .unwrap();
             let current = |art: &HesperArtworkFrame| art.picture().unwrap().paintable();
             wait_until(|| current(&imp.artist_artwork).is_some());
             assert!(
@@ -759,7 +772,13 @@ mod tests {
             wait_until(|| imp.artist_artwork.picture().unwrap().opacity() == 1.0);
             assert_eq!(imp.artist_blurred_artwork.picture().unwrap().opacity(), 1.0);
             let poster = memory_texture(1, 1, 4, vec![0, 0, 0, 255]);
+            // A late, unboxed fallback poster must not change the playing video's crop.
+            assert_eq!(imp.artist_artwork.hero_inset(), Some(14.0 / 54.0));
+            win.apply_artist_framing(&ArtworkLuminance::from_rgba(&image::RgbaImage::new(1, 1)));
             imp.artist_artwork.set_texture(Some(&poster));
+            for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+                assert_eq!(layer.hero_inset(), Some(14.0 / 54.0));
+            }
             assert!(
                 current(&imp.artist_artwork)
                     .unwrap()
@@ -769,6 +788,7 @@ mod tests {
             assert!(artist.cancel.load(Ordering::Acquire) && artist.frames.is_closed());
             assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.0);
             assert_eq!(current(&imp.artist_artwork), Some(poster.clone().upcast()));
+            assert_eq!(imp.artist_artwork.hero_inset(), Some(0.0));
             win.set_motion_artwork(true);
             let restarted = rx.try_recv().unwrap();
             imp.current_collection_id.replace(Some("42".into()));
@@ -787,7 +807,7 @@ mod tests {
             let album = rx.try_recv().unwrap();
             assert!(matches!(album.source, MotionSource::Album(_)));
             win.set_artwork_thumbnail("poster.jpg", COLLECTION_ARTWORK_PX, &poster);
-            album.frames.try_send(frame(false)).unwrap();
+            album.frames.try_send(frame()).unwrap();
             wait_until(|| {
                 current(&imp.collection_artwork).is_some_and(|p| p.is::<MotionPaintable>())
             });
@@ -828,7 +848,7 @@ mod tests {
                 matches!(&playing.source, MotionSource::Lyrics { track_id } if track_id == "100")
             );
             assert_eq!(current(lyrics), static_poster);
-            playing.frames.try_send(frame(false)).unwrap();
+            playing.frames.try_send(frame()).unwrap();
             wait_until(|| current(lyrics).is_some_and(|p| p.is::<MotionPaintable>()));
             assert_eq!(current(bar), static_poster);
             win.set_active_track_id(Some("100"));
@@ -853,7 +873,7 @@ mod tests {
             assert!(rx.is_empty() && warm.is_empty());
             win.set_motion_artwork(true);
             let last = rx.try_recv().unwrap();
-            last.frames.try_send(frame(false)).unwrap();
+            last.frames.try_send(frame()).unwrap();
             wait_until(|| current(lyrics).is_some_and(|p| p.is::<MotionPaintable>()));
             // 等到整个主视图卸载，返回的第一帧也必须有封面。
             wait_until(|| !imp.collection_artwork.is_mapped());
@@ -867,7 +887,7 @@ mod tests {
             let album = rx.try_recv().unwrap();
             assert!(matches!(album.source, MotionSource::Album(_)));
             assert_eq!(current(&imp.collection_artwork), static_poster);
-            album.frames.try_send(frame(false)).unwrap();
+            album.frames.try_send(frame()).unwrap();
             wait_until(|| {
                 current(&imp.collection_artwork).is_some_and(|p| p.is::<MotionPaintable>())
             });

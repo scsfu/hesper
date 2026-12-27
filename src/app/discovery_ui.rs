@@ -913,11 +913,6 @@ pub(super) fn artist_detail_to_ui(
                 is_explicit: release.album.is_explicit,
             }
         }),
-        library_albums: detail
-            .library_albums
-            .iter()
-            .map(|alb| collection_summary_to_search_item(alb, Some(SearchResultKind::Album)))
-            .collect(),
         top_songs: detail
             .top_songs
             .iter()

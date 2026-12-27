@@ -161,8 +161,8 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(collection)
     }
 
-    /// Publish the hero, latest release and top songs as one layout. Library
-    /// enrichment runs in parallel and is returned with the final result.
+    /// Publish the hero, latest release and top songs together, then check
+    /// the latest release's library status for the final result.
     pub async fn fetch_artist_detail_progressive<F>(
         &self,
         storefront: &str,
@@ -174,48 +174,10 @@ impl<S: SecretStorage> AmpClient<S> {
         F: FnMut(&ArtistDetail),
     {
         let sf = normalize_storefront(storefront);
-        let library_artist_id = library_artist_id.map(str::trim).filter(|id| !id.is_empty());
-        let mut catalog_id = catalog_artist_id
-            .map(str::trim)
-            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
-            .map(ToOwned::to_owned);
-        let mut fallback_name = None;
-        if catalog_id.is_none()
-            && let Some(id) = library_artist_id
-        {
-            let (artist, _) = self.fetch_library_artist(id).await?;
-            fallback_name = Some(artist.name);
-            catalog_id = artist.catalog_id;
-        }
-        let id = catalog_id
-            .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
+        let (id, fallback_name) = self
+            .resolve_artist_for_detail(library_artist_id, catalog_artist_id)
+            .await?;
         let catalog_url = self.catalog_artist_detail_url(sf, &id);
-        let library_future = async {
-            let mapped_id = if library_artist_id.is_none()
-                && self
-                    .auth
-                    .media_user_token()
-                    .await
-                    .is_ok_and(|token| token.is_some())
-            {
-                self.fetch_library_catalog_mapping(
-                    LibraryResource::Artists,
-                    std::slice::from_ref(&id),
-                )
-                .await
-                .ok()
-                .and_then(|mut mapping| mapping.remove(&id))
-            } else {
-                None
-            };
-            match library_artist_id.or(mapped_id.as_deref()) {
-                Some(library_id) => self
-                    .fetch_library_artist_albums(sf, library_id, 100)
-                    .await
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            }
-        };
         let catalog_future = self.get_json_with_auth(&catalog_url, false);
         // The aggregate view can serve the preview even if the dedicated
         // ranking is unavailable. Neither path follows the ranking cursor.
@@ -223,28 +185,19 @@ impl<S: SecretStorage> AmpClient<S> {
             ARTIST_OPTIONAL_TIMEOUT,
             self.fetch_artist_top_songs_page(sf, &id, 12, None),
         );
-        let core = async {
-            let (catalog, songs) = tokio::join!(catalog_future, top_songs_future);
-            let mut artist = parse_catalog_artist_detail_json(&catalog?, &id, vec![])?;
-            if let Ok(Ok(page)) = songs
-                && !page.tracks.is_empty()
-            {
-                artist.top_songs = page.tracks;
-            }
-            if artist.name == "Unknown Artist"
-                && let Some(name) = fallback_name
-            {
-                artist.name = name;
-            }
-            on_progress(&artist);
-            Ok::<_, AmpError>(artist)
-        };
-        let (detail, albums) = tokio::join!(
-            core,
-            tokio::time::timeout(ARTIST_OPTIONAL_TIMEOUT, library_future)
-        );
-        let mut detail = detail?;
-        detail.library_albums = albums.unwrap_or_default();
+        let (catalog, songs) = tokio::join!(catalog_future, top_songs_future);
+        let mut detail = parse_catalog_artist_detail_json(&catalog?, &id)?;
+        if let Ok(Ok(page)) = songs
+            && !page.tracks.is_empty()
+        {
+            detail.top_songs = page.tracks;
+        }
+        if detail.name == "Unknown Artist"
+            && let Some(name) = fallback_name
+        {
+            detail.name = name;
+        }
+        on_progress(&detail);
         if let Some(release) = detail.latest_release.as_mut() {
             release.in_library = tokio::time::timeout(
                 ARTIST_OPTIONAL_TIMEOUT,
@@ -264,11 +217,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    struct GuestStore;
+    struct TestStore {
+        signed_in: bool,
+    }
 
-    impl SecretStorage for GuestStore {
+    impl SecretStorage for TestStore {
         async fn load_media_user_token(&self) -> Result<Option<SecretString>, AuthError> {
-            Ok(None)
+            Ok(self.signed_in.then(|| SecretString::new("test")))
         }
 
         async fn save_media_user_token(&self, _: &SecretString) -> Result<(), AuthError> {
@@ -278,6 +233,33 @@ mod tests {
         async fn delete_media_user_token(&self) -> Result<(), AuthError> {
             unreachable!("read-only test")
         }
+    }
+
+    fn test_client(base_url: &str, signed_in: bool) -> AmpClient<TestStore> {
+        let http = default_http_client().unwrap();
+        let developer = Arc::new(DeveloperTokenProvider::with_custom_endpoints(
+            http.clone(),
+            base_url,
+            Some("test.dev.jwt".into()),
+            None,
+        ));
+        let store = Arc::new(TestStore { signed_in });
+        let auth = Arc::new(AuthSessionManager::new(developer, store));
+        AmpClient::with_base_url(http, auth, base_url)
+    }
+
+    async fn next_request(listener: &TcpListener) -> (tokio::net::TcpStream, String) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let target = str::from_utf8(&request)
+            .unwrap()
+            .split_ascii_whitespace()
+            .nth(1)
+            .unwrap();
+        (socket, target.to_owned())
     }
 
     #[tokio::test]
@@ -305,16 +287,7 @@ mod tests {
                 }}]
             });
             for (index, body) in [first, second].into_iter().enumerate() {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(socket.read_u8().await.unwrap());
-                }
-                let target = str::from_utf8(&request)
-                    .unwrap()
-                    .split_ascii_whitespace()
-                    .nth(1)
-                    .unwrap();
+                let (mut socket, target) = next_request(&listener).await;
                 if index == 0 {
                     assert!(target.starts_with("/v1/catalog/us/playlists/pl.1?"));
                     assert!(!target.contains("editorialVideo"));
@@ -339,15 +312,7 @@ mod tests {
             }
         });
 
-        let http = default_http_client().unwrap();
-        let developer = Arc::new(DeveloperTokenProvider::with_custom_endpoints(
-            http.clone(),
-            &base_url,
-            Some("test.dev.jwt".into()),
-            None,
-        ));
-        let auth = Arc::new(AuthSessionManager::new(developer, Arc::new(GuestStore)));
-        let amp = AmpClient::with_base_url(http, auth, base_url);
+        let amp = test_client(&base_url, false);
         let mut progress = Vec::new();
         let collection = amp
             .fetch_catalog_collection_progressive(
@@ -371,6 +336,55 @@ mod tests {
             ["101", "102"]
         );
         assert_eq!(progress, [(0, 1, false), (1, 2, false), (2, 2, true)]);
+    }
+
+    #[tokio::test]
+    async fn artist_detail_checks_latest_release_without_loading_saved_albums() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let amp = test_client(&format!("http://{}", listener.local_addr().unwrap()), true);
+        let serve = async {
+            loop {
+                let (mut socket, target) = next_request(&listener).await;
+                let path = target.split('?').next().unwrap();
+                let body = match path {
+                    "/v1/catalog/us/artists/123" => {
+                        r#"{"data":[{"id":"123","views":{"latest-release":{"data":[{"id":"42","attributes":{"name":"Latest"}}]}}}]}"#
+                    }
+                    "/v1/catalog/us/artists/123/view/top-songs" => r#"{"data":[]}"#,
+                    "/v1/me/library/artists/r.1" => {
+                        r#"{"data":[{"id":"r.1","attributes":{"name":"Artist"},"relationships":{"catalog":{"data":[{"id":"123"}]}}}]}"#
+                    }
+                    "/v1/me/library/albums" => {
+                        r#"{"data":[{"id":"l.1","relationships":{"catalog":{"data":[{"id":"42"}]}}}]}"#
+                    }
+                    _ => panic!("unexpected artist detail request {path}"),
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let fetch = async {
+            let detail = amp
+                .fetch_artist_detail("us", None, Some("123"))
+                .await
+                .unwrap();
+            assert!(detail.latest_release.unwrap().in_library);
+            let detail = amp
+                .fetch_artist_detail_progressive("us", Some("r.1"), None, |preview| {
+                    assert_eq!(preview.name, "Artist");
+                    assert!(!preview.latest_release.as_ref().unwrap().in_library);
+                })
+                .await
+                .unwrap();
+            assert!(detail.latest_release.unwrap().in_library);
+        };
+        tokio::select! {
+            () = serve => unreachable!(),
+            () = fetch => {}
+        }
     }
 
     #[tokio::test]
@@ -399,18 +413,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
             for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(socket.read_u8().await.unwrap());
-                }
-                let target = str::from_utf8(&request)
-                    .unwrap()
-                    .split_ascii_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .to_owned();
-                requests.push((socket, target));
+                requests.push(next_request(&listener).await);
             }
 
             let top_songs = requests
@@ -492,15 +495,7 @@ mod tests {
             }
         });
 
-        let http = default_http_client().unwrap();
-        let developer = Arc::new(DeveloperTokenProvider::with_custom_endpoints(
-            http.clone(),
-            &base_url,
-            Some("test.dev.jwt".into()),
-            None,
-        ));
-        let auth = Arc::new(AuthSessionManager::new(developer, Arc::new(GuestStore)));
-        let amp = AmpClient::with_base_url(http, auth, base_url);
+        let amp = test_client(&base_url, false);
         let mut progress = Vec::new();
         let detail = tokio::time::timeout(
             Duration::from_secs(3),

@@ -854,8 +854,96 @@ fn track_table_menu_picks_up_favorite_and_library_changes() {
     });
 }
 
+fn assert_collection_ink_spacing(win: &HesperWindow) {
+    fn collect_ink(widget: &gtk::Widget, cover: &gtk::Widget, ink: &mut Vec<(i32, i32)>) {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            let origin =
+                label.compute_bounds(cover).unwrap().y().round() as i32 + label.layout_offsets().1;
+            let layout = label.layout();
+            let mut iter = layout.iter();
+            let mut first = iter.line_extents().0;
+            gtk::pango::extents_to_pixels(Some(&mut first), None);
+            let top = origin + first.y();
+            ink.push((top, top + first.height()));
+            if iter.next_line() {
+                // The wrapped row keeps the first line anchored to the top
+                // and places the second line against its allocated bottom.
+                let row = label.parent().unwrap();
+                let mut last = iter.line_extents().0;
+                gtk::pango::extents_to_pixels(Some(&mut last), None);
+                ink.push((top + row.height() - last.height(), top + row.height()));
+                let snap = gtk::Snapshot::new();
+                let parent = row.parent().unwrap();
+                parent.snapshot_child(&row, &snap);
+                let mut surface = gtk::cairo::ImageSurface::create(
+                    gtk::cairo::Format::A8,
+                    row.width(),
+                    row.height(),
+                )
+                .unwrap();
+                let cr = gtk::cairo::Context::new(&surface).unwrap();
+                let point = row
+                    .compute_point(&parent, &gtk::graphene::Point::zero())
+                    .unwrap();
+                cr.translate(-f64::from(point.x()), -f64::from(point.y()));
+                snap.to_node().unwrap().draw(&cr);
+                drop(cr);
+                let stride = surface.stride() as usize;
+                let pixels = surface.data().unwrap();
+                let painted = |y: i32| {
+                    pixels[(y as usize) * stride..][..stride]
+                        .iter()
+                        .any(|a| *a > 8)
+                };
+                let start = first.height();
+                assert!((start + 1..start + 13).all(|y| !painted(y)));
+                assert!((0..=1).any(painted));
+                assert!((row.height() - 2..row.height()).any(painted));
+            }
+        }
+        for child in std::iter::successors(widget.first_child(), WidgetExt::next_sibling)
+            .filter(WidgetExt::should_layout)
+        {
+            collect_ink(&child, cover, ink);
+        }
+    }
+
+    let imp = win.imp();
+    let cover = imp.collection_artwork.upcast_ref::<gtk::Widget>();
+    let rows: [&gtk::Widget; 4] = [
+        imp.collection_title_slot.upcast_ref(),
+        imp.collection_artist_links.upcast_ref(),
+        imp.collection_metadata_flow.upcast_ref(),
+        imp.collection_description_row.upcast_ref(),
+    ];
+    let mut expected_top = 0;
+    for row in rows.into_iter().filter(|row| row.get_visible()) {
+        // A FlowBox can wrap. Merge the ink of its adjacent cells on each
+        // visual row, including separators, translated badges and "More".
+        let mut ink = Vec::new();
+        collect_ink(row, cover, &mut ink);
+        assert!(!ink.is_empty());
+        ink.sort_unstable();
+        let mut row_bottom = i32::MIN;
+        for (top, bottom) in ink {
+            if top >= row_bottom {
+                assert_eq!(
+                    top,
+                    expected_top,
+                    "header of {:?}",
+                    imp.collection_title_label.label()
+                );
+            }
+            row_bottom = row_bottom.max(bottom);
+            expected_top = row_bottom + 14;
+        }
+    }
+    let button = imp.collection_play_all_btn.compute_bounds(cover).unwrap();
+    assert_eq!(button.bottom_right().y(), cover.height() as f32);
+}
+
 #[test]
-fn album_header_centers_ink_with_six_pixel_row_gaps() {
+fn album_header_aligns_ink_including_description_and_wrapped_title() {
     crate::run_gtk_test(|| {
         crate::load_base_stylesheet();
         let app = adw::Application::builder()
@@ -864,8 +952,8 @@ fn album_header_centers_ink_with_six_pixel_row_gaps() {
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();
         let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+        win.present();
         let imp = win.imp();
-        let column = &*imp.collection_meta_column;
         for (title, artist, genre) in [
             ("Álbum", "Ariana Grande", "K-Pop"),
             ("我喜欢的音乐", "伯贤", "流行"),
@@ -877,6 +965,7 @@ fn album_header_centers_ink_with_six_pixel_row_gaps() {
         ] {
             let album = CollectionViewModel {
                 title: title.into(),
+                description: Some("An introduction 专辑简介".repeat(6)),
                 album: Some(AlbumDetailViewModel {
                     artists: vec![ArtistLink {
                         id: "12345".into(),
@@ -885,38 +974,17 @@ fn album_header_centers_ink_with_six_pixel_row_gaps() {
                     }],
                     genre: Some(genre.into()),
                     year: Some("2025".into()),
+                    audio_traits: vec!["lossless".into()],
                     ..Default::default()
                 }),
                 ..sample_playlist()
             };
             win.present_loaded_collection(&album, SidebarPage::Collection);
-            for width in [900, 1280] {
+            for width in [900, 500, 650, 651, 1280] {
+                win.set_track_columns_compact(width <= 650);
                 imp.collection_scroll.allocate(width, 760, -1, None);
                 imp.collection_scroll.allocate(width, 760, -1, None);
-                let rows: [&gtk::Widget; 3] = [
-                    imp.collection_title_slot.upcast_ref(),
-                    imp.collection_artist_links.upcast_ref(),
-                    imp.collection_metadata_flow.upcast_ref(),
-                ];
-                let mut previous_bottom = None;
-                for row in rows {
-                    let bounds = row.compute_bounds(column).unwrap();
-                    if let Some(bottom) = previous_bottom {
-                        assert_eq!(bounds.y() - bottom, 6.0);
-                    }
-                    previous_bottom = Some(bounds.bottom_right().y());
-                    let label = find_search_widget::<gtk::Label>(row).unwrap();
-                    let ink = label.layout().extents().0;
-                    let mid = label.compute_bounds(column).unwrap().y()
-                        + label.layout_offsets().1 as f32
-                        + (ink.y() as f32 + ink.height() as f32 * 0.5) / gtk::pango::SCALE as f32;
-                    assert!(
-                        (mid - bounds.center().y()).abs() <= 0.51,
-                        "{width}px, {:?}: ink {mid}, row {}",
-                        label.label(),
-                        bounds.center().y()
-                    );
-                }
+                assert_collection_ink_spacing(&win);
             }
         }
         win.close();
@@ -1089,7 +1157,7 @@ fn sample_playlist() -> CollectionViewModel {
 }
 
 #[test]
-fn playlist_header_keeps_single_line_metadata_tight() {
+fn playlist_header_aligns_ink_with_short_and_wrapped_text() {
     crate::run_gtk_test(|| {
         crate::load_base_stylesheet();
         let app = adw::Application::builder()
@@ -1098,10 +1166,16 @@ fn playlist_header_keeps_single_line_metadata_tight() {
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();
         let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+        win.present();
         let imp = win.imp();
         for (name, subtitle, desc) in [
             ("我的歌单", "Apple Music 流行乐", "今天也要好好听歌。"),
             ("My playlist", "Apple Music", "A short introduction"),
+            (
+                "我最爱听的歌单 Mixed artists and recordings",
+                "Apple Music",
+                "一首歌，一段回忆。The tracks we kept coming back to this year.",
+            ),
         ] {
             let playlist = CollectionViewModel {
                 title: name.into(),
@@ -1113,18 +1187,15 @@ fn playlist_header_keeps_single_line_metadata_tight() {
             let info = &imp.collection_info_scroll;
             assert_eq!(info.vscrollbar_policy(), gtk::PolicyType::External);
             assert_eq!(info.measure(gtk::Orientation::Vertical, 588).0, 0);
-            for width in [900, 500, 1280] {
+            for width in [900, 500, 650, 651, 1280] {
                 win.set_track_columns_compact(width <= 650);
                 imp.collection_scroll.allocate(width, 760, -1, None);
                 imp.collection_scroll.allocate(width, 760, -1, None);
                 let column = &*imp.collection_meta_column;
                 assert_eq!(column.height(), imp.collection_artwork.height());
-                if width == 500 {
-                    continue;
-                }
                 assert!(!imp.collection_artist_links.get_visible());
                 assert_eq!(
-                    info.height(),
+                    info.height() - info.min_content_height(),
                     imp.collection_metadata_flow
                         .measure(gtk::Orientation::Vertical, column.width())
                         .1
@@ -1133,11 +1204,9 @@ fn playlist_header_keeps_single_line_metadata_tight() {
                 let title = bounds(imp.collection_title_slot.upcast_ref());
                 let meta = bounds(imp.collection_metadata_flow.upcast_ref());
                 let desc = bounds(imp.collection_description_label.upcast_ref());
-                assert_eq!(column.spacing(), 6);
+                assert_collection_ink_spacing(&win);
                 assert_eq!(title.x(), meta.x());
                 assert_eq!(meta.x(), desc.x());
-                assert_eq!(meta.y() - title.bottom_right().y(), 6.0);
-                assert_eq!(desc.y() - meta.bottom_right().y(), 6.0);
             }
         }
         win.close();
@@ -1175,24 +1244,39 @@ fn empty_playlist_keeps_header_and_clears_hint_when_tracks_arrive() {
         assert!(!imp.collection_shuffle_btn.is_sensitive());
         assert!(!imp.collection_queue_all_btn.is_sensitive());
         win.set_language(am_core::AppLanguage::ZhCn);
-        let heading = hint.first_child().and_downcast::<gtk::Label>().unwrap();
-        let body = hint.last_child().and_downcast::<gtk::Label>().unwrap();
-        assert_eq!(heading.text(), "空播放列表");
-        assert!(body.text().contains("添加到歌单"));
+        assert!(hint.has_css_class("compact") && hint.vexpands());
+        assert!(hint.icon_name().is_none() && hint.paintable().is_none());
+        assert_eq!(hint.title(), "空播放列表");
+        assert_eq!(
+            hint.description().as_deref(),
+            Some("右键点按任意歌曲或专辑，然后选择“添加到播放列表”。")
+        );
         win.set_language(am_core::AppLanguage::En);
-        assert_eq!(heading.text(), "Empty Playlist");
-        assert!(body.get_visible() && body.text().contains("Add to Playlist"));
+        assert_eq!(hint.title(), "Empty Playlist");
+        assert!(hint.description().unwrap().contains("Add to Playlist"));
         for width in [500, 1040] {
             win.set_track_columns_compact(width <= 650);
             imp.collection_scroll.allocate(width, 760, -1, None);
             imp.collection_scroll.allocate(width, 760, -1, None);
             let bounds = hint.compute_bounds(&*imp.collection_scroll).unwrap();
             let header = imp
-                .collection_header
+                .collection_header_content
                 .compute_bounds(&*imp.collection_scroll)
                 .unwrap();
             assert!((bounds.center().x() - header.center().x()).abs() <= 1.0);
+            assert_eq!(header.height(), imp.collection_artwork.height() as f32);
             assert!(bounds.y() > header.bottom_right().y());
+            let title = find_search_widget::<gtk::Label>(&**hint).unwrap();
+            let description = title.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            let start = title.compute_bounds(&**hint).unwrap().y();
+            let end = description
+                .compute_bounds(&**hint)
+                .unwrap()
+                .bottom_left()
+                .y();
+            assert!(description.width() <= 465);
+            assert!((start + end - bounds.height()).abs() <= 2.0);
+            assert_eq!(description.justify(), gtk::Justification::Center);
         }
         win.append_collection_tracks("old", 0, &tracks);
         win.append_collection_tracks(&playlist.id, 0, &[]);
@@ -1207,7 +1291,7 @@ fn empty_playlist_keeps_header_and_clears_hint_when_tracks_arrive() {
         );
         playlist.can_edit = Some(false);
         win.set_collection(Some(&playlist));
-        assert!(hint.get_visible() && !body.get_visible());
+        assert!(hint.get_visible() && hint.description().is_none_or(|s| s.is_empty()));
         win.present_loaded_collection(&playlist, SidebarPage::PlaylistsFavorites);
         assert!(!hint.get_visible());
         playlist.is_favorite_songs = true;
@@ -3422,17 +3506,6 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                 in_library: false,
                 is_explicit: true,
             }),
-            library_albums: vec![SearchResultItem {
-                id: "l.alb1".to_string(),
-                kind: SearchResultKind::Album,
-                title: "Saved Album".to_string(),
-                subtitle: "Artist & Co".to_string(),
-                artwork_url: None,
-                audio_traits: Vec::new(),
-                duration_ms: None,
-                preview_only: false,
-                track_row: None,
-            }],
             top_songs: (0..12)
                 .map(|index| TrackListItem {
                     track_id: format!("ts-{index}"),
@@ -4988,17 +5061,6 @@ fn ui_polish_header_alignment_card_spacing_hero_fold_and_explicit_badge() {
                 in_library: false,
             }),
             top_songs: (0..9).map(song).collect(),
-            library_albums: vec![SearchResultItem {
-                id: "l.alb1".into(),
-                kind: SearchResultKind::Album,
-                title: "Saved Album".into(),
-                subtitle: "Test Artist".into(),
-                artwork_url: None,
-                audio_traits: Vec::new(),
-                duration_ms: None,
-                preview_only: false,
-                track_row: None,
-            }],
             catalog_albums: Vec::new(),
             singles: Vec::new(),
             appears_on: Vec::new(),
@@ -5729,7 +5791,6 @@ fn regression_audit_narrow_width_menus_i18n_and_visual_layout() {
                 is_explicit: false,
                 in_library: false,
             }),
-            library_albums: vec![],
             top_songs: (0..9)
                 .map(|idx| TrackListItem {
                     track_id: format!("wide-top-{idx}"),
@@ -7080,7 +7141,6 @@ fn content_header_buttons_keep_8px_spacing_across_states() {
                 motion_focal_y_permille: None,
                 biography: None,
                 latest_release: None,
-                library_albums: Vec::new(),
                 top_songs: Vec::new(),
                 catalog_albums: Vec::new(),
                 singles: Vec::new(),
@@ -8398,7 +8458,6 @@ fn square_cards_match_size_and_pitch_across_home_new_radio_and_albums() {
             win.present_artist_detail(&ArtistDetailViewModel {
                 id: "r.alpha".into(),
                 name: "Artist".into(),
-                library_albums: albums.items.clone(),
                 catalog_albums: albums.items.clone(),
                 singles: albums.items.clone(),
                 appears_on: albums.items.clone(),
@@ -8406,7 +8465,6 @@ fn square_cards_match_size_and_pitch_across_home_new_radio_and_albums() {
             });
             allocate_content(content_w);
             for grid in [
-                &imp.artist_library_albums_grid,
                 &imp.artist_catalog_albums_grid,
                 &imp.artist_singles_grid,
                 &imp.artist_appears_on_grid,
@@ -9012,6 +9070,8 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
                 .unwrap()
                 .compute_bounds(shelves)
                 .unwrap();
+            let title_row = heading.parent().unwrap().compute_bounds(shelves).unwrap();
+            assert_eq!(image.y() - title_row.bottom_left().y(), 20.0);
             assert_eq!(first.y() - image.y() - image.height(), 12.0);
             assert_eq!(last.y() - first.y() - first.height(), 8.0);
             assert_eq!(next.y() - last.y() - last.height(), 24.0);
@@ -9308,6 +9368,118 @@ fn window_syncs_atmos_quality_state_to_player_bar_and_lyrics_page() {
         }));
         assert_eq!(imp.player_bar.compact_badge_text(), "Atmos");
         assert_eq!(imp.lyrics_page.quality_badge_text(), "Atmos");
+        win.close();
+    });
+}
+
+#[test]
+fn portrait_artist_header_matches_the_window_breakpoint() {
+    crate::run_gtk_test(|| {
+        crate::load_base_stylesheet();
+        let app = adw::Application::builder()
+            .application_id("io.github.scsfu.HesperPortraitTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+        let imp = win.imp();
+        win.present_artist_detail(&ArtistDetailViewModel {
+            id: "504189".into(),
+            name: "赫伯特·冯·卡拉扬".into(),
+            avatar_only: true,
+            top_songs: sample_playlist().tracks,
+            ..Default::default()
+        });
+        for (width, height, top, diameter, gap) in [
+            (500, 400, 40, 174, 41),
+            (999, 400, 40, 174, 41),
+            (1000, 486, 94, 190, 57),
+            (1200, 486, 94, 190, 57),
+            (800, 400, 40, 174, 41),
+        ] {
+            win.allocate(width, 760, -1, None);
+            let hero = &*imp.artist_hero;
+            let page = hero.parent().unwrap();
+            let content_width = imp.artist_scroll.width();
+            let page_height = page.measure(gtk::Orientation::Vertical, content_width).1;
+            page.allocate(content_width, page_height, -1, None);
+            let bounds = |w: &gtk::Widget| w.compute_bounds(hero).unwrap();
+            let avatar = bounds(imp.artist_avatar.upcast_ref());
+            let name = bounds(imp.artist_title_label.upcast_ref());
+            let info = bounds(imp.artist_bio_btn.upcast_ref());
+            let play = bounds(imp.artist_play_btn.upcast_ref());
+            let star = bounds(imp.artist_favorite_btn.upcast_ref());
+            let shelf = bounds(imp.artist_highlights.upcast_ref());
+            assert_eq!(hero.height(), height);
+            assert_eq!(
+                (avatar.y(), avatar.width(), avatar.height()),
+                (top as f32, diameter as f32, diameter as f32)
+            );
+            assert_eq!(name.y() - avatar.bottom_left().y(), gap as f32);
+            assert_eq!(name.height(), 50.);
+            assert_eq!(play.y() - name.bottom_left().y(), 16.);
+            for (item, side) in [(info, 36.), (play, 56.), (star, 36.)] {
+                assert_eq!((item.width(), item.height()), (side, side));
+                assert_eq!(item.center().y(), play.center().y());
+            }
+            assert_eq!(play.x() - info.top_right().x(), 16.);
+            assert_eq!(star.x() - play.top_right().x(), 16.);
+            assert_eq!(hero.height() as f32 - play.bottom_left().y(), 23.);
+            assert_eq!(shelf.y() - play.bottom_left().y(), 35.);
+        }
+        win.close();
+    });
+}
+
+#[test]
+fn album_and_playlist_tints_reach_the_song_area() {
+    crate::run_gtk_test(|| {
+        crate::load_base_stylesheet();
+        let app = adw::Application::builder()
+            .application_id("io.github.scsfu.HesperCollectionTintTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+        let imp = win.imp();
+        for album in [
+            Some(AlbumDetailViewModel {
+                artwork_color: Some("ee7733".into()),
+                ..Default::default()
+            }),
+            None,
+        ] {
+            let collection = CollectionViewModel {
+                title: "Test".into(),
+                album,
+                ..sample_playlist()
+            };
+            win.present_loaded_collection(&collection, SidebarPage::Collection);
+            win.present();
+            imp.collection_stack.allocate(960, 760, -1, None);
+            imp.collection_stack.allocate(960, 760, -1, None);
+            let snap = gtk::Snapshot::new();
+            imp.collection_stack
+                .snapshot_child(&*imp.collection_stage, &snap);
+            let mut surface =
+                gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, 960, 760).unwrap();
+            snap.to_node()
+                .unwrap()
+                .draw(&gtk::cairo::Context::new(&surface).unwrap());
+            let pixels = surface.data().unwrap();
+            let alpha = |y: usize| pixels[960 * y + 6];
+            let end = imp
+                .collection_tracks_list
+                .compute_bounds(&*imp.collection_stage)
+                .unwrap()
+                .y() as usize;
+            assert!(alpha(0) > 0 && alpha(200) as f32 > alpha(0) as f32 * 0.65);
+            assert!(alpha(end) > alpha(520) && alpha(520) > alpha(759));
+            // Compare the gutter and the unpainted start of the table, at the same dither phase.
+            for y in [end + 4, end + 60] {
+                assert!(alpha(y).abs_diff(pixels[960 * y + 30]) <= 1);
+            }
+        }
         win.close();
     });
 }

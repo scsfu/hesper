@@ -125,19 +125,19 @@ impl ArtworkLuminance {
         background: f32,
         inset: f32,
     ) -> f32 {
-        let focal = if inset > 0.0 {
-            0.5
+        let (cover_height, crop_top) = if inset > 0.0 {
+            let crop = crate::artwork::letterboxed_crop(width, height, self.aspect_ratio, inset);
+            (crop.height, crop.top)
         } else {
-            focal_y.clamp(0.0, 1.0)
+            let cover = (height + overscan).max(width / self.aspect_ratio);
+            let top = crate::artwork::vertical_cover_top(
+                cover - height,
+                focal_y.clamp(0.0, 1.0),
+                overscan,
+                progress * overscan,
+            );
+            (cover, top)
         };
-        let base_h = height / (1.0 - 2.0 * inset) + overscan;
-        let cover_height = base_h.max(width / self.aspect_ratio);
-        let crop_top = crate::artwork::vertical_cover_top(
-            cover_height - height,
-            focal,
-            overscan,
-            progress * overscan,
-        );
         let average = (0..4)
             .map(|sample| {
                 let y = scroll + header_height * (sample as f32 + 0.5) / 4.0;

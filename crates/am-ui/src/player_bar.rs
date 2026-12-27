@@ -603,6 +603,7 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             self.artwork_frame.set_fixed_size(56);
+            self.artwork_frame.enable_picture_crossfade();
             self.title_stack
                 .set_transition_duration(ARTWORK_CROSSFADE_MS);
             self.track_trigger_slot
@@ -1506,6 +1507,76 @@ mod tests {
         assert_eq!(volume_icon_name(0.2), "audio-volume-low-symbolic");
         assert_eq!(volume_icon_name(0.5), "audio-volume-medium-symbolic");
         assert_eq!(volume_icon_name(0.9), "audio-volume-high-symbolic");
+    }
+
+    #[test]
+    fn player_cover_crossfades_between_two_pictures_without_a_placeholder_flash() {
+        crate::run_gtk_test(|| {
+            let bar = HesperPlayerBar::new();
+            let settings = bar.settings();
+            let animations = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            let texture = |red| {
+                gdk::MemoryTexture::new(
+                    1,
+                    1,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &glib::Bytes::from_owned([red, 0, 0, 255]),
+                    4,
+                )
+                .upcast::<gdk::Texture>()
+            };
+            let [song, station_a, station_b] = [20, 100, 240].map(texture);
+            bar.set_artwork_texture(Some(&song));
+            let frame = bar.artwork_frame();
+            let first = frame.picture().unwrap();
+            let stack = first.parent().and_downcast::<gtk::Stack>().unwrap();
+            let window = gtk::Window::builder()
+                .child(&bar)
+                .default_width(1200)
+                .build();
+            window.present();
+            bar.allocate(1200, 86, -1, None);
+            assert_eq!(stack.transition_type(), gtk::StackTransitionType::Crossfade);
+            assert_eq!(stack.transition_duration(), 200);
+            assert_eq!(
+                stack.transition_duration(),
+                bar.imp().title_stack.transition_duration()
+            );
+
+            bar.begin_live_tuning();
+            assert_eq!(first.paintable().as_ref(), Some(song.upcast_ref()));
+            bar.set_artwork_texture(Some(&station_a));
+            let second = frame.picture().unwrap();
+            assert_ne!(first, second);
+            assert!(stack.is_transition_running());
+            assert_eq!(stack.visible_child().as_ref(), Some(second.upcast_ref()));
+            assert_eq!(first.paintable().as_ref(), Some(song.upcast_ref()));
+            assert_eq!(second.paintable().as_ref(), Some(station_a.upcast_ref()));
+            bar.set_artwork_texture(Some(&station_a));
+            assert_eq!(frame.picture(), Some(second));
+
+            // A rapid second tune reuses the first slot, preserving the outgoing station.
+            bar.begin_live_tuning();
+            bar.set_artwork_texture(Some(&station_b));
+            assert!(stack.is_transition_running());
+            assert_eq!(frame.picture(), Some(first));
+            assert_eq!(first.paintable().as_ref(), Some(station_b.upcast_ref()));
+            assert_eq!(second.paintable().as_ref(), Some(station_a.upcast_ref()));
+            bar.set_artwork_texture(None);
+            assert_eq!(stack.visible_child_name().as_deref(), Some("fallback"));
+            assert!(frame.picture().unwrap().paintable().is_none());
+            assert_eq!(first.paintable().as_ref(), Some(station_b.upcast_ref()));
+            bar.set_artwork_texture(Some(&song));
+            assert_eq!(frame.picture(), Some(second));
+            assert_eq!(second.paintable().as_ref(), Some(song.upcast_ref()));
+            settings.set_gtk_enable_animations(false);
+            bar.set_artwork_texture(None);
+            assert_eq!(stack.visible_child_name().as_deref(), Some("fallback"));
+            assert!(first.paintable().is_none() && second.paintable().is_none());
+            window.close();
+            settings.set_gtk_enable_animations(animations);
+        });
     }
 
     #[test]

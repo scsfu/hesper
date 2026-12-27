@@ -79,7 +79,6 @@ async fn fetch_ready_detail(
     storefront: &str,
     key: &DetailKey,
     favorite_id: Option<String>,
-    library_artist_id: Option<String>,
     artwork_sources: &ArtworkSources,
     signed_in: bool,
     prefetch: bool,
@@ -92,7 +91,6 @@ async fn fetch_ready_detail(
         storefront,
         key,
         favorite_id,
-        library_artist_id.as_deref(),
         progress_tx,
         progress_sequence,
         &mut progress,
@@ -444,7 +442,7 @@ pub(super) struct DetailLoad {
     pub(super) sequence: u64,
     prefetch: bool,
     // A click can arrive after a hover prefetch has already published the
-    // artist's core, while library/favorite enrichment is still pending.
+    // artist's core, while latest release and favorite status are pending.
     pub(super) artist_preview: Option<ReadyDetail>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -707,16 +705,10 @@ impl OnlineLibraryCache {
         self.visible_details.iter_mut().for_each(update_visible);
         self.details.retain(|_, entry| match &entry.ready.data {
             DetailData::Collection(collection) => !ids.contains(&collection.id),
-            DetailData::Artist(artist) => {
-                !artist
-                    .latest_release
-                    .as_ref()
-                    .is_some_and(|release| ids.contains(&release.album.id))
-                    && !artist
-                        .library_albums
-                        .iter()
-                        .any(|album| ids.contains(&album.id))
-            }
+            DetailData::Artist(artist) => artist
+                .latest_release
+                .as_ref()
+                .is_none_or(|release| !ids.contains(&release.album.id)),
             DetailData::EmptyFavorites => true,
         });
         if !self.detail_in_flight.is_empty() {
@@ -842,11 +834,6 @@ impl OnlineLibraryCache {
             key.clone(),
         );
         let favorite_id = self.favorite_playlist_id.clone();
-        let library_artist_id = match &key {
-            DetailKey::Artist(id) => self.artist_library_ids.get(id).cloned(),
-            DetailKey::LibraryArtist(id) => Some(id.clone()),
-            _ => None,
-        };
         let artwork_sources = Arc::clone(&self.artwork_sources);
         let signed_in = self.detail_signed_in;
         let artist = matches!(
@@ -865,7 +852,6 @@ impl OnlineLibraryCache {
                 &storefront,
                 &requested,
                 favorite_id,
-                library_artist_id,
                 &artwork_sources,
                 signed_in,
                 prefetch,
@@ -1072,6 +1058,34 @@ mod detail_cache_tests {
         }
     }
 
+    #[test]
+    fn artist_cache_tracks_membership_only_for_the_latest_release() {
+        let mut cache = OnlineLibraryCache::default();
+        let key = DetailKey::Artist("123".into());
+        let artist = am_api::amp::parse_catalog_artist_detail_json(
+            &r#"{"data":[{"id":"123","views":{
+                "latest-release":{"data":[{"id":"42","attributes":{"name":"Latest"}}]},
+                "full-albums":{"data":[{"id":"41","attributes":{"name":"Older"}}]}
+            }}]}"#
+                .parse()
+                .unwrap(),
+            "123",
+        )
+        .unwrap();
+        let ready = ReadyDetail {
+            data: DetailData::Artist(Arc::new(artist)),
+            ..ready_detail(true)
+        };
+        cache.cache_detail(&key, &ready);
+        cache.remember_visible_detail(&ready.data, true);
+        cache.update_album_membership("41", true);
+        assert!(cache.details.contains_key(&key));
+        cache.update_album_membership("42", true);
+        assert!(!cache.details.contains_key(&key));
+        let artist = cache.artist("123").unwrap();
+        assert!(artist.latest_release.as_ref().unwrap().in_library);
+    }
+
     #[tokio::test]
     async fn artist_preview_survives_a_busy_channel_and_a_click_after_hover() {
         let mut cache = OnlineLibraryCache::default();
@@ -1081,7 +1095,6 @@ mod detail_cache_tests {
                 .parse()
                 .unwrap(),
             "504189",
-            vec![],
         )
         .unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -1221,13 +1234,11 @@ fn send_artist_progress(
 }
 
 #[cfg(feature = "online")]
-#[allow(clippy::too_many_arguments)]
 async fn fetch_detail_data(
     amp: &AmpClient<KeyringStore>,
     storefront: &str,
     key: &DetailKey,
     favorite_id: Option<String>,
-    library_artist_id: Option<&str>,
     progress_tx: Option<&tokio::sync::mpsc::Sender<DetailFetchOutcome>>,
     sequence: u64,
     progress: &mut DetailProgressState,
@@ -1281,7 +1292,7 @@ async fn fetch_detail_data(
         DetailKey::Artist(id) => {
             let tx = progress_tx.cloned();
             let key = key.clone();
-            amp.fetch_artist_detail_progressive(storefront, library_artist_id, Some(id), |detail| {
+            amp.fetch_artist_detail_progressive(storefront, None, Some(id), |detail| {
                 if let Some(tx) = &tx {
                     send_artist_progress(tx, &key, sequence, detail, progress);
                 }
@@ -1487,8 +1498,6 @@ pub(super) struct OnlineLibraryCache {
     pub(super) collection_kinds: HashMap<String, SearchResultKind>,
     pub(super) artist_catalog_ids: HashMap<String, Option<String>>,
     #[cfg(feature = "online")]
-    pub(super) artist_library_ids: HashMap<String, String>,
-    #[cfg(feature = "online")]
     pub(super) library_artist_request: u64,
     #[cfg(feature = "online")]
     pub(super) pending_artist_prefetch: Option<String>,
@@ -1539,7 +1548,6 @@ impl OnlineLibraryCache {
         }
         self.collection_kinds.clear();
         self.artist_catalog_ids.clear();
-        self.artist_library_ids.clear();
         self.library_artist_request = self.library_artist_request.wrapping_add(1);
         self.pending_artist_prefetch = None;
         if let Some(task) = self.library_artist_load.take() {

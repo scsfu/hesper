@@ -10,8 +10,17 @@ use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, prelude::*};
 
-/// Keep playback text and the cover/placeholder crossfade on the same timeline.
+/// Keep playback text and cover crossfades on the same timeline.
 pub(crate) const ARTWORK_CROSSFADE_MS: u32 = 200;
+
+fn cover_picture() -> gtk::Picture {
+    gtk::Picture::builder()
+        .content_fit(gtk::ContentFit::Cover)
+        .can_shrink(true)
+        .hexpand(true)
+        .vexpand(true)
+        .build()
+}
 
 mod imp {
     use super::*;
@@ -22,6 +31,7 @@ mod imp {
         pub motion: OnceCell<gtk::Picture>,
         pub on_allocate: OnceCell<Box<dyn Fn()>>,
         pub picture: OnceCell<gtk::Picture>,
+        pub picture_alt: OnceCell<gtk::Picture>,
         pub min_width_px: Cell<i32>,
         pub target_width_px: Cell<i32>,
         pub min_height_px: Cell<i32>,
@@ -33,7 +43,8 @@ mod imp {
         pub vertical_overscan_px: Cell<i32>,
         pub vertical_focal_point: Cell<f32>,
         pub motion_focal_point: Cell<f32>,
-        pub video_inset: Cell<Option<f32>>,
+        pub poster_inset: Cell<Option<f32>>,
+        pub motion_inset: Cell<Option<f32>>,
         pub video_blur: Cell<Option<f32>>,
         pub bottom_scrim_color: Cell<Option<gdk::RGBA>>,
     }
@@ -46,6 +57,7 @@ mod imp {
                 motion: OnceCell::new(),
                 on_allocate: OnceCell::new(),
                 picture: OnceCell::new(),
+                picture_alt: OnceCell::new(),
                 min_width_px: Cell::new(52),
                 target_width_px: Cell::new(52),
                 min_height_px: Cell::new(52),
@@ -57,7 +69,8 @@ mod imp {
                 vertical_overscan_px: Cell::new(0),
                 vertical_focal_point: Cell::new(0.5),
                 motion_focal_point: Cell::new(0.5),
-                video_inset: Cell::new(None),
+                poster_inset: Cell::new(None),
+                motion_inset: Cell::new(None),
                 video_blur: Cell::new(None),
                 bottom_scrim_color: Cell::new(None),
             }
@@ -93,11 +106,7 @@ mod imp {
             fallback.set_valign(gtk::Align::Center);
             fallback.add_css_class("dim-label");
 
-            let picture = gtk::Picture::new();
-            picture.set_content_fit(gtk::ContentFit::Cover);
-            picture.set_can_shrink(true);
-            picture.set_hexpand(true);
-            picture.set_vexpand(true);
+            let picture = cover_picture();
 
             stack.add_named(&fallback, Some("fallback"));
             stack.add_named(&picture, Some("image"));
@@ -227,80 +236,30 @@ mod imp {
             // 施加半像素裁剪时产生的 Porter-Duff 混色 1px 灰框（左/右/底 90° 直角细线）。
             if scrim.is_some() && w > 0.0 && h > 0.0 {
                 let bleed_rect = gtk::graphene::Rect::new(-1.0, -1.0, w + 2.0, h + 2.0);
-                let fade_end = (h - 2.0).max(1.0);
-                let white_a = |a: f32| gdk::RGBA::new(1.0, 1.0, 1.0, a);
-                let mask_stops = [
-                    gtk::gsk::ColorStop::new(0.00, white_a(1.0)),
-                    gtk::gsk::ColorStop::new(0.45, white_a(1.0)),
-                    gtk::gsk::ColorStop::new(0.51, white_a(0.96)),
-                    gtk::gsk::ColorStop::new(0.60, white_a(0.85)),
-                    gtk::gsk::ColorStop::new(0.70, white_a(0.64)),
-                    gtk::gsk::ColorStop::new(0.81, white_a(0.36)),
-                    gtk::gsk::ColorStop::new(0.91, white_a(0.13)),
-                    gtk::gsk::ColorStop::new(0.965, white_a(0.03)),
-                    gtk::gsk::ColorStop::new(1.00, white_a(0.0)),
-                ];
-                // GTK4 `push_mask(Alpha)` 约定：第 1 段（push_mask → 首次 pop）为 Mask，
-                // 第 2 段（首次 pop → 二次 pop）为 Source（真实歌手照片子控件）。
-                snapshot.push_mask(gtk::gsk::MaskMode::Alpha);
-                if self.video_inset.get().is_some() {
-                    // Project Apple's oversized masks onto the clipped media.
-                    // The existing low-resolution blur texture supplies the soft
-                    // edges, so this needs no live compositor or snapshot blur.
-                    let mobile = w <= 483.0;
-                    let cy = if mobile {
-                        -0.03 * 2.2 * h
-                    } else {
-                        -0.13 * 3.0 * h
-                    };
-                    let center = gtk::graphene::Point::new(w * 0.5, cy);
-                    let gradient = |rx, ry, alpha: [f32; 4]| {
-                        let stops = [0.0, 0.53, 0.61, 0.74];
-                        let colors: [_; 4] = std::array::from_fn(|i| {
-                            gtk::gsk::ColorStop::new(stops[i], white_a(alpha[i]))
-                        });
-                        snapshot.append_radial_gradient(
-                            &bleed_rect,
-                            &center,
-                            rx,
-                            ry,
-                            0.0,
-                            1.0,
-                            &colors,
-                        );
-                    };
-                    if let Some(blur) = self.video_blur.get() {
-                        let (rx, ry) = if mobile {
-                            (1.12 * w, 0.56 * 2.2 * h)
-                        } else {
-                            (0.8 * w, 0.6 * 3.0 * h)
-                        };
-                        gradient(rx, ry, [blur, blur, 0.1 + 0.9 * blur, 0.92 + 0.08 * blur]);
-                        snapshot.pop();
-                        snapshot.push_mask(gtk::gsk::MaskMode::Alpha);
-                    }
-                    let (rx, ry) = if mobile {
-                        (1.12 * w, 0.56 * 2.2 * h)
-                    } else {
-                        (1.6 * w, 0.65 * 3.0 * h)
-                    };
-                    // Fade fully into the M3 base by the last two rows. The
-                    // website extends its mask into the shelf below the image.
-                    gradient(rx, ry.min((fade_end - cy) / 0.74), [1.0, 1.0, 0.905, 0.0]);
+                // Fade before the last active scanline. Use the same vertical
+                // ramp on both layers so neither can draw an arc around the name.
+                let visible = widget.visible_artwork_height();
+                let fade_end = (visible - 2.0).max(1.0);
+                let start = if widget.hero_inset().is_some() {
+                    VIDEO_FADE_START
                 } else {
-                    snapshot.append_linear_gradient(
-                        &bleed_rect,
-                        &gtk::graphene::Point::new(0.0, 0.0),
-                        &gtk::graphene::Point::new(0.0, fade_end),
-                        &mask_stops,
-                    );
-                }
+                    0.45
+                };
+                let mask_stops: [_; 11] = std::array::from_fn(|i| {
+                    let t = i as f32 / 10.0;
+                    let alpha = artwork_alpha(t, self.video_blur.get());
+                    gtk::gsk::ColorStop::new(t, gdk::RGBA::new(1.0, 1.0, 1.0, alpha))
+                });
+                snapshot.push_mask(gtk::gsk::MaskMode::Alpha);
+                snapshot.append_linear_gradient(
+                    &bleed_rect,
+                    &gtk::graphene::Point::new(0.0, fade_end * start),
+                    &gtk::graphene::Point::new(0.0, fade_end),
+                    &mask_stops,
+                );
                 snapshot.pop();
                 draw_artwork(snapshot);
                 snapshot.pop();
-                if self.video_inset.get().is_some() && self.video_blur.get().is_some() {
-                    snapshot.pop();
-                }
             } else {
                 draw_artwork(snapshot);
             }
@@ -308,7 +267,7 @@ mod imp {
     }
 
     impl HesperArtworkFrame {
-        fn cover_layout(&self, width: i32, height: i32, motion: bool) -> (i32, f32) {
+        pub(super) fn cover_layout(&self, width: i32, height: i32, motion: bool) -> (i32, f32) {
             let (picture, focal_y) = if motion {
                 (self.motion.get(), self.motion_focal_point.get())
             } else {
@@ -317,11 +276,17 @@ mod imp {
             let size = picture
                 .and_then(|p| p.paintable())
                 .map(|p| (p.intrinsic_width(), p.intrinsic_height()));
-            if let Some(inset) = self.video_inset.get().filter(|v| *v > 0.0) {
-                // GtkPicture covers this taller box proportionally. Center the
-                // active picture in the clip, trimming encoded bars on both sides.
-                let full = (height as f32 / (1.0 - 2.0 * inset)).ceil() as i32;
-                return (full, (height - full) as f32 * 0.5);
+            let inset = if motion {
+                self.motion_inset.get()
+            } else {
+                self.poster_inset.get()
+            };
+            if let Some(inset) = inset.filter(|v| *v > 0.0) {
+                let aspect = size
+                    .filter(|&(w, h)| w > 0 && h > 0)
+                    .map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
+                let crop = letterboxed_crop(width as f32, height as f32, aspect, inset);
+                return (crop.height as i32, -crop.top);
             }
             let overscan = self.vertical_overscan_px.get();
             super::compute_vertical_cover_layout(
@@ -333,6 +298,41 @@ mod imp {
                 size,
             )
         }
+    }
+}
+
+pub(crate) const VIDEO_FADE_START: f32 = 0.52;
+
+// The soft layer is already baked on the decoder thread. Bring it in gently
+// at the foot of the sharp layer, retaining the independent scroll blend.
+pub(crate) fn artwork_alpha(t: f32, blur: Option<f32>) -> f32 {
+    let fade = t * t * (3.0 - 2.0 * t);
+    let weight = blur.map_or(1.0, |blur| blur + (1.0 - blur) * fade);
+    (1.0 - fade) * weight
+}
+
+pub(crate) struct LetterboxedCrop {
+    pub height: f32,
+    pub top: f32,
+}
+
+// The 16:9 video can contain a much wider film (e.g. 1920×512 inside
+// 1920×1080). Limit zoom relative to a normal cover, then align the
+// active image to the top and leave the rest of the stage for the title.
+pub(crate) fn letterboxed_crop(
+    width: f32,
+    height: f32,
+    aspect: f32,
+    inset: f32,
+) -> LetterboxedCrop {
+    let fit_width = width / aspect;
+    let cover = fit_width.max(height);
+    let active = 1.0 - 2.0 * inset;
+    let full = (height / active).min(cover * 1.3).max(fit_width).ceil();
+    let visible = height.min(full * active);
+    LetterboxedCrop {
+        height: full,
+        top: (full - visible) * 0.5,
     }
 }
 
@@ -400,15 +400,38 @@ impl HesperArtworkFrame {
     }
 
     /// None for non-video art, otherwise the fraction occupied by each black bar.
-    pub(crate) fn set_video_inset(&self, inset: Option<f32>) {
-        if self.imp().video_inset.replace(inset) != inset {
+    pub(crate) fn set_poster_inset(&self, inset: Option<f32>) {
+        if self.imp().poster_inset.replace(inset) != inset {
             self.queue_allocate();
             self.queue_draw();
         }
     }
 
-    pub(crate) fn video_inset(&self) -> Option<f32> {
-        self.imp().video_inset.get()
+    // A fallback poster and the movie may have different framing and can
+    // arrive in either order. Keep each crop with the layer it describes.
+    pub(crate) fn set_motion_inset(&self, inset: f32) {
+        self.imp().motion_inset.set(Some(inset));
+        self.queue_allocate();
+        self.queue_draw();
+    }
+
+    pub(crate) fn hero_inset(&self) -> Option<f32> {
+        self.imp()
+            .motion_inset
+            .get()
+            .or(self.imp().poster_inset.get())
+    }
+
+    pub(crate) fn visible_artwork_height(&self) -> f32 {
+        let height = self.height();
+        if self.hero_inset().is_some_and(|inset| inset > 0.0) {
+            let (full, offset) =
+                self.imp()
+                    .cover_layout(self.width(), height, self.showing_motion());
+            full as f32 + 2.0 * offset
+        } else {
+            height as f32
+        }
     }
 
     pub(crate) fn set_video_blur(&self, alpha: Option<f32>) {
@@ -596,19 +619,78 @@ impl HesperArtworkFrame {
         let _ = self.imp().on_allocate.set(Box::new(notify));
     }
 
+    /// Only the player bar needs a second static cover. Keep the outgoing
+    /// texture alive for GtkStack's crossfade, then release the full-size image.
+    pub(crate) fn enable_picture_crossfade(&self) {
+        let imp = self.imp();
+        imp.picture_alt.get_or_init(|| {
+            let stack = imp.stack.get().unwrap();
+            let alt = cover_picture();
+            stack.add_named(&alt, Some("image-alt"));
+            stack.connect_transition_running_notify(Self::release_hidden_pictures);
+            alt
+        });
+    }
+
+    fn release_hidden_pictures(stack: &gtk::Stack) {
+        // GtkStack keeps both pages child-visible during a transition.
+        for name in ["image", "image-alt"] {
+            if let Some(pic) = stack.child_by_name(name).and_downcast::<gtk::Picture>()
+                && !pic.is_child_visible()
+            {
+                pic.set_paintable(gdk::Paintable::NONE);
+            }
+        }
+    }
+
+    /// The displayed poster and the slot available for the next one.
+    fn poster_slots(&self) -> Option<(&gtk::Picture, &gtk::Picture)> {
+        let imp = self.imp();
+        let first = imp.picture.get()?;
+        let Some(second) = imp.picture_alt.get() else {
+            return Some((first, first));
+        };
+        let visible = imp.stack.get()?.visible_child();
+        if visible.as_ref() == Some(first.upcast_ref()) {
+            Some((first, second))
+        } else if visible.as_ref() == Some(second.upcast_ref()) {
+            Some((second, first))
+        } else {
+            // The placeholder may still be fading in over the previous cover.
+            let empty = if first.is_child_visible() {
+                second
+            } else {
+                first
+            };
+            Some((empty, empty))
+        }
+    }
+
     /// 视频播放期间仍将迟到的静态封面装入独立的底图，退出时可直接恢复。
     pub fn set_texture(&self, texture: Option<&gdk::Texture>) {
         let imp = self.imp();
-        if let (Some(pic), Some(stack)) = (imp.picture.get(), imp.stack.get()) {
-            pic.set_paintable(texture);
-            stack.set_visible_child_name(if texture.is_some() {
-                "image"
-            } else {
-                "fallback"
-            });
-            if imp.vertical_overscan_px.get() > 0 || imp.vertical_focal_point.get() != 0.5 {
-                self.queue_allocate();
+        let (Some((current, next)), Some(stack)) = (self.poster_slots(), imp.stack.get()) else {
+            return;
+        };
+        let crossfade = imp.picture_alt.get().is_some();
+        if let Some(texture) = texture {
+            if crossfade && current.paintable().as_ref() == Some(texture.upcast_ref()) {
+                return;
             }
+            next.set_paintable(Some(texture));
+            stack.set_visible_child(next);
+        } else {
+            stack.set_visible_child_name("fallback");
+            if !crossfade {
+                current.set_paintable(gdk::Paintable::NONE);
+            }
+        }
+        if crossfade {
+            // Unmapped stacks and disabled animations have no completion signal.
+            Self::release_hidden_pictures(stack);
+        }
+        if imp.vertical_overscan_px.get() > 0 || imp.vertical_focal_point.get() != 0.5 {
+            self.queue_allocate();
         }
     }
 
@@ -648,7 +730,9 @@ impl HesperArtworkFrame {
             // Hero 视频早于海报时保留最后一帧，直到海报到达或艺人解绑。
             if poster.paintable().is_none() && self.bottom_scrim_color().is_some() {
                 poster.set_paintable(Some(&video.current_image()));
+                imp.poster_inset.set(self.hero_inset());
             }
+            imp.motion_inset.take();
             let name = if poster.paintable().is_some() {
                 "image"
             } else {
@@ -671,7 +755,7 @@ impl HesperArtworkFrame {
         if self.showing_motion() {
             self.imp().motion.get()
         } else {
-            self.imp().picture.get()
+            self.poster_slots().map(|(current, _)| current)
         }
     }
 }
@@ -820,9 +904,8 @@ mod tests {
                 ctx.iteration(false);
             }
             frame.allocate(600, 320, -1, None);
-            let paintable = gtk::WidgetPaintable::new(Some(&frame));
             let snap = gtk::Snapshot::new();
-            paintable.snapshot(&snap, 600.0, 320.0);
+            win.snapshot_child(&frame, &snap);
             fn find_gradient_bounds(node: &gtk::gsk::RenderNode) -> Option<gtk::graphene::Rect> {
                 if let Some(grad) = node.downcast_ref::<gtk::gsk::LinearGradientNode>() {
                     return Some(grad.bounds());
@@ -858,6 +941,63 @@ mod tests {
                 "in-pass gradient must bleed 1px beyond artwork rect (-1,-1,602x322), got {grad_bounds:?}"
             );
             win.close();
+        });
+    }
+
+    #[test]
+    fn cinematic_masks_fade_vertically_without_cropping_the_whole_letterbox() {
+        crate::run_gtk_test(|| {
+            let frame = HesperArtworkFrame::new();
+            frame.set_transition_enabled(false);
+            frame.set_responsive_dimensions(32, 32, 32, 32, None);
+            frame.set_halign(gtk::Align::Fill);
+            frame.set_valign(gtk::Align::Fill);
+            frame.set_bottom_scrim_color(Some(gdk::RGBA::BLACK));
+            frame.set_vertical_focal_point(0.);
+            let host = gtk::Window::builder().child(&frame).build();
+            host.present();
+            for bar in [0, 28] {
+                let tex = image::RgbaImage::from_fn(192, 108, |_, y| {
+                    let v = if (bar..108 - bar).contains(&y) {
+                        255
+                    } else {
+                        0
+                    };
+                    image::Rgba([v, v, v, 255])
+                });
+                let texture = gdk::MemoryTexture::new(
+                    192,
+                    108,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &glib::Bytes::from_owned(tex.into_raw()),
+                    192 * 4,
+                );
+                frame.set_texture(Some(texture.upcast_ref()));
+                frame.set_poster_inset(Some(bar as f32 / 108.));
+                for blur in [None, Some(0.35)] {
+                    frame.set_video_blur(blur);
+                    frame.allocate(1180, 584, -1, None);
+                    let snap = gtk::Snapshot::new();
+                    host.snapshot_child(&frame, &snap);
+                    let texture = host.renderer().unwrap().render_texture(
+                        snap.to_node().unwrap(),
+                        Some(&gtk::graphene::Rect::new(0., 0., 1180., 584.)),
+                    );
+                    let mut data = vec![0; 1180 * 584 * 4];
+                    texture.download(&mut data, 1180 * 4);
+                    let sample = |x: usize, y: usize| data[(y * 1180 + x) * 4];
+                    let y = if bar > 0 { 365 } else { 460 };
+                    assert!((1..255).contains(&sample(590, y)));
+                    assert!(sample(590, y).abs_diff(sample(28, y)) <= 1);
+                    if bar > 0 {
+                        let full = frame.picture().unwrap().height();
+                        assert!((790..=930).contains(&full), "{full}");
+                        assert!(sample(590, 10) > 70 && sample(590, 300) > 70);
+                    }
+                    assert_eq!(sample(590, 583), 0);
+                }
+            }
+            host.close();
         });
     }
 }

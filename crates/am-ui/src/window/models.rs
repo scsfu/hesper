@@ -201,7 +201,6 @@ pub struct ArtistDetailViewModel {
     pub motion_focal_y_permille: Option<u16>,
     pub biography: Option<String>,
     pub latest_release: Option<ArtistLatestReleaseViewModel>,
-    pub library_albums: Vec<SearchResultItem>,
     pub top_songs: Vec<TrackListItem>,
     pub catalog_albums: Vec<SearchResultItem>,
     pub singles: Vec<SearchResultItem>,

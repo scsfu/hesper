@@ -591,6 +591,7 @@ pub fn render_lyrics_foreground(
         visible_indices,
         interlude_draw,
         hover_intensity,
+        None,
         depth_blur_enabled,
         blur_allowed,
         is_playing,
@@ -613,6 +614,7 @@ pub(crate) fn capture_lyrics_foreground(
     visible_indices: &[usize],
     interlude_draw: Option<(&InterludeDotsSnapshot, f32, f32)>,
     hover_intensity: f32,
+    pressed_line: Option<usize>,
     depth_blur_enabled: bool,
     blur_allowed: bool,
     is_playing: bool,
@@ -717,6 +719,7 @@ pub(crate) fn capture_lyrics_foreground(
                 engine.main_font_px,
                 has_duet,
                 hover_intensity,
+                pressed_line == Some(idx),
                 depth_blur_enabled,
                 blur_allowed,
                 is_playing,
@@ -846,6 +849,7 @@ fn capture_single_line_group(
     main_font_px: f32,
     has_duet: bool,
     hover_intensity: f32,
+    pressed: bool,
     depth_blur_enabled: bool,
     blur_allowed: bool,
     is_playing: bool,
@@ -905,7 +909,7 @@ fn capture_single_line_group(
         0.0
     };
     let anchor_y = leading + cached.main_center(main_font_px);
-    let track_logical = !is_unsynced && anim.hover_alpha > 0.004;
+    let track_logical = !is_unsynced && (pressed || anim.hover_alpha > 0.004);
     let mut logical_box = VerticalSpan::default();
 
     if (main_scale - 1.0).abs() > 1e-5 {
@@ -1066,7 +1070,11 @@ fn capture_single_line_group(
             visual_x.0,
             visual_x.1,
         );
-        let pill_color = scale_alpha(colors.hover_pill, anim.hover_alpha);
+        let pill_color = if pressed {
+            with_alpha(colors.hover_pill, 0.14)
+        } else {
+            scale_alpha(colors.hover_pill, anim.hover_alpha)
+        };
         let rounded = gsk::RoundedRect::from_rect(hover_rect, 14.0);
         let color = gsk::ColorNode::new(&pill_color, &hover_rect);
         Some(gsk::RoundedClipNode::new(color, &rounded).upcast())
@@ -1980,6 +1988,7 @@ mod tests {
                             engine.main_font_px,
                             false,
                             1.0,
+                            false,
                             true,
                             true,
                             true,
@@ -2165,6 +2174,7 @@ mod tests {
                             engine.main_font_px,
                             true,
                             1.0,
+                            false,
                             true,
                             true,
                             true,

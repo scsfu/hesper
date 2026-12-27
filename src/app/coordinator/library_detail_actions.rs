@@ -18,14 +18,9 @@ impl BackendCoordinator {
                     for (cid, kind) in fetched.collection_kinds {
                         self.lib_cache.collection_kinds.insert(cid, kind);
                     }
-                    for (aid, cid) in fetched.artist_catalog_ids {
-                        if let Some(cid) = &cid {
-                            self.lib_cache
-                                .artist_library_ids
-                                .insert(cid.clone(), aid.clone());
-                        }
-                        self.lib_cache.artist_catalog_ids.insert(aid, cid);
-                    }
+                    self.lib_cache
+                        .artist_catalog_ids
+                        .extend(fetched.artist_catalog_ids);
                     if lib_outcome.reset {
                         self.lib_cache.pages[tab_idx].reset_keep_in_flight();
                     }
@@ -885,11 +880,8 @@ impl BackendCoordinator {
         {
             self.lib_cache
                 .artist_catalog_ids
-                .insert(id.clone(), catalog_id.clone());
+                .insert(id, catalog_id.clone());
             if let Some(catalog_id) = catalog_id.as_ref() {
-                self.lib_cache
-                    .artist_library_ids
-                    .insert(catalog_id.clone(), id);
                 self.lib_cache.pending_artist_prefetch = Some(catalog_id.clone());
                 self.lib_cache.prefetch_selected_artist(
                     amp,

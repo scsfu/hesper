@@ -79,7 +79,8 @@ use track_table::{
     TRACK_TABLE_LIST_MARGIN_END, TRACK_TABLE_LIST_MARGIN_START, TrackTableLayout,
     album_track_number,
 };
-pub use widgets::{DescriptionRowLayout, OpticalTopAlignLayout, SymbolicAspectIcon};
+use widgets::CollectionTextLayout;
+pub use widgets::SymbolicAspectIcon;
 
 pub const ARTIST_BLUR_THUMBNAIL_PX: u32 = 96;
 pub const ARTIST_HERO_THUMBNAIL_PX: u32 = 1440;
@@ -409,7 +410,7 @@ mod imp {
         #[template_child]
         pub collection_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
-        pub collection_header: TemplateChild<gtk::Overlay>,
+        pub collection_stage: TemplateChild<gtk::Overlay>,
         #[template_child]
         pub collection_header_content: TemplateChild<gtk::Box>,
         #[template_child]
@@ -457,9 +458,7 @@ mod imp {
         #[template_child]
         pub collection_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub collection_empty_playlist: TemplateChild<gtk::Box>,
-        #[template_child]
-        pub collection_empty_guidance: TemplateChild<gtk::Label>,
+        pub collection_empty_playlist: TemplateChild<adw::StatusPage>,
         #[template_child]
         pub collection_tracks_list: TemplateChild<gtk::ListBox>,
         #[template_child]
@@ -478,6 +477,10 @@ mod imp {
         pub artist_scroll_shade: TemplateChild<gtk::Box>,
         #[template_child]
         pub artist_hero_controls: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_actions: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub artist_shelves: TemplateChild<gtk::Box>,
         #[template_child]
         pub artist_bio_btn: TemplateChild<gtk::Button>,
         #[template_child]
@@ -498,10 +501,6 @@ mod imp {
         pub artist_favorite_icon: TemplateChild<gtk::Image>,
         #[template_child]
         pub artist_more_btn: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub artist_library_albums_section: TemplateChild<gtk::Box>,
-        #[template_child]
-        pub artist_library_albums_grid: TemplateChild<CoverGrid>,
         #[template_child]
         pub artist_highlights: TemplateChild<gtk::Grid>,
         #[template_child]
@@ -859,7 +858,7 @@ mod imp {
                 collection_empty_status: Default::default(),
                 collection_sign_in_btn: Default::default(),
                 collection_scroll: Default::default(),
-                collection_header: Default::default(),
+                collection_stage: Default::default(),
                 collection_header_content: Default::default(),
                 collection_tint: Default::default(),
                 collection_info_scroll: Default::default(),
@@ -884,7 +883,6 @@ mod imp {
                 collection_queue_all_btn: Default::default(),
                 collection_more_btn: Default::default(),
                 collection_empty_playlist: Default::default(),
-                collection_empty_guidance: Default::default(),
                 collection_tracks_list: Default::default(),
                 collection_loading_spinner: Default::default(),
                 artist_stack: Default::default(),
@@ -894,6 +892,8 @@ mod imp {
                 artist_hero: Default::default(),
                 artist_scroll_shade: Default::default(),
                 artist_hero_controls: Default::default(),
+                artist_actions: Default::default(),
+                artist_shelves: Default::default(),
                 artist_bio_btn: Default::default(),
                 artist_artwork: Default::default(),
                 artist_blurred_artwork: Default::default(),
@@ -904,8 +904,6 @@ mod imp {
                 artist_favorite_btn: Default::default(),
                 artist_favorite_icon: Default::default(),
                 artist_more_btn: Default::default(),
-                artist_library_albums_section: Default::default(),
-                artist_library_albums_grid: Default::default(),
                 artist_highlights: Default::default(),
                 artist_latest_release_section: Default::default(),
                 artist_latest_card_box: Default::default(),
@@ -1070,6 +1068,7 @@ mod imp {
             CoverGrid::ensure_type();
             CoverRail::ensure_type();
             nav_row::NavRowBox::ensure_type();
+            widgets::WrappedRow::ensure_type();
             HesperPlayerBar::ensure_type();
             HesperLyricsPage::ensure_type();
             HesperSettingsPage::ensure_type();
@@ -1192,10 +1191,21 @@ impl HesperWindow {
             window.watch_thumbnail(frame);
         }
         imp.collection_artwork.set_fixed_size(224);
+        // Scroll overflowing credits at their measured ink height. The minimum
+        // of an ellipsized inline label may only be the dots.
+        if let Some(viewport) = imp
+            .collection_info_scroll
+            .child()
+            .and_downcast::<gtk::Viewport>()
+        {
+            viewport.set_vscroll_policy(gtk::ScrollablePolicy::Natural);
+        }
+        imp.collection_meta_column
+            .set_spacing(widgets::COLLECTION_INK_GAP);
         imp.collection_title_slot
-            .set_layout_manager(Some(OpticalTopAlignLayout::new()));
+            .set_layout_manager(Some(CollectionTextLayout::new(0)));
         imp.collection_description_row
-            .set_layout_manager(Some(DescriptionRowLayout::new(
+            .set_layout_manager(Some(CollectionTextLayout::new(
                 imp.collection_description_row.spacing(),
             )));
         let desc_click = gtk::GestureClick::new();
@@ -1239,14 +1249,8 @@ impl HesperWindow {
             widget.set_margin_start(TRACK_TABLE_DIVIDER_START_IN_ROW);
             widget.set_margin_end(TRACK_TABLE_DIVIDER_END_IN_ROW);
         }
-        imp.collection_header
-            .set_measure_overlay(&*imp.collection_header_content, true);
-        imp.collection_header
-            .connect_get_child_position(|overlay, _| {
-                let w = overlay.width();
-                let h = overlay.height();
-                (w > 0 && h > 0).then(|| gdk::Rectangle::new(0, 0, w, h))
-            });
+        imp.collection_stage
+            .set_measure_overlay(&*imp.collection_scroll, true);
         for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
             // Scroll already blends the two layers. Never fade either through its placeholder.
             artwork.set_transition_enabled(false);
@@ -2248,14 +2252,15 @@ impl HesperWindow {
                     return;
                 }
                 let Some(window) = weak.upgrade() else { return };
-                let Some((r, g, b)) = window.imp().collection_artwork_color.get() else {
-                    return;
-                };
-                let gradient = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, f64::from(height));
-                gradient.add_color_stop_rgba(0.0, r, g, b, 0.16);
-                gradient.add_color_stop_rgba(1.0, r, g, b, 0.0);
-                if context.set_source(&gradient).is_ok() {
-                    let _ = context.paint();
+                let imp = window.imp();
+                let color = imp.collection_artwork_color.get().or_else(|| {
+                    let tint = imp.global_palette.borrow().as_ref()?.surface_tint;
+                    Some((f64::from(tint.r), f64::from(tint.g), f64::from(tint.b)))
+                });
+                if let Some(rgb) = color
+                    && let Err(err) = collection::paint_collection_tint(context, height, rgb)
+                {
+                    tracing::warn!(%err, "Could not draw collection backdrop");
                 }
             });
         let weak = self.downgrade();
@@ -2303,7 +2308,7 @@ impl HesperWindow {
                 window.open_entity_context_menu_for_widget(btn, target);
             }
         });
-        self.attach_right_click_menu(&*imp.collection_header, move |win, rect| {
+        self.attach_right_click_menu(&*imp.collection_header_content, move |win, rect| {
             if let Some(target) = win.current_collection_context_target() {
                 win.open_entity_context_menu_at(rect, target);
             }

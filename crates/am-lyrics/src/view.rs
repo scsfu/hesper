@@ -335,6 +335,16 @@ mod imp {
     }
 
     impl WidgetImpl for LyricsView {
+        fn state_flags_changed(&self, previous: &gtk::StateFlags) {
+            self.parent_state_flags_changed(previous);
+            // Paused lyrics retain their foreground even when GTK repaints the widget.
+            if self.hovered_line.get().is_some()
+                && (*previous ^ self.obj().state_flags()).contains(gtk::StateFlags::ACTIVE)
+            {
+                self.obj().queue_foreground();
+            }
+        }
+
         fn map(&self) {
             self.foreground_dirty.set(true);
             self.parent_map();
@@ -655,6 +665,9 @@ mod imp {
                     &visible_buf,
                     interlude_draw,
                     self.hover_intensity.get(),
+                    self.hovered_line
+                        .get()
+                        .filter(|_| widget.state_flags().contains(gtk::StateFlags::ACTIVE)),
                     depth_blur_enabled,
                     blur_allowed,
                     self.is_playing.get(),
@@ -1834,6 +1847,42 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(depth(&view).radii, expected, "hover progress {progress}");
             }
+        });
+    }
+
+    #[test]
+    fn paused_lyric_line_paints_press_and_restores_hover_on_release() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 2000);
+            view.set_external_blend_mode(true);
+            let imp = view.imp();
+            let y = imp.engine.borrow().anims[1].pos_y.position() + 20.0;
+            view.handle_pointer_motion(Some(y));
+            imp.hover_intensity.set(1.0);
+            imp.engine.borrow_mut().anims[1].hover_alpha = 1.0;
+            let coverage = || {
+                let snap = gtk::Snapshot::new();
+                imp.snapshot(&snap);
+                let mut mask = gtk::cairo::ImageSurface::create(
+                    gtk::cairo::Format::A8,
+                    view.width(),
+                    view.height(),
+                )
+                .unwrap();
+                snap.to_node()
+                    .unwrap()
+                    .draw(&gtk::cairo::Context::new(&mask).unwrap());
+                mask.data()
+                    .unwrap()
+                    .iter()
+                    .map(|&a| u64::from(a))
+                    .sum::<u64>()
+            };
+            let hover = coverage();
+            view.set_state_flags(gtk::StateFlags::ACTIVE, false);
+            assert!(coverage() > hover);
+            view.unset_state_flags(gtk::StateFlags::ACTIVE);
+            assert_eq!(coverage(), hover);
         });
     }
 

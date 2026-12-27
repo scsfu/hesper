@@ -1,10 +1,32 @@
 use super::*;
 
-// Keep the row's natural height and the button's hit area. The ink offset
-// depends on each string's accents, descenders and fallback fonts.
-fn centered_label(label: &gtk::Label) -> gtk::Box {
+// A viewport-sized fade stays continuous under the header and every track,
+// regardless of pagination. At 14% opacity a plain A8 ramp only has 36 steps.
+// Repeat a four-pixel ordered dither horizontally to break up those bands.
+pub(super) fn paint_collection_tint(
+    context: &gtk::cairo::Context,
+    height: i32,
+    (r, g, b): (f64, f64, f64),
+) -> Result<(), gtk::cairo::Error> {
+    use gtk::cairo::{Extend, Format, ImageSurface, SurfacePattern};
+    const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    let mut alpha = Vec::with_capacity(height as usize * 4);
+    for y in 0..height {
+        let t = (f64::from(y) + 0.5) / f64::from(height);
+        let value = 255.0 * 0.14 * (1.0 - t * t * (3.0 - 2.0 * t));
+        alpha.extend(BAYER[y as usize % 4].map(|v| (value + (f64::from(v) + 0.5) / 16.0) as u8));
+    }
+    let mask = ImageSurface::create_for_data(alpha, Format::A8, 4, height, 4)?;
+    let pattern = SurfacePattern::create(&mask);
+    pattern.set_extend(Extend::Repeat);
+    context.set_source_rgb(r, g, b);
+    context.mask(&pattern)
+}
+
+fn collection_text_slot(label: &gtk::Label) -> gtk::Box {
     let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    slot.set_layout_manager(Some(glib::Object::new::<OpticalCenterLayout>()));
+    slot.set_valign(gtk::Align::Center);
+    slot.set_layout_manager(Some(CollectionTextLayout::new(0)));
     slot.append(label);
     slot
 }
@@ -121,7 +143,7 @@ impl HesperWindow {
                     .valign(gtk::Align::Center)
                     .build();
                 sep.add_css_class("hesper-collection-meta-sep");
-                cell.append(&centered_label(&sep));
+                cell.append(&collection_text_slot(&sep));
             }
             flow.insert(&cell, -1);
             if let Some(child) = cell.parent().and_downcast::<gtk::FlowBoxChild>() {
@@ -137,7 +159,7 @@ impl HesperWindow {
                 .valign(gtk::Align::Center)
                 .build();
             lbl.add_css_class("hesper-collection-meta-item");
-            append_entry(centered_label(&lbl).upcast_ref(), item_idx);
+            append_entry(collection_text_slot(&lbl).upcast_ref(), item_idx);
             item_idx += 1;
         }
 
@@ -155,7 +177,8 @@ impl HesperWindow {
                 .single_line_mode(true)
                 .valign(gtk::Align::Center)
                 .build();
-            item.append(&centered_label(&label));
+            item.append(&label);
+            item.set_layout_manager(Some(CollectionTextLayout::new(item.spacing())));
 
             append_entry(item.upcast_ref(), item_idx);
             item_idx += 1;
@@ -216,6 +239,11 @@ impl HesperWindow {
         if width <= 0 {
             return;
         }
+        // GTK coalesces equal height requests across a range of widths.
+        // Ink height can increase inside that range when a wrap moves a
+        // descender to the next line. Remeasure at the actual viewport width.
+        imp.collection_title_slot.queue_resize();
+        imp.collection_description_row.queue_resize();
         let height = imp.collection_artwork.height_request();
         for (title_lines, desc_lines) in [(2, 2), (2, 1), (1, 2), (1, 1)] {
             imp.collection_title_label.set_lines(title_lines);
@@ -226,7 +254,8 @@ impl HesperWindow {
         }
         let overflow = column.measure(gtk::Orientation::Vertical, width).1 - height;
         let rows = info.measure(gtk::Orientation::Vertical, width).1;
-        info.set_max_content_height((rows - overflow).max(1));
+        // The viewport includes the same hover insets removed by its CSS margins.
+        info.set_max_content_height((rows - overflow).max(1) + info.min_content_height());
         info.set_vscrollbar_policy(gtk::PolicyType::Automatic);
     }
 
@@ -454,7 +483,7 @@ impl HesperWindow {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         let button = gtk::Button::builder()
-            .child(&centered_label(&label))
+            .child(&collection_text_slot(&label))
             .focus_on_click(false)
             .css_classes(["flat", "hesper-album-artist"])
             .tooltip_text(title)
@@ -468,7 +497,7 @@ impl HesperWindow {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         row.append(&button);
         if !separator.is_empty() {
-            row.append(&centered_label(&gtk::Label::new(Some(separator))));
+            row.append(&collection_text_slot(&gtk::Label::new(Some(separator))));
         }
         let links = &self.imp().collection_artist_links;
         links.insert(&row, -1);
@@ -702,8 +731,13 @@ impl HesperWindow {
         let has_tracks = !col.tracks.is_empty();
         imp.collection_empty_playlist
             .set_visible(!has_tracks && col.album.is_none() && !is_fav_playlist);
-        imp.collection_empty_guidance
-            .set_visible(col.can_edit != Some(false));
+        if imp.collection_empty_playlist.get_visible() {
+            imp.collection_empty_playlist.set_description(
+                (col.can_edit != Some(false)).then(|| {
+                    am_core::tr("Right-click a song or album and choose “Add to Playlist”.")
+                }),
+            );
+        }
         imp.collection_play_all_btn.set_sensitive(has_tracks);
         imp.collection_shuffle_btn.set_sensitive(has_tracks);
         imp.collection_queue_all_btn.set_sensitive(has_tracks);

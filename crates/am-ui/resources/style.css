@@ -599,14 +599,16 @@ row.hesper-library-artist-row {
   font-weight: 500;
 }
 
-row.hesper-library-artist-row:hover {
-  background-color: alpha(currentColor, 0.06);
-}
-
 row.hesper-library-artist-row:selected,
 row.hesper-library-artist-row:selected:hover {
   background-color: var(--hesper-secondary-container);
   color: var(--hesper-on-secondary-container);
+}
+
+.hesper-nav-list > row:selected:active,
+row.hesper-library-artist-row:selected:active {
+  background-color: mix(var(--hesper-secondary-container), var(--hesper-on-secondary-container), 0.12);
+  transition: none;
 }
 
 .hesper-library-artist-avatar {
@@ -781,8 +783,21 @@ button.hesper-cover-card.hesper-cover-card-wide-composite {
   border-radius: 26px;
 }
 
-button.hesper-cover-card:hover {
+/* GTK propagates pointer state to the hit box around sibling buttons.
+ * Paint one layer without introducing a gesture that claims their clicks. */
+button.hesper-cover-card:hover,
+.hesper-search-hit:hover,
+row.hesper-library-artist-row:hover,
+.hesper-collection-description-row.is-expandable:hover {
   background-color: alpha(currentColor, 0.06);
+}
+
+button.hesper-cover-card:active,
+.hesper-search-hit:active,
+row.hesper-library-artist-row:active,
+.hesper-collection-description-row.is-expandable:active {
+  background-color: alpha(currentColor, 0.12);
+  transition: none;
 }
 
 button.hesper-cover-card:active,
@@ -846,10 +861,10 @@ button.hesper-category-card:focus:not(:focus-visible) {
   letter-spacing: -0.02em;
 }
 
-/* Keep artist button padding inside the scroll viewport. The matching
- * 8px inset on collection_info_rows aligns the metadata with the title. */
+/* Keep the artist hover target inside the scroll viewport. Matching
+ * insets on collection_info_rows leave the measured ink positions intact. */
 .hesper-collection-info {
-  margin-left: -8px;
+  margin: -4px 0 -4px -8px;
 }
 
 flowbox.hesper-album-artist-links {
@@ -861,9 +876,11 @@ button.hesper-album-artist {
   font-size: 16px;
   font-weight: 600;
   line-height: 1.2;
-  padding: 1px 8px;
+  padding: 4px 8px;
+  margin-top: -4px;
+  margin-bottom: -4px;
   border-radius: 6px;
-  min-height: 20px;
+  min-height: 0;
   min-width: 0;
 }
 
@@ -994,10 +1011,6 @@ flowbox.hesper-collection-metadata-flow > flowboxchild {
   transition: background-color 140ms ease;
 }
 
-.hesper-collection-description-row.is-expandable:hover {
-  background-color: alpha(currentColor, 0.06);
-}
-
 .hesper-collection-description {
   font-size: 13px;
   font-weight: 400;
@@ -1045,6 +1058,12 @@ button.hesper-full-lyrics:hover label {
   text-decoration-line: underline;
 }
 
+.hesper-collection-surface,
+.hesper-collection-surface > viewport,
+.hesper-collection-surface .hesper-track-table {
+  background: transparent;
+}
+
 .hesper-artist-surface,
 .hesper-artist-surface > viewport,
 .hesper-artist-surface > viewport > box,
@@ -1087,10 +1106,6 @@ button.hesper-full-lyrics:hover label {
   box-shadow: 0 6px 18px alpha(black, 0.22);
 }
 
-.hesper-artist-hero.is-cinematic {
-  background-image: linear-gradient(to bottom, var(--hesper-secondary-container) 64%, var(--hesper-surface) 100%);
-}
-
 .hesper-artist-scroll-shade {
   border: none;
   outline: none;
@@ -1120,6 +1135,21 @@ button.hesper-full-lyrics:hover label {
   text-shadow: 0 2px 12px alpha(#000, 0.72);
   font-size: 44px;
   font-weight: 800;
+}
+
+.hesper-artist-hero.is-avatar .hesper-artist-title {
+  font-size: 42px;
+  font-weight: 600;
+}
+
+.hesper-artist-hero.is-avatar button.hesper-artist-play {
+  min-width: 56px;
+  min-height: 56px;
+}
+
+.hesper-artist-hero.is-avatar button.hesper-artist-secondary {
+  min-width: 36px;
+  min-height: 36px;
 }
 
 button.hesper-artist-play {
@@ -1178,6 +1208,20 @@ button.hesper-artist-latest-link,
 button.hesper-artist-top-songs-heading {
   padding: 0;
   border: none;
+}
+
+button.hesper-artist-latest-link {
+  transition: opacity 140ms ease;
+}
+
+button.hesper-artist-latest-link:hover {
+  opacity: 0.88;
+}
+
+button.hesper-artist-latest-link:active,
+button.hesper-search-play:active {
+  opacity: 0.68;
+  transition: none;
 }
 
 button.hesper-artist-top-songs-heading:hover {
@@ -3161,6 +3205,12 @@ label.hesper-preview-badge {
 
 .hesper-category-card-rim {
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  transition: background-color 140ms ease;
+}
+
+/* Keep the category gutter transparent. */
+button.hesper-category-card:hover .hesper-category-card-rim {
+  background-color: alpha(white, 0.08);
 }
 
 .hesper-light .hesper-category-card-rim {
@@ -3187,10 +3237,12 @@ button.hesper-search-heading {
   border-radius: 14px;
   background: transparent;
   box-shadow: none;
+  transition: background-color 140ms ease;
 }
 
 button.hesper-search-open,
-button.hesper-search-open:hover {
+button.hesper-search-open:hover,
+button.hesper-search-open:active {
   padding: 0;
   margin: 0;
   border: none;
@@ -3218,10 +3270,6 @@ button.hesper-search-open:hover {
 
 .hesper-search-hit .hesper-track-row-playback {
   border-radius: 10px;
-}
-
-.hesper-search-hit:hover {
-  background-color: alpha(currentColor, 0.095);
 }
 
 .hesper-search-avatar {

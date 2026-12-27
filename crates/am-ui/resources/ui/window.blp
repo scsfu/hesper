@@ -1593,27 +1593,24 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                             Gtk.StackPage {
                               name: "loaded";
-                              child: Gtk.ScrolledWindow collection_scroll {
-                                vexpand: true;
-                                hscrollbar-policy: never;
-                                styles ["hesper-main-scroll"]
+                              child: Gtk.Overlay collection_stage {
+                                Gtk.DrawingArea collection_tint {
+                                  can-target: false;
+                                }
 
-                                Gtk.Box {
-                                  orientation: vertical;
-                                  spacing: 16;
-                                  margin-bottom: 24;
+                                [overlay]
+                                Gtk.ScrolledWindow collection_scroll {
+                                  vexpand: true;
+                                  hscrollbar-policy: never;
+                                  styles ["hesper-main-scroll", "hesper-collection-surface"]
 
-                                  Gtk.Overlay collection_header {
-                                    vexpand: false;
-                                    overflow: hidden;
+                                  Gtk.Box {
+                                    orientation: vertical;
+                                    spacing: 16;
+                                    margin-bottom: 24;
 
-                                    Gtk.DrawingArea collection_tint {
-                                      can-target: false;
-                                      hexpand: true;
-                                    }
-
-                                    [overlay]
                                     Gtk.Box collection_header_content {
+                                      vexpand: false;
                                       orientation: vertical;
                                       spacing: 8;
                                       margin-top: 64;
@@ -1632,10 +1629,9 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                         Gtk.Box collection_meta_column {
                                           orientation: vertical;
-                                          spacing: 6;
                                           hexpand: true;
 
-                                          Gtk.Box collection_title_slot {
+                                          $HesperCollectionWrappedRow collection_title_slot {
                                             hexpand: true;
                                             valign: start;
 
@@ -1656,21 +1652,25 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           Gtk.ScrolledWindow collection_info_scroll {
                                             hscrollbar-policy: never;
                                             vscrollbar-policy: external;
-                                            min-content-height: 0;
+                                            // Keep both 4px edges inside the scroll viewport.
+                                            min-content-height: 8;
                                             overlay-scrolling: true;
                                             propagate-natural-height: true;
                                             styles ["hesper-collection-info"]
 
                                             Gtk.Box collection_info_rows {
                                               orientation: vertical;
-                                              spacing: 6;
+                                              spacing: bind collection_meta_column.spacing;
                                               margin-start: 8;
+                                              margin-top: 4;
+                                              margin-bottom: 4;
 
                                               Gtk.FlowBox collection_artist_links {
                                                 visible: false;
                                                 selection-mode: none;
                                                 min-children-per-line: 1;
                                                 max-children-per-line: 30;
+                                                row-spacing: bind collection_meta_column.spacing as <uint>;
                                                 halign: start;
                                                 styles ["hesper-album-artist-links"]
                                               }
@@ -1689,7 +1689,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                                 selection-mode: none;
                                                 homogeneous: false;
                                                 column-spacing: 0;
-                                                row-spacing: 3;
+                                                row-spacing: bind collection_meta_column.spacing as <uint>;
                                                 min-children-per-line: 1;
                                                 max-children-per-line: 12;
                                                 halign: start;
@@ -1698,7 +1698,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             }
                                           }
 
-                                          Gtk.Box collection_description_row {
+                                          $HesperCollectionWrappedRow collection_description_row {
                                             orientation: horizontal;
                                             spacing: 6;
                                             visible: false;
@@ -1808,62 +1808,56 @@ template $HesperWindow: Adw.ApplicationWindow {
                                         }
                                       }
                                     }
-                                  }
 
-                                  Gtk.Box {
-                                    orientation: vertical;
-                                    spacing: 0;
-                                    margin-start: 12;
-                                    margin-end: 24;
-
-                                    Gtk.Box collection_empty_playlist {
-                                      visible: false;
-                                      orientation: vertical;
-                                      spacing: 6;
-                                      halign: center;
-                                      valign: center;
-                                      vexpand: true;
-                                      margin-top: 24;
-                                      margin-bottom: 24;
-
-                                      Gtk.Label {
-                                        label: "Empty Playlist";
-                                        styles ["heading", "dim-label"]
-                                      }
-
-                                      Gtk.Label collection_empty_guidance {
-                                        label: "Right-click a song or album and choose “Add to Playlist”.";
-                                        wrap: true;
-                                        justify: center;
-                                        styles ["dim-label"]
-                                      }
-                                    }
-
-                                    Gtk.ListBox collection_tracks_list {
-                                      selection-mode: none;
-                                      styles ["hesper-track-table"]
-                                    }
-
-                                    Gtk.Box collection_footer {
+                                    Gtk.Box {
                                       orientation: vertical;
                                       spacing: 0;
-                                      margin-top: 16;
+                                      margin-start: 12;
+                                      margin-end: 24;
 
-                                      Gtk.Label collection_footer_meta {
-                                        visible: false;
-                                        xalign: 0.0;
-                                        wrap: true;
-                                        wrap-mode: word_char;
-                                        styles ["dim-label", "hesper-collection-footer-line"]
+                                      Adw.Clamp {
+                                        visible: bind collection_empty_playlist.visible;
+                                        vexpand: true;
+                                        // 460px of text, plus the table gutters and compact page padding.
+                                        maximum-size: 520;
+                                        tightening-threshold: 400;
+                                        unit: px;
+
+                                        child: Adw.StatusPage collection_empty_playlist {
+                                          visible: false;
+                                          vexpand: true;
+                                          title: "Empty Playlist";
+                                          styles ["compact"]
+                                        };
                                       }
 
-                                      Gtk.Button collection_complete_btn {
-                                        label: "Show Complete Album";
-                                        halign: start;
-                                        margin-top: 12;
-                                        visible: false;
-                                        focus-on-click: false;
-                                        styles ["flat", "hesper-complete-album"]
+                                      Gtk.ListBox collection_tracks_list {
+                                        selection-mode: none;
+                                        styles ["hesper-track-table"]
+                                      }
+
+                                      Gtk.Box collection_footer {
+                                        visible: bind collection_empty_playlist.visible inverted;
+                                        orientation: vertical;
+                                        spacing: 0;
+                                        margin-top: 16;
+
+                                        Gtk.Label collection_footer_meta {
+                                          visible: false;
+                                          xalign: 0.0;
+                                          wrap: true;
+                                          wrap-mode: word_char;
+                                          styles ["dim-label", "hesper-collection-footer-line"]
+                                        }
+
+                                        Gtk.Button collection_complete_btn {
+                                          label: "Show Complete Album";
+                                          halign: start;
+                                          margin-top: 12;
+                                          visible: false;
+                                          focus-on-click: false;
+                                          styles ["flat", "hesper-complete-album"]
+                                        }
                                       }
                                     }
                                   }
@@ -1999,7 +1993,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           }
                                         }
 
-                                        Gtk.Box {
+                                        Gtk.Box artist_actions {
                                           spacing: 14;
                                           halign: center;
 
@@ -2042,7 +2036,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                     }
 
-                                    Gtk.Box {
+                                    Gtk.Box artist_shelves {
                                       orientation: vertical;
                                       spacing: 24;
                                       margin-top: 18;
@@ -2199,20 +2193,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             styles ["hesper-artist-top-songs"]
                                           }
                                         }
-                                      }
-
-                                      Gtk.Box artist_library_albums_section {
-                                        orientation: vertical;
-                                        spacing: 8;
-                                        visible: false;
-
-                                        Gtk.Label {
-                                          label: "In Your Library";
-                                          xalign: 0.0;
-                                          styles ["title-3"]
-                                        }
-
-                                        $HesperCoverGrid artist_library_albums_grid {}
                                       }
 
                                       Gtk.Box artist_catalog_albums_section {

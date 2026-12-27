@@ -140,7 +140,7 @@ pub struct ArtistSongPage {
     pub next: Option<String>,
 }
 
-/// 艺人详情页完整数据（兼顾个人资料库专辑与目录热门单曲/专辑/单曲）。
+/// 艺人目录详情及最新发行的入库状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtistDetail {
     pub id: String,
@@ -156,7 +156,6 @@ pub struct ArtistDetail {
     pub motion_focal_y_permille: Option<u16>,
     pub biography: Option<String>,
     pub latest_release: Option<ArtistLatestRelease>,
-    pub library_albums: Vec<CatalogCollectionSummary>,
     pub top_songs: Vec<CatalogSong>,
     pub catalog_albums: Vec<CatalogCollectionSummary>,
     pub singles: Vec<CatalogCollectionSummary>,
@@ -1429,7 +1428,29 @@ impl<S: SecretStorage> AmpClient<S> {
         )
     }
 
-    /// 获取艺人资料库专辑和目录详情分区。
+    async fn resolve_artist_for_detail(
+        &self,
+        library_artist_id: Option<&str>,
+        catalog_artist_id: Option<&str>,
+    ) -> Result<(String, Option<String>), AmpError> {
+        if let Some(id) = catalog_artist_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Ok((id.to_owned(), None));
+        }
+        let id = library_artist_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| AmpError::NotFound("Artist".to_owned()))?;
+        let (artist, _) = self.fetch_library_artist(id).await?;
+        let catalog_id = artist
+            .catalog_id
+            .ok_or_else(|| AmpError::NotFound(id.to_owned()))?;
+        Ok((catalog_id, Some(artist.name)))
+    }
+
+    /// 获取艺人目录详情与最新发行的入库状态。
     pub async fn fetch_artist_detail(
         &self,
         storefront: &str,
@@ -1437,50 +1458,12 @@ impl<S: SecretStorage> AmpClient<S> {
         catalog_artist_id: Option<&str>,
     ) -> Result<ArtistDetail, AmpError> {
         let sf = normalize_storefront(storefront);
-        let library_artist_id = library_artist_id.map(str::trim).filter(|s| !s.is_empty());
-        let mut cat_id = catalog_artist_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit()))
-            .map(ToOwned::to_owned);
-        let mut fallback_name = None;
-        if cat_id.is_none()
-            && let Some(lid) = library_artist_id
-        {
-            let (artist, _) = self.fetch_library_artist(lid).await?;
-            fallback_name = Some(artist.name);
-            cat_id = artist.catalog_id;
-        }
-        let cid = cat_id
-            .ok_or_else(|| AmpError::NotFound(library_artist_id.unwrap_or("Artist").to_owned()))?;
-        let cat_url = self.catalog_artist_detail_url(sf, &cid);
-        let (cat_json, library_albums) =
-            tokio::join!(self.get_json_with_auth(&cat_url, false), async {
-                let mapped_library_id = if library_artist_id.is_none()
-                    && self
-                        .auth
-                        .media_user_token()
-                        .await
-                        .is_ok_and(|token| token.is_some())
-                {
-                    self.fetch_library_catalog_mapping(
-                        LibraryResource::Artists,
-                        std::slice::from_ref(&cid),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|mut mapping| mapping.remove(&cid))
-                } else {
-                    None
-                };
-                match library_artist_id.or(mapped_library_id.as_deref()) {
-                    Some(id) => self
-                        .fetch_library_artist_albums(sf, id, 100)
-                        .await
-                        .unwrap_or_default(),
-                    None => Vec::new(),
-                }
-            });
-        let mut detail = parse_catalog_artist_detail_json(&cat_json?, &cid, library_albums)?;
+        let (id, fallback_name) = self
+            .resolve_artist_for_detail(library_artist_id, catalog_artist_id)
+            .await?;
+        let url = self.catalog_artist_detail_url(sf, &id);
+        let catalog = self.get_json_with_auth(&url, false).await?;
+        let mut detail = parse_catalog_artist_detail_json(&catalog, &id)?;
         if let Some(release) = detail.latest_release.as_mut() {
             release.in_library = self.catalog_album_is_in_library(&release.album.id).await;
         }
@@ -4456,7 +4439,6 @@ pub fn parse_library_artists_page_json(
 pub fn parse_catalog_artist_detail_json(
     v: &Value,
     fallback_id: &str,
-    library_albums: Vec<CatalogCollectionSummary>,
 ) -> Result<ArtistDetail, AmpError> {
     let raw = v
         .pointer("/data/0")
@@ -4599,7 +4581,6 @@ pub fn parse_catalog_artist_detail_json(
         motion_focal_y_permille,
         biography,
         latest_release,
-        library_albums,
         top_songs,
         catalog_albums: albums("full-albums"),
         singles: albums("singles"),
@@ -7027,8 +7008,7 @@ track_gr128.m3u8
                 "motionArtistSquare1x1": {"video": "square"}
             }
         }}]});
-        let parse =
-            |payload: &Value| parse_catalog_artist_detail_json(payload, "123", vec![]).unwrap();
+        let parse = |payload: &Value| parse_catalog_artist_detail_json(payload, "123").unwrap();
         let movie = parse(&payload);
         assert_eq!(
             movie.artwork_url.as_deref(),
@@ -7068,7 +7048,7 @@ track_gr128.m3u8
                 "originalFlowcaseBrick": {"url": "https://example.org/promo.jpg", "width": 1778, "height": 600}
             }
         }}]});
-        let artist = parse_catalog_artist_detail_json(&payload, "504189", vec![]).unwrap();
+        let artist = parse_catalog_artist_detail_json(&payload, "504189").unwrap();
         assert!(artist.avatar_only);
         assert_eq!(
             artist.artwork_url.as_deref(),
@@ -7085,12 +7065,12 @@ track_gr128.m3u8
                 "motionArtistSquare1x1": {"video": "square", "previewFrame": {"focalPoint": {"y": 0.8}}}
             }
         }}]});
-        let artist = parse_catalog_artist_detail_json(&payload, "123", vec![]).unwrap();
+        let artist = parse_catalog_artist_detail_json(&payload, "123").unwrap();
         assert_eq!(artist.artwork_focal_y_permille, Some(210));
         assert_eq!(artist.motion_focal_y_permille, None);
         payload["data"][0]["attributes"]["editorialVideo"]["motionArtistWide16x9"]["previewFrame"]
             ["focalPoint"] = serde_json::json!({"y": 360});
-        let artist = parse_catalog_artist_detail_json(&payload, "123", vec![]).unwrap();
+        let artist = parse_catalog_artist_detail_json(&payload, "123").unwrap();
         assert_eq!(artist.motion_focal_y_permille, Some(400));
     }
 
@@ -7118,7 +7098,7 @@ track_gr128.m3u8
             album.album.unwrap().motion_artwork_url.as_deref(),
             Some("https://example.com/square.m3u8")
         );
-        let artist = parse_catalog_artist_detail_json(&payload, "123", vec![]).unwrap();
+        let artist = parse_catalog_artist_detail_json(&payload, "123").unwrap();
         assert_eq!(
             artist.artwork_url.as_deref(),
             Some("https://example.com/hero/1440x720.jpg")
@@ -8933,8 +8913,7 @@ track_gr128.m3u8
             }"#,
         )
         .unwrap();
-        let detail =
-            parse_catalog_artist_detail_json(&detail_json, "555", vec![]).expect("artist detail");
+        let detail = parse_catalog_artist_detail_json(&detail_json, "555").expect("artist detail");
         assert_eq!(detail.top_songs.len(), 1);
         assert_eq!(detail.top_songs[0].track_number, Some(5));
         assert_eq!(detail.top_songs[0].release_year.as_deref(), Some("2020"));

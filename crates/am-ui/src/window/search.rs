@@ -1022,6 +1022,66 @@ mod tests {
     }
 
     #[test]
+    fn top_hits_paint_distinct_hover_and_press_in_both_grids() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperTopHitFeedbackTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(am_core::AtomicClockStore::new()));
+            let imp = win.imp();
+            win.navigate_to(SidebarPage::Search);
+            win.show_search_overview(overview());
+            let shelf = imp.search_results_cards_box.first_child().unwrap();
+            let check = |grid: gtk::Widget| {
+                grid.parent()
+                    .and_downcast::<gtk::Box>()
+                    .unwrap()
+                    .remove(&grid);
+                let idle = grid.first_child().unwrap();
+                let hovered = idle.next_sibling().unwrap();
+                let pressed = hovered.next_sibling().unwrap();
+                hovered.set_state_flags(gtk::StateFlags::PRELIGHT, false);
+                pressed.set_state_flags(gtk::StateFlags::PRELIGHT | gtk::StateFlags::ACTIVE, false);
+                let host = gtk::Window::builder().child(&grid).build();
+                host.add_css_class("hesper-window");
+                host.present();
+                grid.allocate(1120, 760, -1, None);
+                // Sample the card's top padding, outside artwork, text and menu buttons.
+                let alpha = |hit: &gtk::Widget| {
+                    let bounds = hit.compute_bounds(&grid).unwrap();
+                    let snap = gtk::Snapshot::new();
+                    grid.snapshot_child(hit, &snap);
+                    let mut mask =
+                        gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, 1, 1).unwrap();
+                    {
+                        let cr = gtk::cairo::Context::new(&mask).unwrap();
+                        cr.translate(
+                            -f64::from(bounds.center().x()),
+                            -f64::from(bounds.y() + 4.0),
+                        );
+                        snap.to_node().unwrap().draw(&cr);
+                    }
+                    mask.data().unwrap()[0]
+                };
+                let levels = [alpha(&idle), alpha(&hovered), alpha(&pressed)];
+                host.close();
+                assert!(levels[0] < levels[1] && levels[1] < levels[2], "{levels:?}");
+            };
+            check(shelf.last_child().unwrap());
+            shelf
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            check(imp.search_section_body.first_child().unwrap());
+            win.close();
+        });
+    }
+
+    #[test]
     fn search_actions_fade_per_hit_and_keep_song_menus_visible() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
