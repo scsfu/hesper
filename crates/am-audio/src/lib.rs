@@ -26,7 +26,7 @@ pub use decoder::{
 };
 pub use live_hls::{LiveHlsReader, LiveHlsSource, LiveSegmentDecryptor};
 pub use live_metadata::LiveMetadata;
-pub use motion::{MotionFrame, decode_motion};
+pub use motion::{MotionDecoders, MotionFrame, decode_motion, motion_decoders};
 pub use pipewire_engine::{
     DecoderTrackSource, InteractiveTrackControl, LocalPlaybackEngine, OpenDecoderFn,
     PlayLocalOutcome, TrackEndReason, TrackPlaybackReport,

@@ -473,7 +473,7 @@ pub(super) enum BackendAction {
     SetLongTitleScroll(bool),
     SetLyricsShowTranslations(bool),
     #[cfg(feature = "online")]
-    LoadMotion(am_ui::window::MotionRequest),
+    LoadMotion(super::artwork::MotionJob),
     RequestArtworkThumbnail {
         url: String,
         target_px: u32,

@@ -1,12 +1,59 @@
 //! 只从内存中的完整 MP4 / fMP4 软解动态封面。与音频时钟、输出设备无关。
 
 use std::io::Cursor;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use ffmpeg::{Error, Packet, Rational, Rescale, codec, format, frame, media, software};
 use ffmpeg_next as ffmpeg;
+
+/// 本机 FFmpeg 可用于动态封面的软件解码器。选档和实际打开流共用同一白名单。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MotionDecoders {
+    pub av1: bool,
+    pub vp9: bool,
+    pub hevc: bool,
+    pub h264: bool,
+}
+
+// FFmpeg 的原生 "av1" 需要硬件加速，不能直接输出给 RGBA 软件转换器。
+const SOFTWARE_DECODERS: &[(codec::Id, &str)] = &[
+    (codec::Id::AV1, "libdav1d"),
+    (codec::Id::AV1, "libaom-av1"),
+    (codec::Id::VP9, "vp9"),
+    (codec::Id::VP9, "libvpx-vp9"),
+    (codec::Id::HEVC, "hevc"),
+    (codec::Id::H264, "h264"),
+];
+
+fn motion_decoder(id: codec::Id) -> Option<ffmpeg::Codec> {
+    SOFTWARE_DECODERS
+        .iter()
+        .filter(|(codec, _)| *codec == id)
+        .find_map(|(_, name)| ffmpeg::decoder::find_by_name(name))
+}
+
+pub fn motion_decoders() -> MotionDecoders {
+    if crate::FFMPEG_INIT.is_err() {
+        return MotionDecoders::default();
+    }
+    MotionDecoders {
+        av1: motion_decoder(codec::Id::AV1).is_some(),
+        vp9: motion_decoder(codec::Id::VP9).is_some(),
+        hevc: motion_decoder(codec::Id::HEVC).is_some(),
+        h264: motion_decoder(codec::Id::H264).is_some(),
+    }
+}
+
+// Cursor 需要 AsRef<[u8]>。只克隆共享句柄，预热、播放和循环都不复制压缩数据。
+struct MotionBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for MotionBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 /// GTK 直接接收 RGBA8（行尾可能有对齐填充），按跨循环的单调时间展示。
 pub struct MotionFrame {
@@ -71,12 +118,12 @@ impl Timeline {
 
 /// 阻塞解码。调用方通过有界队列施加背压，取消时关闭接收端使 emit 返回 false。
 pub fn decode_motion(
-    bytes: Vec<u8>,
+    bytes: impl Into<Arc<Vec<u8>>>,
     cancel: Arc<AtomicBool>,
     mut emit: impl FnMut(MotionFrame) -> bool,
 ) -> Result<(), Error> {
     (*crate::FFMPEG_INIT)?;
-    let bytes: Arc<[u8]> = bytes.into();
+    let bytes = bytes.into();
     let mut base = Duration::ZERO;
     while !cancel.load(Ordering::Acquire) {
         // 复用压缩数据，每轮从头解析，不依赖 fMP4 的索引或对 0 秒 seek 的支持。
@@ -93,16 +140,23 @@ pub fn decode_motion(
 }
 
 fn decode_once(
-    bytes: Arc<[u8]>,
+    bytes: Arc<Vec<u8>>,
     cancel: &Arc<AtomicBool>,
     base: Duration,
     emit: &mut impl FnMut(MotionFrame) -> bool,
 ) -> Result<Option<Duration>, Error> {
-    let io = format::context::StreamIo::from_read_seek(Cursor::new(bytes))?;
+    static WHITELIST: LazyLock<String> = LazyLock::new(|| {
+        SOFTWARE_DECODERS
+            .iter()
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let io = format::context::StreamIo::from_read_seek(Cursor::new(MotionBytes(bytes)))?;
     let interrupt = cancel.clone();
     let mut options = ffmpeg::Dictionary::new();
     options.set("format_whitelist", "mov");
-    options.set("codec_whitelist", "h264");
+    options.set("codec_whitelist", &WHITELIST);
     let mut input = format::input_from_stream_with_interrupt(
         io,
         Some("artwork.mp4"),
@@ -118,15 +172,15 @@ fn decode_once(
         .ok_or(Error::StreamNotFound)?;
     let index = stream.index();
     let time_base = stream.time_base();
-    if stream.parameters().id() != codec::Id::H264 || time_base.0 <= 0 || time_base.1 <= 0 {
+    if time_base.0 <= 0 || time_base.1 <= 0 {
         return Err(Error::InvalidData);
     }
+    let codec = motion_decoder(stream.parameters().id()).ok_or(Error::DecoderNotFound)?;
     let mut timeline = Timeline::new(time_base, stream.avg_frame_rate());
     let mut context = codec::Context::from_parameters(stream.parameters())?.decoder();
     context.set_packet_time_base(time_base);
     context.set_threading(ffmpeg::threading::Config::count(1));
-    let h264 = ffmpeg::decoder::find_by_name("h264").ok_or(Error::DecoderNotFound)?;
-    let mut decoder = context.open_as(h264)?.video()?;
+    let mut decoder = context.open_as(codec)?.video()?;
     let (width, height) = (decoder.width(), decoder.height());
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 4096 * 2160 {
         return Err(Error::InvalidData);
@@ -201,7 +255,7 @@ mod tests {
         assert_eq!(clock.loop_length().unwrap(), Duration::from_millis(130));
     }
 
-    fn synthesize_offset_fmp4() -> Vec<u8> {
+    fn synthesize_fmp4(encoder: &str) -> Vec<u8> {
         // 仅测试时用本机 FFmpeg 合成 5 帧，无网络、无外部视频素材。
         let output = std::process::Command::new("ffmpeg")
             .args([
@@ -214,7 +268,7 @@ mod tests {
                 "-frames:v",
                 "5",
                 "-c:v",
-                "libx264",
+                encoder,
                 "-bf",
                 "2",
                 "-threads",
@@ -234,12 +288,43 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let mut bytes = output.stdout;
+        output.stdout
+    }
+
+    fn synthesize_offset_fmp4() -> Vec<u8> {
+        let mut bytes = synthesize_fmp4("libx264");
         let tfdt = bytes.windows(4).position(|tag| tag == b"tfdt").unwrap();
         assert_eq!(bytes[tfdt + 4], 1);
         // tfdt = 9.96s，叠加两帧的 composition offset 后首帧 PTS = 10.04s。
         bytes[tfdt + 8..tfdt + 16].copy_from_slice(&9960_u64.to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn available_motion_decoders_play_shared_fragmented_mp4() {
+        let supported = motion_decoders();
+        assert!(supported.h264);
+        assert!(motion_decoder(codec::Id::MPEG4).is_none());
+        for (enabled, encoder) in [
+            (supported.hevc, "libx265"),
+            (supported.vp9, "libvpx-vp9"),
+            (supported.av1, "libaom-av1"),
+        ] {
+            // FFmpeg 可以只编译解码器，缺编码器时无法在本机合成该格式的夹具。
+            if !enabled || ffmpeg::encoder::find_by_name(encoder).is_none() {
+                continue;
+            }
+            let bytes = Arc::new(synthesize_fmp4(encoder));
+            let mut frames = 0;
+            decode_motion(bytes, Arc::new(AtomicBool::new(false)), |frame| {
+                assert_eq!((frame.width, frame.height), (32, 32));
+                assert_eq!(frame.rgba.len(), frame.stride * 32);
+                frames += 1;
+                frames < 5
+            })
+            .unwrap_or_else(|err| panic!("{encoder}: {err}"));
+            assert_eq!(frames, 5, "{encoder}");
+        }
     }
 
     #[test]

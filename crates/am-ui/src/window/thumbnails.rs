@@ -237,7 +237,7 @@ impl HesperWindow {
 
     // Coalesce map, layout and scroll notifications. Wait for GTK to apply
     // both scroll transforms before checking the nested viewport bounds.
-    fn queue_thumbnail_refresh(&self) {
+    pub(super) fn queue_thumbnail_refresh(&self) {
         let thumbs = &self.imp().thumbnails;
         if let Some(clock) = thumbs.clock.upgrade()
             && !thumbs.queued.replace(true)
