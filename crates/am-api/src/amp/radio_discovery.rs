@@ -27,6 +27,25 @@ fn numeric_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Keep the public AMP slug if possible. A queue's live: prefix, private
+/// resource IDs and arbitrary URL components must never enter a shared link.
+pub fn station_link(storefront: &str, id: &str, raw: Option<&str>) -> Option<String> {
+    if let Some(url) = raw.and_then(music_url) {
+        return Some(url);
+    }
+    let id = am_core::live_station_id(id).unwrap_or(id);
+    let sf = normalize_storefront(storefront);
+    let public_id = numeric_id(id)
+        || id.strip_prefix("ra.").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        });
+    (public_id && sf.len() == 2 && sf.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| format!("https://music.apple.com/{sf}/station/{id}"))
+}
+
 pub(super) fn media_kind(node: &Value, resource: &str, id: &str) -> Option<DiscoveryItemKind> {
     let attrs = &node["attributes"];
     let raw = non_empty_str(attrs.get("url"));
@@ -125,6 +144,7 @@ pub(super) fn links(node: &Value, hero: bool) -> impl Iterator<Item = DiscoveryI
             };
             Some(DiscoveryItem {
                 badge: non_empty_str(attrs.get("designBadge")).map(str::to_owned),
+                station_url: None,
                 id,
                 kind,
                 title: title.to_owned(),
@@ -143,7 +163,7 @@ impl<S: SecretStorage> AmpClient<S> {
         &self,
         storefront: &str,
         id: &str,
-    ) -> Result<Vec<DiscoveryShelf>, AmpError> {
+    ) -> Result<RadioPageData, AmpError> {
         self.fetch_radio_collection(storefront, "rooms", id).await
     }
 
@@ -151,7 +171,7 @@ impl<S: SecretStorage> AmpClient<S> {
         &self,
         storefront: &str,
         id: &str,
-    ) -> Result<Vec<DiscoveryShelf>, AmpError> {
+    ) -> Result<RadioPageData, AmpError> {
         self.fetch_radio_collection(storefront, "multirooms", id)
             .await
     }
@@ -161,14 +181,14 @@ impl<S: SecretStorage> AmpClient<S> {
         storefront: &str,
         resource: &str,
         id: &str,
-    ) -> Result<Vec<DiscoveryShelf>, AmpError> {
+    ) -> Result<RadioPageData, AmpError> {
         if !numeric_id(id) {
             return Err(AmpError::Parse("无效的广播分类 ID".into()));
         }
         let sf = normalize_storefront(storefront);
         let lang = amp_locale_tag();
         let url = format!(
-            "{}/v1/editorial/{sf}/{resource}/{id}?art[url]=c,f&extend=editorialArtwork&format[resources]=map&include[stations]=events,radio-show&omit[resource:artists]=autos&l={lang}&platform=web",
+            "{}/v1/editorial/{sf}/{resource}/{id}?art[url]=c,f&extend=editorialArtwork,uber&format[resources]=map&include[stations]=events,radio-show&omit[resource:artists]=autos&l={lang}&platform=web",
             self.base_url
         );
         let json = self.get_json_with_auth(&url, false).await?;
@@ -176,10 +196,52 @@ impl<S: SecretStorage> AmpClient<S> {
     }
 }
 
+fn banner_url(attrs: &Value) -> Option<String> {
+    [
+        "/uber/masterArt",
+        "/editorialArtwork/subscriptionHero",
+        "/editorialArtwork/superHeroWide",
+        "/editorialArtwork/storeFlowcase",
+        "/artwork",
+    ]
+    .into_iter()
+    .filter_map(|path| attrs.pointer(path))
+    .filter(|art| artwork_obj_is_wide(art))
+    .find_map(|art| format_artwork_url_wh(non_empty_str(art.get("url"))?, 1200, 300))
+}
+
+fn read_header(page: &mut RadioPageData, attrs: &Value) {
+    if page.hero_artwork_url.is_none() {
+        page.hero_artwork_url = banner_url(attrs);
+    }
+    if page.description.is_none() {
+        page.description = ["standard", "short"].into_iter().find_map(|key| {
+            attrs["editorialNotes"][key]
+                .as_str()
+                .and_then(clean_editorial_text)
+        });
+    }
+}
+
+pub(super) fn parse_curator_grouping(root: &Value, id: &str) -> RadioPageData {
+    let mut page = RadioPageData {
+        shelves: parse_editorial_groupings_map_json(root, true),
+        ..Default::default()
+    };
+    read_header(
+        &mut page,
+        &root["resources"]["apple-curators"][id]["attributes"],
+    );
+    if let Some(raw) = root.pointer("/data/0") {
+        read_header(&mut page, &resolve_map_node(root, raw)["attributes"]);
+    }
+    page
+}
+
 // A room owns its contents directly. A multiroom orders its shelves through
 // children, whose order can differ from the keys in the resources map.
-fn parse_radio_collection(root: &Value) -> Vec<DiscoveryShelf> {
-    let mut shelves = Vec::new();
+fn parse_radio_collection(root: &Value) -> RadioPageData {
+    let mut page = RadioPageData::default();
     let mut seen = HashSet::new();
     for raw in root["data"].as_array().into_iter().flatten() {
         let node = resolve_map_node(root, raw);
@@ -190,20 +252,22 @@ fn parse_radio_collection(root: &Value) -> Vec<DiscoveryShelf> {
                 .map_or(&[][..], Vec::as_slice),
             _ => continue,
         };
+        read_header(&mut page, &node["attributes"]);
         for child in children {
+            let element = resolve_map_node(root, child);
+            let attrs = &element["attributes"];
+            // In CN the multiroom introduction is an editorial text element,
+            // not an editorialNotes field on the multiroom itself.
+            let kind = &attrs["editorialElementKind"];
+            if page.description.is_none() && (kind == "404" || kind == 404) {
+                page.description = attrs["description"].as_str().and_then(clean_editorial_text);
+            }
             if let Some(id) = non_empty_str(child.get("id")) {
-                collect_editorial_element(
-                    root,
-                    id,
-                    resolve_map_node(root, child),
-                    true,
-                    &mut seen,
-                    &mut shelves,
-                );
+                collect_editorial_element(root, id, element, true, &mut seen, &mut page.shelves);
             }
         }
     }
-    shelves
+    page
 }
 
 pub(super) fn supplement_live(shelves: &mut Vec<DiscoveryShelf>, stations: Vec<SearchMedia>) {
@@ -212,6 +276,7 @@ pub(super) fn supplement_live(shelves: &mut Vec<DiscoveryShelf>, stations: Vec<S
         .filter(|s| s.is_live)
         .map(|s| DiscoveryItem {
             badge: None,
+            station_url: s.url,
             id: s.id,
             kind: DiscoveryItemKind::LiveStation,
             title: s.title,
@@ -268,7 +333,8 @@ mod tests {
                     ]}}
                 },
                 "stations":{"ra.live":{"type":"stations","id":"ra.live","attributes":{
-                    "isLive":true,"mediaKind":"audio","playParams":{"format":"stream","hasDrm":true}
+                    "isLive":true,"mediaKind":"audio","playParams":{"format":"stream","hasDrm":true},
+                    "url":"https://music.apple.com/cn/station/example-live/ra.live"
                 }}}
             }
         });
@@ -278,6 +344,10 @@ mod tests {
             ["live", "shows", "explore"]
         );
         assert_eq!(shelves[0].items[0].kind, DiscoveryItemKind::LiveStation);
+        assert_eq!(
+            shelves[0].items[0].station_url.as_deref(),
+            Some("https://music.apple.com/cn/station/example-live/ra.live")
+        );
         assert_eq!(shelves[1].items[0].title, "Example Show");
         assert_eq!(
             shelves[1].items[0].kind,
@@ -314,9 +384,9 @@ mod tests {
             }}}}
         });
         for (expected, remove) in [
-            ("wide", "superHeroWide"),
-            ("hero", "subscriptionHero"),
             ("flow", "storeFlowcase"),
+            ("hero", "subscriptionHero"),
+            ("wide", "superHeroWide"),
             ("tile", "artwork"),
         ] {
             let page =
@@ -368,12 +438,18 @@ mod tests {
                 {"type":"music-videos","id":"video"}
             ]}}}},
             "stations":{
-                "ra.a":{"attributes":{"name":"A","isLive":false,"playParams":{"format":"tracks"}}},
+                "ra.a":{"attributes":{"name":"A","isLive":false,"playParams":{"format":"tracks"},"url":"https://music.apple.com/cn/station/pop/ra.a?ref=test"}},
                 "ra.b":{"attributes":{"name":"B","isLive":false,"playParams":{"format":"tracks"}}}
             }
         }});
-        let shelves = parse_radio_collection(&root);
+        let page = parse_radio_collection(&root);
+        assert!(page.hero_artwork_url.is_none() && page.description.is_none());
+        let shelves = page.shelves;
         assert_eq!(shelves.len(), 1);
+        assert_eq!(
+            shelves[0].items[1].station_url.as_deref(),
+            Some("https://music.apple.com/cn/station/pop/ra.a")
+        );
         assert_eq!(shelves[0].title, "Pop");
         assert_eq!(
             shelves[0]
@@ -392,6 +468,59 @@ mod tests {
     }
 
     #[test]
+    fn radio_header_prefers_page_metadata_and_uses_the_intro_only_as_a_fallback() {
+        let mut root = json!({"data":[{"type":"multirooms","id":"1"}],"resources":{
+            "multirooms":{"1":{"attributes":{
+                "editorialArtwork":{"subscriptionHero":{"width":4320,"height":1080,"url":"https://example.org/banner/{w}x{h}{c}.{f}"}},
+                "editorialNotes":{"standard":"<p>First &amp; second</p>","short":"Short"}
+            },"relationships":{"children":{"data":[{"type":"editorial-elements","id":"intro"}]}}}},
+            "editorial-elements":{"intro":{"attributes":{"editorialElementKind":"404","description":"<p>Introduction</p>"}}}
+        }});
+        let page = parse_radio_collection(&root);
+        assert_eq!(
+            page.hero_artwork_url.as_deref(),
+            Some("https://example.org/banner/1200x300bb.jpg")
+        );
+        assert_eq!(page.description.as_deref(), Some("First & second"));
+        root["resources"]["multirooms"]["1"]["attributes"]["editorialNotes"]["standard"] =
+            json!("  ");
+        assert_eq!(
+            parse_radio_collection(&root).description.as_deref(),
+            Some("Short")
+        );
+        root["resources"]["multirooms"]["1"]["attributes"] = json!({
+            "uber":{"masterArt":{"width":4320,"height":1080,"url":"https://example.org/show/{w}x{h}{c}.{f}"}}
+        });
+        let page = parse_radio_collection(&root);
+        assert_eq!(
+            page.hero_artwork_url.as_deref(),
+            Some("https://example.org/show/1200x300bb.jpg")
+        );
+        assert_eq!(page.description.as_deref(), Some("Introduction"));
+        assert!(page.shelves.is_empty());
+    }
+
+    #[test]
+    fn curator_header_uses_only_the_requested_curator() {
+        let root = json!({"data":[{"type":"groupings","id":"g"}],"resources":{
+            "apple-curators":{
+                "1":{"attributes":{"editorialNotes":{"standard":"Unrelated host"}}},
+                "2":{"attributes":{
+                    "editorialNotes":{"short":"Host"},
+                    "editorialArtwork":{"superHeroWide":{"width":4320,"height":1800,"url":"https://example.org/host/{w}x{h}{c}.{f}"}}
+                }}
+            }
+        }});
+        let page = parse_curator_grouping(&root, "2");
+        assert_eq!(page.description.as_deref(), Some("Host"));
+        assert_eq!(
+            page.hero_artwork_url.as_deref(),
+            Some("https://example.org/host/1200x300bb.jpg")
+        );
+        assert!(parse_curator_grouping(&root, "3").description.is_none());
+    }
+
+    #[test]
     fn multiroom_orders_episode_and_playlist_shelves_and_filters_video() {
         let root = json!({"data":[{"type":"multirooms","id":"1"}],"resources":{
             "multirooms":{"1":{"relationships":{"children":{"data":[
@@ -407,7 +536,7 @@ mod tests {
                 ]}}}
             }
         }});
-        let shelves = parse_radio_collection(&root);
+        let shelves = parse_radio_collection(&root).shelves;
         assert_eq!(
             shelves.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
             ["Episodes", "Playlists"]
@@ -422,6 +551,31 @@ mod tests {
             DiscoveryItemKind::Browse(BrowseCategoryTarget::Curator("3".into()))
         );
         assert_eq!(shelves[1].items[0].kind, DiscoveryItemKind::Playlist);
+    }
+
+    #[test]
+    fn public_station_links_use_the_canonical_amp_url_or_a_safe_catalog_id() {
+        let canonical = "https://music.apple.com/us/station/sample/ra.demo";
+        assert_eq!(
+            station_link("cn", "ra.demo", Some(canonical)).as_deref(),
+            Some(canonical)
+        );
+        for raw in [
+            None,
+            Some("https://music.apple.com.invalid/us/station/ra.2"),
+        ] {
+            assert_eq!(
+                station_link("cn", &am_core::live_track_id("ra.1"), raw).as_deref(),
+                Some("https://music.apple.com/cn/station/ra.1")
+            );
+        }
+        assert_eq!(
+            station_link("jp", "123", None).as_deref(),
+            Some("https://music.apple.com/jp/station/123")
+        );
+        for id in ["ra.", "ra.a/../b", "ra.a?ref=x", "i.private", ""] {
+            assert!(station_link("us", id, None).is_none());
+        }
     }
 
     #[test]
@@ -451,7 +605,7 @@ mod tests {
     #[test]
     fn fm_supplement_keeps_only_live_audio_and_follows_the_hero() {
         let results = search::parse_search_results_json(&json!({"results":{"station":{"data":[
-            {"id":"ra.fm","type":"stations","attributes":{"name":"FM","isLive":true,"playParams":{"format":"stream"}}},
+            {"id":"ra.fm","type":"stations","attributes":{"name":"FM","isLive":true,"playParams":{"format":"stream"},"url":"https://music.apple.com/cn/station/fm/ra.fm"}},
             {"id":"ra.video","type":"stations","attributes":{"name":"Video","isLive":true,"mediaKind":"video","playParams":{"format":"stream"}}},
             {"id":"ra.mix","type":"stations","attributes":{"name":"Mix","isLive":false,"playParams":{"format":"tracks"}}}
         ]}}}),false,0,25).unwrap();
@@ -466,5 +620,9 @@ mod tests {
         assert_eq!(shelves[1].items.len(), 1);
         assert_eq!(shelves[1].items[0].id, "ra.fm");
         assert_eq!(shelves[1].items[0].kind, DiscoveryItemKind::LiveStation);
+        assert_eq!(
+            shelves[1].items[0].station_url.as_deref(),
+            Some("https://music.apple.com/cn/station/fm/ra.fm")
+        );
     }
 }

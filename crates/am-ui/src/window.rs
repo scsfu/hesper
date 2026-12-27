@@ -47,7 +47,7 @@ mod library_pagination;
 mod models;
 pub use models::*;
 mod motion;
-pub use motion::{MotionRequest, MotionSource, MotionVideoFrame, motion_bucket};
+pub use motion::{ArtistVideoCrop, MotionRequest, MotionSource, MotionVideoFrame, motion_bucket};
 mod nav_row;
 mod queue_drag;
 mod queue_row;
@@ -83,8 +83,8 @@ pub use widgets::{DescriptionRowLayout, OpticalTopAlignLayout, SymbolicAspectIco
 
 pub const ARTIST_BLUR_THUMBNAIL_PX: u32 = 96;
 pub const ARTIST_HERO_THUMBNAIL_PX: u32 = 1440;
-/// 艺人 Hero 封面默认偏上裁剪锚点（Apple Music 肖像构图约 0.21，避免人像头部被切掉）。
-const ARTIST_HERO_DEFAULT_FOCAL_Y: f32 = 0.21;
+/// 海报与动态视频没有各自的官方焦点时均居中裁剪。
+const ARTIST_HERO_DEFAULT_FOCAL_Y: f32 = 0.5;
 const ARTIST_LATEST_COVER_PX: i32 = 156;
 const ARTIST_HERO_MIN_HEIGHT: i32 = 240;
 /// Navigation (docked or overlaid) and the library artist list use the same logical width.
@@ -3021,76 +3021,60 @@ impl HesperWindow {
 
     fn sync_sidebar_selection(&self, page: &SidebarPage) {
         let imp = self.imp();
-        let clear = |list: &gtk::ListBox| {
-            // GTK 不会因为 selectable 变为 false 自动清除已选行。
-            if let Some(row) = list.selected_row() {
-                list.unselect_all();
-                row.set_selectable(false);
-            }
-        };
-        clear(&imp.nav_footer_list);
         if *page != SidebarPage::Settings && imp.nav_settings_row.has_focus() {
             gtk::prelude::GtkWindowExt::set_focus(self, None::<&gtk::Widget>);
         }
-        if matches!(
-            page,
-            SidebarPage::Collection | SidebarPage::Artist | SidebarPage::ArtistTopSongs
-        ) {
-            return;
-        }
-        for lb in [
+        let target = match page {
+            SidebarPage::Search => Some(imp.nav_search_row.get()),
+            SidebarPage::Home => Some(imp.nav_home_row.get()),
+            SidebarPage::New => Some(imp.nav_new_row.get()),
+            SidebarPage::Radio => Some(imp.nav_radio_row.get()),
+            SidebarPage::LibraryRecentlyAdded => Some(imp.nav_library_recently_added_row.get()),
+            SidebarPage::LibraryArtists => Some(imp.nav_library_artists_row.get()),
+            SidebarPage::LibraryAlbums => Some(imp.nav_library_albums_row.get()),
+            SidebarPage::LibrarySongs => Some(imp.nav_library_songs_row.get()),
+            SidebarPage::LibraryMadeForYou => Some(imp.nav_library_made_for_you_row.get()),
+            SidebarPage::PlaylistsAll => Some(imp.nav_playlists_all_row.get()),
+            SidebarPage::PlaylistsFavorites => Some(imp.nav_playlists_favorites_row.get()),
+            SidebarPage::UserPlaylist(pid) => {
+                let target_name = format!("user_playlist:{pid}");
+                (0..)
+                    .map_while(|i| imp.nav_playlists_user_list.row_at_index(i))
+                    .find(|row| row.widget_name() == target_name)
+            }
+            SidebarPage::Settings => Some(imp.nav_settings_row.get()),
+            SidebarPage::BrowseDrilldown => None,
+            SidebarPage::Collection | SidebarPage::Artist | SidebarPage::ArtistTopSongs => {
+                // Detail views retain the browsing selection, never Settings.
+                if let Some(row) = imp.nav_footer_list.selected_row() {
+                    imp.nav_footer_list.unselect_all();
+                    row.set_selectable(false);
+                }
+                return;
+            }
+        };
+        // An unchanged selection must survive refreshes without a transient
+        // unselected state (and two row-selected notifications).
+        for list in [
+            &imp.nav_footer_list,
             &imp.nav_discovery_list,
             &imp.nav_library_list,
             &imp.nav_playlists_static_list,
             &imp.nav_playlists_user_list,
         ] {
-            clear(lb);
+            if let Some(row) = list.selected_row()
+                && Some(&row) != target.as_ref()
+            {
+                list.unselect_all();
+                row.set_selectable(false);
+            }
         }
-        let select = |list: &gtk::ListBox, row: &gtk::ListBoxRow| {
+        if let Some(row) = target
+            && !row.is_selected()
+            && let Some(list) = row.parent().and_downcast::<gtk::ListBox>()
+        {
             row.set_selectable(true);
-            list.select_row(Some(row));
-        };
-        match page {
-            SidebarPage::Search => select(&imp.nav_discovery_list, &imp.nav_search_row),
-            SidebarPage::Home => select(&imp.nav_discovery_list, &imp.nav_home_row),
-            SidebarPage::New => select(&imp.nav_discovery_list, &imp.nav_new_row),
-            SidebarPage::Radio => select(&imp.nav_discovery_list, &imp.nav_radio_row),
-            SidebarPage::LibraryRecentlyAdded => {
-                select(&imp.nav_library_list, &imp.nav_library_recently_added_row)
-            }
-            SidebarPage::LibraryArtists => {
-                select(&imp.nav_library_list, &imp.nav_library_artists_row)
-            }
-            SidebarPage::LibraryAlbums => {
-                select(&imp.nav_library_list, &imp.nav_library_albums_row)
-            }
-            SidebarPage::LibrarySongs => select(&imp.nav_library_list, &imp.nav_library_songs_row),
-            SidebarPage::LibraryMadeForYou => {
-                select(&imp.nav_library_list, &imp.nav_library_made_for_you_row)
-            }
-            SidebarPage::PlaylistsAll => {
-                select(&imp.nav_playlists_static_list, &imp.nav_playlists_all_row)
-            }
-            SidebarPage::PlaylistsFavorites => select(
-                &imp.nav_playlists_static_list,
-                &imp.nav_playlists_favorites_row,
-            ),
-            SidebarPage::UserPlaylist(pid) => {
-                let target_name = format!("user_playlist:{pid}");
-                let mut idx = 0i32;
-                while let Some(row) = imp.nav_playlists_user_list.row_at_index(idx) {
-                    if row.widget_name() == target_name {
-                        select(&imp.nav_playlists_user_list, &row);
-                        break;
-                    }
-                    idx += 1;
-                }
-            }
-            SidebarPage::Settings => select(&imp.nav_footer_list, &imp.nav_settings_row),
-            SidebarPage::Collection
-            | SidebarPage::Artist
-            | SidebarPage::ArtistTopSongs
-            | SidebarPage::BrowseDrilldown => {}
+            list.select_row(Some(&row));
         }
     }
 

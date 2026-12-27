@@ -26,6 +26,7 @@ mod search;
 pub use credits::{CreditArtist, CreditGroup, SongCredits};
 pub use live_radio::LiveRadioAsset;
 use live_radio::is_live_station;
+pub use radio_discovery::station_link;
 pub use search::{CatalogSearchResults, SearchMedia, SearchSection};
 
 pub type HttpClient = Client;
@@ -143,8 +144,9 @@ pub struct ArtistDetail {
     pub genre: String,
     pub artwork_url: Option<String>,
     pub motion_artwork_url: Option<String>,
-    /// 艺人 Hero 图竖向裁剪焦点（千分比 `0..=1000`；元数据未提供时 UI 默认采用偏上焦点防切头）。
+    /// 海报与所选视频预览帧分别提供竖向焦点（千分比 `0..=1000`），缺省时各自居中。
     pub artwork_focal_y_permille: Option<u16>,
+    pub motion_focal_y_permille: Option<u16>,
     pub biography: Option<String>,
     pub latest_release: Option<ArtistLatestRelease>,
     pub library_albums: Vec<CatalogCollectionSummary>,
@@ -240,6 +242,7 @@ pub enum DiscoveryItemKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryItem {
     pub badge: Option<String>,
+    pub station_url: Option<String>,
     pub id: String,
     pub kind: DiscoveryItemKind,
     pub title: String,
@@ -294,6 +297,8 @@ pub struct NewPageData {
 /// 广播（直播与点播电台）页面聚合数据。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RadioPageData {
+    pub hero_artwork_url: Option<String>,
+    pub description: Option<String>,
     pub shelves: Vec<DiscoveryShelf>,
 }
 
@@ -1034,7 +1039,7 @@ impl<S: SecretStorage> AmpClient<S> {
         &self,
         storefront: &str,
         curator_id: &str,
-    ) -> Result<Vec<DiscoveryShelf>, AmpError> {
+    ) -> Result<RadioPageData, AmpError> {
         let sf = normalize_storefront(storefront);
         let lang = amp_locale_tag();
         let url = format!(
@@ -1043,7 +1048,7 @@ impl<S: SecretStorage> AmpClient<S> {
         );
         let json = self.get_json_with_auth(&url, false).await?;
         // Radio show curators also contain episode stations and related hosts.
-        Ok(parse_editorial_groupings_map_json(&json, true))
+        Ok(radio_discovery::parse_curator_grouping(&json, curator_id))
     }
 
     /// Search 分类卡片下钻（Apple Curator 多货架优先，无分组时平滑回退到推荐歌单列表）。
@@ -1051,22 +1056,25 @@ impl<S: SecretStorage> AmpClient<S> {
         &self,
         storefront: &str,
         curator_id: &str,
-    ) -> Result<Vec<DiscoveryShelf>, AmpError> {
-        if let Ok(shelves) = self.fetch_curator_grouping(storefront, curator_id).await
-            && !shelves.is_empty()
-        {
-            return Ok(shelves);
+    ) -> Result<RadioPageData, AmpError> {
+        let mut page = self
+            .fetch_curator_grouping(storefront, curator_id)
+            .await
+            .unwrap_or_default();
+        if !page.shelves.is_empty() {
+            return Ok(page);
         }
         let pls = self
             .fetch_curator_playlists(storefront, curator_id, 25)
             .await?;
         if pls.is_empty() {
-            return Ok(Vec::new());
+            return Ok(page);
         }
         let items = pls
             .into_iter()
             .map(|p| DiscoveryItem {
                 badge: None,
+                station_url: None,
                 id: p.id,
                 kind: DiscoveryItemKind::Playlist,
                 title: p.name,
@@ -1078,13 +1086,14 @@ impl<S: SecretStorage> AmpClient<S> {
                 is_library: false,
             })
             .collect();
-        Ok(vec![DiscoveryShelf {
+        page.shelves.push(DiscoveryShelf {
             id: format!("curator-{curator_id}"),
             title: "Curated Playlists".to_string(),
             is_hero: false,
             is_wide_hero: false,
             items,
-        }])
+        });
+        Ok(page)
     }
 
     /// 拉取编辑分类分组详情（`/v1/editorial/{sf}/groupings/{id}`，自动跳过音乐视频分组）。
@@ -4499,9 +4508,13 @@ pub fn parse_catalog_artist_detail_json(
     });
 
     let editorial_video = attrs.and_then(|attrs| attrs.get("editorialVideo"));
-    let motion_artwork_url = editorial_video
-        .and_then(|video| extract_editorial_video(video, MotionArtworkSlot::ArtistTall))
-        .map(|asset| asset.video_hls_url);
+    let motion = editorial_video
+        .and_then(|video| extract_editorial_video(video, MotionArtworkSlot::ArtistTall));
+    let motion_focal_y_permille = motion.as_ref().and_then(|asset| {
+        let variant = editorial_video?.get(&asset.variant_key)?;
+        extract_artwork_focal_y_permille(variant.get("previewFrame")?)
+    });
+    let motion_artwork_url = motion.map(|asset| asset.video_hls_url);
     if motion_artwork_url.is_none() {
         tracing::debug!(
             artist_id = %id,
@@ -4518,6 +4531,7 @@ pub fn parse_catalog_artist_detail_json(
         artwork_url,
         motion_artwork_url,
         artwork_focal_y_permille,
+        motion_focal_y_permille,
         biography,
         latest_release,
         library_albums,
@@ -4686,6 +4700,15 @@ fn extract_item_artwork_url(root: &Value, item: &Value, size_px: u32) -> Option<
         .map(|c| resolve_map_node(root, c));
     let catalog_attrs = catalog_node.and_then(|c| c.get("attributes"));
 
+    // A library album can expose a square editorial montage as its own
+    // artwork (e.g. Positions). Prefer the linked release's standard cover
+    // for these assets, preserving custom and offline-only library covers.
+    if item["type"] == "library-albums"
+        && non_empty_str(item.pointer("/attributes/artwork/url"))
+            .is_some_and(|url| url.contains("/image/thumb/Features"))
+    {
+        return extract_square_artwork_url(catalog_attrs, attrs, size_px);
+    }
     extract_square_artwork_url(attrs, catalog_attrs, size_px)
 }
 
@@ -4712,10 +4735,12 @@ fn extract_hero_item_artwork_url(root: &Value, item: &Value) -> (Option<String>,
 }
 
 fn wide_artwork_url(attrs: Option<&Value>, catalog_attrs: Option<&Value>) -> Option<String> {
+    // storeFlowcase matches the 68:39 tile. Without it, the web radio carousel
+    // uses the subscriptionHero crop even when superHeroWide is also present.
     [
-        "/editorialArtwork/superHeroWide",
-        "/editorialArtwork/subscriptionHero",
         "/editorialArtwork/storeFlowcase",
+        "/editorialArtwork/subscriptionHero",
+        "/editorialArtwork/superHeroWide",
         "/editorialArtwork/subscriptionCover",
         "/artwork",
     ]
@@ -5013,6 +5038,11 @@ fn parse_discovery_item(
         let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
         return Some(DiscoveryItem {
             badge: None,
+            station_url: if kind == DiscoveryItemKind::Station {
+                non_empty_str(attrs.get("url")).and_then(radio_discovery::music_url)
+            } else {
+                None
+            },
             id,
             kind,
             title: non_empty_str(attrs.get("name"))?.to_owned(),
@@ -5050,6 +5080,7 @@ fn parse_discovery_item(
             let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
                 badge: None,
+                station_url: non_empty_str(attrs.get("url")).and_then(radio_discovery::music_url),
                 id,
                 kind: if live {
                     DiscoveryItemKind::LiveStation
@@ -5081,6 +5112,7 @@ fn parse_discovery_item(
             let artwork_url = art_opt.or_else(|| song.artwork_url.clone());
             Some(DiscoveryItem {
                 badge: None,
+                station_url: None,
                 id: song.id.clone(),
                 kind: DiscoveryItemKind::Song,
                 title,
@@ -5107,6 +5139,7 @@ fn parse_discovery_item(
             let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
                 badge: None,
+                station_url: None,
                 id,
                 kind: DiscoveryItemKind::Album,
                 title,
@@ -5135,6 +5168,7 @@ fn parse_discovery_item(
             let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
                 badge: None,
+                station_url: None,
                 id,
                 kind: DiscoveryItemKind::Playlist,
                 title,
@@ -5163,6 +5197,7 @@ fn parse_discovery_item(
             let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
             Some(DiscoveryItem {
                 badge: None,
+                station_url: None,
                 id,
                 kind: DiscoveryItemKind::Artist,
                 title,
@@ -5667,7 +5702,10 @@ pub fn dedup_editorial_radio_shelves(editorial_shelves: Vec<DiscoveryShelf>) -> 
             shelves.push(DiscoveryShelf { items, ..shelf });
         }
     }
-    RadioPageData { shelves }
+    RadioPageData {
+        shelves,
+        ..Default::default()
+    }
 }
 
 /// 解析 `/v1/me/recent/played` 最近播放条目（自动过滤视频与电台回放）。
@@ -6829,6 +6867,33 @@ track_gr128.m3u8
     }
 
     #[test]
+    fn library_album_editorial_tile_uses_the_linked_catalog_cover() {
+        // AMP can expose the same montage as staticDetailSquare through
+        // library-albums.attributes.artwork, even at a square 1200×1200.
+        let mut page = serde_json::json!({
+            "data": [{"type":"library-albums", "id":"l.saved",
+                "attributes":{"artwork":{"width":1200,"height":1200,
+                    "url":"https://is1-ssl.mzstatic.com/image/thumb/Features125/v4/tile/{w}x{h}bb.jpg"}},
+                "relationships":{"catalog":{"data":[{"type":"albums","id":"123"}]}}
+            }],
+            "resources":{"albums":{"123":{"attributes":{"artwork":{
+                "width":3000,"height":3000,"url":"https://example.com/cover/{w}x{h}bb.jpg"
+            }}}}}
+        });
+        let cover = |page: &Value| {
+            parse_library_collections_page_json(page, CatalogCollectionKind::Album, 0, 10)
+                .unwrap()
+                .items
+                .remove(0)
+                .artwork_url
+                .unwrap()
+        };
+        assert_eq!(cover(&page), "https://example.com/cover/600x600bb.jpg");
+        page["resources"] = Value::Null;
+        assert!(cover(&page).ends_with("/tile/600x600bb.jpg"));
+    }
+
+    #[test]
     fn square_cards_prefer_standard_library_and_catalog_art_over_editorial_frames() {
         let mut item = serde_json::json!({
             "id": "l.saved",
@@ -6865,6 +6930,24 @@ track_gr128.m3u8
             extract_item_artwork_url(&Value::Null, &item, 320).as_deref(),
             Some("https://example.com/frame/320x320bb.jpg")
         );
+    }
+
+    #[test]
+    fn artist_video_uses_only_the_selected_preview_frame_focal_point() {
+        let mut payload = serde_json::json!({"data": [{"attributes": {
+            "artwork": {"url": "https://example.com/image.jpg", "focalPoint": {"y": 0.21}},
+            "editorialVideo": {
+                "motionArtistWide16x9": {"video": "wide", "previewFrame": {"height": 900}},
+                "motionArtistSquare1x1": {"video": "square", "previewFrame": {"focalPoint": {"y": 0.8}}}
+            }
+        }}]});
+        let artist = parse_catalog_artist_detail_json(&payload, "123", vec![]).unwrap();
+        assert_eq!(artist.artwork_focal_y_permille, Some(210));
+        assert_eq!(artist.motion_focal_y_permille, None);
+        payload["data"][0]["attributes"]["editorialVideo"]["motionArtistWide16x9"]["previewFrame"]
+            ["focalPoint"] = serde_json::json!({"y": 360});
+        let artist = parse_catalog_artist_detail_json(&payload, "123", vec![]).unwrap();
+        assert_eq!(artist.motion_focal_y_permille, Some(400));
     }
 
     #[test]

@@ -123,55 +123,75 @@ template $HesperLyricsPage: Gtk.Widget {
                         }
                       }
 
-                      // 音质档位徽章，点击展开详情。
-                      Gtk.MenuButton quality_badge_button {
-                        hexpand: false;
+                      // PlayerData uses gap-1.5 (6px) between badges.
+                      Gtk.Box badge_row {
+                        spacing: 6;
                         halign: start;
                         valign: center;
-                        focus-on-click: false;
-                        tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
-                        styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
 
-                        child: Gtk.Box {
-                          orientation: horizontal;
-                          valign: fill;
+                        $HesperBadgeLabelSlot live_badge {
+                          visible: bind live_label.visible;
+                          can-target: false;
+                          styles ["hesper-live-badge"]
 
-                          Gtk.Image quality_icon {
-                            pixel-size: 18;
-                            valign: center;
+                          Gtk.Label live_label {
+                            label: "LIVE";
                             visible: false;
+                            can-target: false;
+                            styles ["hesper-quality-badge-label"]
                           }
+                        }
 
-                          Gtk.Stack quality_label_stack {
-                            transition-type: crossfade;
-                            transition-duration: 220;
-                            hhomogeneous: false;
-                            vhomogeneous: true;
+                        // 音质档位徽章，点击展开详情。
+                        Gtk.MenuButton quality_badge_button {
+                          hexpand: false;
+                          halign: start;
+                          valign: center;
+                          focus-on-click: false;
+                          tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
+                          styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
+
+                          child: Gtk.Box {
+                            orientation: horizontal;
                             valign: fill;
 
-                            Gtk.StackPage {
-                              name: "a";
-                              child: $HesperBadgeLabelSlot {
-                                Gtk.Label quality_label_a {
-                                  label: "Audio";
-                                  single-line-mode: true;
-                                  styles ["hesper-quality-badge-label"]
-                                }
-                              };
+                            Gtk.Image quality_icon {
+                              pixel-size: 18;
+                              valign: center;
+                              visible: false;
                             }
 
-                            Gtk.StackPage {
-                              name: "b";
-                              child: $HesperBadgeLabelSlot {
-                                Gtk.Label quality_label_b {
-                                  label: "Audio";
-                                  single-line-mode: true;
-                                  styles ["hesper-quality-badge-label"]
-                                }
-                              };
+                            Gtk.Stack quality_label_stack {
+                              transition-type: crossfade;
+                              transition-duration: 220;
+                              hhomogeneous: false;
+                              vhomogeneous: true;
+                              valign: fill;
+
+                              Gtk.StackPage {
+                                name: "a";
+                                child: $HesperBadgeLabelSlot {
+                                  Gtk.Label quality_label_a {
+                                    label: "Audio";
+                                    single-line-mode: true;
+                                    styles ["hesper-quality-badge-label"]
+                                  }
+                                };
+                              }
+
+                              Gtk.StackPage {
+                                name: "b";
+                                child: $HesperBadgeLabelSlot {
+                                  Gtk.Label quality_label_b {
+                                    label: "Audio";
+                                    single-line-mode: true;
+                                    styles ["hesper-quality-badge-label"]
+                                  }
+                                };
+                              }
                             }
-                          }
-                        };
+                          };
+                        }
                       }
                     }
 
@@ -676,13 +696,6 @@ template $HesperLyricsPage: Gtk.Widget {
               height-request: 32;
               styles ["flat", "circular", "hesper-lyrics-top-btn", "hesper-mode-btn"]
             }
-          }
-
-          Gtk.Label live_label {
-            label: "LIVE";
-            visible: false;
-            halign: center;
-            styles ["hesper-live-badge"]
           }
 
           $HesperControlsBox seek_section_box {

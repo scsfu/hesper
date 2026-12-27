@@ -1148,8 +1148,8 @@ impl BackendCoordinator {
                 .await
             }
             BackendAction::CopyArtistLink { artist_id } => self.copy_artist_link(artist_id).await,
-            BackendAction::CopyStationLink { station_id } => {
-                self.copy_station_link(station_id).await
+            BackendAction::CopyStationLink { station_id, url } => {
+                self.copy_station_link(station_id, url).await
             }
             BackendAction::CreateArtistStation { artist_id } => {
                 self.create_artist_station(artist_id).await

@@ -28,7 +28,8 @@ pub(in crate::window) enum EntityContextTarget {
         show_suggest_less: bool,
     },
     Station {
-        item: DiscoveryCardItem,
+        id: String,
+        url: Option<String>,
     },
 }
 
@@ -191,10 +192,16 @@ impl HesperWindow {
                 show_go_to_artist: true,
                 show_suggest_less: true,
             }),
-            DiscoveryCardKind::Station => Some(EntityContextTarget::Station { item: item.clone() }),
+            DiscoveryCardKind::Station => Some(EntityContextTarget::Station {
+                id: item.id.clone(),
+                url: item.station_url.clone(),
+            }),
+            DiscoveryCardKind::RadioEpisode(ref url) => Some(EntityContextTarget::Station {
+                id: item.id.clone(),
+                url: url.clone(),
+            }),
             DiscoveryCardKind::Song
             | DiscoveryCardKind::Browse(_)
-            | DiscoveryCardKind::RadioEpisode(_)
             | DiscoveryCardKind::AppleMusic(_) => None,
         }
     }
@@ -649,14 +656,15 @@ impl EntityContextMenu {
                     );
                 }
             }
-            EntityContextTarget::Station { item } => {
-                if is_public_station_catalog_id(&item.id) {
+            EntityContextTarget::Station { id, url } => {
+                if url.is_some() || is_public_station_catalog_id(id) {
                     self.append_action(
                         win,
                         am_core::tr("Copy Link"),
                         "hesper-link-symbolic",
                         UiAction::CopyStationLink {
-                            station_id: item.id.clone(),
+                            station_id: id.clone(),
+                            url: url.clone(),
                         },
                     );
                 }
@@ -1957,17 +1965,8 @@ mod tests {
             win.open_entity_context_menu_at(
                 gdk::Rectangle::new(10, 10, 1, 1),
                 EntityContextTarget::Station {
-                    item: DiscoveryCardItem {
-                        badge: None,
-                        id: "ra.12345".into(),
-                        kind: DiscoveryCardKind::Station,
-                        title: "Pop Station".into(),
-                        subtitle: "Apple Music".into(),
-                        artwork_url: None,
-                        is_library: false,
-                        has_portrait_artwork: false,
-                        has_wide_artwork: false,
-                    },
+                    id: "ra.12345".into(),
+                    url: None,
                 },
             );
             let station_entries = collect_menu_entries(&pop);

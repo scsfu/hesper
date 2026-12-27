@@ -2546,7 +2546,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
         );
         assert!((win.lyrics_page().title_label().xalign() - 0.5).abs() < 1e-4);
         assert_eq!(
-            win.lyrics_page().quality_badge_button().halign(),
+            win.lyrics_page().imp().badge_row.halign(),
             gtk::Align::Center
         );
         assert_eq!(
@@ -2585,7 +2585,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
         );
         assert!((win.lyrics_page().title_label().xalign() - 0.0).abs() < 1e-4);
         assert_eq!(
-            win.lyrics_page().quality_badge_button().halign(),
+            win.lyrics_page().imp().badge_row.halign(),
             gtk::Align::Start
         );
         assert_eq!(win.lyrics_page().artist_row().halign(), gtk::Align::Fill);
@@ -3156,6 +3156,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
             artwork_url: None,
             motion_artwork_url: None,
             artwork_focal_y_permille: None,
+            motion_focal_y_permille: None,
             biography: Some("Artist biography".into()),
             latest_release: Some(ArtistLatestReleaseViewModel {
                 album: latest_album.clone(),
@@ -4043,6 +4044,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                     items: vec![
                         DiscoveryCardItem {
                             badge: None,
+                            station_url: None,
                             id: "pl.hero1".to_string(),
                             kind: DiscoveryCardKind::Playlist,
                             title: "Weekly Hero Selection".to_string(),
@@ -4054,6 +4056,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                         },
                         DiscoveryCardItem {
                             badge: None,
+                            station_url: None,
                             id: "pl.hero2".to_string(),
                             kind: DiscoveryCardKind::Playlist,
                             title: "Square Hero Composite".to_string(),
@@ -4072,6 +4075,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                     is_wide_hero: false,
                     items: vec![DiscoveryCardItem {
                         badge: None,
+                        station_url: None,
                         id: "ra.u-1".to_string(),
                         kind: DiscoveryCardKind::Station,
                         title: "My Personal Station".to_string(),
@@ -4345,6 +4349,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                 items: vec![
                     DiscoveryCardItem {
                         badge: None,
+                        station_url: None,
                         id: "999".to_string(),
                         kind: DiscoveryCardKind::Album,
                         title: "Wide Feature".to_string(),
@@ -4356,6 +4361,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                     },
                     DiscoveryCardItem {
                         badge: None,
+                        station_url: None,
                         id: "1000".to_string(),
                         kind: DiscoveryCardKind::Playlist,
                         title: "Square Only Feature".to_string(),
@@ -4437,6 +4443,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                 is_wide_hero: false,
                 items: vec![DiscoveryCardItem {
                     badge: None,
+                    station_url: None,
                     id: "ra.686227433".to_string(),
                     kind: DiscoveryCardKind::Station,
                     title: "Pure Hits".to_string(),
@@ -4513,8 +4520,7 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
         win.present_browse_drilldown(&BrowseDrilldownViewModel {
             title: "Pop & Hits".to_string(),
             subtitle: "Apple Music Editorial".to_string(),
-            shelves: vec![],
-            songs: vec![],
+            ..Default::default()
         });
         assert_eq!(
             win.imp().content_stack.visible_child_name().as_deref(),
@@ -4663,6 +4669,7 @@ fn ui_polish_header_alignment_card_spacing_hero_fold_and_explicit_badge() {
             artwork_url: None,
             motion_artwork_url: None,
             artwork_focal_y_permille: None,
+            motion_focal_y_permille: None,
             biography: Some("Bio".into()),
             latest_release: Some(ArtistLatestReleaseViewModel {
                 album: SearchResultItem {
@@ -5402,6 +5409,7 @@ fn regression_audit_narrow_width_menus_i18n_and_visual_layout() {
             artwork_url: None,
             motion_artwork_url: None,
             artwork_focal_y_permille: None,
+            motion_focal_y_permille: None,
             biography: None,
             latest_release: Some(ArtistLatestReleaseViewModel {
                 album: SearchResultItem {
@@ -5489,11 +5497,8 @@ fn regression_audit_narrow_width_menus_i18n_and_visual_layout() {
                 "3x3 child {idx} last-row class mismatch"
             );
         }
-        // Verify Artist Hero defaults to top-biased focal point (avoiding portrait head clipping).
-        assert!(
-            (imp.artist_artwork.vertical_focal_point() - ARTIST_HERO_DEFAULT_FOCAL_Y).abs() < 1e-4,
-            "artist hero must default to top-biased focal crop"
-        );
+        assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.5);
+        assert_eq!(imp.artist_blurred_artwork.vertical_focal_point(), 0.5);
         // Narrow 2-col hides the 9th song so bottom-right corner never looks orphaned.
         win.sync_artist_highlights_layout(550);
         assert!(
@@ -6769,6 +6774,7 @@ fn content_header_buttons_keep_8px_spacing_across_states() {
                 artwork_url: None,
                 motion_artwork_url: None,
                 artwork_focal_y_permille: None,
+                motion_focal_y_permille: None,
                 biography: None,
                 latest_release: None,
                 library_albums: Vec::new(),
@@ -7843,6 +7849,7 @@ fn square_cards_match_size_and_pitch_across_home_new_radio_and_albums() {
             (0..20)
                 .map(|idx| DiscoveryCardItem {
                     badge: None,
+                    station_url: None,
                     id: format!("{prefix}.{idx}"),
                     kind: DiscoveryCardKind::Album,
                     title: format!("Square Card {idx}"),
@@ -8407,6 +8414,7 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
         let imp = win.imp();
         let card = |id: &str, kind| DiscoveryCardItem {
             badge: None,
+            station_url: None,
             id: id.into(),
             kind,
             title: format!("Title {id}"),
@@ -8437,8 +8445,16 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
                 )
             })
             .collect();
-        let episode = card("episode", DiscoveryCardKind::RadioEpisode(None));
-        let mut unlabelled = card("station", DiscoveryCardKind::Station);
+        let episode_url = "https://music.apple.com/cn/station/sample/ra.42";
+        let episode = card(
+            "ra.42",
+            DiscoveryCardKind::RadioEpisode(Some(episode_url.into())),
+        );
+        let replay = episode.clone();
+        let live_id = am_core::live_track_id("ra.7");
+        let live_url = "https://music.apple.com/cn/station/live/ra.7";
+        let mut unlabelled = card(&live_id, DiscoveryCardKind::Station);
+        unlabelled.station_url = Some(live_url.into());
         unlabelled.has_wide_artwork = true;
         win.set_signed_in(true);
         win.set_radio_data(&RadioPageViewModel {
@@ -8450,6 +8466,17 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
             status_message: String::new(),
         });
         win.navigate_to(SidebarPage::Radio);
+        let changes = Rc::new(Cell::new(0));
+        imp.nav_discovery_list.connect_row_selected({
+            let changes = changes.clone();
+            move |_, _| changes.set(changes.get() + 1)
+        });
+        win.navigate_to(SidebarPage::Radio);
+        assert_eq!(
+            changes.get(),
+            0,
+            "syncing Radio should preserve its selection"
+        );
         let rail = find_search_widget::<CoverRail>(&*imp.radio_shelves_box).unwrap();
         assert!(rail.wide());
         let feature = rail.first_child().and_downcast::<gtk::Button>().unwrap();
@@ -8459,6 +8486,8 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
             .map(|w| w.downcast::<gtk::Label>().unwrap().text())
             .collect();
         assert_eq!(labels, ["推荐单集", "Title show", "Episode description"]);
+        assert!(caption.has_css_class("hesper-radio-caption"));
+        assert_eq!(body.downcast_ref::<gtk::Box>().unwrap().spacing(), 15);
         let art = body.last_child().unwrap();
         assert!(art.has_css_class("hesper-wide-hero-art"));
         let unlabelled = feature
@@ -8525,11 +8554,85 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
         );
         episode.emit_clicked();
         assert!(
-            matches!(rx.try_recv(), Ok(UiAction::OpenRadioEpisode { title, url: None, .. }) if title == "Title episode")
+            matches!(rx.try_recv(), Ok(UiAction::OpenRadioEpisode { title, url: Some(url) }) if title == "Title ra.42" && url == episode_url)
         );
         room.emit_clicked();
         assert!(
             matches!(rx.try_recv(), Ok(UiAction::OpenBrowseCategory { target: BrowseCategoryTargetUi::Room(id), .. }) if id == "0")
+        );
+
+        let secondary = |button: &gtk::Button| {
+            button
+                .observe_controllers()
+                .iter::<glib::Object>()
+                .flatten()
+                .filter_map(|c| c.downcast::<gtk::GestureClick>().ok())
+                .find(|c| c.button() == gdk::BUTTON_SECONDARY)
+        };
+        assert!(secondary(&feature).is_none());
+        assert!(secondary(&room).is_none());
+        // Exercise the real gesture and menu actions without mapping a native
+        // popup for each synthetic click in the same GTK event dispatch.
+        let copy = |button: &gtk::Button, id: &str, expected: Option<&str>| {
+            while rx.try_recv().is_ok() {}
+            secondary(button)
+                .expect("radio context menu")
+                .emit_by_name::<()>("pressed", &[&1, &2.0f64, &2.0f64]);
+            let pop = win.entity_context_menu_popover().unwrap();
+            let stack = find_search_widget::<gtk::Stack>(&pop).unwrap();
+            let actions = stack.visible_child().unwrap();
+            let copy_link = actions.first_child().and_downcast::<gtk::Button>().unwrap();
+            assert!(copy_link.next_sibling().is_none());
+            assert_eq!(
+                find_search_widget::<gtk::Label>(&copy_link).unwrap().text(),
+                am_core::tr("Copy Link")
+            );
+            copy_link.emit_clicked();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::CopyStationLink { station_id, url })
+                if station_id == id && url.as_deref() == expected)
+            );
+        };
+        copy(&episode, "ra.42", Some(episode_url));
+        copy(
+            &feature
+                .next_sibling()
+                .and_downcast::<gtk::Button>()
+                .unwrap(),
+            &live_id,
+            Some(live_url),
+        );
+
+        let intro = "A host & guests <on air> ".repeat(8);
+        win.present_browse_drilldown(&BrowseDrilldownViewModel {
+            title: "Show".into(),
+            hero_artwork_url: Some("https://example.org/hero.jpg".into()),
+            description: Some(intro.clone()),
+            shelves: vec![shelf("Episodes", false, vec![replay])],
+            ..Default::default()
+        });
+        let header = imp.browse_drilldown_shelves_box.first_child().unwrap();
+        assert!(header.has_css_class("hesper-radio-header"));
+        let banner = header
+            .first_child()
+            .and_downcast::<HesperArtworkFrame>()
+            .unwrap();
+        let text = header.last_child().and_downcast::<gtk::Label>().unwrap();
+        assert_eq!(text.text(), intro.trim());
+        assert!(text.wraps() && !text.uses_markup());
+        for width in [500, 1120] {
+            imp.content_stack.allocate(width, 800, -1, None);
+            assert!(banner.width() > 0 && (banner.width() - banner.height() * 4).abs() <= 2);
+        }
+        let replay_rail =
+            find_search_widget::<CoverRail>(&*imp.browse_drilldown_shelves_box).unwrap();
+        copy(
+            &replay_rail
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap(),
+            "ra.42",
+            Some(episode_url),
         );
 
         let stations = (0..8)
@@ -8547,6 +8650,7 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
             .unwrap();
         let station = grid.first_child().and_downcast::<gtk::Button>().unwrap();
         imp.content_stack.allocate(500, 800, -1, None);
+        copy(&station, "ra.0", None);
         let cover = station.child().unwrap().first_child().unwrap();
         assert!(cover.width() > 0);
         assert_eq!(cover.width(), cover.height());
@@ -8586,6 +8690,7 @@ fn new_wide_hero_scrolls_with_square_artwork_height_and_gaps() {
 
         let make_wide = |idx: usize, has_wide: bool| DiscoveryCardItem {
             badge: None,
+            station_url: None,
             id: format!("w-{idx}"),
             kind: DiscoveryCardKind::Album,
             title: format!("Featured Release {idx} With A Long Title To Exercise Ellipsis"),
@@ -8597,6 +8702,7 @@ fn new_wide_hero_scrolls_with_square_artwork_height_and_gaps() {
         };
         let make_sq = |idx: usize| DiscoveryCardItem {
             badge: None,
+            station_url: None,
             id: format!("a-{idx}"),
             kind: DiscoveryCardKind::Album,
             title: format!("Top Album {idx}"),

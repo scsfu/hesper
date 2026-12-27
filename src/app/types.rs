@@ -5,8 +5,8 @@ use std::time::Duration;
 
 #[cfg(feature = "online")]
 use am_api::amp::{
-    AmpError, CatalogSearchResults, CatalogSong, DiscoveryShelf, HomePageData, NewPageData,
-    RadioPageData, SearchLandingData,
+    AmpError, CatalogSearchResults, CatalogSong, HomePageData, NewPageData, RadioPageData,
+    SearchLandingData,
 };
 use am_audio::{LocalPlaybackEngine, TrackEndReason};
 use am_core::{
@@ -419,6 +419,7 @@ pub(super) enum BackendAction {
     },
     CopyStationLink {
         station_id: String,
+        url: Option<String>,
     },
     CreateArtistStation {
         artist_id: String,
@@ -1254,7 +1255,7 @@ pub(super) struct BrowseDrilldownOutcome {
     pub(super) request_seq: u64,
     pub(super) title: String,
     #[cfg(feature = "online")]
-    pub(super) result: Result<(Vec<DiscoveryShelf>, Vec<CatalogSong>, String), AmpError>,
+    pub(super) result: Result<(RadioPageData, Vec<CatalogSong>, String), AmpError>,
     #[cfg(not(feature = "online"))]
     pub(super) result: Result<(), String>,
 }

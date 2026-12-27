@@ -434,6 +434,7 @@ impl CoverPlacement {
 #[derive(Clone)]
 struct MetadataLayer {
     node: gsk::RenderNode,
+    icon: Option<gsk::RenderNode>,
 }
 
 impl MetadataLayer {
@@ -441,14 +442,19 @@ impl MetadataLayer {
         self.node.bounds().center()
     }
 
-    fn snapshot_at(&self, snapshot: &gtk::Snapshot, anchor: graphene::Point) {
+    fn snapshot_at(
+        &self,
+        snapshot: &gtk::Snapshot,
+        anchor: graphene::Point,
+        node: &gsk::RenderNode,
+    ) {
         let origin = self.anchor();
         snapshot.save();
         snapshot.translate(&graphene::Point::new(
             anchor.x() - origin.x(),
             anchor.y() - origin.y(),
         ));
-        snapshot.append_node(&self.node);
+        snapshot.append_node(node);
         snapshot.restore();
     }
 }
@@ -461,6 +467,21 @@ struct MetadataPart {
     poster: Option<MetadataLayer>,
     lyrics: Option<MetadataLayer>,
     anchor: graphene::Point,
+}
+
+impl MetadataPart {
+    // Keep the text as the motion anchor. A disappearing icon must neither
+    // shift that anchor nor vanish when GTK hides it for the poster layout.
+    fn snapshot_icon(&self, snapshot: &gtk::Snapshot, lyrics_opacity: f64) {
+        if let Some(layer) = &self.lyrics
+            && let Some(icon) = &layer.icon
+        {
+            let t = lyrics_opacity;
+            snapshot.push_opacity(t * t * (3.0 - 2.0 * t));
+            layer.snapshot_at(snapshot, self.anchor, icon);
+            snapshot.pop();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -634,6 +655,11 @@ mod body_imp {
                     }
                     let layer = MetadataLayer {
                         node: self.capture(&child)?,
+                        icon: child
+                            .prev_sibling()
+                            .and_downcast::<gtk::Image>()
+                            .filter(WidgetExt::is_mapped)
+                            .and_then(|icon| self.capture(&icon)),
                     };
                     let anchor = layer.anchor();
                     let (poster, lyrics) = if lyrics_visible {
@@ -721,16 +747,19 @@ mod body_imp {
                 snapshot.push_cross_fade(frame.lyrics_opacity);
                 for part in frame.metadata.iter().flatten() {
                     if let Some(layer) = &part.poster {
-                        layer.snapshot_at(snapshot, part.anchor);
+                        layer.snapshot_at(snapshot, part.anchor, &layer.node);
                     }
                 }
                 snapshot.pop();
                 for part in frame.metadata.iter().flatten() {
                     if let Some(layer) = &part.lyrics {
-                        layer.snapshot_at(snapshot, part.anchor);
+                        layer.snapshot_at(snapshot, part.anchor, &layer.node);
                     }
                 }
                 snapshot.pop();
+                for part in frame.metadata.iter().flatten() {
+                    part.snapshot_icon(snapshot, frame.lyrics_opacity);
+                }
                 snapshot.pop();
             } else if let Some(left) = left {
                 snapshot.append_node(left);
@@ -1166,6 +1195,8 @@ mod imp {
         #[template_child]
         pub secondary_meta_box: TemplateChild<gtk::Box>,
         #[template_child]
+        pub badge_row: TemplateChild<gtk::Box>,
+        #[template_child]
         pub quality_badge_button: TemplateChild<gtk::MenuButton>,
         #[template_child]
         pub quality_icon: TemplateChild<gtk::Image>,
@@ -1347,6 +1378,7 @@ mod imp {
                 title_badge_row: Default::default(),
                 title_label: Default::default(),
                 secondary_meta_box: Default::default(),
+                badge_row: Default::default(),
                 quality_badge_button: Default::default(),
                 quality_icon: Default::default(),
                 quality_label_stack: Default::default(),
@@ -1473,9 +1505,9 @@ mod imp {
             body.metadata.set(Some(&*self.meta_text_box));
             for (slot, widget) in body.metadata_children.iter().zip([
                 self.title_badge_row.upcast_ref::<gtk::Widget>(),
-                self.quality_badge_button.upcast_ref(),
-                self.artist_row.upcast_ref(),
-                self.album_row.upcast_ref(),
+                self.badge_row.upcast_ref(),
+                self.subtitle_label.upcast_ref(),
+                self.album_label.upcast_ref(),
             ]) {
                 slot.set(Some(widget));
             }
@@ -2851,7 +2883,7 @@ impl HesperLyricsPage {
         let imp = self.imp();
         if centered {
             imp.title_label.set_xalign(0.5);
-            imp.quality_badge_button.set_halign(gtk::Align::Center);
+            imp.badge_row.set_halign(gtk::Align::Center);
             imp.artist_row.set_hexpand(false);
             imp.artist_row.set_halign(gtk::Align::Center);
             imp.subtitle_label.set_hexpand(false);
@@ -2862,7 +2894,7 @@ impl HesperLyricsPage {
             imp.album_label.set_xalign(0.5);
         } else {
             imp.title_label.set_xalign(0.0);
-            imp.quality_badge_button.set_halign(gtk::Align::Start);
+            imp.badge_row.set_halign(gtk::Align::Start);
             imp.artist_row.set_hexpand(true);
             imp.artist_row.set_halign(gtk::Align::Fill);
             imp.subtitle_label.set_hexpand(true);
@@ -2895,10 +2927,8 @@ impl HesperLyricsPage {
         }
         imp.meta_text_box.set_spacing(gap);
         imp.secondary_meta_box.set_spacing(gap);
-        imp.quality_badge_button
-            .set_margin_top(if wide { 4 } else { 0 });
-        imp.quality_badge_button
-            .set_margin_bottom(if wide { 4 } else { 0 });
+        imp.badge_row.set_margin_top(if wide { 4 } else { 0 });
+        imp.badge_row.set_margin_bottom(if wide { 4 } else { 0 });
         // PlayerData uses a 1em line, 4.8px vertical padding and a 1px
         // border. Reserve the total height so the icon fits inside the padding.
         imp.quality_badge_button.set_height_request(if wide {
@@ -2907,6 +2937,7 @@ impl HesperLyricsPage {
             -1
         });
         for (label, factor, leading) in [
+            (&*imp.live_label, 1.0, 1.0),
             (&*imp.quality_label_a, 1.0, 1.0),
             (&*imp.quality_label_b, 1.0, 1.0),
             (&*imp.title_label, 2.0, 1.25),
@@ -2978,10 +3009,8 @@ impl HesperLyricsPage {
         self.apply_meta_text_alignment(poster_mode);
         imp.album_row
             .set_visible(!compact_header && !imp.album_label.label().is_empty());
-        imp.secondary_meta_box.reorder_child_after(
-            &*imp.quality_badge_button,
-            compact_header.then_some(&*imp.artist_row),
-        );
+        imp.secondary_meta_box
+            .reorder_child_after(&*imp.badge_row, compact_header.then_some(&*imp.artist_row));
         imp.cover_frame.set_valign(if compact_header {
             gtk::Align::Start
         } else {
@@ -3601,7 +3630,10 @@ mod tests {
             let track = live.current_track.as_mut().unwrap();
             track.duration_ms = 0;
             track.album.clear();
+            track.title = "Advertisement".into();
+            track.artist.clear();
             bind(&live);
+            assert!(!bar.track_subtitle_label().get_visible());
             assert!(!page.imp().seek_controller.state_rc().borrow().is_dragging());
             assert!(!bar.imp().time_display_box.get_visible());
             assert!(!page.imp().seek_section_box.get_visible());
@@ -3628,6 +3660,7 @@ mod tests {
             page.set_position_ms(77_000, 180_000);
             assert_eq!(bar.track_title_label().label(), "New Title");
             assert_eq!(page.imp().title_label.label(), "New Title");
+            assert!(bar.track_subtitle_label().get_visible());
             assert_eq!(bar.track_subtitle_label().label(), "New Artist");
             assert_eq!(page.imp().subtitle_label.label(), "New Artist");
             assert_eq!(bar.imp().duration_ms.get(), 0);
@@ -3646,6 +3679,77 @@ mod tests {
             assert_eq!(page.imp().duration_label.label(), "3:00");
             assert_eq!(bar.position_label().label(), "0:00");
             assert_eq!(page.position_label().label(), "0:00");
+        });
+    }
+
+    #[test]
+    fn live_badges_share_quality_height_and_keep_passive_outlines() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let page = HesperLyricsPage::new();
+            let bar = crate::player_bar::HesperPlayerBar::new();
+            let mut live = playing_snapshot(&am_core::live_track_id("ra.test"));
+            let track = live.current_track.as_mut().unwrap();
+            track.artist.clear();
+            track.album.clear();
+            bar.bind_snapshot(&live);
+            page.bind_snapshot(&live);
+            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            root.append(&page);
+            root.append(&bar);
+            let host = gtk::Window::builder().child(&root).build();
+            host.add_css_class("hesper-window");
+            host.present();
+            page.prepare_for_window_size(1280, 800);
+            page.allocate(1280, 800, -1, None);
+            bar.allocate(1280, 86, -1, None);
+            let title = bar.track_title_label().compute_bounds(&bar).unwrap();
+            let cover = bar.imp().artwork_frame.compute_bounds(&bar).unwrap();
+            assert!((title.center().y() - cover.center().y()).abs() <= 0.5);
+            for (label, quality, gap, alpha) in [
+                (&*bar.imp().live_label, bar.quality_menu_button(), 14.0, 1.0),
+                (
+                    &*page.imp().live_label,
+                    page.quality_badge_button(),
+                    6.0,
+                    0.6,
+                ),
+            ] {
+                let badge = label.parent().unwrap();
+                let row = quality.parent().unwrap();
+                assert!(badge.is_visible() && !badge.can_target() && !label.can_target());
+                assert_eq!(badge.next_sibling().as_ref(), Some(quality.upcast_ref()));
+                let bounds = badge.compute_bounds(&row).unwrap();
+                let other = quality.compute_bounds(&row).unwrap();
+                assert_eq!(other.x() - bounds.bottom_right().x(), gap);
+                assert_eq!(bounds.height(), other.height());
+                let actual = label.color().alpha();
+                assert!(
+                    (actual - alpha).abs() < 0.005,
+                    "expected {alpha}, got {actual}"
+                );
+                for hover in [false, true] {
+                    if hover {
+                        badge.set_state_flags(gtk::StateFlags::PRELIGHT, false);
+                    }
+                    let snapshot = gtk::Snapshot::new();
+                    row.snapshot_child(&badge, &snapshot);
+                    let mut pixels =
+                        gtk::cairo::ImageSurface::create(gtk::cairo::Format::A8, 1, 2).unwrap();
+                    {
+                        let cr = gtk::cairo::Context::new(&pixels).unwrap();
+                        cr.translate(-f64::from(bounds.center().x()), -f64::from(bounds.y()));
+                        snapshot.to_node().unwrap().draw(&cr);
+                    }
+                    let stride = pixels.stride() as usize;
+                    let ink = pixels.data().unwrap();
+                    assert!(ink[0].abs_diff(77) <= 1);
+                    assert_eq!(ink[stride], 0);
+                }
+            }
+            bar.bind_snapshot(&PlaybackSnapshot::default());
+            assert!(bar.track_subtitle_label().get_visible());
+            host.close();
         });
     }
 
@@ -4255,7 +4359,7 @@ mod tests {
             );
             assert_eq!(
                 imp.artist_row.next_sibling().as_ref(),
-                Some(imp.quality_badge_button.upcast_ref())
+                Some(imp.badge_row.upcast_ref())
             );
             assert_eq!(
                 (page.cover_frame().width(), page.cover_frame().height()),
@@ -4281,7 +4385,7 @@ mod tests {
                 gtk::Orientation::Vertical
             );
             assert_eq!(
-                imp.quality_badge_button.next_sibling().as_ref(),
+                imp.badge_row.next_sibling().as_ref(),
                 Some(imp.artist_row.upcast_ref())
             );
             assert_eq!(
@@ -5048,6 +5152,15 @@ mod tests {
                     .map(|part| part.as_ref().unwrap().anchor)
             };
             let lyrics_anchors = anchors(&wide_start);
+            let icon_opacities = |frame: &LyricsBodyFrame| {
+                [2, ALBUM_METADATA_INDEX].map(|index| {
+                    let part = frame.metadata[index].as_ref().unwrap();
+                    let snapshot = gtk::Snapshot::new();
+                    part.snapshot_icon(&snapshot, frame.lyrics_opacity);
+                    let node = snapshot.to_node().unwrap();
+                    node.downcast_ref::<gsk::OpacityNode>().unwrap().opacity()
+                })
+            };
             toggle.set_active(false);
             let wide_leaving = draw(1280);
             assert_eq!(wide_leaving.placement.center, wide_start.placement.center);
@@ -5055,6 +5168,9 @@ mod tests {
             body.progress.set(0.4);
             imp.body_box.queue_draw();
             let wide_mid = draw(1280);
+            for opacity in icon_opacities(&wide_mid) {
+                assert!((opacity - 0.648).abs() < 1e-4);
+            }
             assert!(wide_mid.placement.center.x() > wide_start.placement.center.x());
             assert!(
                 (wide_mid.placement.center.x() - wide_mid.placement.center.x().round()).abs()
@@ -5093,9 +5209,14 @@ mod tests {
             body.progress.set(0.4);
             imp.body_box.queue_draw();
             let wide_return = draw(1280);
+            for opacity in icon_opacities(&wide_return) {
+                assert!((opacity - 0.352).abs() < 1e-4);
+            }
             assert_metadata_path(&wide_return, poster_anchors, lyrics_anchors);
             toggle.set_active(false);
-            assert_eq!(anchors(&draw(1280)), anchors(&wide_return));
+            let reversed = draw(1280);
+            assert_eq!(anchors(&reversed), anchors(&wide_return));
+            assert_eq!(icon_opacities(&reversed), icon_opacities(&wide_return));
             window.close();
             settings.set_gtk_enable_animations(animations_were_enabled);
         });

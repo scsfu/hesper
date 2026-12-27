@@ -515,6 +515,7 @@ impl HesperWindow {
             ) {
             UiAction::OpenDiscoveryItem(DiscoveryCardItem {
                 badge: None,
+                station_url: apple_music_url(),
                 id: item.id.clone(),
                 kind: DiscoveryCardKind::Station,
                 title: item.title.clone(),
@@ -527,7 +528,6 @@ impl HesperWindow {
         } else if section == SearchSection::RadioEpisodes {
             UiAction::OpenRadioEpisode {
                 title: item.title.clone(),
-                subtitle: item.subtitle.clone(),
                 url: apple_music_url(),
             }
         } else if let Some(target) = &item.browse_target {
@@ -552,6 +552,18 @@ impl HesperWindow {
             CardGeometry::GridSquare,
             move || action.clone(),
         );
+        if matches!(
+            section,
+            SearchSection::Stations | SearchSection::RadioEpisodes
+        ) {
+            let target = EntityContextTarget::Station {
+                id: item.id.clone(),
+                url: apple_music_url(),
+            };
+            self.attach_right_click_menu(&button, move |win, rect| {
+                win.open_entity_context_menu_at(rect, target.clone());
+            });
+        }
         if external {
             button.set_tooltip_text(Some(am_core::tr("Open in Apple Music")));
         }

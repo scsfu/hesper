@@ -586,13 +586,14 @@ impl HesperWindow {
         *imp.current_artist_bio.borrow_mut() = artist.biography.clone();
         imp.current_artist_top_songs
             .replace(artist.top_songs.clone());
-        let focal_y = artist
-            .artwork_focal_y_permille
-            .map_or(ARTIST_HERO_DEFAULT_FOCAL_Y, |permille| {
-                (f32::from(permille.min(1000)) / 1000.0).clamp(0.0, 1.0)
-            });
+        let focal_y = |value: Option<u16>| {
+            value.map_or(ARTIST_HERO_DEFAULT_FOCAL_Y, |permille| {
+                f32::from(permille.min(1000)) / 1000.0
+            })
+        };
         for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-            artwork.set_vertical_focal_point(focal_y);
+            artwork.set_vertical_focal_point(focal_y(artist.artwork_focal_y_permille));
+            artwork.set_motion_focal_point(focal_y(artist.motion_focal_y_permille));
         }
         // 渐进式更新会多次提交同一张 Hero。保留已绑定的两层，避免淘汰后重新经过占位图。
         let url = artist

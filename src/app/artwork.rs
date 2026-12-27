@@ -641,6 +641,7 @@ pub(super) fn spawn_motion_task(
             let worker = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let mut presented = false;
+                let crop = artist.then(am_ui::window::ArtistVideoCrop::default);
                 let result = am_audio::decode_motion(bytes, token, |frame| {
                     presented = true;
                     sender
@@ -650,7 +651,7 @@ pub(super) fn spawn_motion_task(
                             frame.height,
                             frame.stride,
                             frame.rgba,
-                            artist,
+                            crop.as_ref(),
                         ))
                         .is_ok()
                 });

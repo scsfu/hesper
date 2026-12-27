@@ -22,7 +22,6 @@ fn discovery_action(item: &DiscoveryCardItem) -> UiAction {
         },
         DiscoveryCardKind::RadioEpisode(url) => UiAction::OpenRadioEpisode {
             title: item.title.clone(),
-            subtitle: item.subtitle.clone(),
             url: url.clone(),
         },
         DiscoveryCardKind::AppleMusic(url) => UiAction::OpenAppleMusic(url.clone()),
@@ -191,6 +190,41 @@ impl HesperWindow {
             .set_visible(!vm.subtitle.trim().is_empty());
 
         clear_box_children(&imp.browse_drilldown_shelves_box);
+        let banner = vm
+            .hero_artwork_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let description = vm
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if banner.is_some() || description.is_some() {
+            let header = gtk::Box::new(gtk::Orientation::Vertical, 12);
+            header.add_css_class("hesper-radio-header");
+            if let Some(url) = banner {
+                let artwork = HesperArtworkFrame::new();
+                artwork.set_responsive_dimensions(160, 1200, 40, 300, Some(4.0));
+                artwork.add_css_class("hesper-wide-hero-art");
+                artwork.set_valign(gtk::Align::Start);
+                self.watch_thumbnail(&artwork);
+                self.bind_frame_to_url(&artwork, url, 1200);
+                header.append(&artwork);
+            }
+            if let Some(text) = description {
+                let intro = gtk::Label::builder()
+                    .label(text)
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .width_chars(1)
+                    .max_width_chars(80)
+                    .build();
+                header.append(&intro);
+            }
+            imp.browse_drilldown_shelves_box.append(&header);
+        }
         // A room is a single collection. Use the page title and let the
         // station grid wrap instead of adding a duplicate heading and rail.
         if let [shelf] = vm.shelves.as_slice()
@@ -221,7 +255,10 @@ impl HesperWindow {
             imp.browse_drilldown_songs_list.append(&row);
         }
 
-        let is_empty = vm.shelves.is_empty() && vm.songs.is_empty();
+        let is_empty = vm.shelves.is_empty()
+            && vm.songs.is_empty()
+            && banner.is_none()
+            && description.is_none();
         if is_empty {
             imp.browse_drilldown_empty_status.set_title(&vm.title);
             imp.browse_drilldown_stack.set_visible_child_name("empty");
@@ -489,6 +526,9 @@ impl HesperWindow {
             _ => None,
         };
         if let Some(badge) = radio_badge {
+            card_box.set_spacing(15);
+            text_box.set_spacing(0);
+            text_box.add_css_class("hesper-radio-caption");
             append_label(badge, "hesper-wide-composite-badge");
         }
         append_label(title, "hesper-card-title");
@@ -692,7 +732,7 @@ impl HesperWindow {
             DiscoveryCardKind::AppleMusic(_) => {
                 btn.set_tooltip_text(Some(am_core::tr("Open in Apple Music")));
             }
-            DiscoveryCardKind::Browse(_) | DiscoveryCardKind::RadioEpisode(_) => {}
+            DiscoveryCardKind::Browse(_) => {}
             _ => self.attach_discovery_card_context_menu(&btn, item),
         }
         container.append(&btn);

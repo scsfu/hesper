@@ -209,11 +209,10 @@ impl BackendCoordinator {
                 self.lib_cache.discovery.home_in_flight = false;
                 match home_outcome.result {
                     Ok(data) => {
-                        let preview = !self.wrapper_state.is_authenticated_online();
                         let vm = home_data_to_ui(
                             &data,
                             true,
-                            preview,
+                            &self.storefront,
                             &mut self.search_song_cache,
                             &mut self.search_kind_cache,
                             &mut self.lib_cache.collection_kinds,
@@ -274,11 +273,10 @@ impl BackendCoordinator {
                 self.lib_cache.discovery.new_in_flight = false;
                 match new_outcome.result {
                     Ok(data) => {
-                        let preview = !self.wrapper_state.is_authenticated_online();
                         let (vm, queue_tracks) = new_data_to_ui(
                             &data,
                             new_outcome.genre_id.clone(),
-                            preview,
+                            &self.storefront,
                             self.queue_engine.current_track().map(|t| t.id.as_str()),
                             &mut self.search_song_cache,
                             &mut self.search_kind_cache,
@@ -321,11 +319,10 @@ impl BackendCoordinator {
                 self.lib_cache.discovery.radio_in_flight = false;
                 match radio_outcome.result {
                     Ok(data) => {
-                        let preview = !self.wrapper_state.is_authenticated_online();
                         let vm = radio_data_to_ui(
                             &data,
                             radio_outcome.signed_in,
-                            preview,
+                            &self.storefront,
                             &mut self.search_song_cache,
                             &mut self.search_kind_cache,
                             &mut self.lib_cache.collection_kinds,
@@ -443,15 +440,15 @@ impl BackendCoordinator {
         {
             if dd_outcome.request_seq == self.lib_cache.discovery.drilldown_seq {
                 match dd_outcome.result {
-                    Ok((shelves, songs, subtitle)) => {
-                        let preview = !self.wrapper_state.is_authenticated_online();
+                    Ok((page, songs, subtitle)) => {
                         let current_id = self.queue_engine.current_track().map(|t| t.id.as_str());
-                        let ui_shelves = shelves
+                        let ui_shelves = page
+                            .shelves
                             .iter()
                             .map(|s| {
                                 discovery_shelf_to_ui(
                                     s,
-                                    preview,
+                                    &self.storefront,
                                     &mut self.search_song_cache,
                                     &mut self.search_kind_cache,
                                     &mut self.lib_cache.collection_kinds,
@@ -473,6 +470,8 @@ impl BackendCoordinator {
                             .send(UiUpdate::BrowseDrilldownLoaded(BrowseDrilldownViewModel {
                                 title: dd_outcome.title,
                                 subtitle,
+                                hero_artwork_url: page.hero_artwork_url,
+                                description: page.description,
                                 shelves: ui_shelves,
                                 songs: ui_songs,
                             }))
@@ -993,24 +992,33 @@ impl BackendCoordinator {
                 .send(UiUpdate::Status(format!("Loading \"{title}\"…")))
                 .await;
             tokio::spawn(async move {
+                use am_api::amp::RadioPageData;
                 let res = match target {
                     BrowseCategoryTargetUi::Room(id) => amp_bg
                         .fetch_radio_room(&sf, &id)
                         .await
-                        .map(|shelves| (shelves, Vec::new(), String::new())),
-                    BrowseCategoryTargetUi::RadioShow(id) => {
-                        amp_bg.fetch_radio_show(&sf, &id).await.map(|shelves| {
-                            (shelves, Vec::new(), am_core::tr("Radio Shows").to_owned())
-                        })
-                    }
+                        .map(|page| (page, Vec::new(), String::new())),
+                    BrowseCategoryTargetUi::RadioShow(id) => amp_bg
+                        .fetch_radio_show(&sf, &id)
+                        .await
+                        .map(|page| (page, Vec::new(), am_core::tr("Radio Shows").to_owned())),
                     BrowseCategoryTargetUi::Curator(cid) => amp_bg
                         .fetch_curator_drilldown(&sf, &cid)
                         .await
-                        .map(|shelves| (shelves, Vec::new(), "Apple Music Curator".to_string())),
+                        .map(|page| (page, Vec::new(), "Apple Music Curator".to_string())),
                     BrowseCategoryTargetUi::Grouping(gid) => amp_bg
                         .fetch_editorial_grouping(&sf, &gid, signed_in)
                         .await
-                        .map(|shelves| (shelves, Vec::new(), "Apple Music Editorial".to_string())),
+                        .map(|shelves| {
+                            (
+                                RadioPageData {
+                                    shelves,
+                                    ..Default::default()
+                                },
+                                Vec::new(),
+                                "Apple Music Editorial".to_string(),
+                            )
+                        }),
                     BrowseCategoryTargetUi::Charts { genre_id } => amp_bg
                         .fetch_charts(&sf, genre_id.as_deref(), 20)
                         .await
@@ -1027,6 +1035,7 @@ impl BackendCoordinator {
                                         .into_iter()
                                         .map(|a| DiscoveryItem {
                                             badge: None,
+                                            station_url: None,
                                             id: a.id,
                                             kind: DiscoveryItemKind::Album,
                                             title: a.name,
@@ -1051,6 +1060,7 @@ impl BackendCoordinator {
                                         .into_iter()
                                         .map(|p| DiscoveryItem {
                                             badge: None,
+                                            station_url: None,
                                             id: p.id,
                                             kind: DiscoveryItemKind::Playlist,
                                             title: p.name,
@@ -1064,7 +1074,14 @@ impl BackendCoordinator {
                                         .collect(),
                                 });
                             }
-                            (shelves, charts.songs, "Apple Music Charts".to_string())
+                            (
+                                RadioPageData {
+                                    shelves,
+                                    ..Default::default()
+                                },
+                                charts.songs,
+                                "Apple Music Charts".to_string(),
+                            )
                         }),
                 };
                 let _ = tx
@@ -1149,33 +1166,23 @@ impl BackendCoordinator {
         let _ = (action, start_index);
     }
 
-    pub(super) async fn copy_station_link(&mut self, station_id: String) {
+    pub(super) async fn copy_station_link(&mut self, station_id: String, url: Option<String>) {
         #[cfg(feature = "online")]
         {
-            let id = am_core::live_station_id(&station_id)
-                .unwrap_or(&station_id)
-                .trim();
-            if id.is_empty() {
-                let _ = self
-                    .ui_tx
-                    .send(UiUpdate::Toast(
-                        am_core::tr("No public Apple Music station link available").to_string(),
-                    ))
-                    .await;
-            } else {
-                let storefront = &self.storefront;
-                let url = format!("https://music.apple.com/{storefront}/station/{id}");
-                let _ = self
-                    .ui_tx
-                    .send(UiUpdate::CopyTextToClipboard {
-                        text: url,
+            let update =
+                match am_api::amp::station_link(&self.storefront, &station_id, url.as_deref()) {
+                    Some(text) => UiUpdate::CopyTextToClipboard {
+                        text,
                         toast: am_core::tr("Copied Apple Music link").to_string(),
-                    })
-                    .await;
-            }
+                    },
+                    None => UiUpdate::Toast(
+                        am_core::tr("No public Apple Music station link available").to_string(),
+                    ),
+                };
+            let _ = self.ui_tx.send(update).await;
         }
         #[cfg(not(feature = "online"))]
-        let _ = station_id;
+        let _ = (station_id, url);
     }
 
     pub(super) async fn create_artist_station(&mut self, artist_id: String) {

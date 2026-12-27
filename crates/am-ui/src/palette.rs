@@ -99,18 +99,12 @@ impl ArtworkLuminance {
         let focal = focal_y.clamp(0.0, 1.0);
         let base_h = height + overscan;
         let cover_height = base_h.max(width / self.aspect_ratio);
-        let crop_top = if (focal - 0.5).abs() <= 1e-4 {
-            (cover_height - base_h) * 0.5 + overscan * (1.0 - progress)
-        } else {
-            let max_top = (cover_height - height).max(0.0);
-            let top_at_rest = max_top * focal;
-            let shift = if overscan > 0.0 {
-                (progress * overscan) * (top_at_rest / overscan).min(1.0)
-            } else {
-                0.0
-            };
-            (top_at_rest - shift).max(0.0)
-        };
+        let crop_top = crate::artwork::vertical_cover_top(
+            cover_height - height,
+            focal,
+            overscan,
+            progress * overscan,
+        );
         let average = (0..4)
             .map(|sample| {
                 let y = scroll + header_height * (sample as f32 + 0.5) / 4.0;
@@ -472,6 +466,9 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
         } else {
             (Rgb::new(113, 71, 0), Rgb::new(153, 30, 37))
         };
+        if selector == "hesper-quality-button" {
+            css.push_str(".hesper-window .hesper-player-bar,\n");
+        }
         writeln!(css, ".hesper-window menubutton.{selector} {{").unwrap();
         for (role, color) in [
             ("ink", scheme.on_surface_variant),

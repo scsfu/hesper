@@ -335,6 +335,7 @@ pub(super) async fn spawn_discovery_for_page_if_needed(
 #[cfg(feature = "online")]
 fn discovery_item_to_ui(
     item: &DiscoveryItem,
+    storefront: &str,
     song_cache: &mut HashMap<String, QueueTrack>,
     search_kinds: &mut HashMap<String, SearchResultKind>,
     lib_kinds: &mut HashMap<String, SearchResultKind>,
@@ -363,13 +364,16 @@ fn discovery_item_to_ui(
             DiscoveryCardKind::Playlist
         }
         DiscoveryItemKind::Artist => DiscoveryCardKind::Artist,
-        DiscoveryItemKind::RadioEpisode(url) => DiscoveryCardKind::RadioEpisode(url.clone()),
+        DiscoveryItemKind::RadioEpisode(url) => DiscoveryCardKind::RadioEpisode(
+            am_api::amp::station_link(storefront, &item.id, url.as_deref()),
+        ),
         DiscoveryItemKind::Browse(target) => DiscoveryCardKind::Browse(browse_target_to_ui(target)),
         DiscoveryItemKind::RadioLink(url) => DiscoveryCardKind::AppleMusic(url.clone()),
         DiscoveryItemKind::Station | DiscoveryItemKind::LiveStation => DiscoveryCardKind::Station,
     };
     DiscoveryCardItem {
         badge: item.badge.clone(),
+        station_url: item.station_url.clone(),
         id: if item.kind == DiscoveryItemKind::LiveStation {
             am_core::live_track_id(&item.id)
         } else {
@@ -404,7 +408,7 @@ fn discovery_item_to_ui(
 #[cfg(feature = "online")]
 pub(super) fn discovery_shelf_to_ui(
     shelf: &DiscoveryShelf,
-    _preview_mode: bool,
+    storefront: &str,
     song_cache: &mut HashMap<String, QueueTrack>,
     search_kinds: &mut HashMap<String, SearchResultKind>,
     lib_kinds: &mut HashMap<String, SearchResultKind>,
@@ -417,7 +421,7 @@ pub(super) fn discovery_shelf_to_ui(
         items: shelf
             .items
             .iter()
-            .map(|it| discovery_item_to_ui(it, song_cache, search_kinds, lib_kinds))
+            .map(|it| discovery_item_to_ui(it, storefront, song_cache, search_kinds, lib_kinds))
             .collect(),
     }
 }
@@ -426,7 +430,7 @@ pub(super) fn discovery_shelf_to_ui(
 pub(super) fn home_data_to_ui(
     data: &HomePageData,
     signed_in: bool,
-    preview_mode: bool,
+    storefront: &str,
     song_cache: &mut HashMap<String, QueueTrack>,
     search_kinds: &mut HashMap<String, SearchResultKind>,
     lib_kinds: &mut HashMap<String, SearchResultKind>,
@@ -434,7 +438,7 @@ pub(super) fn home_data_to_ui(
     let shelves: Vec<DiscoveryShelfViewModel> = data
         .shelves
         .iter()
-        .map(|s| discovery_shelf_to_ui(s, preview_mode, song_cache, search_kinds, lib_kinds))
+        .map(|s| discovery_shelf_to_ui(s, storefront, song_cache, search_kinds, lib_kinds))
         .collect();
     let count = shelves.len();
     HomePageViewModel {
@@ -458,6 +462,7 @@ fn collection_summary_to_discovery_card(
     search_kinds.insert(col.id.clone(), sk);
     DiscoveryCardItem {
         badge: None,
+        station_url: None,
         id: col.id.clone(),
         kind,
         title: col.name.clone(),
@@ -473,7 +478,7 @@ fn collection_summary_to_discovery_card(
 pub(super) fn new_data_to_ui(
     data: &NewPageData,
     selected_genre_id: Option<String>,
-    preview_mode: bool,
+    storefront: &str,
     current_track_id: Option<&str>,
     song_cache: &mut HashMap<String, QueueTrack>,
     search_kinds: &mut HashMap<String, SearchResultKind>,
@@ -490,7 +495,7 @@ pub(super) fn new_data_to_ui(
     let shelves: Vec<DiscoveryShelfViewModel> = data
         .shelves
         .iter()
-        .map(|s| discovery_shelf_to_ui(s, preview_mode, song_cache, search_kinds, lib_kinds))
+        .map(|s| discovery_shelf_to_ui(s, storefront, song_cache, search_kinds, lib_kinds))
         .collect();
     let mut queue_tracks = Vec::with_capacity(data.top_songs.len());
     let mut top_songs = Vec::with_capacity(data.top_songs.len());
@@ -529,7 +534,7 @@ pub(super) fn new_data_to_ui(
 pub(super) fn radio_data_to_ui(
     data: &RadioPageData,
     signed_in: bool,
-    preview_mode: bool,
+    storefront: &str,
     song_cache: &mut HashMap<String, QueueTrack>,
     search_kinds: &mut HashMap<String, SearchResultKind>,
     lib_kinds: &mut HashMap<String, SearchResultKind>,
@@ -537,7 +542,7 @@ pub(super) fn radio_data_to_ui(
     let shelves: Vec<DiscoveryShelfViewModel> = data
         .shelves
         .iter()
-        .map(|s| discovery_shelf_to_ui(s, preview_mode, song_cache, search_kinds, lib_kinds))
+        .map(|s| discovery_shelf_to_ui(s, storefront, song_cache, search_kinds, lib_kinds))
         .collect();
     let count = shelves.len();
     RadioPageViewModel {
@@ -887,6 +892,7 @@ pub(super) fn artist_detail_to_ui(
         artwork_url: detail.artwork_url.clone(),
         motion_artwork_url: detail.motion_artwork_url.clone(),
         artwork_focal_y_permille: detail.artwork_focal_y_permille,
+        motion_focal_y_permille: detail.motion_focal_y_permille,
         biography: detail.biography.clone(),
         latest_release: detail.latest_release.as_ref().map(|release| {
             ArtistLatestReleaseViewModel {
@@ -939,6 +945,7 @@ mod tests {
             discovery_item_to_ui(
                 &DiscoveryItem {
                     badge: None,
+                    station_url: None,
                     id: "ra.demo".into(),
                     kind,
                     title: "Example".into(),
@@ -949,6 +956,7 @@ mod tests {
                     song: None,
                     is_library: false,
                 },
+                "cn",
                 &mut HashMap::new(),
                 &mut HashMap::new(),
                 &mut HashMap::new(),
@@ -965,6 +973,12 @@ mod tests {
         assert_eq!(
             episode.kind,
             DiscoveryCardKind::RadioEpisode(Some(url.into()))
+        );
+        assert_eq!(
+            card(DiscoveryItemKind::RadioEpisode(None)).kind,
+            DiscoveryCardKind::RadioEpisode(Some(
+                "https://music.apple.com/cn/station/ra.demo".into()
+            ))
         );
         let room = card(DiscoveryItemKind::Browse(BrowseCategoryTarget::Room(
             "123".into(),

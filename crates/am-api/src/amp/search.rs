@@ -157,7 +157,13 @@ impl<S: SecretStorage> AmpClient<S> {
             limit,
         )?;
         let json = self.get_json_with_auth(url.as_str(), library).await?;
-        parse_search_results_json(&json, library, offset, limit)
+        let mut results = parse_search_results_json(&json, library, offset, limit)?;
+        for episode in &mut results.radio_episodes {
+            if episode.url.is_none() {
+                episode.url = station_link(storefront, &episode.id, None);
+            }
+        }
+        Ok(results)
     }
 }
 

@@ -1123,16 +1123,18 @@ impl HesperPlayerBar {
 
         if let Some(track) = &snap.current_track {
             imp.track_title_label.set_label(&track.title);
-            let subtitle = if track.album.is_empty() {
-                track.artist.clone()
-            } else {
-                format!("{} · {}", track.artist, track.album)
+            let subtitle = match (track.artist.trim(), track.album.trim()) {
+                (artist, "") => artist.to_owned(),
+                ("", album) => album.to_owned(),
+                (artist, album) => format!("{artist} · {album}"),
             };
             imp.track_subtitle_label.set_label(&subtitle);
+            imp.track_subtitle_label.set_visible(!subtitle.is_empty());
         } else {
             imp.track_title_label.set_label(am_core::tr("Not Playing"));
             imp.track_subtitle_label
                 .set_label(am_core::tr("Select a track or import cookies"));
+            imp.track_subtitle_label.set_visible(true);
             imp.has_valid_clock_sample.set(false);
         }
         imp.duration_ms.set(imp.seek_controller.bind_track(

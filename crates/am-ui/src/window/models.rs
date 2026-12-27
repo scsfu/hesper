@@ -196,6 +196,7 @@ pub struct ArtistDetailViewModel {
     pub genre: String,
     pub artwork_url: Option<String>,
     pub artwork_focal_y_permille: Option<u16>,
+    pub motion_focal_y_permille: Option<u16>,
     pub biography: Option<String>,
     pub latest_release: Option<ArtistLatestReleaseViewModel>,
     pub library_albums: Vec<SearchResultItem>,
@@ -352,6 +353,7 @@ pub enum DiscoveryCardKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryCardItem {
     pub badge: Option<String>,
+    pub station_url: Option<String>,
     pub id: String,
     pub kind: DiscoveryCardKind,
     pub title: String,
@@ -439,6 +441,8 @@ pub struct SearchLandingViewModel {
 pub struct BrowseDrilldownViewModel {
     pub title: String,
     pub subtitle: String,
+    pub hero_artwork_url: Option<String>,
+    pub description: Option<String>,
     pub shelves: Vec<DiscoveryShelfViewModel>,
     pub songs: Vec<TrackListItem>,
 }
@@ -564,6 +568,7 @@ pub enum UiAction {
     },
     CopyStationLink {
         station_id: String,
+        url: Option<String>,
     },
     CreateArtistStation {
         artist_id: String,
@@ -594,7 +599,6 @@ pub enum UiAction {
     OpenAppleMusic(String),
     OpenRadioEpisode {
         title: String,
-        subtitle: String,
         url: Option<String>,
     },
     OpenSearchResult(SearchResultItem),
@@ -981,7 +985,7 @@ impl fmt::Debug for UiAction {
                 .debug_struct("CopyArtistLink")
                 .field("artist_id", artist_id)
                 .finish(),
-            Self::CopyStationLink { station_id } => f
+            Self::CopyStationLink { station_id, .. } => f
                 .debug_struct("CopyStationLink")
                 .field("station_id", station_id)
                 .finish(),

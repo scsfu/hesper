@@ -55,10 +55,15 @@ glib::wrapper! {
 
 impl MotionPaintable {
     fn present(&self, target: &HesperArtworkFrame, texture: gdk::Texture) {
-        if self.imp().0.replace(Some(texture)).is_none() {
-            target.set_motion(Some(self.upcast_ref()));
-        } else {
+        let size = (texture.width(), texture.height());
+        if let Some(old) = self.imp().0.replace(Some(texture)) {
+            if (old.width(), old.height()) != size {
+                self.invalidate_size();
+                target.queue_allocate();
+            }
             self.invalidate_contents();
+        } else {
+            target.set_motion(Some(self.upcast_ref()));
         }
     }
 }
@@ -129,6 +134,50 @@ pub struct MotionVideoFrame {
     hero: Option<(gdk::Texture, ArtworkLuminance, ArtworkLuminance)>,
 }
 
+/// 每个艺人视频解码任务独享。只在首帧或分辨率变化时测量，避免画面明暗变化引起裁剪抖动。
+#[derive(Default)]
+pub struct ArtistVideoCrop {
+    size: Cell<(i32, i32)>,
+    insets: Cell<(usize, usize)>,
+}
+
+impl ArtistVideoCrop {
+    fn insets(&self, width: i32, height: i32, stride: usize, rgba: &[u8]) -> (usize, usize) {
+        if self.size.get() != (width, height) {
+            let black = |x: usize, y: usize| {
+                let i = y * stride + x * 4;
+                rgba[i..i + 3].iter().all(|&c| c <= 8)
+            };
+            let (w, h) = (width as usize, height as usize);
+            let y = black_border(h, w, |y, x| black(x, y));
+            let x = if y > 0 { black_border(w, h, black) } else { 0 };
+            self.size.set((width, height));
+            self.insets.set((x, y));
+        }
+        self.insets.get()
+    }
+}
+
+/// 部分 motionArtistWide16x9 片源把超宽画面嵌在带黑边的 16:9 视频中。
+/// 只接受两端连续且近乎对称的黑边。全黑、单侧阴影及过薄的边界都保留。
+fn black_border(length: usize, span: usize, black: impl Fn(usize, usize) -> bool) -> usize {
+    let black_line = |&pos: &usize| {
+        (0..span)
+            .step_by((span / 192).max(1))
+            .all(|i| black(pos, i))
+    };
+    let limit = length / 3 + 1;
+    let start = (0..length).take(limit).take_while(black_line).count();
+    if start < (length / 50).max(2) || start == limit {
+        return 0;
+    }
+    let end = (0..length).rev().take(limit).take_while(black_line).count();
+    if end == 0 || end == limit || start.abs_diff(end) > (length / 100).max(1) {
+        return 0;
+    }
+    start.max(end)
+}
+
 impl MotionVideoFrame {
     /// 在解码线程生成小尺寸 Hero 模糊层和亮度带，GTK 只交换不可变纹理。
     pub fn new(
@@ -137,9 +186,21 @@ impl MotionVideoFrame {
         height: i32,
         stride: usize,
         rgba: Vec<u8>,
-        artist: bool,
+        artist: Option<&ArtistVideoCrop>,
     ) -> Self {
-        let hero = artist.then(|| {
+        let rgba = glib::Bytes::from_owned(rgba);
+        let (width, height, rgba) = if let Some(crop) = artist {
+            let (x, y) = crop.insets(width, height, stride, &rgba);
+            // 共享解码缓冲区及原始行跨度，清晰图、模糊图、亮度采样使用同一有效画幅。
+            (
+                width - 2 * x as i32,
+                height - 2 * y as i32,
+                glib::Bytes::from_bytes(&rgba, y * stride + x * 4..),
+            )
+        } else {
+            (width, height, rgba)
+        };
+        let hero = artist.map(|_| {
             // 先稀疏采样，再在与静态图相同的 96px 桶内模糊，避免全分辨率卷积。
             let scale = ARTIST_BLUR_THUMBNAIL_PX as f64 / f64::from(width.max(height));
             let w = (f64::from(width) * scale).round().max(1.0) as u32;
@@ -157,7 +218,7 @@ impl MotionVideoFrame {
         });
         Self {
             pts,
-            texture: memory_texture(width, height, stride, rgba),
+            texture: gdk::MemoryTexture::new(width, height, MOTION_FORMAT, &rgba, stride).upcast(),
             hero,
         }
     }
@@ -503,6 +564,7 @@ impl HesperWindow {
         first: MotionVideoFrame,
     ) {
         let origin = OnceCell::new();
+        let fade_in = Cell::new(true);
         let next = RefCell::new(Some(first));
         let sharp = glib::Object::new::<MotionPaintable>();
         let blur = glib::Object::new::<MotionPaintable>();
@@ -539,6 +601,16 @@ impl HesperWindow {
                     win.sync_content_header_foreground();
                 }
             }
+            // 与首帧共用同一帧时钟。即使低帧率视频正在等下一帧，淡入也连续推进。
+            if fade_in.get() {
+                let t = (elapsed.as_secs_f64() / 0.24).min(1.0);
+                let alpha = t * t * (3.0 - 2.0 * t);
+                win.motion_frame(&source).set_motion_opacity(alpha);
+                if matches!(source, MotionSource::Artist(_)) {
+                    win.imp().artist_blurred_artwork.set_motion_opacity(alpha);
+                }
+                fade_in.set(t < 1.0);
+            }
             glib::ControlFlow::Continue
         });
         if let Some(session) = self.imp().motion.active.borrow_mut().as_mut() {
@@ -561,6 +633,56 @@ mod tests {
             );
             ctx.iteration(false);
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn artist_video_trims_encoded_borders_once_without_chasing_dark_scenes() {
+        let stride = 640 * 4 + 16;
+        let frame = |top: usize, bottom: usize, crop: Option<&ArtistVideoCrop>| {
+            let mut pixels = vec![0; stride * 360];
+            for y in 0..360 {
+                for x in 0..640 {
+                    let i = y * stride + x * 4;
+                    let value = if (top..bottom).contains(&y) && (25..615).contains(&x) {
+                        200
+                    } else {
+                        4
+                    };
+                    pixels[i..i + 4].copy_from_slice(&[value, value, value, 255]);
+                }
+            }
+            MotionVideoFrame::new(Duration::ZERO, 640, 360, stride, pixels, crop)
+        };
+        let dimensions = |f: &MotionVideoFrame| (f.texture.width(), f.texture.height());
+        let crop = ArtistVideoCrop::default();
+        let first = frame(94, 266, Some(&crop));
+        assert_eq!(dimensions(&first), (590, 172));
+        let (blur, _, _) = first.hero.unwrap();
+        assert_eq!((blur.width(), blur.height()), (96, 28));
+        let mut pixels = vec![0; 590 * 172 * 4];
+        first.texture.download(&mut pixels, 590 * 4);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [200, 200, 200, 255])
+        );
+        assert_eq!(dimensions(&frame(0, 0, Some(&crop))), (590, 172));
+        let smaller = MotionVideoFrame::new(
+            Duration::ZERO,
+            16,
+            9,
+            64,
+            vec![255; 16 * 9 * 4],
+            Some(&crop),
+        );
+        assert_eq!(dimensions(&smaller), (16, 9));
+        assert_eq!(dimensions(&frame(94, 266, None)), (640, 360));
+        for (top, bottom) in [(0, 0), (0, 360), (94, 360), (5, 355), (94, 290)] {
+            let crop = ArtistVideoCrop::default();
+            assert_eq!(dimensions(&frame(top, bottom, Some(&crop))), (640, 360));
         }
     }
 
@@ -607,6 +729,8 @@ mod tests {
                 id: "1".into(),
                 name: "Artist".into(),
                 motion_artwork_url: Some("artist.m3u8".into()),
+                artwork_focal_y_permille: Some(210),
+                motion_focal_y_permille: Some(360),
                 ..Default::default()
             });
             win.present();
@@ -633,9 +757,17 @@ mod tests {
                     win.motion_scale()
                 )
             );
-            let frame = |is_artist| {
-                MotionVideoFrame::new(Duration::ZERO, 16, 9, 64, vec![255; 16 * 9 * 4], is_artist)
+            let frame = |is_artist: bool| {
+                MotionVideoFrame::new(
+                    Duration::ZERO,
+                    16,
+                    9,
+                    64,
+                    vec![255; 16 * 9 * 4],
+                    is_artist.then(ArtistVideoCrop::default).as_ref(),
+                )
             };
+            assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.21);
             artist.frames.try_send(frame(true)).unwrap();
             let current = |art: &HesperArtworkFrame| art.picture().unwrap().paintable();
             wait_until(|| current(&imp.artist_artwork).is_some());
@@ -650,6 +782,12 @@ mod tests {
                     .is::<MotionPaintable>()
             );
             assert!(imp.content_header.has_css_class("on-light"));
+            for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+                assert_eq!(layer.vertical_focal_point(), 0.36);
+                assert_eq!(layer.picture().unwrap().opacity(), 0.0);
+            }
+            wait_until(|| imp.artist_artwork.picture().unwrap().opacity() == 1.0);
+            assert_eq!(imp.artist_blurred_artwork.picture().unwrap().opacity(), 1.0);
             let poster = memory_texture(1, 1, 4, vec![0, 0, 0, 255]);
             imp.artist_artwork.set_texture(Some(&poster));
             assert!(
@@ -659,6 +797,7 @@ mod tests {
             );
             win.set_motion_artwork(false);
             assert!(artist.cancel.load(Ordering::Acquire) && artist.frames.is_closed());
+            assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.21);
             assert_eq!(current(&imp.artist_artwork), Some(poster.clone().upcast()));
             win.set_motion_artwork(true);
             let restarted = rx.try_recv().unwrap();

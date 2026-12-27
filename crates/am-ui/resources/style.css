@@ -9,6 +9,7 @@
  */
 
 .hesper-window {
+  --quality-ink: rgb(194, 217, 248);
   --accent-color: var(--accent-bg-color);
   --accent-bg-color: rgb(97, 191, 255);
   --accent-fg-color: rgb(8, 28, 56);
@@ -43,6 +44,7 @@
 }
 
 .hesper-window.hesper-light {
+  --quality-ink: rgb(40, 62, 94);
   background-color: var(--hesper-page-bg);
   color: var(--hesper-on-surface);
   backdrop-filter: none;
@@ -1329,15 +1331,6 @@ button.hesper-search-btn {
   font-size: 12px;
 }
 
-.hesper-live-badge {
-  background-color: var(--accent-bg-color);
-  color: var(--accent-fg-color);
-  border-radius: 5px;
-  padding: 1px 5px;
-  font-size: 11px;
-  font-weight: 700;
-}
-
 .hesper-time-display,
 .hesper-time-display label {
   padding: 0;
@@ -1557,6 +1550,7 @@ scale.hesper-top-seek-scale.dragging trough slider {
 
 /* Keep the line box centered within the border. A vertical minimum lets
  * the 18px waveform extend into the whitespace around the 12px label. */
+.hesper-live-badge,
 menubutton.hesper-quality-button > button,
 menubutton.hesper-lyrics-quality-badge > button {
   border-radius: 6px;
@@ -1567,14 +1561,19 @@ menubutton.hesper-lyrics-quality-badge > button {
   font-size: 12px;
   font-weight: 400;
   line-height: 1;
-  color: var(--quality-ink, var(--hesper-on-surface-muted, currentColor));
+  color: var(--quality-ink, currentColor);
   border: 1px solid alpha(var(--quality-outline, currentColor), 0.30);
   background: transparent;
   background-clip: padding-box;
   box-shadow: none;
+}
+
+menubutton.hesper-quality-button > button,
+menubutton.hesper-lyrics-quality-badge > button {
   transition: border-color 120ms ease;
 }
 
+.hesper-lyrics-page .hesper-live-badge,
 menubutton.hesper-lyrics-quality-badge > button {
   min-height: 22px;
   padding: 0px 6px;
@@ -1590,6 +1589,7 @@ menubutton.hesper-lyrics-quality-badge > button:disabled:not(:checked) {
 
 /* All badges draw their outline from the opaque foreground. Keep
  * the fullscreen content's 60% alpha out of the border and hover fill. */
+.hesper-live-badge,
 menubutton.hesper-quality-neutral > button,
 menubutton.hesper-quality-ok > button,
 menubutton.hesper-quality-warning > button,
@@ -1597,6 +1597,7 @@ menubutton.hesper-quality-error > button {
   --quality-outline: currentColor;
 }
 
+.hesper-lyrics-page .hesper-live-badge > label,
 menubutton.hesper-lyrics-quality-badge > button > box {
   color: alpha(currentColor, 0.60);
 }
@@ -3059,6 +3060,27 @@ label.hesper-preview-badge {
   font-weight: 700;
 }
 
+.hesper-radio-caption .hesper-wide-composite-badge {
+  margin: 1px 0 2px;
+  font-size: 11px;
+  font-weight: 600;
+  min-height: 15px;
+  opacity: 0.7;
+}
+
+.hesper-radio-caption .hesper-card-title,
+.hesper-radio-caption .hesper-card-subtitle {
+  font-size: 16px;
+  font-weight: 400;
+  min-height: 22px;
+}
+
+.hesper-radio-header label {
+  font-size: 14px;
+  line-height: 1.5;
+  opacity: 0.8;
+}
+
 .hesper-wide-hero-art {
   border-radius: 12px;
   background-color: alpha(currentColor, 0.06);
@@ -3183,7 +3205,7 @@ button.hesper-shelf-pager-btn:focus:not(:focus-visible) {
 button.hesper-radio-room {
   min-width: 144px;
   min-height: 28px;
-  padding: 10px 16px;
+  padding: 12px;
   border-radius: 12px;
   background-color: alpha(currentColor, 0.06);
   font-size: 14px;

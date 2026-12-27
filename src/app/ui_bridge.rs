@@ -113,12 +113,8 @@ pub(super) fn wire_glib_event_loops(
                     }
                 }
                 UiAction::OpenAppleMusic(url) => launch_apple_music(&win, &url),
-                UiAction::OpenRadioEpisode {
-                    title,
-                    subtitle,
-                    url,
-                } => {
-                    present_radio_episode(&win, &title, &subtitle, url);
+                UiAction::OpenRadioEpisode { title, url } => {
+                    present_radio_episode(&win, &title, url);
                 }
                 UiAction::RestoreDetail {
                     history_id,
@@ -592,8 +588,9 @@ pub(super) fn wire_glib_event_loops(
                 UiAction::CopyArtistLink { artist_id } => {
                     let _ = backend_act.try_send(BackendAction::CopyArtistLink { artist_id });
                 }
-                UiAction::CopyStationLink { station_id } => {
-                    let _ = backend_act.try_send(BackendAction::CopyStationLink { station_id });
+                UiAction::CopyStationLink { station_id, url } => {
+                    let _ =
+                        backend_act.try_send(BackendAction::CopyStationLink { station_id, url });
                 }
                 UiAction::CreateArtistStation { artist_id } => {
                     let _ = backend_act.try_send(BackendAction::CreateArtistStation { artist_id });
@@ -1545,22 +1542,12 @@ fn launch_apple_music(win: &HesperWindow, url: &str) {
     });
 }
 
-fn present_radio_episode(win: &HesperWindow, title: &str, subtitle: &str, url: Option<String>) {
-    let info = am_core::tr(
-        "No compatible audio is available for this episode. Hesper can’t play DRM-protected radio streams.",
-    );
-    let body = if subtitle.is_empty() {
-        info.to_owned()
-    } else {
-        format!(
-            "{}\n\n{info}",
-            am_core::translate_ui_text(subtitle, am_core::active_language()).unwrap_or(subtitle)
-        )
-    };
+fn present_radio_episode(win: &HesperWindow, title: &str, url: Option<String>) {
+    let body = am_core::tr("Hesper can’t play this DRM-protected radio episode.");
     let dialog = adw::AlertDialog::builder()
         .heading(title)
         .heading_use_markup(false)
-        .body(&body)
+        .body(body)
         .body_use_markup(false)
         .build();
     dialog.add_css_class("hesper-m3-dialog");
