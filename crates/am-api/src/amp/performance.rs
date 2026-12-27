@@ -159,9 +159,8 @@ impl<S: SecretStorage> AmpClient<S> {
         Ok(collection)
     }
 
-    /// Fetch artist catalog and library sections concurrently, publishing the
-    /// catalog payload as soon as either request finishes, then publishing the
-    /// merged artist detail.
+    /// Publish the hero, latest release and top songs as one layout. Library
+    /// enrichment runs in parallel and is returned with the final result.
     pub async fn fetch_artist_detail_progressive<F>(
         &self,
         storefront: &str,
@@ -220,50 +219,25 @@ impl<S: SecretStorage> AmpClient<S> {
         // the discovery flow. Fetch it alongside the aggregate artist views so
         // a slow catalog response does not serialize the most visible section.
         let top_songs_future = self.fetch_artist_top_songs(sf, &id, 12);
-        tokio::pin!(library_future);
-        tokio::pin!(catalog_future);
-        tokio::pin!(top_songs_future);
-        let mut detail = None;
-        let mut library_albums = None;
-        let mut top_songs = None;
-        while detail.is_none() || library_albums.is_none() || top_songs.is_none() {
-            tokio::select! {
-                result = &mut catalog_future, if detail.is_none() => {
-                    let mut artist = parse_catalog_artist_detail_json(&result?, &id, vec![])?;
-                    // Only the separate top-songs request owns this section.
-                    artist.top_songs.clear();
-                    if artist.name == "Unknown Artist"
-                        && let Some(name) = fallback_name.take()
-                    {
-                        artist.name = name;
-                    }
-                    detail = Some(artist);
-                }
-                albums = &mut library_future, if library_albums.is_none() => {
-                    library_albums = Some(albums);
-                }
-                songs = &mut top_songs_future, if top_songs.is_none() => {
-                    // This section is optional in Apple Music responses. Keep
-                    // the rest of the artist page useful when its view fails.
-                    top_songs = Some(songs.unwrap_or_default());
-                }
+        let core = async {
+            let (catalog, songs) = tokio::join!(catalog_future, top_songs_future);
+            let mut artist = parse_catalog_artist_detail_json(&catalog?, &id, vec![])?;
+            // A missing optional view must not block the rest of the page.
+            artist.top_songs = songs.unwrap_or_default();
+            if artist.name == "Unknown Artist"
+                && let Some(name) = fallback_name
+            {
+                artist.name = name;
             }
-
-            if let Some(artist) = detail.as_mut() {
-                if let Some(albums) = library_albums.as_mut() {
-                    artist.library_albums.append(albums);
-                }
-                if let Some(songs) = top_songs.as_mut() {
-                    artist.top_songs.append(songs);
-                }
-                on_progress(artist);
-            }
-        }
-        let mut detail = detail.expect("catalog request completed");
+            on_progress(&artist);
+            Ok::<_, AmpError>(artist)
+        };
+        let (detail, library_albums) = tokio::join!(core, library_future);
+        let mut detail = detail?;
+        detail.library_albums = library_albums;
         if let Some(release) = detail.latest_release.as_mut() {
             release.in_library = self.catalog_album_is_in_library(&release.album.id).await;
         }
-        on_progress(&detail);
         Ok(detail)
     }
 }
@@ -451,7 +425,12 @@ mod tests {
                     }]}),
                 ),
             ];
-            for (index, json) in replies {
+            // Return the catalog first, reproducing the former incomplete
+            // layout while the separate top-songs view was still pending.
+            for (index, json) in replies.into_iter().rev() {
+                if index == top_songs {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
                 let body = json.to_string();
                 requests[index]
                     .0
@@ -490,6 +469,6 @@ mod tests {
 
         server.await.unwrap();
         assert_eq!(detail.top_songs.len(), 1);
-        assert!(progress.contains(&1));
+        assert_eq!(progress, [1]);
     }
 }

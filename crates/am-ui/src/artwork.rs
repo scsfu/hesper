@@ -257,10 +257,21 @@ mod imp {
             let size = picture
                 .and_then(|p| p.paintable())
                 .map(|p| (p.intrinsic_width(), p.intrinsic_height()));
+            // A cinematic hero must never zoom to create parallax overscan.
+            // Limit travel to the space already available above/below it.
+            let mut overscan = self.vertical_overscan_px.get();
+            if overscan > 0
+                && picture.is_some_and(|p| p.content_fit() == gtk::ContentFit::Contain)
+                && let Some((w, h)) = size
+                && w > 0
+            {
+                let scaled = (width as f32 * h as f32 / w as f32).round() as i32;
+                overscan = overscan.min((scaled - height).max(0));
+            }
             super::compute_vertical_cover_layout(
                 width,
                 height,
-                self.vertical_overscan_px.get(),
+                overscan,
                 self.vertical_offset_px.get(),
                 focal_y,
                 size,
@@ -445,6 +456,13 @@ impl HesperArtworkFrame {
         self.queue_resize();
     }
 
+    /// Set after sizing when a logo or text-bearing cover must remain uncropped.
+    pub(crate) fn set_picture_fit(&self, fit: gtk::ContentFit) {
+        if let Some(picture) = self.imp().picture.get() {
+            picture.set_content_fit(fit);
+        }
+    }
+
     /// 设定弹性正方形尺寸区间（供全屏沉浸歌词页大封面使用）。
     pub fn set_responsive_size(&self, min_px: i32, target_px: i32) {
         let min = min_px.max(32);
@@ -530,6 +548,7 @@ impl HesperArtworkFrame {
                 pic
             });
             // 首帧才挂入视频。跨帧淡入期间保持海报的尺寸、焦点和不透明度不变。
+            picture.set_content_fit(poster.content_fit());
             picture.set_opacity(0.0);
             picture.set_paintable(Some(video));
             picture.set_visible(true);

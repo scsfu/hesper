@@ -48,7 +48,7 @@ impl SearchSection {
         })
     }
 
-    fn kind(self) -> Option<SearchResultKind> {
+    pub fn kind(self) -> Option<SearchResultKind> {
         match self {
             Self::Artists => Some(SearchResultKind::Artist),
             Self::Albums => Some(SearchResultKind::Album),
@@ -83,9 +83,15 @@ pub struct SearchMedia {
 pub struct SearchPage {
     pub section_order: Vec<SearchSection>,
     pub items: Vec<SearchResultItem>,
-    pub top: Vec<(SearchResultKind, String)>,
+    pub top: Vec<(SearchSection, String)>,
+    pub in_library: HashMap<(SearchResultKind, String), bool>,
     pub media: HashMap<SearchSection, Vec<SearchMedia>>,
     pub next: HashMap<SearchSection, u32>,
+}
+
+enum SearchHit<'a> {
+    Item(&'a SearchResultItem),
+    Station(&'a SearchMedia, SearchSection),
 }
 
 impl SearchPage {
@@ -101,22 +107,30 @@ impl SearchPage {
             .filter(|&s| self.has(s))
     }
 
-    fn top_hits(&self, query: &str) -> Vec<SearchResultItem> {
+    fn top_hits(&self, query: &str) -> Vec<SearchHit<'_>> {
         let mut seen = HashSet::new();
         let mut hits = Vec::new();
-        let mut push = |item: &SearchResultItem| {
-            if seen.insert((item.kind, item.id.clone())) {
-                hits.push(item.clone());
-            }
-        };
-        for (kind, id) in &self.top {
-            if let Some(item) = self.items.iter().find(|i| i.kind == *kind && i.id == *id) {
-                push(item);
+        for (section, id) in &self.top {
+            if let Some(kind) = section.kind() {
+                if let Some(item) = self.items.iter().find(|i| i.kind == kind && i.id == *id)
+                    && seen.insert((item.kind, &item.id))
+                {
+                    hits.push(SearchHit::Item(item));
+                }
+            } else if matches!(
+                section,
+                SearchSection::Stations | SearchSection::RadioEpisodes
+            ) && let Some(station) = self.media.get(section).and_then(|items| {
+                items
+                    .iter()
+                    .find(|s| am_core::live_station_id(&s.id).unwrap_or(&s.id) == id)
+            }) {
+                hits.push(SearchHit::Station(station, *section));
             }
         }
         // Library and some storefronts return only per-type rankings. Break
         // ties by exact title match, then interleave equal ranks across types.
-        if self.top.len() < 6 {
+        if hits.len() < 6 {
             let query = query.to_lowercase();
             let mut ranked = Vec::new();
             for kind in [
@@ -131,7 +145,9 @@ impl SearchPage {
             }
             ranked.sort_by_key(|(key, _)| *key);
             for (_, item) in ranked {
-                push(item);
+                if seen.insert((item.kind, &item.id)) {
+                    hits.push(SearchHit::Item(item));
+                }
             }
         }
         hits
@@ -139,11 +155,17 @@ impl SearchPage {
 
     fn has(&self, section: SearchSection) -> bool {
         if section == SearchSection::Top {
-            return !self.items.is_empty();
+            return !self.items.is_empty() || !self.top.is_empty();
         }
         self.items.iter().any(|i| Some(i.kind) == section.kind())
             || self.media.get(&section).is_some_and(|v| !v.is_empty())
     }
+}
+
+#[derive(Default)]
+struct RowMembership {
+    saved: Option<bool>,
+    buttons: Vec<glib::WeakRef<gtk::Button>>,
 }
 
 #[derive(Default)]
@@ -154,6 +176,7 @@ pub(super) struct SearchState {
     pending: Cell<Option<Uuid>>,
     next: Cell<Option<u32>>,
     shown: RefCell<HashSet<String>>,
+    membership: RefCell<HashMap<(SearchResultKind, String), RowMembership>>,
 }
 
 impl HesperWindow {
@@ -211,6 +234,7 @@ impl HesperWindow {
         imp.search.section.set(None);
         imp.search.shown.borrow_mut().clear();
         imp.search.next.set(None);
+        imp.search.membership.borrow_mut().clear();
         clear_box_children(&imp.search_section_body);
         clear_box_children(&imp.search_results_cards_box);
         *imp.search.overview.borrow_mut() = SearchPage::default();
@@ -260,6 +284,18 @@ impl HesperWindow {
             imp.search.query.borrow_mut().clear();
             return false;
         }
+        if imp.signed_in.get()
+            && let Ok(page) = &result
+        {
+            let mut membership = imp.search.membership.borrow_mut();
+            for (key, &saved) in &page.in_library {
+                membership
+                    .entry(key.clone())
+                    .or_default()
+                    .saved
+                    .get_or_insert(saved);
+            }
+        }
         match (imp.search.section.get(), result) {
             (None, Ok(page)) => self.show_search_overview(page),
             (Some(section), Ok(page)) => {
@@ -299,6 +335,11 @@ impl HesperWindow {
         imp.search.shown.borrow_mut().clear();
         imp.search_results_stack.set_visible_child_name("list");
         clear_box_children(&imp.search_section_body);
+        // Cards outside the first six top hits have no persistent add
+        // button. Keep their membership until the query changes.
+        for state in imp.search.membership.borrow_mut().values_mut() {
+            state.buttons.retain(|b| b.upgrade().is_some());
+        }
         self.prune_dead_thumb_slots();
     }
 
@@ -457,23 +498,39 @@ impl HesperWindow {
         }
     }
 
-    fn search_hit(
-        &self,
-        item: SearchResultItem,
-        action: fn(SearchResultItem) -> UiAction,
-    ) -> gtk::Button {
+    fn search_hit(&self, hit: SearchHit<'_>, action: fn(SearchResultItem) -> UiAction) -> gtk::Box {
+        // Keep the primary hit and its actions as sibling buttons. A menu
+        // click must never also play the track or navigate to the detail.
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        let art = self.create_bound_thumb(item.artwork_url.as_deref(), 60, "hesper-cover-card-art");
-        if item.kind == SearchResultKind::Artist {
+        row.add_css_class("hesper-search-hit");
+        let (title, subtitle, artwork, is_artist, open) = match hit {
+            SearchHit::Item(item) => (
+                &item.title,
+                &item.subtitle,
+                &item.artwork_url,
+                item.kind == SearchResultKind::Artist,
+                action(item.clone()),
+            ),
+            SearchHit::Station(media, section) => (
+                &media.title,
+                &media.subtitle,
+                &media.artwork_url,
+                false,
+                Self::search_media_action(media, section),
+            ),
+        };
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let art = self.create_bound_thumb(artwork.as_deref(), 60, "hesper-cover-card-art");
+        if is_artist {
             art.add_css_class("hesper-search-avatar");
         }
-        row.append(&art);
+        body.append(&art);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
         text.set_valign(gtk::Align::Center);
         text.set_hexpand(true);
         for (value, class) in [
-            (&item.title, "hesper-card-title"),
-            (&item.subtitle, "hesper-card-subtitle"),
+            (title, "hesper-card-title"),
+            (subtitle, "hesper-card-subtitle"),
         ] {
             let label = gtk::Label::builder()
                 .label(value)
@@ -486,33 +543,210 @@ impl HesperWindow {
             label.add_css_class(class);
             text.append(&label);
         }
-        row.append(&text);
+        body.append(&text);
         let btn = gtk::Button::builder()
-            .child(&row)
-            .css_classes(["flat", "hesper-search-hit"])
+            .child(&body)
+            .hexpand(true)
+            .focus_on_click(false)
+            .css_classes(["flat", "hesper-search-open"])
             .build();
-        if let Some(prefetch) = detail_prefetch_for_open(action(item.clone())) {
+        if let Some(prefetch) = detail_prefetch_for_open(open.clone()) {
             self.wire_detail_prefetch(&btn, move || Some(prefetch.clone()));
         }
         let tx = self.imp().action_tx.clone();
         btn.connect_clicked(move |_| {
-            let _ = tx.try_send(action(item.clone()));
+            let _ = tx.try_send(open.clone());
         });
-        btn
+        row.append(&btn);
+        match hit {
+            SearchHit::Item(item) => row.append(&self.search_row_actions(&row, item)),
+            SearchHit::Station(media, _) => {
+                let target = Self::station_target(media);
+                if context_menu::is_public_station_catalog_id(&media.id)
+                    || matches!(&target, EntityContextTarget::Station { url: Some(_), .. })
+                {
+                    row.append(&self.search_entity_more(&row, move |_| Some(target.clone())));
+                }
+            }
+        }
+        row
     }
 
-    fn search_media_card(&self, item: &SearchMedia, section: SearchSection) -> gtk::Button {
+    fn search_entity_more(
+        &self,
+        row: &impl IsA<gtk::Widget>,
+        target: impl Fn(&Self) -> Option<EntityContextTarget> + Clone + 'static,
+    ) -> gtk::Button {
+        let more = search_action_button("view-more-symbolic", am_core::tr("More"));
+        let weak = self.downgrade();
+        let for_button = target.clone();
+        more.connect_clicked(move |button| {
+            if let Some(win) = weak.upgrade()
+                && let Some(target) = for_button(&win)
+            {
+                win.open_entity_context_menu_for_widget(button, target);
+            }
+        });
+        self.attach_right_click_menu(row, move |win, rect| {
+            if let Some(target) = target(win) {
+                win.open_entity_context_menu_at(rect, target);
+            }
+        });
+        more
+    }
+
+    pub(super) fn search_row_actions(
+        &self,
+        row: &impl IsA<gtk::Widget>,
+        item: &SearchResultItem,
+    ) -> gtk::Box {
+        let group = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        group.add_css_class("hesper-search-actions");
+        group.set_valign(gtk::Align::Center);
+        let imp = self.imp();
+        let is_song = item.kind == SearchResultKind::Song;
+        let track = item.track_row.as_ref();
+        let metadata = track.map(|r| &r.row_metadata);
+        let track_target = is_song.then(|| {
+            let album = track.map_or("", |r| r.album.as_str());
+            let artist = item
+                .subtitle
+                .strip_suffix(album)
+                .and_then(|s| s.strip_suffix(" — "))
+                .unwrap_or(&item.subtitle);
+            self.track_menu_target(&track_table::TrackTableRow {
+                track_id: &item.id,
+                title: &item.title,
+                artist,
+                album,
+                duration_ms: item.duration_ms,
+                artwork_url: item.artwork_url.as_deref(),
+                metadata: metadata.unwrap_or(&TrackRowMetadata::default()),
+            })
+        });
+        if imp.signed_in.get()
+            && !imp.search_library.is_active()
+            && item.kind != SearchResultKind::Artist
+        {
+            let id = item.id.clone();
+            let (saved, action) = match item.kind {
+                SearchResultKind::Song => (
+                    track_target
+                        .as_ref()
+                        .is_some_and(|t| t.library_id(&imp.track_table_state).is_some()),
+                    UiAction::AddTrackToLibrary {
+                        track_id: id.clone(),
+                    },
+                ),
+                SearchResultKind::Album => (
+                    id.starts_with("l."),
+                    UiAction::AddAlbumToLibrary {
+                        album_id: id.clone(),
+                    },
+                ),
+                SearchResultKind::Playlist => (
+                    self.search_playlist_library_id(&id).is_some(),
+                    UiAction::AddPlaylistToLibrary {
+                        playlist_id: id.clone(),
+                    },
+                ),
+                SearchResultKind::Artist => unreachable!(),
+            };
+            let add = search_action_button("list-add-symbolic", am_core::tr("Add to Library"));
+            let mut membership = imp.search.membership.borrow_mut();
+            let state = membership.entry((item.kind, id)).or_default();
+            add.set_visible(!state.saved.unwrap_or(saved));
+            state.buttons.push(add.downgrade());
+            let tx = imp.action_tx.clone();
+            add.connect_clicked(move |_| {
+                let _ = tx.try_send(action.clone());
+            });
+            group.append(&add);
+        }
+        let more = if let Some(target) = track_target {
+            let button = self.build_track_menu(target.clone(), None);
+            let weak = row.as_ref().downgrade();
+            self.attach_right_click_menu(row, move |win, rect| {
+                win.open_track_menu_at(weak.upgrade().as_ref(), rect, &target);
+            });
+            button
+        } else {
+            let item = item.clone();
+            self.search_entity_more(row, move |win| win.entity_target_from_item(&item))
+        };
+        group.append(&more);
+        group
+    }
+
+    pub(super) fn search_guest(&self) -> bool {
+        !self.imp().signed_in.get() && *self.imp().current_page.borrow() == SidebarPage::Search
+    }
+
+    pub(super) fn search_saved(&self, kind: SearchResultKind, id: &str) -> bool {
+        self.imp()
+            .search
+            .membership
+            .borrow()
+            .get(&(kind, id.to_owned()))
+            .is_some_and(|state| state.saved == Some(true))
+    }
+
+    pub fn sync_search_add(&self, kind: SearchResultKind, id: &str, saved: bool) {
+        let mut membership = self.imp().search.membership.borrow_mut();
+        if !membership.is_empty()
+            && let Some(state) = membership.get_mut(&(kind, id.to_owned()))
+        {
+            state.saved = Some(saved);
+            for add in state.buttons.iter().filter_map(glib::WeakRef::upgrade) {
+                add.set_visible(!saved);
+            }
+        }
+    }
+
+    pub(super) fn search_playlist_library_id(&self, id: &str) -> Option<String> {
+        self.imp()
+            .sidebar_playlists
+            .borrow()
+            .iter()
+            .find(|p| p.id == id || p.catalog_id.as_deref() == Some(id))
+            .map(|p| p.id.clone())
+    }
+
+    pub(super) fn sync_search_playlists(&self) {
+        for ((kind, id), state) in self.imp().search.membership.borrow_mut().iter_mut() {
+            if *kind == SearchResultKind::Playlist && self.search_playlist_library_id(id).is_some()
+            {
+                state.saved = Some(true);
+                for add in state.buttons.iter().filter_map(glib::WeakRef::upgrade) {
+                    add.set_visible(false);
+                }
+            }
+        }
+    }
+
+    fn station_target(item: &SearchMedia) -> EntityContextTarget {
+        EntityContextTarget::Station {
+            id: item.id.clone(),
+            url: item
+                .url
+                .clone()
+                .filter(|u| u.starts_with("https://music.apple.com/")),
+        }
+    }
+
+    fn search_media_action(item: &SearchMedia, section: SearchSection) -> UiAction {
         let apple_music_url = || {
             item.url
                 .as_deref()
                 .filter(|u| u.starts_with("https://music.apple.com/"))
                 .map(str::to_owned)
         };
-        let action = if item.playable
+        if item.playable
             && matches!(
                 section,
                 SearchSection::Stations | SearchSection::RadioEpisodes
-            ) {
+            )
+        {
             UiAction::OpenDiscoveryItem(DiscoveryCardItem {
                 badge: None,
                 station_url: apple_music_url(),
@@ -543,7 +777,11 @@ impl HesperWindow {
                 )
             });
             UiAction::OpenAppleMusic(url)
-        };
+        }
+    }
+
+    fn search_media_card(&self, item: &SearchMedia, section: SearchSection) -> gtk::Button {
+        let action = Self::search_media_action(item, section);
         let external = matches!(action, UiAction::OpenAppleMusic(_));
         let (button, _frame) = self.build_cover_card_button_with_frame(
             item.artwork_url.as_deref(),
@@ -556,10 +794,7 @@ impl HesperWindow {
             section,
             SearchSection::Stations | SearchSection::RadioEpisodes
         ) {
-            let target = EntityContextTarget::Station {
-                id: item.id.clone(),
-                url: apple_music_url(),
-            };
+            let target = Self::station_target(item);
             self.attach_right_click_menu(&button, move |win, rect| {
                 win.open_entity_context_menu_at(rect, target.clone());
             });
@@ -569,6 +804,16 @@ impl HesperWindow {
         }
         button
     }
+}
+
+fn search_action_button(icon: &str, tooltip: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .valign(gtk::Align::Center)
+        .focus_on_click(false)
+        .css_classes(["flat", "hesper-track-menu"])
+        .build()
 }
 
 #[cfg(test)]
@@ -628,9 +873,13 @@ mod tests {
         .collect();
         SearchPage {
             section_order: Vec::new(),
+            in_library: HashMap::new(),
             items,
             media,
-            top: vec![(Artist, "artist".into()), (Song, "2".into())],
+            top: vec![
+                (SearchSection::Artists, "artist".into()),
+                (SearchSection::Songs, "2".into()),
+            ],
             next: HashMap::from([(SearchSection::Songs, 8)]),
         }
     }
@@ -653,19 +902,208 @@ mod tests {
 
     #[test]
     fn ranking_keeps_api_order_and_interleaves_unranked_types() {
+        fn items(page: &SearchPage) -> Vec<&SearchResultItem> {
+            page.top_hits("title & album")
+                .into_iter()
+                .map(|hit| {
+                    let SearchHit::Item(item) = hit else {
+                        panic!("unexpected station")
+                    };
+                    item
+                })
+                .collect()
+        }
         let mut page = overview();
-        let hits = page.top_hits("title & album");
+        let hits = items(&page);
         assert_eq!(hits.len(), 11);
         assert_eq!(
             (&*hits[0].id, &*hits[1].id, &*hits[2].id),
             ("artist", "2", "album")
         );
         page.top.clear();
-        let hits = page.top_hits("title & album");
+        let hits = items(&page);
         assert_eq!(
             (hits[0].kind, hits[1].kind, hits[2].kind, hits[3].kind),
             (Album, Song, Artist, Playlist)
         );
+    }
+
+    #[test]
+    fn search_actions_share_membership_and_keep_station_playback_separate() {
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            am_core::set_active_language(am_core::AppLanguage::En);
+            let app = adw::Application::builder()
+                .application_id("io.github.scsfu.HesperSearchActionsTest")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let win = HesperWindow::new(&app, Arc::new(am_core::AtomicClockStore::new()));
+            let imp = win.imp();
+            let rx = win.action_receiver();
+            win.set_signed_in(true);
+            win.navigate_to(SidebarPage::Search);
+            imp.search_entry.set_text("Catalog");
+            win.submit_search(true);
+            let request = imp.search.pending.get().unwrap();
+            let mut page = overview();
+            page.media.get_mut(&SearchSection::Stations).unwrap()[0].id =
+                am_core::live_track_id("ra.1");
+            page.top = vec![
+                (SearchSection::Songs, "2".into()),
+                (SearchSection::Stations, "ra.1".into()),
+                (SearchSection::Artists, "artist".into()),
+                (SearchSection::Albums, "album".into()),
+                (SearchSection::Playlists, "playlist".into()),
+            ];
+            page.in_library.insert((Album, "album".into()), true);
+            page.in_library.insert((Song, "7".into()), true);
+            assert!(win.complete_search(request.into_bytes(), Ok(page)));
+            win.open_search_section(SearchSection::Songs);
+            win.close_search_section();
+            assert!(win.search_saved(Song, "7"));
+            imp.content_stack.allocate(1120, 760, -1, None);
+            let top = imp
+                .search_results_cards_box
+                .first_child()
+                .unwrap()
+                .last_child()
+                .unwrap();
+            let rows: Vec<_> =
+                std::iter::successors(top.first_child(), WidgetExt::next_sibling).collect();
+            let buttons =
+                |index: usize| rows[index].last_child().and_downcast::<gtk::Box>().unwrap();
+            let add = |index| {
+                buttons(index)
+                    .first_child()
+                    .and_downcast::<gtk::Button>()
+                    .unwrap()
+            };
+            let song = buttons(0);
+            assert_eq!(song.spacing(), 6);
+            assert_eq!(song.valign(), gtk::Align::Center);
+            assert_eq!(add(0).icon_name().as_deref(), Some("list-add-symbolic"));
+            assert!(add(0).get_visible());
+            let primary = rows[0].first_child().unwrap().compute_bounds(&top).unwrap();
+            let actions = song.compute_bounds(&top).unwrap();
+            assert_eq!(actions.x() - primary.x() - primary.width(), 12.0);
+            assert!((actions.center().y() - primary.center().y()).abs() <= 1.0);
+            assert_eq!(add(2).icon_name().as_deref(), Some("view-more-symbolic"));
+            assert!(!add(3).get_visible());
+            assert!(add(4).get_visible());
+            while rx.try_recv().is_ok() {}
+            add(0).emit_clicked();
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                UiAction::AddTrackToLibrary {
+                    track_id: "2".into()
+                }
+            );
+            win.sync_search_add(Song, "2", true);
+            let both_hidden = || {
+                let membership = imp.search.membership.borrow();
+                let copies = &membership[&(Song, "2".into())].buttons;
+                assert_eq!(copies.len(), 2);
+                copies.iter().all(|b| !b.upgrade().unwrap().get_visible())
+            };
+            assert!(both_hidden());
+            win.set_track_row_library_id("2", Some("i.saved"));
+            assert!(both_hidden());
+            win.set_track_row_library_id("2", None);
+            assert!(!both_hidden());
+            win.set_album_in_library("album", false);
+            assert!(add(3).get_visible());
+            add(3).emit_clicked();
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                UiAction::AddAlbumToLibrary {
+                    album_id: "album".into()
+                }
+            );
+            add(4).emit_clicked();
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                UiAction::AddPlaylistToLibrary {
+                    playlist_id: "playlist".into()
+                }
+            );
+            assert!(rx.try_recv().is_err());
+
+            win.sync_search_add(Playlist, "playlist", true);
+            assert!(!add(4).get_visible());
+            win.set_sidebar_playlists(&[SidebarPlaylistItem {
+                id: "p.1".into(),
+                name: "Mix".into(),
+                description: None,
+                is_favorite_songs: false,
+                can_edit: Some(false),
+                can_delete: Some(true),
+                catalog_id: Some("playlist".into()),
+            }]);
+            win.remove_playlist_from_library("p.1");
+            assert!(add(4).get_visible());
+            let station = &rows[1];
+            station
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::OpenDiscoveryItem(card)) if card.id == am_core::live_track_id("ra.1"))
+            );
+            station
+                .last_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            let popover = win.entity_context_menu_popover().unwrap();
+            let actions = context_menu::popover_stack(&popover)
+                .visible_child()
+                .unwrap();
+            let copy = actions.first_child().and_downcast::<gtk::Button>().unwrap();
+            assert_eq!(
+                context_menu::button_menu_label(&copy).as_deref(),
+                Some("Copy Link")
+            );
+            assert!(copy.next_sibling().is_none());
+            copy.emit_clicked();
+            assert!(
+                matches!(rx.try_recv(), Ok(UiAction::CopyStationLink{station_id, ..}) if station_id == am_core::live_track_id("ra.1"))
+            );
+            win.apply_account_change(false);
+            assert!(imp.search.membership.borrow().is_empty());
+            assert!(imp.search_results_cards_box.first_child().is_none());
+            let guest_request = imp.search.pending.get().unwrap();
+            assert!(win.complete_search(guest_request.into_bytes(), Ok(overview())));
+            assert!(imp.search.membership.borrow().is_empty());
+            let guest_song = imp
+                .search_results_cards_box
+                .first_child()
+                .unwrap()
+                .last_child()
+                .unwrap()
+                .first_child()
+                .unwrap()
+                .next_sibling()
+                .unwrap();
+            let guest_actions = guest_song.last_child().unwrap();
+            assert_eq!(guest_actions.first_child(), guest_actions.last_child());
+            guest_actions
+                .first_child()
+                .and_downcast::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            let menu = context_menu::popover_stack(&win.track_menu_popover())
+                .visible_child()
+                .unwrap();
+            let labels: Vec<_> = std::iter::successors(menu.first_child(), WidgetExt::next_sibling)
+                .filter(|w| w.get_visible())
+                .filter_map(|w| w.downcast::<gtk::Button>().ok())
+                .filter_map(|b| context_menu::button_menu_label(&b))
+                .collect();
+            assert_eq!(labels, ["View Credits", "Copy Link"]);
+            win.close();
+        });
     }
 
     #[test]

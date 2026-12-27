@@ -1330,7 +1330,9 @@ pub(super) async fn publish_detail(
     }
     let data = &ready.data;
     let extras = Arc::clone(&ready.extras);
-    if ready.complete {
+    // The initial artist payload already contains all playable top songs.
+    // Make them addressable while library and favorite metadata is pending.
+    if ready.complete || matches!(data, DetailData::Artist(_)) {
         cache.remember_visible_detail(data, ready.complete);
     }
     let current = queue.current_track().map(|track| track.id.as_str());

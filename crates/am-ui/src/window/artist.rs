@@ -81,6 +81,7 @@ impl HesperWindow {
         } else {
             -1
         };
+        imp.artist_latest_release_section.set_hexpand(!wide);
         imp.artist_latest_release_section
             .set_width_request(latest_width);
         if top_cell.row() == top_row {
@@ -127,8 +128,16 @@ impl HesperWindow {
     }
 
     pub(super) fn sync_artist_hero_height(&self, viewport_height: f64) -> bool {
-        let hero = &self.imp().artist_hero;
-        let height = artist_hero_target_height(viewport_height);
+        let imp = self.imp();
+        let hero = &imp.artist_hero;
+        let mut height = artist_hero_target_height(viewport_height);
+        if imp.artist_avatar.get_visible() {
+            height = height.clamp(380, 520);
+            let side = (height - 264).clamp(112, 232);
+            if imp.artist_avatar.width_request() != side {
+                imp.artist_avatar.set_fixed_size(side);
+            }
+        }
         if hero.height_request() != height {
             hero.set_height_request(height);
             self.sync_artist_scroll();
@@ -559,6 +568,9 @@ impl HesperWindow {
             *imp.current_artist_catalog_id.borrow_mut() = None;
             imp.current_artist_bio.borrow_mut().take();
             imp.current_artist_top_songs.borrow_mut().clear();
+            self.unbind_thumbnail(&imp.artist_avatar);
+            self.unbind_thumbnail(&imp.artist_logo);
+            imp.artist_logo_url.take();
             self.bind_static_artwork_url(&imp.artist_artwork, None);
             self.bind_static_artwork_url(&imp.artist_blurred_artwork, None);
             imp.artist_play_btn.set_sensitive(false);
@@ -572,6 +584,27 @@ impl HesperWindow {
             imp.artist_scroll.vadjustment().set_value(0.0);
         }
         let (viewport_w, viewport_h) = self.current_artist_viewport_size();
+        let avatar = artist.avatar_only;
+        let changed_layout = avatar != imp.artist_avatar.get_visible();
+        imp.artist_avatar.set_visible(avatar);
+        imp.artist_artwork
+            .set_opacity(if avatar { 0.0 } else { 1.0 });
+        imp.artist_blurred_artwork.set_visible(!avatar);
+        let cinematic = artist.motion_artwork_url.is_some();
+        for (class, enabled) in [("is-avatar", avatar), ("is-cinematic", cinematic)] {
+            if enabled {
+                imp.artist_hero.add_css_class(class);
+            } else {
+                imp.artist_hero.remove_css_class(class);
+            }
+        }
+        imp.artist_hero_controls.set_valign(if avatar {
+            gtk::Align::Center
+        } else {
+            gtk::Align::End
+        });
+        imp.artist_hero_controls
+            .set_margin_top(if avatar { 64 } else { 0 });
         self.sync_artist_hero_height(viewport_h);
         self.sync_artist_scroll();
         *imp.current_artist_id.borrow_mut() = Some(artist.id.clone());
@@ -592,6 +625,11 @@ impl HesperWindow {
             })
         };
         for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+            artwork.set_picture_fit(if cinematic {
+                gtk::ContentFit::Contain
+            } else {
+                gtk::ContentFit::Cover
+            });
             artwork.set_vertical_focal_point(focal_y(artist.artwork_focal_y_permille));
             artwork.set_motion_focal_point(focal_y(artist.motion_focal_y_permille));
         }
@@ -601,17 +639,27 @@ impl HesperWindow {
             .as_deref()
             .map(str::trim)
             .filter(|url| !url.is_empty());
-        if artist_changed || imp.artist_artwork_url.borrow().as_deref() != url {
-            self.bind_static_artwork_url_with_size(
-                &imp.artist_artwork,
-                url,
-                ARTIST_HERO_THUMBNAIL_PX,
-            );
+        if artist_changed || changed_layout || imp.artist_artwork_url.borrow().as_deref() != url {
+            let (poster, unused) = if avatar {
+                (&*imp.artist_avatar, &*imp.artist_artwork)
+            } else {
+                (&*imp.artist_artwork, &*imp.artist_avatar)
+            };
+            self.unbind_thumbnail(unused);
+            self.bind_static_artwork_url_with_size(poster, url, ARTIST_HERO_THUMBNAIL_PX);
             self.bind_static_artwork_url_with_size(
                 &imp.artist_blurred_artwork,
-                url,
+                url.filter(|_| !avatar),
                 ARTIST_BLUR_THUMBNAIL_PX,
             );
+        }
+        let logo = artist.logo_url.as_deref();
+        imp.artist_logo.set_visible(logo.is_some());
+        imp.artist_title_label
+            .set_height_request(if logo.is_some() { 84 } else { -1 });
+        if artist_changed || imp.artist_logo_url.borrow().as_deref() != logo {
+            imp.artist_logo_url.replace(artist.logo_url.clone());
+            self.bind_static_artwork_url_with_size(&imp.artist_logo, logo, 720);
         }
         imp.artist_title_label.set_label(&artist.name);
         imp.artist_bio_btn.set_sensitive(artist.biography.is_some());
@@ -758,6 +806,12 @@ impl HesperWindow {
         let imp = self.imp();
         let adjustment = imp.artist_scroll.vadjustment();
         let scroll = adjustment.value() as f32;
+        if imp.artist_avatar.get_visible() {
+            // The toolbar sits over the dark palette gradient, never the
+            // unscaled source portrait.
+            let shade = imp.artist_scroll_shade.opacity() as f32;
+            return Some(0.3 + shade * (background - 0.3));
+        }
         let allocated_height = imp.artist_artwork.height();
         let height = if allocated_height > 1 {
             allocated_height

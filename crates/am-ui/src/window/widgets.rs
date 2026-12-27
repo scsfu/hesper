@@ -14,7 +14,6 @@ fn collection_title_trim(label: &gtk::Label, width: i32) -> (i32, i32) {
     // Trim only whole empty pixels. A fractional translation can rasterize
     // the first row of antialiased glyphs above the square cover.
     let top = (ink.y() - logical.y()).max(0) / gtk::pango::SCALE;
-    // The following metadata row already has a two-pixel top margin.
     let bottom = if layout.line_count() == 1 {
         let trailing = logical.y() + logical.height() - ink.y() - ink.height();
         trailing.max(0) / gtk::pango::SCALE
@@ -60,14 +59,7 @@ mod optical_top_align_layout_imp {
             let (top, bottom) = child
                 .downcast_ref::<gtk::Label>()
                 .map_or((0, 0), |label| collection_title_trim(label, for_size));
-            let trim = if widget
-                .parent()
-                .is_some_and(|column| column.has_css_class("hesper-compact-metadata"))
-            {
-                top + bottom
-            } else {
-                top
-            };
+            let trim = top + bottom;
             ((min - trim).max(1), (nat - trim).max(1), -1, -1)
         }
 
@@ -114,7 +106,7 @@ mod description_row_layout_imp {
     use super::*;
 
     #[derive(Default)]
-    pub struct DescriptionRowLayout;
+    pub struct DescriptionRowLayout(pub Cell<i32>);
 
     #[glib::object_subclass]
     impl ObjectSubclass for DescriptionRowLayout {
@@ -140,13 +132,13 @@ mod description_row_layout_imp {
                 return (0, 0, -1, -1);
             };
             let more = label.next_sibling().filter(WidgetExt::should_layout);
-            const GAP: i32 = 8;
+            let gap = self.0.get();
 
             if orientation == gtk::Orientation::Horizontal {
                 let (l_min, l_nat, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
                 if let Some(m) = more {
                     let (m_min, m_nat, _, _) = m.measure(gtk::Orientation::Horizontal, -1);
-                    return (l_min + GAP + m_min, l_nat + GAP + m_nat, -1, -1);
+                    return (l_min + gap + m_min, l_nat + gap + m_nat, -1, -1);
                 }
                 return (l_min, l_nat, -1, -1);
             }
@@ -155,7 +147,7 @@ mod description_row_layout_imp {
                 let (mw, mnw, _, _) = m.measure(gtk::Orientation::Horizontal, -1);
                 let w = mnw.max(mw);
                 let (mh, mnh, _, _) = m.measure(gtk::Orientation::Vertical, w);
-                (w + GAP, mnh.max(mh))
+                (w + gap, mnh.max(mh))
             } else {
                 (0, 0)
             };
@@ -177,17 +169,17 @@ mod description_row_layout_imp {
                 return;
             };
             let more = label.next_sibling().filter(WidgetExt::should_layout);
-            const GAP: i32 = 8;
+            let gap = self.0.get();
 
             if let Some(m) = more {
                 let (mw, mnw, _, _) = m.measure(gtk::Orientation::Horizontal, -1);
                 let more_w = mnw.max(mw).min((width / 2).max(1));
                 let (mh, mnh, _, _) = m.measure(gtk::Orientation::Vertical, more_w);
                 let more_h = mnh.max(mh).min(height);
-                let label_w = (width - more_w - GAP).max(1);
+                let label_w = (width - more_w - gap).max(1);
                 label.allocate(label_w, height, -1, None);
                 let transform = gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(
-                    (label_w + GAP) as f32,
+                    (label_w + gap) as f32,
                     (height - more_h).max(0) as f32,
                 ));
                 m.allocate(more_w, more_h, -1, Some(transform));
@@ -204,8 +196,10 @@ glib::wrapper! {
 }
 
 impl DescriptionRowLayout {
-    pub(super) fn new() -> Self {
-        glib::Object::new()
+    pub(super) fn new(spacing: i32) -> Self {
+        let layout: Self = glib::Object::new();
+        layout.imp().0.set(spacing);
+        layout
     }
 }
 

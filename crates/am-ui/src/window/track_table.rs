@@ -216,6 +216,8 @@ struct TrackMenu {
     stack: gtk::Stack,
     playlists: gtk::Box,
     cascading_playlists: gtk::Box,
+    signed_in_actions: Vec<gtk::Button>,
+    library_btn: gtk::Button,
     add_playlist_btn: gtk::Button,
     remove_from_playlist_btn: gtk::Button,
     remove_from_playlist_label: gtk::Label,
@@ -420,6 +422,7 @@ impl HesperWindow {
             .library_ids
             .borrow_mut()
             .insert(track_id.to_owned(), library_id.map(str::to_owned));
+        self.sync_search_add(SearchResultKind::Song, track_id, library_id.is_some());
         if self.imp().lyrics_page.current_track_id().as_deref() == Some(track_id) {
             self.imp().lyrics_page.set_track_library_id(library_id);
         }
@@ -1443,6 +1446,8 @@ impl TrackMenu {
         let album_label = context_menu::context_menu_label(am_core::tr("Go to Album"));
         let credits_label = context_menu::context_menu_label(am_core::tr("View Credits"));
         let copy_label = context_menu::context_menu_label(am_core::tr("Copy Link"));
+        let mut signed_in_actions = Vec::new();
+        let mut library_btn = None;
         let mut station_btn = None;
         let mut suggest_less_btn = None;
         let mut add_playlist_btn = None;
@@ -1517,6 +1522,14 @@ impl TrackMenu {
                     menu.activate(&win, entry);
                 }
             });
+            match entry {
+                TrackMenuEntry::Library => library_btn = Some(button.clone()),
+                TrackMenuEntry::Playlist
+                | TrackMenuEntry::Next
+                | TrackMenuEntry::Last
+                | TrackMenuEntry::Favorite => signed_in_actions.push(button.clone()),
+                _ => {}
+            }
             if matches!(entry, TrackMenuEntry::Station) {
                 station_btn = Some(button.clone());
                 dismiss_submenu_on_hover(&button);
@@ -1620,6 +1633,8 @@ impl TrackMenu {
             stack,
             playlists,
             cascading_playlists,
+            signed_in_actions,
+            library_btn: library_btn.expect("library button"),
             add_playlist_btn: add_playlist_btn.expect("add playlist button"),
             remove_from_playlist_btn,
             remove_from_playlist_label,
@@ -1702,13 +1717,21 @@ impl TrackMenu {
             target.id.starts_with("i.") && public_catalog_id.is_none();
         let is_library_songs_page =
             matches!(*win.imp().current_page.borrow(), SidebarPage::LibrarySongs);
+        let guest = win.search_guest();
+        for button in &self.signed_in_actions {
+            button.set_visible(!guest);
+        }
+        // Search may know the track is saved before its opaque library id is resolved.
+        self.library_btn.set_visible(
+            !guest && (in_library || !win.search_saved(SearchResultKind::Song, &target.id)),
+        );
         self.play_next_label.set_label(am_core::tr("Play Next"));
         self.play_last_label.set_label(am_core::tr("Play Last"));
         self.add_playlist_label
             .set_label(am_core::tr("Add to Playlist"));
         self.station_label.set_label(am_core::tr("Create Station"));
         self.station_btn
-            .set_visible(!is_library_only_without_catalog);
+            .set_visible(!guest && !is_library_only_without_catalog);
         self.favorite.set_label(if favorite {
             am_core::tr("Undo Favorite")
         } else {
@@ -1725,7 +1748,7 @@ impl TrackMenu {
         // 目录歌曲/歌单/搜索/专辑等页面按官网补齐「前往艺人」「前往专辑」「减少推荐（未收藏时）」「拷贝链接（有公开目录 ID 时）」，
         // 且已加入资料库的目录曲目同样保留上述常用项（始终不显示无意义的「拷贝嵌入代码」）。
         self.suggest_less_btn
-            .set_visible(!favorite && (!in_library || !is_library_songs_page));
+            .set_visible(!guest && !favorite && (!in_library || !is_library_songs_page));
         self.library.set_label(if in_library {
             am_core::tr("Remove from Library")
         } else {
@@ -1738,10 +1761,10 @@ impl TrackMenu {
         }));
         self.artist_label.set_label(am_core::tr("Go to Artist"));
         self.artist_btn
-            .set_visible(!is_library_songs_page && target.artist_action.is_some());
+            .set_visible(!guest && !is_library_songs_page && target.artist_action.is_some());
         self.album_label.set_label(am_core::tr("Go to Album"));
         self.album_btn
-            .set_visible(!is_library_songs_page && target.album_action.is_some());
+            .set_visible(!guest && !is_library_songs_page && target.album_action.is_some());
         self.credits_label.set_label(am_core::tr("View Credits"));
         self.copy_label.set_label(am_core::tr("Copy Link"));
         self.copy_btn
@@ -1750,7 +1773,7 @@ impl TrackMenu {
             .set_label(am_core::tr("Remove from Playlist"));
         self.remove_from_playlist_btn
             .set_visible(target.playlist_remove.is_some());
-        self.pin_song_btn.set_visible(in_library);
+        self.pin_song_btn.set_visible(!guest && in_library);
         self.pin_song_label.set_label(am_core::tr(
             if library_id
                 .as_deref()
@@ -1989,7 +2012,7 @@ impl TrackMenu {
 }
 
 impl TrackMenuTarget {
-    fn library_id(&self, state: &TrackTableState) -> Option<String> {
+    pub(super) fn library_id(&self, state: &TrackTableState) -> Option<String> {
         state
             .library_ids
             .borrow()

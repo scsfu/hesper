@@ -1195,9 +1195,7 @@ pub(super) fn wire_glib_event_loops(
                     state.row_library_revisions.clear();
                     state.artist_favorite_changes.clear();
                     drop(state);
-                    win.set_signed_in(signed_in);
-                    win.clear_artist_menu_state();
-                    win.clear_track_row_state();
+                    win.apply_account_change(signed_in);
                 }
                 UiUpdate::SyncDefaultStartupPage { signed_in } => {
                     if !win.has_user_navigated() {
@@ -1438,6 +1436,11 @@ pub(super) fn wire_glib_event_loops(
                             win.set_track_favorite(favorite);
                             win.set_track_disliked(disliked);
                         }
+                    }
+                }
+                UiUpdate::CatalogItemAdded { kind, id, auth_generation } => {
+                    if state_upd.borrow().auth_generation == auth_generation {
+                        win.sync_search_add(kind, &id, true);
                     }
                 }
                 UiUpdate::TrackLibraryChanged { track_id, library_id } => {

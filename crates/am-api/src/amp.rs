@@ -144,6 +144,8 @@ pub struct ArtistDetail {
     pub genre: String,
     pub artwork_url: Option<String>,
     pub motion_artwork_url: Option<String>,
+    pub logo_url: Option<String>,
+    pub avatar_only: bool,
     /// 海报与所选视频预览帧分别提供竖向焦点（千分比 `0..=1000`），缺省时各自居中。
     pub artwork_focal_y_permille: Option<u16>,
     pub motion_focal_y_permille: Option<u16>,
@@ -4451,26 +4453,68 @@ pub fn parse_catalog_artist_detail_json(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let artwork_node = attrs.and_then(|a| {
-        a.pointer("/editorialArtwork/staticDetailHero")
-            .filter(|n| non_empty_str(n.get("url")).is_some())
-            .or_else(|| {
-                a.pointer("/editorialArtwork/subscriptionHero")
-                    .filter(|n| non_empty_str(n.get("url")).is_some())
-            })
-            .or_else(|| {
-                a.pointer("/editorialArtwork/storeFlowcase")
-                    .filter(|n| non_empty_str(n.get("url")).is_some())
-            })
-            .or_else(|| {
-                a.pointer("/artwork")
-                    .filter(|n| non_empty_str(n.get("url")).is_some())
-            })
+    let editorial_video = attrs.and_then(|a| a.get("editorialVideo"));
+    let motion = editorial_video
+        .and_then(|video| extract_editorial_video(video, MotionArtworkSlot::ArtistTall))
+        .filter(|asset| asset.variant_key.ends_with("16x9"));
+    let preview = motion.as_ref().and_then(|asset| {
+        editorial_video?
+            .get(&asset.variant_key)?
+            .get("previewFrame")
     });
-    let artwork_url = artwork_node
-        .and_then(|n| non_empty_str(n.get("url")))
-        .and_then(|url| format_artwork_url_wh(url, 1440, 720));
-    let artwork_focal_y_permille = artwork_node.and_then(extract_artwork_focal_y_permille);
+    let motion_focal_y_permille = preview.and_then(extract_artwork_focal_y_permille);
+    let motion_artwork_url = motion.map(|asset| asset.video_hls_url);
+    let artwork = attrs.and_then(|a| a.get("artwork"));
+    let wide = [
+        "/editorialArtwork/staticDetailHero",
+        "/editorialArtwork/subscriptionHero",
+        "/editorialArtwork/storeFlowcase",
+        "/editorialArtwork/superHeroWide",
+        "/editorialArtwork/originalFlowcaseBrick",
+    ]
+    .into_iter()
+    .filter_map(|path| attrs?.pointer(path))
+    .filter(|art| artwork_obj_aspect_ratio(art).is_none_or(|ratio| ratio >= 1.35))
+    .chain(artwork.filter(|art| artwork_obj_is_wide(art)));
+    // Keep the preview and its focal point coupled to the selected video.
+    // Missing or malformed previews fall through to real static artwork.
+    let poster = preview
+        .into_iter()
+        .map(|art| (art, 810))
+        .chain(wide.map(|art| (art, 720)))
+        .find_map(|(art, default_height)| {
+            let height = artwork_obj_aspect_ratio(art)
+                .map(|ratio| (1440.0 / ratio).round() as u32)
+                .unwrap_or(default_height);
+            let url = format_artwork_url_wh(non_empty_str(art.get("url"))?, 1440, height)?;
+            Some((url, extract_artwork_focal_y_permille(art)))
+        });
+    let avatar_only = motion_artwork_url.is_none()
+        && poster.is_none()
+        && artwork.is_some_and(|art| non_empty_str(art.get("url")).is_some());
+    let (artwork_url, artwork_focal_y_permille) = match poster {
+        Some((url, focal)) => (Some(url), focal),
+        None => (
+            artwork.and_then(|art| format_artwork_url(non_empty_str(art.get("url"))?, 600)),
+            artwork.and_then(extract_artwork_focal_y_permille),
+        ),
+    };
+    let logo_url = attrs
+        .and_then(|a| a.pointer("/editorialArtwork/musicContentColorLogoTrimmed"))
+        .and_then(|logo| {
+            let template = non_empty_str(logo.get("url"))?;
+            let height = artwork_obj_aspect_ratio(logo)
+                .map(|ratio| (720.0 / ratio).round() as u32)
+                .unwrap_or(384);
+            let mut url = format_artwork_url_wh(template, 720, height)?;
+            // Change only the output extension. Earlier CDN path segments
+            // may contain the original asset's filename.
+            let end = url.find(['?', '#']).unwrap_or(url.len());
+            if let Some((stem, "jpg" | "jpeg")) = url[..end].rsplit_once('.') {
+                url.replace_range(stem.len() + 1..end, "png");
+            }
+            Some(url)
+        });
     let biography = attrs
         .and_then(|attrs| {
             non_empty_str(attrs.get("artistBio"))
@@ -4507,14 +4551,6 @@ pub fn parse_catalog_artist_detail_json(
         })
     });
 
-    let editorial_video = attrs.and_then(|attrs| attrs.get("editorialVideo"));
-    let motion = editorial_video
-        .and_then(|video| extract_editorial_video(video, MotionArtworkSlot::ArtistTall));
-    let motion_focal_y_permille = motion.as_ref().and_then(|asset| {
-        let variant = editorial_video?.get(&asset.variant_key)?;
-        extract_artwork_focal_y_permille(variant.get("previewFrame")?)
-    });
-    let motion_artwork_url = motion.map(|asset| asset.video_hls_url);
     if motion_artwork_url.is_none() {
         tracing::debug!(
             artist_id = %id,
@@ -4530,6 +4566,8 @@ pub fn parse_catalog_artist_detail_json(
         genre,
         artwork_url,
         motion_artwork_url,
+        logo_url,
+        avatar_only,
         artwork_focal_y_permille,
         motion_focal_y_permille,
         biography,
@@ -5489,6 +5527,15 @@ fn collect_editorial_items_into(
                             item.artwork_url = Some(url);
                             item.has_wide_artwork = true;
                         }
+                    } else if matches!(
+                        item.kind,
+                        DiscoveryItemKind::Browse(_) | DiscoveryItemKind::RadioLink(_)
+                    ) && let Some(url) = radio_discovery::show_cover_url(
+                        (contents.len() == 1).then_some(&elem_node["attributes"]),
+                        &resolve_map_node(root, entry)["attributes"],
+                    ) {
+                        item.artwork_url = Some(url);
+                        item.has_wide_artwork = true;
                     }
                 } else if hero_mode == HeroArtMode::WideHero
                     && let Some(b) = badge
@@ -6929,6 +6976,60 @@ track_gr128.m3u8
         assert_eq!(
             extract_item_artwork_url(&Value::Null, &item, 320).as_deref(),
             Some("https://example.com/frame/320x320bb.jpg")
+        );
+    }
+
+    #[test]
+    fn artist_hero_prefers_the_wide_preview_and_preserves_the_transparent_wordmark() {
+        let mut payload = serde_json::json!({"data": [{"attributes": {
+            "artwork": {"url": "https://example.com/avatar/{w}x{h}.jpg", "width": 600, "height": 600},
+            "editorialArtwork": {
+                "storeFlowcase": {"url": "https://example.com/hero.jpg", "width": 2040, "height": 1170, "focalPoint": {"y": 0.31}},
+                "musicContentColorLogoTrimmed": {
+                    "url": "https://example.com/logo/{w}x{h}{c}.{f}", "width": 3000, "height": 1605
+                }
+            },
+            "editorialVideo": {
+                "motionArtistWide16x9": {
+                    "video": "wide",
+                    "previewFrame": {
+                        "url": "https://example.com/preview/{w}x{h}bb.jpg",
+                        "width": 1920, "height": 1080, "focalPoint": {"y": 0.6}
+                    }
+                },
+                "motionArtistSquare1x1": {"video": "square"}
+            }
+        }}]});
+        let parse =
+            |payload: &Value| parse_catalog_artist_detail_json(payload, "123", vec![]).unwrap();
+        let movie = parse(&payload);
+        assert_eq!(
+            movie.artwork_url.as_deref(),
+            Some("https://example.com/preview/1440x810bb.jpg")
+        );
+        assert_eq!(
+            movie.logo_url.as_deref(),
+            Some("https://example.com/logo/720x385bb.png")
+        );
+        assert_eq!(movie.artwork_focal_y_permille, Some(600));
+        assert_eq!(movie.motion_focal_y_permille, Some(600));
+        assert!(!movie.avatar_only);
+        payload["data"][0]["attributes"]["editorialVideo"]["motionArtistWide16x9"] = Value::Null;
+        let still = parse(&payload);
+        assert_eq!(
+            still.artwork_url.as_deref(),
+            Some("https://example.com/hero.jpg")
+        );
+        assert_eq!(still.motion_artwork_url, None);
+        assert_eq!(still.artwork_focal_y_permille, Some(310));
+        assert!(!still.avatar_only);
+        payload["data"][0]["attributes"]["editorialArtwork"] = Value::Null;
+        let avatar = parse(&payload);
+        assert!(avatar.avatar_only);
+        assert_eq!(avatar.logo_url, None);
+        assert_eq!(
+            avatar.artwork_url.as_deref(),
+            Some("https://example.com/avatar/600x600.jpg")
         );
     }
 

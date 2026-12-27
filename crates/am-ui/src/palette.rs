@@ -452,13 +452,12 @@ fn palette_css(palette: &DynamicPalette, playback: &DynamicPalette) -> String {
     }
     css.push_str("}\n");
 
-    // Browsing another album can change the window seed. Both badges
-    // belong to the playing track, and the lyrics backdrop stays dark.
-    for (selector, dark) in [
-        ("hesper-quality-button", playback.is_dark),
-        ("hesper-lyrics-quality-badge", true),
+    // The dock is painted on the visible page's surface. Only fullscreen
+    // lyrics use the playing artwork independently of navigation.
+    for (selector, dark, scheme) in [
+        ("hesper-quality-button", palette.is_dark, ui),
+        ("hesper-lyrics-quality-badge", true, &track.dark),
     ] {
-        let scheme = if dark { track.dark } else { track.light };
         // Status ink stays opaque and independent of the artwork. CSS derives
         // the outline and hover state layer from the same foreground.
         let (on_amber, on_red) = if dark {
@@ -708,13 +707,13 @@ mod tests {
                 assert_eq!(css_color(&css, variable), rgb_to_rgba(color, 1.0));
             }
         }
-        // The dock follows playback even while browsing a different album.
+        // The dock follows the visible surface while lyrics follow playback.
         let css = palette_css(&light, &pair.light);
         let (dock, lyrics) = css
             .split_once("menubutton.hesper-lyrics-quality-badge")
             .unwrap();
         for (rules, scheme) in [
-            (dock, expected.schemes.light),
+            (dock, tonal_spot(Rgb::from_u32(light.seed_argb)).light),
             (lyrics, expected.schemes.dark),
         ] {
             for (role, color) in [
@@ -732,6 +731,68 @@ mod tests {
             css_color(&css, "--hesper-offset-bg"),
             rgb_to_rgba(expected.schemes.dark.on_primary, 1.0)
         );
+    }
+
+    #[test]
+    fn loading_live_badges_follow_the_visible_bar_even_with_warm_playback_artwork() {
+        use gtk::subclass::prelude::ObjectSubclassIsExt;
+        crate::run_gtk_test(|| {
+            crate::load_base_stylesheet();
+            let bar = crate::player_bar::HesperPlayerBar::new();
+            let host = gtk::Window::builder().child(&bar).build();
+            host.add_css_class("hesper-window");
+            let manager = DynamicCssManager::new();
+            let cold = palette_pair_from_seed(Rgb::new(36, 94, 192), &[]);
+            let warm = palette_pair_from_seed(Rgb::new(245, 111, 22), &[]);
+            let track_id = am_core::live_track_id("ra.new");
+            let loading = am_core::PlaybackSnapshot {
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: track_id.clone(),
+                    title: "Station".into(),
+                    artist: String::new(),
+                    album: String::new(),
+                    codec: "LIVE".into(),
+                    sample_rate_hz: 0,
+                    bit_depth: 0,
+                    channels: 0,
+                    duration_ms: 0,
+                }),
+                state: am_core::PlaybackState::PreBuffering {
+                    track_id,
+                    buffered_bytes: 0,
+                    target_bytes: 0,
+                },
+                ..Default::default()
+            };
+            for dark in [true, false] {
+                let palette = cold.for_scheme(dark);
+                manager.apply_palettes(palette, warm.for_scheme(dark));
+                sync_window_theme_class(&host, dark);
+                host.present();
+                bar.allocate(1200, 86, -1, None);
+                bar.bind_snapshot(&loading);
+                let imp = bar.imp();
+                let quality = bar.quality_menu_button();
+                assert!(quality.has_css_class("hesper-quality-neutral"));
+                assert_eq!(bar.compact_badge_text(), am_core::tr("Audio"));
+                let scheme = tonal_spot(Rgb::from_u32(palette.seed_argb));
+                let expected = if dark { scheme.dark } else { scheme.light }.on_surface_variant;
+                for label in [&*imp.live_label, &*imp.badge_label] {
+                    let c = label.color();
+                    let rgb = [c.red(), c.green(), c.blue()].map(|v| (v * 255.).round() as u8);
+                    assert_eq!(c.alpha(), 1.0);
+                    assert_eq!(
+                        Rgb::new(rgb[0], rgb[1], rgb[2]),
+                        expected,
+                        "{} {:?}",
+                        label.label(),
+                        label.parent().unwrap().css_classes()
+                    );
+                }
+            }
+            gtk::style_context_remove_provider_for_display(&bar.display(), &manager.provider);
+            host.close();
+        });
     }
 
     #[test]

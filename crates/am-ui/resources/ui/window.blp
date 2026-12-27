@@ -1623,7 +1623,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                       Gtk.Box collection_artwork_row {
                                         orientation: horizontal;
-                                        spacing: 16;
+                                        spacing: 24;
 
                                         $HesperArtworkFrame collection_artwork {
                                           valign: start;
@@ -1700,7 +1700,7 @@ template $HesperWindow: Adw.ApplicationWindow {
 
                                           Gtk.Box collection_description_row {
                                             orientation: horizontal;
-                                            spacing: 8;
+                                            spacing: 6;
                                             visible: false;
                                             halign: fill;
                                             hexpand: true;
@@ -1736,7 +1736,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             halign: start;
                                             valign: end;
                                             vexpand: true;
-                                            margin-top: 6;
 
                                             Gtk.Button collection_shuffle_btn {
                                               icon-name: "media-playlist-shuffle-symbolic";
@@ -1817,15 +1816,27 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     margin-start: 12;
                                     margin-end: 24;
 
-                                    Gtk.Label collection_empty_playlist {
+                                    Gtk.Box collection_empty_playlist {
                                       visible: false;
-                                      label: "Empty Playlist";
+                                      orientation: vertical;
+                                      spacing: 6;
                                       halign: center;
                                       valign: center;
                                       vexpand: true;
                                       margin-top: 24;
                                       margin-bottom: 24;
-                                      styles ["heading", "dim-label"]
+
+                                      Gtk.Label {
+                                        label: "Empty Playlist";
+                                        styles ["heading", "dim-label"]
+                                      }
+
+                                      Gtk.Label collection_empty_guidance {
+                                        label: "Right-click a song or album and choose “Add to Playlist”.";
+                                        wrap: true;
+                                        justify: center;
+                                        styles ["dim-label"]
+                                      }
                                     }
 
                                     Gtk.ListBox collection_tracks_list {
@@ -1953,12 +1964,29 @@ template $HesperWindow: Adw.ApplicationWindow {
                                         margin-end: 22;
                                         styles ["hesper-artist-hero-controls"]
 
-                                        Gtk.Label artist_title_label {
-                                          justify: center;
-                                          ellipsize: end;
-                                          width-chars: 1;
-                                          max-width-chars: 32;
-                                          styles ["hesper-artist-title"]
+                                        $HesperArtworkFrame artist_avatar {
+                                          visible: false;
+                                          can-target: false;
+                                          halign: center;
+                                          styles ["hesper-artist-avatar"]
+                                        }
+
+                                        Gtk.Overlay {
+                                          Gtk.Label artist_title_label {
+                                            justify: center;
+                                            ellipsize: end;
+                                            width-chars: 1;
+                                            max-width-chars: 32;
+                                            styles ["hesper-artist-title"]
+                                          }
+
+                                          [overlay]
+                                          $HesperArtworkFrame artist_logo {
+                                            visible: false;
+                                            halign: fill;
+                                            valign: fill;
+                                            can-target: false;
+                                          }
                                         }
 
                                         Gtk.Box {

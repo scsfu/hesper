@@ -716,18 +716,22 @@ pub(super) fn search_results_to_ui(
             track_row: None,
         });
     }
+    let in_library = results
+        .in_library
+        .into_iter()
+        .filter_map(|((section, id), saved)| {
+            let (ui, _) = SEARCH_SECTIONS.iter().find(|(_, api)| *api == section)?;
+            Some(((ui.kind()?, id), saved))
+        })
+        .collect();
     let top = results
         .top
         .into_iter()
         .filter_map(|(section, id)| {
-            let kind = match section {
-                ApiSection::Artists => SearchResultKind::Artist,
-                ApiSection::Albums => SearchResultKind::Album,
-                ApiSection::Songs => SearchResultKind::Song,
-                ApiSection::Playlists => SearchResultKind::Playlist,
-                _ => return None,
-            };
-            Some((kind, id))
+            let (ui, _) = SEARCH_SECTIONS.iter().find(|(_, api)| *api == section)?;
+            (ui.kind().is_some()
+                || matches!(ui, SearchSection::Stations | SearchSection::RadioEpisodes))
+            .then_some((*ui, id))
         })
         .collect();
     let media = [
@@ -782,6 +786,7 @@ pub(super) fn search_results_to_ui(
     SearchPage {
         section_order,
         items: out,
+        in_library,
         top,
         media,
         next,
@@ -891,6 +896,8 @@ pub(super) fn artist_detail_to_ui(
         genre: detail.genre.clone(),
         artwork_url: detail.artwork_url.clone(),
         motion_artwork_url: detail.motion_artwork_url.clone(),
+        logo_url: detail.logo_url.clone(),
+        avatar_only: detail.avatar_only,
         artwork_focal_y_permille: detail.artwork_focal_y_permille,
         motion_focal_y_permille: detail.motion_focal_y_permille,
         biography: detail.biography.clone(),

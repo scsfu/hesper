@@ -871,6 +871,12 @@ pub(super) enum UiUpdate {
         revision: u64,
         session: Option<(u64, u64, bool)>,
     },
+    /// The catalog write succeeded; a library identifier may arrive later.
+    CatalogItemAdded {
+        kind: SearchResultKind,
+        id: String,
+        auth_generation: u64,
+    },
     TrackLibraryChanged {
         track_id: String,
         library_id: Option<String>,

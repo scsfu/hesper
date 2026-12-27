@@ -132,6 +132,8 @@ pub struct CatalogSearchResults {
     /// Ordered references into the typed results, as ranked by the service.
     pub top: Vec<(SearchSection, String)>,
     pub next_offsets: HashMap<SearchSection, u32>,
+    /// Catalog membership granted by AMP; a missing flag means unknown.
+    pub in_library: HashMap<(SearchSection, String), bool>,
 }
 
 impl<S: SecretStorage> AmpClient<S> {
@@ -236,7 +238,21 @@ fn search_url(
     if section.is_none_or(|s| s == SearchSection::Songs) {
         url.query_pairs_mut()
             .append_pair("include[songs]", "artists,albums")
-            .append_pair("extend", "extendedAssetUrls");
+            .append_pair(
+                "extend",
+                if library {
+                    "extendedAssetUrls"
+                } else {
+                    "extendedAssetUrls,inLibrary"
+                },
+            );
+    } else if !library
+        && matches!(
+            section,
+            Some(SearchSection::Albums | SearchSection::Playlists)
+        )
+    {
+        url.query_pairs_mut().append_pair("extend", "inLibrary");
     }
     Ok(url)
 }
@@ -304,6 +320,11 @@ pub(super) fn parse_search_results_json(
             out.next_offsets.insert(kind, next);
         }
         let primary_data = primary_page.get("data").and_then(Value::as_array);
+        if !library && matches!(kind, Songs | Albums | Playlists) {
+            for raw in primary_data.into_iter().flatten() {
+                remember_membership(resolve_map_node(v, raw), kind, &mut out);
+            }
+        }
         match kind {
             Top => continue, // Ranked hits are resolved after all typed pages.
             Songs => {
@@ -367,6 +388,16 @@ pub(super) fn parse_search_results_json(
         parse_top(v, top, &mut out);
     }
     Ok(out)
+}
+
+fn remember_membership(item: &Value, kind: SearchSection, out: &mut CatalogSearchResults) {
+    if let Some(saved) = item
+        .pointer("/attributes/inLibrary")
+        .and_then(Value::as_bool)
+        && let Some(id) = non_empty_str(item.get("id"))
+    {
+        out.in_library.insert((kind, id.to_owned()), saved);
+    }
 }
 
 fn parse_top(v: &Value, top: &[Value], out: &mut CatalogSearchResults) {
@@ -446,6 +477,9 @@ fn parse_top(v: &Value, top: &[Value], out: &mut CatalogSearchResults) {
             }
             _ => continue,
         };
+        if matches!(kind, Songs | Albums | Playlists) {
+            remember_membership(item, kind, out);
+        }
         let reference = (kind, id.to_owned());
         if !out.top.contains(&reference) {
             out.top.push(reference);
@@ -591,6 +625,7 @@ mod tests {
         let q: HashMap<_, _> = catalog.query_pairs().collect();
         assert_eq!(q["term"], "a + b & 星");
         assert_eq!(q["with"], CATALOG_SEARCH_WITH);
+        assert_eq!(q["extend"], "extendedAssetUrls,inLibrary");
         assert_eq!(q["include[stations]"], "radio-show");
         assert_eq!(q["types"], CATALOG_SEARCH_TYPES);
         assert!(!q["types"].contains("video"));
@@ -637,6 +672,27 @@ mod tests {
             assert_eq!(q.get("groups").map(AsRef::as_ref), expected_group);
         }
         assert!(search_url(AMP_API_BASE_URL, "us", "chill", true, Some(Stations), 0, 20).is_err());
+    }
+
+    #[test]
+    fn catalog_membership_includes_top_only_entries_and_preserves_unknown() {
+        let json = json!({"results":{
+            "top":{"data":[{"id":"9","type":"albums","attributes":{"name":"Album","inLibrary":true}}]},
+            "song":{"data":[
+                {"id":"9","type":"songs","attributes":{"name":"Track","artistName":"Artist","inLibrary":false}},
+                {"id":"8","type":"songs","attributes":{"name":"Guest","artistName":"Artist"}}
+            ]},
+            "playlist":{"data":[{"id":"pl.1","type":"playlists","attributes":{"name":"Playlist","inLibrary":true}}]}
+        }});
+        let page = parse_search_results_json(&json, false, 0, 20).unwrap();
+        assert_eq!(
+            page.in_library,
+            HashMap::from([
+                ((Albums, "9".into()), true),
+                ((Songs, "9".into()), false),
+                ((Playlists, "pl.1".into()), true),
+            ])
+        );
     }
 
     #[test]

@@ -57,7 +57,7 @@ template $HesperPlayerBar: Gtk.Box {
             orientation: vertical;
             hexpand: true;
             valign: center;
-            spacing: 4;
+            spacing: 0;
 
             Gtk.Label track_title_label {
               label: "Not Playing";
@@ -69,14 +69,27 @@ template $HesperPlayerBar: Gtk.Box {
               styles ["hesper-bar-title"]
             }
 
-            Gtk.Label track_subtitle_label {
-              label: "Select a track or import cookies";
-              hexpand: true;
-              xalign: 0.0;
-              width-chars: 6;
-              ellipsize: end;
-              single-line-mode: true;
-              styles ["hesper-bar-subtitle"]
+            Gtk.Revealer subtitle_revealer {
+              reveal-child: true;
+              transition-type: slide_down;
+              transition-duration: 170;
+
+              Gtk.Revealer subtitle_fade {
+                reveal-child: bind subtitle_revealer.reveal-child;
+                transition-type: crossfade;
+                transition-duration: 170;
+
+                Gtk.Label track_subtitle_label {
+                  margin-top: 4;
+                  label: "Select a track or import cookies";
+                  hexpand: true;
+                  xalign: 0.0;
+                  width-chars: 6;
+                  ellipsize: end;
+                  single-line-mode: true;
+                  styles ["hesper-bar-subtitle"]
+                }
+              }
             }
           }
         }
@@ -186,141 +199,146 @@ template $HesperPlayerBar: Gtk.Box {
           }
         }
 
-        $HesperBadgeLabelSlot live_badge {
-          visible: bind live_label.visible;
-          can-target: false;
+        Gtk.Box badge_group {
+          spacing: 6;
           valign: center;
-          margin-end: 10;
-          styles ["hesper-live-badge"]
+          visible: bind quality_menu_button.visible;
 
-          Gtk.Label live_label {
-            label: "LIVE";
-            visible: false;
+          $HesperBadgeLabelSlot live_badge {
+            visible: bind live_label.visible;
             can-target: false;
-            styles ["hesper-quality-badge-label"]
-          }
-        }
+            valign: center;
+            styles ["hesper-live-badge"]
 
-        Gtk.MenuButton quality_menu_button {
-          tooltip-text: "Audio Quality & Bit-Perfect Controls";
-          focus-on-click: false;
-          valign: center;
-          styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
-
-          child: Gtk.Box {
-            orientation: horizontal;
-            valign: fill;
-
-            Gtk.Image quality_icon {
-              pixel-size: 18;
-              valign: center;
+            Gtk.Label live_label {
+              label: "LIVE";
               visible: false;
+              can-target: false;
+              styles ["hesper-quality-badge-label"]
             }
+          }
 
-            $HesperBadgeLabelSlot badge_label_slot {
-              valign: fill;
-
-              Gtk.Label badge_label {
-                label: "Audio";
-                valign: fill;
-                styles ["hesper-quality-badge-label"]
-              }
-            }
-          };
-
-          popover: Gtk.Popover quality_popover {
-            has-arrow: false;
-            position: top;
-            styles ["hesper-context-menu", "hesper-audio-popover"]
+          Gtk.MenuButton quality_menu_button {
+            tooltip-text: "Audio Quality & Bit-Perfect Controls";
+            focus-on-click: false;
+            valign: center;
+            styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
             child: Gtk.Box {
-              orientation: vertical;
-              spacing: 10;
-              // 284 + 2 × (8px margin + 5px padding + 1px border) = 312px.
-              width-request: 284;
-              margin-top: 6;
-              margin-bottom: 6;
-              margin-start: 8;
-              margin-end: 8;
+              orientation: horizontal;
+              valign: fill;
 
-              Gtk.Box {
-                orientation: vertical;
-                spacing: 2;
-                margin-start: 8;
-                margin-end: 8;
-
-                Gtk.Label quality_headline_label {
-                  label: "Audio Output Idle";
-                  xalign: 0.0;
-                  single-line-mode: true;
-                  ellipsize: end;
-                  max-width-chars: 24;
-                  styles ["heading"]
-                }
-
-                Gtk.Label quality_explanation_label {
-                  visible: false;
-                  xalign: 0.0;
-                  wrap: true;
-                  wrap-mode: word_char;
-                  max-width-chars: 24;
-                  styles ["caption", "dim-label"]
-                }
-              }
-
-              Gtk.Box quality_switcher_section {
-                orientation: vertical;
-                spacing: 4;
-                visible: false;
-
-                Gtk.Label quality_switcher_heading {
-                  label: "Current Track Quality";
-                  xalign: 0.0;
-                  margin-start: 8;
-                  margin-end: 8;
-                  styles ["caption-heading", "dim-label", "hesper-quality-section-title"]
-                }
-
-                Gtk.Box quality_options_box {
-                  orientation: vertical;
-                  spacing: 2;
-                }
-              }
-
-              Gtk.Box {
-                orientation: horizontal;
-                spacing: 10;
+              Gtk.Image quality_icon {
+                pixel-size: 18;
                 valign: center;
+                visible: false;
+              }
+
+              $HesperBadgeLabelSlot badge_label_slot {
+                valign: fill;
+
+                Gtk.Label badge_label {
+                  label: "Audio";
+                  valign: fill;
+                  styles ["hesper-quality-badge-label"]
+                }
+              }
+            };
+
+            popover: Gtk.Popover quality_popover {
+              has-arrow: false;
+              position: top;
+              styles ["hesper-context-menu", "hesper-audio-popover"]
+
+              child: Gtk.Box {
+                orientation: vertical;
+                spacing: 10;
+                // 284 + 2 × (8px margin + 5px padding + 1px border) = 312px.
+                width-request: 284;
+                margin-top: 6;
+                margin-bottom: 6;
                 margin-start: 8;
                 margin-end: 8;
 
                 Gtk.Box {
                   orientation: vertical;
                   spacing: 2;
-                  hexpand: true;
+                  margin-start: 8;
+                  margin-end: 8;
 
-                  Gtk.Label {
-                    label: "Strict Bit-Perfect";
-                    xalign: 0.0;
-                    styles ["heading"]
-                  }
-
-                  Gtk.Label {
-                    label: "100% volume, stop on mismatch";
+                  Gtk.Label quality_headline_label {
+                    label: "Audio Output Idle";
                     xalign: 0.0;
                     single-line-mode: true;
                     ellipsize: end;
-                    max-width-chars: 28;
+                    max-width-chars: 24;
+                    styles ["heading"]
+                  }
+
+                  Gtk.Label quality_explanation_label {
+                    visible: false;
+                    xalign: 0.0;
+                    wrap: true;
+                    wrap-mode: word_char;
+                    max-width-chars: 24;
                     styles ["caption", "dim-label"]
                   }
                 }
 
-                Gtk.Switch strict_switch {
-                  valign: center;
+                Gtk.Box quality_switcher_section {
+                  orientation: vertical;
+                  spacing: 4;
+                  visible: false;
+
+                  Gtk.Label quality_switcher_heading {
+                    label: "Current Track Quality";
+                    xalign: 0.0;
+                    margin-start: 8;
+                    margin-end: 8;
+                    styles ["caption-heading", "dim-label", "hesper-quality-section-title"]
+                  }
+
+                  Gtk.Box quality_options_box {
+                    orientation: vertical;
+                    spacing: 2;
+                  }
                 }
-              }
+
+                Gtk.Box {
+                  orientation: horizontal;
+                  spacing: 10;
+                  valign: center;
+                  margin-start: 8;
+                  margin-end: 8;
+
+                  Gtk.Box {
+                    orientation: vertical;
+                    spacing: 2;
+                    hexpand: true;
+
+                    Gtk.Label {
+                      label: "Strict Bit-Perfect";
+                      xalign: 0.0;
+                      styles ["heading"]
+                    }
+
+                    Gtk.Label {
+                      label: "100% volume, stop on mismatch";
+                      xalign: 0.0;
+                      single-line-mode: true;
+                      ellipsize: end;
+                      max-width-chars: 28;
+                      styles ["caption", "dim-label"]
+                    }
+                  }
+
+                  Gtk.Switch strict_switch {
+                    valign: center;
+                  }
+                }
+              };
             };
-          };
+          }
         }
 
         Gtk.MenuButton volume_menu_button {

@@ -3633,12 +3633,13 @@ mod tests {
             track.title = "Advertisement".into();
             track.artist.clear();
             bind(&live);
-            assert!(!bar.track_subtitle_label().get_visible());
+            assert!(!bar.imp().subtitle_revealer.reveals_child());
             assert!(!page.imp().seek_controller.state_rc().borrow().is_dragging());
             assert!(!bar.imp().time_display_box.get_visible());
             assert!(!page.imp().seek_section_box.get_visible());
             assert!(!page.imp().favorite_button.get_sensitive());
             bar.set_compact(true);
+            assert!(!bar.imp().badge_group.get_visible());
             for label in [&*bar.imp().live_label, &*page.imp().live_label] {
                 assert!(label.get_visible());
                 assert_eq!(label.label(), "LIVE");
@@ -3660,7 +3661,7 @@ mod tests {
             page.set_position_ms(77_000, 180_000);
             assert_eq!(bar.track_title_label().label(), "New Title");
             assert_eq!(page.imp().title_label.label(), "New Title");
-            assert!(bar.track_subtitle_label().get_visible());
+            assert!(bar.imp().subtitle_revealer.reveals_child());
             assert_eq!(bar.track_subtitle_label().label(), "New Artist");
             assert_eq!(page.imp().subtitle_label.label(), "New Artist");
             assert_eq!(bar.imp().duration_ms.get(), 0);
@@ -3707,7 +3708,7 @@ mod tests {
             let cover = bar.imp().artwork_frame.compute_bounds(&bar).unwrap();
             assert!((title.center().y() - cover.center().y()).abs() <= 0.5);
             for (label, quality, gap, alpha) in [
-                (&*bar.imp().live_label, bar.quality_menu_button(), 14.0, 1.0),
+                (&*bar.imp().live_label, bar.quality_menu_button(), 6.0, 1.0),
                 (
                     &*page.imp().live_label,
                     page.quality_badge_button(),
@@ -3723,6 +3724,14 @@ mod tests {
                 let other = quality.compute_bounds(&row).unwrap();
                 assert_eq!(other.x() - bounds.bottom_right().x(), gap);
                 assert_eq!(bounds.height(), other.height());
+                assert_eq!(
+                    bounds.height(),
+                    if quality == bar.quality_menu_button() {
+                        22.0
+                    } else {
+                        24.0
+                    }
+                );
                 let actual = label.color().alpha();
                 assert!(
                     (actual - alpha).abs() < 0.005,
@@ -3748,7 +3757,7 @@ mod tests {
                 }
             }
             bar.bind_snapshot(&PlaybackSnapshot::default());
-            assert!(bar.track_subtitle_label().get_visible());
+            assert!(bar.imp().subtitle_revealer.reveals_child());
             host.close();
         });
     }

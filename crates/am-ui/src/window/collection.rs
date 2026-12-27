@@ -204,27 +204,13 @@ impl HesperWindow {
         // there is nothing to scroll. Reset it before measuring a new page.
         info.set_max_content_height(-1);
         info.set_vscrollbar_policy(gtk::PolicyType::External);
-        let flow = &imp.collection_metadata_flow;
-        let compact = !imp.collection_artist_links.get_visible()
-            && flow.get_visible()
-            && (width <= 0 || flow.measure(gtk::Orientation::Horizontal, -1).1 <= width);
-        if compact != column.has_css_class("hesper-compact-metadata") {
-            if compact {
-                column.add_css_class("hesper-compact-metadata");
-            } else {
-                column.remove_css_class("hesper-compact-metadata");
-            }
-            imp.collection_title_slot.queue_resize();
-        }
         if width <= 0 {
-            column.set_spacing(if compact { 0 } else { 6 });
             return;
         }
         let height = imp.collection_artwork.height_request();
-        for (title_lines, desc_lines, gap) in [(2, 2, 6), (2, 1, 3), (1, 2, 6), (1, 1, 2)] {
+        for (title_lines, desc_lines) in [(2, 2), (2, 1), (1, 2), (1, 1)] {
             imp.collection_title_label.set_lines(title_lines);
             imp.collection_description_label.set_lines(desc_lines);
-            column.set_spacing(if compact { 0 } else { gap });
             if column.measure(gtk::Orientation::Vertical, width).1 <= height {
                 return;
             }
@@ -540,6 +526,7 @@ impl HesperWindow {
     }
 
     pub fn set_album_in_library(&self, album_id: &str, in_library: bool) {
+        self.sync_search_add(SearchResultKind::Album, album_id, in_library);
         let imp = self.imp();
         if imp.current_collection_id.borrow().as_deref() == Some(album_id) {
             Self::sync_album_library_button(&imp.collection_library_btn, in_library);
@@ -706,6 +693,8 @@ impl HesperWindow {
         let has_tracks = !col.tracks.is_empty();
         imp.collection_empty_playlist
             .set_visible(!has_tracks && col.album.is_none() && !is_fav_playlist);
+        imp.collection_empty_guidance
+            .set_visible(col.can_edit != Some(false));
         imp.collection_play_all_btn.set_sensitive(has_tracks);
         imp.collection_shuffle_btn.set_sensitive(has_tracks);
         imp.collection_queue_all_btn.set_sensitive(has_tracks);

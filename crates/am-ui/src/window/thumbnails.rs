@@ -167,7 +167,11 @@ impl HesperWindow {
         let imp = self.imp();
         // Viewport checks run after paint. Dropping either Hero poster on
         // scroll would expose a placeholder on the first frame back.
-        if frame == &*imp.artist_artwork || frame == &*imp.artist_blurred_artwork {
+        if frame == &*imp.artist_artwork
+            || frame == &*imp.artist_blurred_artwork
+            || frame == &*imp.artist_avatar
+            || frame == &*imp.artist_logo
+        {
             return frame.is_mapped() || self.detail_under_lyrics("artist");
         }
         if frame == &*imp.collection_artwork && self.detail_under_lyrics("collection") {

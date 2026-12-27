@@ -190,6 +190,8 @@ pub struct LibraryViewModel {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ArtistDetailViewModel {
     pub motion_artwork_url: Option<String>,
+    pub logo_url: Option<String>,
+    pub avatar_only: bool,
     pub id: String,
     pub catalog_id: Option<String>,
     pub name: String,

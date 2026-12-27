@@ -567,7 +567,7 @@ pub(super) fn spawn_motion_task(
                         request.target_px,
                         request.hdr_texture && output_hdr == Some(true),
                     ),
-                    Some((request.frames, request.cancel)),
+                    Some((request.frames, request.cancel, request.pause)),
                 )
             }
             MotionJob::Preload {
@@ -625,7 +625,8 @@ pub(super) fn spawn_motion_task(
             }
         };
         let store = sources.store.as_ref();
-        let Some((frames, cancel)) = playback.filter(|(frames, _)| !frames.is_closed()) else {
+        let Some((frames, cancel, pause)) = playback.filter(|(frames, _, _)| !frames.is_closed())
+        else {
             push_cache_summary(store, &ui_tx).await;
             return;
         };
@@ -638,11 +639,16 @@ pub(super) fn spawn_motion_task(
             let bytes = video.bytes.clone();
             let sender = frames.clone();
             let token = cancel.clone();
+            let gate = pause.clone();
             let worker = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let mut presented = false;
-                let crop = artist.then(am_ui::window::ArtistVideoCrop::default);
+                gate.wait_until_resumed();
                 let result = am_audio::decode_motion(bytes, token, |frame| {
+                    gate.wait_until_resumed();
+                    if sender.is_closed() {
+                        return false;
+                    }
                     presented = true;
                     sender
                         .send_blocking(am_ui::window::MotionVideoFrame::new(
@@ -651,7 +657,7 @@ pub(super) fn spawn_motion_task(
                             frame.height,
                             frame.stride,
                             frame.rgba,
-                            crop.as_ref(),
+                            artist,
                         ))
                         .is_ok()
                 });

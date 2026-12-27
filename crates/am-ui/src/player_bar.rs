@@ -381,6 +381,8 @@ mod imp {
         #[template_child]
         pub track_title_label: TemplateChild<gtk::Label>,
         #[template_child]
+        pub subtitle_revealer: TemplateChild<gtk::Revealer>,
+        #[template_child]
         pub track_subtitle_label: TemplateChild<gtk::Label>,
         #[template_child]
         pub transport_buttons_box: TemplateChild<gtk::Box>,
@@ -394,6 +396,8 @@ mod imp {
         pub next_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub repeat_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub badge_group: TemplateChild<gtk::Box>,
         #[template_child]
         pub live_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -475,6 +479,7 @@ mod imp {
                 artwork_frame: Default::default(),
                 track_meta_box: Default::default(),
                 track_title_label: Default::default(),
+                subtitle_revealer: Default::default(),
                 track_subtitle_label: Default::default(),
                 transport_buttons_box: Default::default(),
                 shuffle_button: Default::default(),
@@ -482,6 +487,7 @@ mod imp {
                 play_pause_button: Default::default(),
                 next_button: Default::default(),
                 repeat_button: Default::default(),
+                badge_group: Default::default(),
                 live_label: Default::default(),
                 time_display_box: Default::default(),
                 position_label: Default::default(),
@@ -1078,6 +1084,23 @@ impl HesperPlayerBar {
             .set_label(if diagnostic { &details.explanation } else { "" });
     }
 
+    pub(crate) fn begin_live_tuning(&self) {
+        let imp = self.imp();
+        imp.decoded_source.take();
+        imp.decoded_stream.take();
+        self.set_track_quality_state(None);
+        self.set_badge(&BitPerfectBadge::Inactive);
+        self.set_live_controls(true);
+    }
+
+    fn set_live_controls(&self, live: bool) {
+        let imp = self.imp();
+        imp.live_label.set_visible(live);
+        imp.time_display_box
+            .set_visible(!live && imp.show_time.get());
+        imp.seek_scale.set_visible(!live);
+    }
+
     /// 将 `PlaybackSnapshot` 绑定到播放栏控件（Strict 模式自动锁音量至 100%）。
     pub fn bind_snapshot(&self, snap: &PlaybackSnapshot) {
         let imp = self.imp();
@@ -1097,10 +1120,7 @@ impl HesperPlayerBar {
             .current_track
             .as_ref()
             .is_some_and(am_core::TrackMetadata::is_live);
-        imp.live_label.set_visible(live);
-        imp.time_display_box
-            .set_visible(!live && imp.show_time.get());
-        imp.seek_scale.set_visible(!live);
+        self.set_live_controls(live);
 
         // Restored sessions have estimated metadata until the decoder reports real channels.
         let decoded_stream = snap
@@ -1128,13 +1148,17 @@ impl HesperPlayerBar {
                 ("", album) => album.to_owned(),
                 (artist, album) => format!("{artist} · {album}"),
             };
-            imp.track_subtitle_label.set_label(&subtitle);
-            imp.track_subtitle_label.set_visible(!subtitle.is_empty());
+            // Keep the outgoing text until it has faded away. A new artist
+            // can reverse a running transition without collapsing the row.
+            if !subtitle.is_empty() {
+                imp.track_subtitle_label.set_label(&subtitle);
+            }
+            imp.subtitle_revealer.set_reveal_child(!subtitle.is_empty());
         } else {
             imp.track_title_label.set_label(am_core::tr("Not Playing"));
             imp.track_subtitle_label
                 .set_label(am_core::tr("Select a track or import cookies"));
-            imp.track_subtitle_label.set_visible(true);
+            imp.subtitle_revealer.set_reveal_child(true);
             imp.has_valid_clock_sample.set(false);
         }
         imp.duration_ms.set(imp.seek_controller.bind_track(
@@ -1275,7 +1299,8 @@ impl HesperPlayerBar {
             self.remove_css_class("is-compact");
         }
         imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
-        imp.track_meta_box.set_spacing(if compact { 2 } else { 4 });
+        imp.track_subtitle_label
+            .set_margin_top(if compact { 2 } else { 4 });
     }
 
     pub fn quality_options_box(&self) -> &gtk::Box {
@@ -1693,7 +1718,7 @@ mod tests {
             let prev_lang = am_core::active_language();
             let btn = bar.quality_menu_button();
             assert_eq!(bar.track_meta_box().margin_top(), 0);
-            assert_eq!(bar.track_meta_box().spacing(), 4);
+            assert_eq!(bar.track_subtitle_label().margin_top(), 4);
             let icon = &*bar.imp().quality_icon;
             let label = &*bar.imp().badge_label;
             let slot = &*bar.imp().badge_label_slot;
@@ -2200,7 +2225,7 @@ mod tests {
                 let tools = &*imp.controls_right_box;
                 let spans = [
                     imp.time_display_box.upcast_ref(),
-                    imp.quality_menu_button.upcast_ref(),
+                    imp.badge_group.upcast_ref(),
                     imp.volume_menu_button.upcast_ref(),
                     imp.queue_drawer_button.upcast_ref(),
                 ]
@@ -2268,7 +2293,7 @@ mod tests {
                 bar.set_position_ms(39_000, seconds * 1000);
                 bar.allocate(1200, 86, -1, None);
                 let time = tool_paint_span(tools, imp.time_display_box.upcast_ref());
-                let quality = tool_paint_span(tools, imp.quality_menu_button.upcast_ref());
+                let quality = tool_paint_span(tools, imp.badge_group.upcast_ref());
                 assert_eq!(
                     quality.0 - time.1,
                     14,
@@ -2276,6 +2301,11 @@ mod tests {
                     imp.duration_label.label()
                 );
             }
+            bar.begin_live_tuning();
+            bar.allocate(1280, 86, -1, None);
+            let badges = tool_paint_span(tools, imp.badge_group.upcast_ref());
+            let volume = tool_paint_span(tools, imp.volume_menu_button.upcast_ref());
+            assert_eq!(volume.0 - badges.1, 14);
             settings.set_gtk_icon_theme_name(original_theme.as_deref());
             win.close();
         });

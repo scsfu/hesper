@@ -47,7 +47,7 @@ mod library_pagination;
 mod models;
 pub use models::*;
 mod motion;
-pub use motion::{ArtistVideoCrop, MotionRequest, MotionSource, MotionVideoFrame, motion_bucket};
+pub use motion::{MotionRequest, MotionSource, MotionVideoFrame, motion_bucket};
 mod nav_row;
 mod queue_drag;
 mod queue_row;
@@ -457,7 +457,9 @@ mod imp {
         #[template_child]
         pub collection_more_btn: TemplateChild<gtk::Button>,
         #[template_child]
-        pub collection_empty_playlist: TemplateChild<gtk::Label>,
+        pub collection_empty_playlist: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub collection_empty_guidance: TemplateChild<gtk::Label>,
         #[template_child]
         pub collection_tracks_list: TemplateChild<gtk::ListBox>,
         #[template_child]
@@ -478,6 +480,10 @@ mod imp {
         pub artist_artwork: TemplateChild<HesperArtworkFrame>,
         #[template_child]
         pub artist_blurred_artwork: TemplateChild<HesperArtworkFrame>,
+        #[template_child]
+        pub artist_avatar: TemplateChild<HesperArtworkFrame>,
+        #[template_child]
+        pub artist_logo: TemplateChild<HesperArtworkFrame>,
         #[template_child]
         pub artist_title_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -660,6 +666,7 @@ mod imp {
         pub playback_palette: RefCell<Option<PalettePair>>,
         pub playback_tint_active: Cell<bool>,
         pub artist_artwork_url: RefCell<Option<String>>,
+        pub artist_logo_url: RefCell<Option<String>>,
         pub(super) artist_artwork_keys: RefCell<Option<(ThumbKey, ThumbKey)>>,
         pub page_luminance: Cell<f32>,
         pub collection_artwork_url: RefCell<Option<String>>,
@@ -872,6 +879,7 @@ mod imp {
                 collection_queue_all_btn: Default::default(),
                 collection_more_btn: Default::default(),
                 collection_empty_playlist: Default::default(),
+                collection_empty_guidance: Default::default(),
                 collection_tracks_list: Default::default(),
                 collection_loading_spinner: Default::default(),
                 artist_stack: Default::default(),
@@ -882,6 +890,8 @@ mod imp {
                 artist_bio_btn: Default::default(),
                 artist_artwork: Default::default(),
                 artist_blurred_artwork: Default::default(),
+                artist_avatar: Default::default(),
+                artist_logo: Default::default(),
                 artist_title_label: Default::default(),
                 artist_play_btn: Default::default(),
                 artist_favorite_btn: Default::default(),
@@ -1001,6 +1011,7 @@ mod imp {
                 playback_palette: RefCell::default(),
                 playback_tint_active: Cell::default(),
                 artist_artwork_url: RefCell::default(),
+                artist_logo_url: RefCell::default(),
                 artist_artwork_keys: RefCell::default(),
                 page_luminance: Cell::new(0.08),
                 collection_artwork_url: RefCell::default(),
@@ -1163,6 +1174,8 @@ impl HesperWindow {
             &*imp.collection_artwork,
             &*imp.artist_artwork,
             &*imp.artist_blurred_artwork,
+            &*imp.artist_avatar,
+            &*imp.artist_logo,
             &*imp.artist_latest_artwork,
             imp.lyrics_page.cover_frame(),
         ] {
@@ -1172,7 +1185,9 @@ impl HesperWindow {
         imp.collection_title_slot
             .set_layout_manager(Some(OpticalTopAlignLayout::new()));
         imp.collection_description_row
-            .set_layout_manager(Some(DescriptionRowLayout::new()));
+            .set_layout_manager(Some(DescriptionRowLayout::new(
+                imp.collection_description_row.spacing(),
+            )));
         let desc_click = gtk::GestureClick::new();
         let win_weak = window.downgrade();
         desc_click.connect_released(move |_, _, _, _| {
@@ -1235,6 +1250,26 @@ impl HesperWindow {
             artwork.set_vertical_focal_point(ARTIST_HERO_DEFAULT_FOCAL_Y);
         }
         imp.artist_blurred_artwork.hide_placeholder_icon();
+        imp.artist_logo.hide_placeholder_icon();
+        imp.artist_logo.set_transition_enabled(false);
+        imp.artist_logo
+            .set_responsive_dimensions(32, 32, 24, 24, None);
+        imp.artist_logo.set_picture_fit(gtk::ContentFit::Contain);
+        // The label remains the accessible title and the fallback until the
+        // PNG has actually decoded, including when a request fails.
+        let title = imp.artist_title_label.downgrade();
+        imp.artist_logo
+            .picture()
+            .unwrap()
+            .connect_paintable_notify(move |picture| {
+                if let Some(title) = title.upgrade() {
+                    title.set_opacity(if picture.paintable().is_some() {
+                        0.0
+                    } else {
+                        1.0
+                    });
+                }
+            });
         imp.artist_latest_artwork
             .set_fixed_size(ARTIST_LATEST_COVER_PX);
         window.set_signed_in(false);
@@ -1994,6 +2029,12 @@ impl HesperWindow {
     /// 切歌时预同步当前曲目 ID 并立即重置 ⭐ 为未喜爱态，避免旧曲残留与快照回写竞态。
     pub fn set_active_track_id(&self, track_id: Option<&str>) {
         let imp = self.imp();
+        // The snapshot travels on a separate channel. Clear the previous
+        // station's tint and diagnostics before awaiting the new stream.
+        if track_id.is_some_and(am_core::is_live_track_id) {
+            self.set_palette_pair(None);
+            imp.player_bar.begin_live_tuning();
+        }
         imp.lyrics_page.set_active_track_id(track_id);
         self.bind_lyrics_motion(track_id);
         let library_id = track_id.and_then(|id| self.track_row_library_id(id));
@@ -2129,13 +2170,26 @@ impl HesperWindow {
         imp.lyrics_page.set_artwork_texture(texture);
     }
 
+    /// Account replacement can change library membership even when both
+    /// sessions are signed in. Invalidate the previous search in either case.
+    pub fn apply_account_change(&self, signed_in: bool) {
+        self.clear_track_row_state();
+        self.imp().favorited_collection_ids.borrow_mut().clear();
+        self.set_sidebar_playlists(&[]);
+        self.update_signed_in(signed_in, true);
+    }
+
     /// 同步登录态至各双态引导视图（Home / Library / Favorite Songs / Radio 提示横幅）。
     pub fn set_signed_in(&self, signed_in: bool) {
+        self.update_signed_in(signed_in, false);
+    }
+
+    fn update_signed_in(&self, signed_in: bool, account_changed: bool) {
         let imp = self.imp();
         let was_signed_in = imp.signed_in.replace(signed_in);
-        if was_signed_in != signed_in {
+        if account_changed || was_signed_in != signed_in {
             self.clear_artist_menu_state();
-            if imp.search_library.is_active() {
+            if imp.search_library.is_active() || !imp.search_entry.text().trim().is_empty() {
                 self.submit_search(true);
             }
         }
@@ -2615,7 +2669,7 @@ impl HesperWindow {
     ) {
         let imp = self.imp();
         let url = artwork_url.map(str::trim).filter(|s| !s.is_empty());
-        let tint_source = if frame == &*imp.artist_artwork {
+        let tint_source = if frame == &*imp.artist_artwork || frame == &*imp.artist_avatar {
             *imp.artist_artwork_keys.borrow_mut() = url.map(|url| {
                 (
                     ThumbKey::new(url, ARTIST_HERO_THUMBNAIL_PX),

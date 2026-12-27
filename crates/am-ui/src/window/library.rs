@@ -347,6 +347,7 @@ impl HesperWindow {
             imp.nav_playlists_user_list.append(&row);
         }
         *imp.sidebar_playlists.borrow_mut() = user_items;
+        self.sync_search_playlists();
         self.refresh_track_menu_playlists();
 
         let current = imp.current_page.borrow().clone();
@@ -432,6 +433,9 @@ impl HesperWindow {
 
     pub fn remove_playlist_from_library(&self, playlist_id: &str) {
         let imp = self.imp();
+        let catalog_id = self
+            .playlist_metadata(playlist_id)
+            .and_then(|(_, _, id)| id);
         let items: Vec<_> = imp
             .sidebar_playlists
             .borrow()
@@ -448,6 +452,9 @@ impl HesperWindow {
             .collect();
         self.set_pinned_playlists(&pinned);
         self.set_sidebar_playlists(&items);
+        if let Some(id) = catalog_id {
+            self.sync_search_add(SearchResultKind::Playlist, &id, false);
+        }
         if imp.current_collection_id.borrow().as_deref() == Some(playlist_id) {
             self.navigate_to(SidebarPage::PlaylistsAll);
         }

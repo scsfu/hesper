@@ -119,17 +119,21 @@ impl HesperWindow {
                 id: item.id.clone(),
                 title: item.title.clone(),
                 subtitle: item.subtitle.clone(),
-                in_library: item.id.starts_with("l."),
+                in_library: item.id.starts_with("l.") || self.search_saved(item.kind, &item.id),
                 show_go_to_album: true,
             }),
-            SearchResultKind::Playlist => Some(EntityContextTarget::Playlist {
-                id: item.id.clone(),
-                title: item.title.clone(),
-                is_library_playlist: item.id.starts_with("p."),
-                is_favorite_songs: imp.favorite_playlist_id.borrow().as_deref()
-                    == Some(item.id.as_str()),
-                show_open_playlist: true,
-            }),
+            SearchResultKind::Playlist => {
+                let id = self
+                    .search_playlist_library_id(&item.id)
+                    .unwrap_or_else(|| item.id.clone());
+                Some(EntityContextTarget::Playlist {
+                    is_library_playlist: id.starts_with("p."),
+                    is_favorite_songs: imp.favorite_playlist_id.borrow().as_deref() == Some(&id),
+                    id,
+                    title: item.title.clone(),
+                    show_open_playlist: true,
+                })
+            }
             SearchResultKind::Artist => {
                 let is_selected = imp
                     .library_artist_selection
@@ -334,6 +338,24 @@ impl EntityContextMenu {
         }
 
         match &target {
+            EntityContextTarget::Album { id, .. } | EntityContextTarget::Playlist { id, .. }
+                if win.search_guest() =>
+            {
+                let is_playlist = matches!(&target, EntityContextTarget::Playlist { .. });
+                if is_public_numeric_catalog_id(id)
+                    || (is_playlist && is_public_playlist_catalog_id(id))
+                {
+                    self.append_action(
+                        win,
+                        am_core::tr("Copy Link"),
+                        "hesper-link-symbolic",
+                        UiAction::CopyCollectionLink {
+                            collection_id: id.clone(),
+                            is_playlist,
+                        },
+                    );
+                }
+            }
             EntityContextTarget::Album {
                 id,
                 in_library,
@@ -342,20 +364,26 @@ impl EntityContextMenu {
             } => {
                 // 组 1（资料库/置顶）：对齐 Apple Music 官方网页版专辑菜单顺序
                 if *in_library {
-                    let is_pinned = win.is_album_pinned(id);
-                    self.append_action(
-                        win,
-                        if is_pinned {
-                            am_core::tr("Unpin Album")
-                        } else {
-                            am_core::tr("Pin Album")
-                        },
-                        "view-pin-symbolic",
-                        UiAction::TogglePinAlbum {
-                            album_id: id.clone(),
-                            pinned: !is_pinned,
-                        },
-                    );
+                    // Local album pins are keyed by the library ID. Catalog
+                    // search can return a membership flag without that ID.
+                    if id.starts_with("l.")
+                        || *win.imp().current_page.borrow() != SidebarPage::Search
+                    {
+                        let is_pinned = win.is_album_pinned(id);
+                        self.append_action(
+                            win,
+                            if is_pinned {
+                                am_core::tr("Unpin Album")
+                            } else {
+                                am_core::tr("Pin Album")
+                            },
+                            "view-pin-symbolic",
+                            UiAction::TogglePinAlbum {
+                                album_id: id.clone(),
+                                pinned: !is_pinned,
+                            },
+                        );
+                    }
                     self.append_action(
                         win,
                         am_core::tr("Remove from Library"),
@@ -476,7 +504,10 @@ impl EntityContextMenu {
                             pinned: !is_pinned,
                         },
                     );
-                } else if !is_library_playlist && !is_favorite_songs {
+                } else if !is_library_playlist
+                    && !is_favorite_songs
+                    && !win.search_saved(SearchResultKind::Playlist, id)
+                {
                     self.append_action(
                         win,
                         am_core::tr("Add to Library"),
@@ -1755,6 +1786,7 @@ mod tests {
             assert_zero_separators(&track_actions);
             // Outside /library/songs (e.g., Catalog / Playlist / Search pages), tracks retain Go to Artist, Go to Album,
             // Suggest Less (when unfavorited), and Copy Link (when public catalog ID exists), while still omitting Copy Embed Code.
+            win.set_signed_in(true);
             win.navigate_to(SidebarPage::Search);
             let catalog_song_with_nav = track_table::TrackMenuTarget {
                 id: "67890".into(),

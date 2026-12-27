@@ -456,6 +456,24 @@ fn global_tint_uses_visible_detail_then_playback_then_theme() {
         win.imp().content_nav_page.set_title("Hesper");
         assert_eq!(win.imp().header_title.title(), "");
         assert_eq!(&current(), playing.for_scheme(default.is_dark));
+        win.player_bar().set_badge(&BitPerfectBadge::NonBitPerfect {
+            track_hz: 44_100,
+            output_hz: 48_000,
+            reason: NonBitPerfectReason::SoftwareVolumeActive,
+        });
+        win.set_active_track_id(Some("live:ra.next"));
+        assert_eq!(current(), default);
+        let bar = win.player_bar();
+        assert_eq!(bar.compact_badge_text(), am_core::tr("Audio"));
+        assert!(
+            bar.quality_menu_button()
+                .has_css_class("hesper-quality-neutral")
+        );
+        assert!(
+            !bar.quality_menu_button()
+                .has_css_class("hesper-quality-warning")
+        );
+        assert!(bar.imp().live_label.get_visible());
         snapshot.state = PlaybackState::Idle;
         win.bind_playback_snapshot(&snapshot);
         assert_eq!(current(), default);
@@ -1042,20 +1060,15 @@ fn playlist_header_keeps_single_line_metadata_tight() {
                         .measure(gtk::Orientation::Vertical, column.width())
                         .1
                 );
-                // Label bounds contain font leading. Measure the visible glyphs.
-                let ink = |label: &gtk::Label| {
-                    let b = label.compute_bounds(column).unwrap();
-                    let (i, _) = label.layout().pixel_extents();
-                    let y = b.y() + (label.layout_offsets().1 + i.y()) as f32;
-                    (y, y + i.height() as f32)
-                };
-                let title = ink(&imp.collection_title_label);
-                let meta =
-                    ink(&find_search_widget::<gtk::Label>(&*imp.collection_metadata_flow).unwrap());
-                let desc = ink(&imp.collection_description_label);
-                for gap in [meta.0 - title.1, desc.0 - meta.1] {
-                    assert!((8.0..=10.0).contains(&gap), "{name} gap {gap} at {width}");
-                }
+                let bounds = |w: &gtk::Widget| w.compute_bounds(column).unwrap();
+                let title = bounds(imp.collection_title_slot.upcast_ref());
+                let meta = bounds(imp.collection_metadata_flow.upcast_ref());
+                let desc = bounds(imp.collection_description_label.upcast_ref());
+                assert_eq!(column.spacing(), 6);
+                assert_eq!(title.x(), meta.x());
+                assert_eq!(meta.x(), desc.x());
+                assert_eq!(meta.y() - title.bottom_right().y(), 6.0);
+                assert_eq!(desc.y() - meta.bottom_right().y(), 6.0);
             }
         }
         win.close();
@@ -1093,9 +1106,13 @@ fn empty_playlist_keeps_header_and_clears_hint_when_tracks_arrive() {
         assert!(!imp.collection_shuffle_btn.is_sensitive());
         assert!(!imp.collection_queue_all_btn.is_sensitive());
         win.set_language(am_core::AppLanguage::ZhCn);
-        assert_eq!(hint.text(), "空播放列表");
+        let heading = hint.first_child().and_downcast::<gtk::Label>().unwrap();
+        let body = hint.last_child().and_downcast::<gtk::Label>().unwrap();
+        assert_eq!(heading.text(), "空播放列表");
+        assert!(body.text().contains("添加到歌单"));
         win.set_language(am_core::AppLanguage::En);
-        assert_eq!(hint.text(), "Empty Playlist");
+        assert_eq!(heading.text(), "Empty Playlist");
+        assert!(body.get_visible() && body.text().contains("Add to Playlist"));
         for width in [500, 1040] {
             win.set_track_columns_compact(width <= 650);
             imp.collection_scroll.allocate(width, 760, -1, None);
@@ -1119,8 +1136,9 @@ fn empty_playlist_keeps_header_and_clears_hint_when_tracks_arrive() {
                 .unwrap()
                 .has_css_class("hesper-track-table-header")
         );
+        playlist.can_edit = Some(false);
         win.set_collection(Some(&playlist));
-        assert!(hint.get_visible());
+        assert!(hint.get_visible() && !body.get_visible());
         win.present_loaded_collection(&playlist, SidebarPage::PlaylistsFavorites);
         assert!(!hint.get_visible());
         playlist.is_favorite_songs = true;
@@ -1193,6 +1211,7 @@ fn collection_header_and_song_columns_align_at_tile_widths() {
                 .collection_title_label
                 .compute_bounds(&*imp.collection_scroll)
                 .unwrap();
+            assert_eq!(title_bounds.x() - cover.bottom_right().x(), 24.0);
             let cap_inset = visible_title_inset();
             assert!(
                 (title_bounds.y() + cap_inset - cover.y()).abs() <= 1.0,
@@ -1512,6 +1531,17 @@ fn collection_header_and_song_columns_align_at_tile_widths() {
                     imp.collection_description_more_label.get_visible(),
                     count != 4
                 );
+                if count != 4 {
+                    let text = imp
+                        .collection_description_label
+                        .compute_bounds(&*imp.collection_meta_column)
+                        .unwrap();
+                    let more = imp
+                        .collection_description_more_label
+                        .compute_bounds(&*imp.collection_meta_column)
+                        .unwrap();
+                    assert_eq!(more.x() - text.bottom_right().x(), 6.0);
+                }
                 let snap = gtk::Snapshot::new();
                 imp.collection_title_slot
                     .snapshot_child(&*imp.collection_title_label, &snap);
@@ -1682,7 +1712,7 @@ fn player_bar_centers_transport_at_responsive_breakpoints() {
                 if width < 640 { 8.0 } else { 12.0 }
             );
             assert_eq!(
-                player_bar.track_meta_box().spacing(),
+                player_bar.track_subtitle_label().margin_top(),
                 if width < 640 { 2 } else { 4 }
             );
             let card_center_y = short_bounds.y() + short_bounds.height() / 2.0;
@@ -3296,6 +3326,8 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
             genre: "Electronic".to_string(),
             artwork_url: None,
             motion_artwork_url: None,
+            logo_url: None,
+            avatar_only: false,
             artwork_focal_y_permille: None,
             motion_focal_y_permille: None,
             biography: Some("Artist biography".into()),
@@ -3327,7 +3359,38 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
             singles: Vec::new(),
             appears_on: vec![latest_album],
         };
+        // No top songs: drop the split-column request and use the full row,
+        // even after a wide layout was previously active.
+        let mut portrait = artist_detail.clone();
+        portrait.avatar_only = true;
+        portrait.top_songs.clear();
+        portrait.logo_url = Some("https://example.com/artist.png".into());
+        portrait.artwork_url = Some("https://example.com/portrait.jpg".into());
         win.present_artist_detail(&artist_detail);
+        win.sync_artist_highlights_layout(1100);
+        win.present_artist_detail(&portrait);
+        win.sync_artist_highlights_layout(1100);
+        let imp = win.imp();
+        let highlights = &*imp.artist_highlights;
+        let (_, height, _, _) = highlights.measure(gtk::Orientation::Vertical, 1100);
+        highlights.allocate(1100, height, -1, None);
+        assert_eq!(imp.artist_latest_release_section.width(), 1100);
+        assert!(!imp.artist_top_songs_section.get_visible());
+        assert!(imp.artist_avatar.get_visible());
+        assert!(imp.artist_hero.has_css_class("is-avatar"));
+        assert_eq!(imp.artist_avatar.width_request(), imp.artist_avatar.height_request());
+        assert_eq!(imp.artist_title_label.opacity(), 1.0);
+        let logo = gdk::MemoryTexture::new(
+            4, 2, gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned([255; 32]), 16,
+        );
+        imp.artist_logo.set_texture(Some(logo.upcast_ref()));
+        assert_eq!(imp.artist_title_label.opacity(), 0.0);
+        assert_eq!(imp.artist_logo.picture().unwrap().content_fit(), gtk::ContentFit::Contain);
+        win.present_artist_detail(&artist_detail);
+        assert!(!imp.artist_avatar.get_visible());
+        assert!(!imp.artist_logo.get_visible());
+        assert_eq!(imp.artist_title_label.opacity(), 1.0);
         assert_eq!(
             win.imp().content_stack.visible_child_name().as_deref(),
             Some("artist")
@@ -4747,7 +4810,7 @@ fn ui_polish_header_alignment_card_spacing_hero_fold_and_explicit_badge() {
         );
 
         // 2. Media card proximity spacing: cover->title (~8px) > title->subtitle (~2px).
-        let card = win.build_cover_card_button(
+        let (card, _) = win.build_cover_card_button_with_frame(
             None,
             "Album Title",
             "Artist Subtitle",
@@ -4809,6 +4872,8 @@ fn ui_polish_header_alignment_card_spacing_hero_fold_and_explicit_badge() {
             genre: "Pop".into(),
             artwork_url: None,
             motion_artwork_url: None,
+            logo_url: None,
+            avatar_only: false,
             artwork_focal_y_permille: None,
             motion_focal_y_permille: None,
             biography: Some("Bio".into()),
@@ -5549,6 +5614,8 @@ fn regression_audit_narrow_width_menus_i18n_and_visual_layout() {
             genre: "K-Pop".into(),
             artwork_url: None,
             motion_artwork_url: None,
+            logo_url: None,
+            avatar_only: false,
             artwork_focal_y_permille: None,
             motion_focal_y_permille: None,
             biography: None,
@@ -6914,6 +6981,8 @@ fn content_header_buttons_keep_8px_spacing_across_states() {
                 genre: "Pop".into(),
                 artwork_url: None,
                 motion_artwork_url: None,
+                logo_url: None,
+                avatar_only: false,
                 artwork_focal_y_permille: None,
                 motion_focal_y_permille: None,
                 biography: None,
@@ -8597,12 +8666,21 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
         let mut unlabelled = card(&live_id, DiscoveryCardKind::Station);
         unlabelled.station_url = Some(live_url.into());
         unlabelled.has_wide_artwork = true;
+        let mut program = card("program", DiscoveryCardKind::Browse(show.clone()));
+        program.has_wide_artwork = true;
+        let square = card("square", DiscoveryCardKind::Browse(show.clone()));
         win.set_signed_in(true);
         win.set_radio_data(&RadioPageViewModel {
             signed_in: true,
             shelves: vec![
                 shelf("Featured", true, vec![hero, unlabelled, episode]),
                 shelf("Explore More", false, rooms),
+                shelf(
+                    "Mixed",
+                    false,
+                    vec![program.clone(), square.clone(), square.clone()],
+                ),
+                shelf("Other", false, vec![program, square]),
             ],
             status_message: String::new(),
         });
@@ -8631,6 +8709,35 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
         assert_eq!(body.downcast_ref::<gtk::Box>().unwrap().spacing(), 15);
         let art = body.last_child().unwrap();
         assert!(art.has_css_class("hesper-wide-hero-art"));
+        let programs =
+            find_search_widget::<CoverRail>(&imp.radio_shelves_box.last_child().unwrap()).unwrap();
+        assert!(programs.wide());
+        let mixed = find_search_widget::<CoverRail>(
+            &imp.radio_shelves_box
+                .last_child()
+                .unwrap()
+                .prev_sibling()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!mixed.wide());
+        assert_eq!(
+            find_search_widget::<gtk::Picture>(&mixed.first_child().unwrap())
+                .unwrap()
+                .content_fit(),
+            gtk::ContentFit::Contain
+        );
+        let body = programs.first_child().unwrap().first_child().unwrap();
+        let program_art = body.first_child().unwrap();
+        assert!(program_art.has_css_class("hesper-wide-hero-art"));
+        assert_eq!(
+            find_search_widget::<gtk::Picture>(&program_art)
+                .unwrap()
+                .content_fit(),
+            gtk::ContentFit::Contain
+        );
+        let title = find_search_widget::<gtk::Label>(&body.last_child().unwrap()).unwrap();
+        assert_eq!(title.text(), "Title program");
         let unlabelled = feature
             .next_sibling()
             .unwrap()
@@ -8669,6 +8776,10 @@ fn radio_wide_hero_room_links_and_station_grid_stay_in_app() {
         for (width, count) in [(500, 2), (1120, 3)] {
             imp.content_stack.allocate(width, 800, -1, None);
             imp.content_stack.allocate(width, 800, -1, None);
+            assert!(program_art.height() > 0);
+            assert_eq!(program_art.width(), (program_art.height() * 68 + 19) / 39);
+            let bounds = program_art.compute_bounds(&programs).unwrap();
+            assert!(title.compute_bounds(&programs).unwrap().y() >= bounds.y() + bounds.height());
             assert!(art.height() > 0);
             assert_eq!(art.width(), (art.height() * 68 + 19) / 39);
             assert_eq!(art.height(), fallback.height());

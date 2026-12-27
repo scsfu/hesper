@@ -111,6 +111,37 @@ fn destination(raw: &str) -> Option<(String, BrowseCategoryTarget)> {
     Some((id, target))
 }
 
+// A single-show tile can override the show's own artwork. Ordinary stations
+// also have 4:1 brand banners, but retain their regular square station cards.
+pub(super) fn show_cover_url(tile: Option<&Value>, show: &Value) -> Option<String> {
+    tile.and_then(wide_cover_url)
+        .or_else(|| wide_cover_url(show))
+}
+
+fn wide_cover_url(attrs: &Value) -> Option<String> {
+    let render = |art: &Value| {
+        if !artwork_obj_is_wide(art) {
+            return None;
+        }
+        format_artwork_url_wh(non_empty_str(art.get("url"))?, 800, 459)
+    };
+    if let Some(art) = attrs
+        .get("artwork")
+        .filter(|a| non_empty_str(a.get("url")).is_some())
+    {
+        return render(art);
+    }
+    [
+        "storeFlowcase",
+        "subscriptionCover",
+        "subscriptionHero",
+        "superHeroWide",
+    ]
+    .into_iter()
+    .filter_map(|key| attrs["editorialArtwork"].get(key))
+    .find_map(render)
+}
+
 pub(super) fn links(node: &Value, hero: bool) -> impl Iterator<Item = DiscoveryItem> + '_ {
     let attrs = &node["attributes"];
     let show = attrs.get("link").map(|link| (link, true));
@@ -139,6 +170,8 @@ pub(super) fn links(node: &Value, hero: bool) -> impl Iterator<Item = DiscoveryI
             .or_else(|| non_empty_str(link.get("label")))?;
             let wide = if hero {
                 wide_artwork_url(Some(attrs), None)
+            } else if is_show {
+                wide_cover_url(attrs)
             } else {
                 None
             };
@@ -358,6 +391,58 @@ mod tests {
             shelves[2].items[0].kind,
             DiscoveryItemKind::Browse(BrowseCategoryTarget::Room("9".into()))
         );
+    }
+
+    #[test]
+    fn radio_show_cards_use_source_dimensions_before_square_cropping() {
+        let art = |width, height| {
+            json!({
+                "width":width, "height":height, "url":"https://example.org/show/{w}x{h}{c}.{f}"
+            })
+        };
+        let root = json!({"resources":{"editorial-elements":{"shelf":{
+            "attributes":{"name":"Any localized title","editorialElementKind":"385"},
+            "relationships":{"children":{"data":[
+                {"id":"link","attributes":{
+                    "link":{"url":"https://music.apple.com/cn/multi-room/123","label":"Host"},
+                    "artwork":art(1350,1000)
+                }},
+                {"id":"tile","attributes":{"artwork":art(1600,900)},
+                    "relationships":{"contents":{"data":[{"id":"456","type":"radio-shows","attributes":{"name":"Tile"}}]}}},
+                {"id":"group","attributes":{"artwork":art(2000,500)},
+                    "relationships":{"contents":{"data":[
+                        {"id":"789","type":"apple-curators","attributes":{"name":"Program","artwork":art(2040,1170)}},
+                        {"id":"790","type":"apple-curators","attributes":{"name":"Square","artwork":art(600,600),
+                            "editorialArtwork":{"subscriptionHero":art(2000,500)}}},
+                        {"id":"ra.tracks","type":"stations","attributes":{"name":"Station","artwork":art(4320,1080),
+                            "isLive":false,"playParams":{"format":"tracks"}}}
+                    ]}}}
+            ]}}
+        }}}});
+        let page = dedup_editorial_radio_shelves(parse_editorial_groupings_map_json(&root, true));
+        let shelf = &page.shelves[0];
+        assert!(!shelf.is_hero);
+        assert_eq!(shelf.items.len(), 5);
+        for item in &shelf.items[..3] {
+            assert!(item.has_wide_artwork);
+            assert_eq!(
+                item.artwork_url.as_deref(),
+                Some("https://example.org/show/800x459bb.jpg")
+            );
+        }
+        assert!(!shelf.items[3].has_wide_artwork);
+        assert!(!shelf.items[4].has_wide_artwork);
+        assert_eq!(
+            shelf.items[3].artwork_url.as_deref(),
+            Some("https://example.org/show/600x600bb.jpg")
+        );
+        for artwork in [
+            art(1349, 1000),
+            art(1000, 0),
+            json!({"url":"https://example.org/show"}),
+        ] {
+            assert!(wide_cover_url(&json!({"artwork":artwork})).is_none());
+        }
     }
 
     #[test]

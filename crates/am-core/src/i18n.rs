@@ -452,6 +452,10 @@ pub const CATALOG: &[(&str, &str)] = &[
         "登录或导入 Cookie，查看喜爱的歌曲和个人歌单。",
     ),
     ("Empty Playlist", "空播放列表"),
+    (
+        "Right-click a song or album and choose “Add to Playlist”.",
+        "右键点按歌曲或专辑，然后选择「添加到歌单」。",
+    ),
     ("No Collection Selected", "未选择专辑或播放列表"),
     (
         "Select an album or playlist to view tracks.",

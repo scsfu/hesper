@@ -1489,6 +1489,7 @@ impl BackendCoordinator {
         if let Some(amp) = self.amp_client.as_ref().filter(|_| self.library_signed_in) {
             let amp = Arc::clone(amp);
             let backend = self.backend_tx.clone();
+            let ui = self.ui_tx.clone();
             tokio::spawn(async move {
                 if amp.auth_generation() != auth_generation {
                     return;
@@ -1499,6 +1500,13 @@ impl BackendCoordinator {
                 }
                 match result {
                     Ok(()) => {
+                        let _ = ui
+                            .send(UiUpdate::CatalogItemAdded {
+                                kind: SearchResultKind::Playlist,
+                                id: playlist_id,
+                                auth_generation,
+                            })
+                            .await;
                         let _ = backend
                             .send(BackendAction::PlaylistAddedToLibrary { auth_generation })
                             .await;
@@ -2518,6 +2526,7 @@ impl BackendCoordinator {
             let amp = Arc::clone(amp);
             let ui = self.ui_tx.clone();
             let mut_tx = self.lib_mutation_tx.clone();
+            let auth_generation = amp.auth_generation();
             tokio::spawn(async move {
                 let original_id = track_id.clone();
                 let catalog_id = if !track_id.chars().all(|c| c.is_ascii_digit()) {
@@ -2529,9 +2538,17 @@ impl BackendCoordinator {
                 };
                 match amp.add_song_to_library(&catalog_id).await {
                     Ok(()) => {
+                        let _ = ui
+                            .send(UiUpdate::CatalogItemAdded {
+                                kind: SearchResultKind::Song,
+                                id: catalog_id.clone(),
+                                auth_generation,
+                            })
+                            .await;
                         if let Ok(ids) = amp
                             .fetch_library_song_ids(std::slice::from_ref(&catalog_id))
                             .await
+                            && amp.auth_generation() == auth_generation
                             && let Some(library_id) = ids.get(&catalog_id)
                         {
                             let _ = ui

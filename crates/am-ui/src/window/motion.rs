@@ -117,6 +117,28 @@ fn output_hdr(surface: &gdk::Surface) -> Option<bool> {
     })
 }
 
+/// Only the blocking video worker waits here. Closing a session wakes it
+/// even when no further frames will be consumed by GTK.
+#[derive(Default)]
+pub struct MotionPause {
+    paused: std::sync::Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl MotionPause {
+    fn set(&self, paused: bool) {
+        *self.paused.lock().unwrap() = paused;
+        if !paused {
+            self.ready.notify_one();
+        }
+    }
+
+    pub fn wait_until_resumed(&self) {
+        let guard = self.paused.lock().unwrap();
+        drop(self.ready.wait_while(guard, |p| *p).unwrap());
+    }
+}
+
 pub struct MotionRequest {
     /// 实际渲染物理长边，选档时通过 motion_bucket 量化。
     pub target_px: u32,
@@ -125,6 +147,7 @@ pub struct MotionRequest {
     pub connector: Option<String>,
     pub source: MotionSource,
     pub cancel: Arc<AtomicBool>,
+    pub pause: Arc<MotionPause>,
     pub frames: async_channel::Sender<MotionVideoFrame>,
 }
 
@@ -132,50 +155,6 @@ pub struct MotionVideoFrame {
     pts: Duration,
     texture: gdk::Texture,
     hero: Option<(gdk::Texture, ArtworkLuminance, ArtworkLuminance)>,
-}
-
-/// 每个艺人视频解码任务独享。只在首帧或分辨率变化时测量，避免画面明暗变化引起裁剪抖动。
-#[derive(Default)]
-pub struct ArtistVideoCrop {
-    size: Cell<(i32, i32)>,
-    insets: Cell<(usize, usize)>,
-}
-
-impl ArtistVideoCrop {
-    fn insets(&self, width: i32, height: i32, stride: usize, rgba: &[u8]) -> (usize, usize) {
-        if self.size.get() != (width, height) {
-            let black = |x: usize, y: usize| {
-                let i = y * stride + x * 4;
-                rgba[i..i + 3].iter().all(|&c| c <= 8)
-            };
-            let (w, h) = (width as usize, height as usize);
-            let y = black_border(h, w, |y, x| black(x, y));
-            let x = if y > 0 { black_border(w, h, black) } else { 0 };
-            self.size.set((width, height));
-            self.insets.set((x, y));
-        }
-        self.insets.get()
-    }
-}
-
-/// 部分 motionArtistWide16x9 片源把超宽画面嵌在带黑边的 16:9 视频中。
-/// 只接受两端连续且近乎对称的黑边。全黑、单侧阴影及过薄的边界都保留。
-fn black_border(length: usize, span: usize, black: impl Fn(usize, usize) -> bool) -> usize {
-    let black_line = |&pos: &usize| {
-        (0..span)
-            .step_by((span / 192).max(1))
-            .all(|i| black(pos, i))
-    };
-    let limit = length / 3 + 1;
-    let start = (0..length).take(limit).take_while(black_line).count();
-    if start < (length / 50).max(2) || start == limit {
-        return 0;
-    }
-    let end = (0..length).rev().take(limit).take_while(black_line).count();
-    if end == 0 || end == limit || start.abs_diff(end) > (length / 100).max(1) {
-        return 0;
-    }
-    start.max(end)
 }
 
 impl MotionVideoFrame {
@@ -186,21 +165,12 @@ impl MotionVideoFrame {
         height: i32,
         stride: usize,
         rgba: Vec<u8>,
-        artist: Option<&ArtistVideoCrop>,
+        artist: bool,
     ) -> Self {
         let rgba = glib::Bytes::from_owned(rgba);
-        let (width, height, rgba) = if let Some(crop) = artist {
-            let (x, y) = crop.insets(width, height, stride, &rgba);
-            // 共享解码缓冲区及原始行跨度，清晰图、模糊图、亮度采样使用同一有效画幅。
-            (
-                width - 2 * x as i32,
-                height - 2 * y as i32,
-                glib::Bytes::from_bytes(&rgba, y * stride + x * 4..),
-            )
-        } else {
-            (width, height, rgba)
-        };
-        let hero = artist.map(|_| {
+        // Keep the encoded framing, including any letterboxing. Both layers
+        // and the preview frame use the same viewport and aspect ratio.
+        let hero = artist.then(|| {
             // 先稀疏采样，再在与静态图相同的 96px 桶内模糊，避免全分辨率卷积。
             let scale = ARTIST_BLUR_THUMBNAIL_PX as f64 / f64::from(width.max(height));
             let w = (f64::from(width) * scale).round().max(1.0) as u32;
@@ -253,18 +223,53 @@ pub(super) struct MotionArtwork {
     pub(super) luminance: RefCell<Option<(ArtworkLuminance, ArtworkLuminance)>>,
 }
 
+type PresentFrame = Rc<dyn Fn(&HesperWindow, Duration) -> glib::ControlFlow>;
+
 struct Playback {
     source: MotionSource,
     bucket: u32,
     cancel: Arc<AtomicBool>,
     frames: async_channel::Receiver<MotionVideoFrame>,
+    pause: Arc<MotionPause>,
+    paused: bool,
+    elapsed: Rc<Cell<Duration>>,
+    present: Option<PresentFrame>,
     tick: Option<gtk::TickCallbackId>,
+}
+
+impl Playback {
+    fn sync_ticks(&mut self, win: &HesperWindow, paused: bool) {
+        if self.paused != paused {
+            self.paused = paused;
+            self.pause.set(paused);
+        }
+        if paused {
+            if let Some(tick) = self.tick.take() {
+                tick.remove();
+            }
+        } else if self.tick.is_none()
+            && let Some(present) = self.present.clone()
+        {
+            // Each activation gets a fresh frame-clock origin. Time spent
+            // unfocused must never make queued frames late on resume.
+            let elapsed = self.elapsed.clone();
+            let base = elapsed.get();
+            let origin = OnceCell::new();
+            self.tick = Some(win.add_tick_callback(move |win, clock| {
+                let now = clock.frame_time();
+                let delta = now.saturating_sub(*origin.get_or_init(|| now)).max(0);
+                elapsed.set(base + Duration::from_micros(delta as u64));
+                present(win, elapsed.get())
+            }));
+        }
+    }
 }
 
 impl Drop for Playback {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.frames.close();
+        self.pause.set(false);
         if let Some(tick) = self.tick.take() {
             tick.remove();
         }
@@ -404,17 +409,6 @@ impl HesperWindow {
                 physical_long_edge(side, side, self.motion_scale()),
             );
         }
-        // 部分 Wayland 合成器仅通过 Toplevel 报告焦点，GtkWindow:is-active 可能始终为 false。
-        let state = self
-            .surface()
-            .and_downcast::<gdk::Toplevel>()
-            .ok_or("no surface")?
-            .state();
-        if state.intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
-            || !(self.is_active() || state.contains(gdk::ToplevelState::FOCUSED))
-        {
-            return Err("window inactive");
-        }
         match imp.root_view_stack.visible_child_name().as_deref() {
             Some("lyrics") => {
                 if !thumbnails::in_viewport(imp.lyrics_page.cover_frame(), 0.0) {
@@ -477,31 +471,43 @@ impl HesperWindow {
             let px = physical_long_edge(frame.width(), frame.height(), self.motion_scale());
             (source, px)
         });
-        if motion
-            .active
-            .borrow()
-            .as_ref()
-            .map(|p| (&p.source, p.bucket))
-            == target
-                .as_ref()
-                .map(|(source, px)| (source, motion_bucket(*px)))
+        // Some compositors only expose focus on the GDK toplevel. Loss of
+        // focus freezes a visible source, but navigation still tears it down.
+        let focused = self
+            .surface()
+            .and_downcast::<gdk::Toplevel>()
+            .is_some_and(|surface| {
+                let state = surface.state();
+                !state.intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
+                    && (self.is_active() || state.contains(gdk::ToplevelState::FOCUSED))
+            });
+        if let Some(session) = motion.active.borrow_mut().as_mut()
+            && let Some((source, px)) = &target
+            && *source == session.source
+            && (!focused || motion_bucket(*px) == session.bucket)
         {
+            session.sync_ticks(self, !focused);
             return;
         }
         if let Some(old) = motion.active.take() {
             self.restore_poster(&old.source);
             drop(old);
         }
-        let Some((source, target_px)) = target else {
+        let Some((source, target_px)) = target.filter(|_| focused) else {
             return;
         };
         let (tx, frames) = async_channel::bounded(2);
         let cancel = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(MotionPause::default());
         motion.active.replace(Some(Playback {
             source: source.clone(),
             bucket: motion_bucket(target_px),
             cancel: cancel.clone(),
             frames: frames.clone(),
+            pause: pause.clone(),
+            paused: false,
+            elapsed: Rc::default(),
+            present: None,
             tick: None,
         }));
         let surface = self.surface();
@@ -520,6 +526,7 @@ impl HesperWindow {
             source: source.clone(),
             target_px,
             cancel: cancel.clone(),
+            pause,
             frames: tx,
         });
 
@@ -563,16 +570,11 @@ impl HesperWindow {
         frames: async_channel::Receiver<MotionVideoFrame>,
         first: MotionVideoFrame,
     ) {
-        let origin = OnceCell::new();
         let fade_in = Cell::new(true);
         let next = RefCell::new(Some(first));
         let sharp = glib::Object::new::<MotionPaintable>();
         let blur = glib::Object::new::<MotionPaintable>();
-        let tick = self.add_tick_callback(move |win, clock| {
-            let now = clock.frame_time();
-            let elapsed = Duration::from_micros(
-                now.saturating_sub(*origin.get_or_init(|| now)).max(0) as u64,
-            );
+        let present: PresentFrame = Rc::new(move |win, elapsed| {
             let mut due = None;
             loop {
                 let frame = match next.take().map(Ok).unwrap_or_else(|| frames.try_recv()) {
@@ -581,6 +583,7 @@ impl HesperWindow {
                     Err(async_channel::TryRecvError::Closed) => {
                         if let Some(session) = win.imp().motion.active.borrow_mut().as_mut() {
                             session.tick.take();
+                            session.present.take();
                         }
                         win.restore_poster(&source);
                         return glib::ControlFlow::Break;
@@ -614,7 +617,8 @@ impl HesperWindow {
             glib::ControlFlow::Continue
         });
         if let Some(session) = self.imp().motion.active.borrow_mut().as_mut() {
-            session.tick = Some(tick);
+            session.present = Some(present);
+            session.sync_ticks(self, session.paused);
         }
     }
 }
@@ -637,53 +641,20 @@ mod tests {
     }
 
     #[test]
-    fn artist_video_trims_encoded_borders_once_without_chasing_dark_scenes() {
+    fn artist_video_keeps_the_letterboxed_frame_and_blur_in_sync() {
         let stride = 640 * 4 + 16;
-        let frame = |top: usize, bottom: usize, crop: Option<&ArtistVideoCrop>| {
-            let mut pixels = vec![0; stride * 360];
-            for y in 0..360 {
-                for x in 0..640 {
-                    let i = y * stride + x * 4;
-                    let value = if (top..bottom).contains(&y) && (25..615).contains(&x) {
-                        200
-                    } else {
-                        4
-                    };
-                    pixels[i..i + 4].copy_from_slice(&[value, value, value, 255]);
-                }
-            }
-            MotionVideoFrame::new(Duration::ZERO, 640, 360, stride, pixels, crop)
-        };
-        let dimensions = |f: &MotionVideoFrame| (f.texture.width(), f.texture.height());
-        let crop = ArtistVideoCrop::default();
-        let first = frame(94, 266, Some(&crop));
-        assert_eq!(dimensions(&first), (590, 172));
-        let (blur, _, _) = first.hero.unwrap();
-        assert_eq!((blur.width(), blur.height()), (96, 28));
-        let mut pixels = vec![0; 590 * 172 * 4];
-        first.texture.download(&mut pixels, 590 * 4);
-        assert!(
-            pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|p| *p == [200, 200, 200, 255])
-        );
-        assert_eq!(dimensions(&frame(0, 0, Some(&crop))), (590, 172));
-        let smaller = MotionVideoFrame::new(
-            Duration::ZERO,
-            16,
-            9,
-            64,
-            vec![255; 16 * 9 * 4],
-            Some(&crop),
-        );
-        assert_eq!(dimensions(&smaller), (16, 9));
-        assert_eq!(dimensions(&frame(94, 266, None)), (640, 360));
-        for (top, bottom) in [(0, 0), (0, 360), (94, 360), (5, 355), (94, 290)] {
-            let crop = ArtistVideoCrop::default();
-            assert_eq!(dimensions(&frame(top, bottom, Some(&crop))), (640, 360));
+        let mut pixels = vec![0; stride * 360];
+        for y in 94..266 {
+            pixels[y * stride..y * stride + 640 * 4].fill(255);
         }
+        let frame = MotionVideoFrame::new(Duration::ZERO, 640, 360, stride, pixels, true);
+        assert_eq!((frame.texture.width(), frame.texture.height()), (640, 360));
+        let (blur, _, _) = frame.hero.unwrap();
+        assert_eq!((blur.width(), blur.height()), (96, 54));
+        let mut output = vec![0; 640 * 360 * 4];
+        frame.texture.download(&mut output, 640 * 4);
+        assert_eq!(output[0], 0);
+        assert_eq!(output[94 * 640 * 4], 255);
     }
 
     #[test]
@@ -758,14 +729,7 @@ mod tests {
                 )
             );
             let frame = |is_artist: bool| {
-                MotionVideoFrame::new(
-                    Duration::ZERO,
-                    16,
-                    9,
-                    64,
-                    vec![255; 16 * 9 * 4],
-                    is_artist.then(ArtistVideoCrop::default).as_ref(),
-                )
+                MotionVideoFrame::new(Duration::ZERO, 16, 9, 64, vec![255; 16 * 9 * 4], is_artist)
             };
             assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.21);
             artist.frames.try_send(frame(true)).unwrap();
@@ -821,6 +785,27 @@ mod tests {
             wait_until(|| {
                 current(&imp.collection_artwork).is_some_and(|p| p.is::<MotionPaintable>())
             });
+            let foreground = gtk::Window::builder().transient_for(&win).build();
+            foreground.present();
+            wait_until(|| {
+                foreground.is_active()
+                    && !win.is_active()
+                    && win
+                        .surface()
+                        .and_downcast::<gdk::Toplevel>()
+                        .is_some_and(|s| !s.state().contains(gdk::ToplevelState::FOCUSED))
+            });
+            assert!(!album.frames.is_closed(), "focus loss dropped the video");
+            assert!(current(&imp.collection_artwork).is_some_and(|p| p.is::<MotionPaintable>()));
+            let paused_at = imp.motion.active.borrow().as_ref().unwrap().elapsed.get();
+            assert!(imp.motion.active.borrow().as_ref().unwrap().tick.is_none());
+            assert!(*album.pause.paused.lock().unwrap());
+            foreground.close();
+            win.present();
+            wait_until(|| win.is_active());
+            assert!(rx.is_empty(), "refocusing reopened the decoder");
+            assert!(!*album.pause.paused.lock().unwrap());
+            wait_until(|| imp.motion.active.borrow().as_ref().unwrap().elapsed.get() > paused_at);
             // 详情与歌词即使属于同一专辑也不能共享正在显示的画面。
             win.set_active_track_id(Some("100"));
             assert_eq!(warm.try_recv().unwrap().0, "100");
