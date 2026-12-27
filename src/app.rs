@@ -62,6 +62,8 @@ mod coordinator;
 mod discovery_ui;
 #[cfg(feature = "online")]
 mod live_radio;
+#[cfg(feature = "online")]
+mod motion_output;
 mod playback;
 mod types;
 mod ui_bridge;

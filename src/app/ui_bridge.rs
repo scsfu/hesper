@@ -11,7 +11,14 @@ pub(super) fn wire_glib_event_loops(
     {
         let backend = backend_tx.clone();
         window.set_motion_loader(move |request| {
-            let _ = backend.try_send(BackendAction::LoadMotion(request));
+            let _ = backend.try_send(BackendAction::LoadMotion(artwork::MotionJob::Play(request)));
+        });
+        let backend = backend_tx.clone();
+        window.set_motion_preloader(move |track_id, target_px| {
+            let _ = backend.try_send(BackendAction::LoadMotion(artwork::MotionJob::Preload {
+                track_id,
+                target_px,
+            }));
         });
     }
     let bridge_state = std::rc::Rc::new(std::cell::RefCell::new(UiBridgeState::default()));

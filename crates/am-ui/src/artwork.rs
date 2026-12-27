@@ -4,7 +4,7 @@
 //! 通过自管 `measure()` 强制上报 `[min_size_px, target_size_px]`，底栏锁定 `56×56`，
 //! 同时允许全屏沉浸歌词页传入同一张原始 `600×600` 高清纹理并以响应式大尺寸展示。
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
 
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
@@ -16,7 +16,8 @@ mod imp {
     pub struct HesperArtworkFrame {
         pub stack: OnceCell<gtk::Stack>,
         pub fallback_image: OnceCell<gtk::Image>,
-        pub motion_fallback: RefCell<Option<Option<gdk::Texture>>>,
+        pub motion: OnceCell<gtk::Picture>,
+        pub on_allocate: OnceCell<Box<dyn Fn()>>,
         pub picture: OnceCell<gtk::Picture>,
         pub min_width_px: Cell<i32>,
         pub target_width_px: Cell<i32>,
@@ -35,7 +36,8 @@ mod imp {
             Self {
                 stack: OnceCell::new(),
                 fallback_image: OnceCell::new(),
-                motion_fallback: RefCell::default(),
+                motion: OnceCell::new(),
+                on_allocate: OnceCell::new(),
                 picture: OnceCell::new(),
                 min_width_px: Cell::new(52),
                 target_width_px: Cell::new(52),
@@ -140,6 +142,9 @@ mod imp {
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             if width <= 0 || height <= 0 {
                 return;
+            }
+            if let Some(notify) = self.on_allocate.get() {
+                notify();
             }
             if let Some(stack) = self.stack.get() {
                 if self.fill_allocation.get() {
@@ -259,11 +264,7 @@ mod imp {
 
     impl HesperArtworkFrame {
         fn active_paintable_size(&self) -> Option<(i32, i32)> {
-            let stack = self.stack.get()?;
-            if stack.visible_child_name().as_deref() != Some("image") {
-                return None;
-            }
-            let paintable = self.picture.get()?.paintable()?;
+            let paintable = self.obj().picture()?.paintable()?;
             let w = paintable.intrinsic_width();
             let h = paintable.intrinsic_height();
             (w > 0 && h > 0).then_some((w, h))
@@ -481,64 +482,131 @@ impl HesperArtworkFrame {
         }
     }
 
-    /// 注入高分辨率或缩略封面纹理（传入 `None` 回落至占位图标）。
+    pub(crate) fn on_allocate(&self, notify: impl Fn() + 'static) {
+        let _ = self.imp().on_allocate.set(Box::new(notify));
+    }
+
+    /// 视频播放期间仍将迟到的静态封面装入独立的底图，退出时可直接恢复。
     pub fn set_texture(&self, texture: Option<&gdk::Texture>) {
         let imp = self.imp();
-        if let Some(fallback) = imp.motion_fallback.borrow_mut().as_mut() {
-            *fallback = texture.cloned();
-            return;
+        if let (Some(pic), Some(stack)) = (imp.picture.get(), imp.stack.get()) {
+            pic.set_paintable(texture);
+            if !self.showing_motion() {
+                stack.set_visible_child_name(if texture.is_some() {
+                    "image"
+                } else {
+                    "fallback"
+                });
+                self.refresh_crop();
+            }
         }
-        self.show_paintable(texture.map(|t| t.upcast_ref()));
+    }
+
+    fn showing_motion(&self) -> bool {
+        self.imp()
+            .motion
+            .get()
+            .is_some_and(|pic| pic.paintable().is_some())
     }
 
     pub(crate) fn set_motion(&self, paintable: Option<&gdk::Paintable>) {
         let imp = self.imp();
+        let (Some(stack), Some(poster)) = (imp.stack.get(), imp.picture.get()) else {
+            return;
+        };
         if let Some(video) = paintable {
-            let poster = self
-                .picture()
-                .and_then(|pic| pic.paintable())
-                .and_downcast::<gdk::Texture>();
-            imp.motion_fallback.replace(Some(poster));
-            self.show_paintable(Some(video));
-        } else if let Some(poster) = imp.motion_fallback.take() {
-            // A Hero video can arrive before its poster. Freeze its last frame
-            // until the poster arrives or this artist is unbound.
-            if poster.is_none()
-                && self.bottom_scrim_color().is_some()
-                && let Some(video) = self.picture().and_then(|pic| pic.paintable())
-            {
-                self.show_paintable(Some(&video.current_image()));
-            } else {
-                self.show_paintable(poster.as_ref().map(|t| t.upcast_ref()));
+            // 共用卡片组件，仅三个播放位置按需创建视频层。后续帧只更新 Paintable。
+            let picture = imp.motion.get_or_init(|| {
+                let pic = gtk::Picture::builder()
+                    .content_fit(gtk::ContentFit::Cover)
+                    .can_shrink(true)
+                    .hexpand(true)
+                    .vexpand(true)
+                    .build();
+                stack.add_named(&pic, Some("motion"));
+                stack.set_transition_duration(200);
+                pic
+            });
+            picture.set_paintable(Some(video));
+            stack.set_visible_child_full("motion", gtk::StackTransitionType::Crossfade);
+        } else if let Some(picture) = imp.motion.get()
+            && let Some(video) = picture.paintable()
+        {
+            // Hero 视频早于海报时保留最后一帧，直到海报到达或艺人解绑。
+            if poster.paintable().is_none() && self.bottom_scrim_color().is_some() {
+                poster.set_paintable(Some(&video.current_image()));
             }
+            let name = if poster.paintable().is_some() {
+                "image"
+            } else {
+                "fallback"
+            };
+            stack.set_visible_child_full(name, gtk::StackTransitionType::None);
+            picture.set_paintable(gdk::Paintable::NONE);
         }
+        self.refresh_crop();
     }
 
-    fn show_paintable(&self, image: Option<&gdk::Paintable>) {
-        let imp = self.imp();
-        if let (Some(pic), Some(stack)) = (imp.picture.get(), imp.stack.get()) {
-            if let Some(tex) = image {
-                pic.set_paintable(Some(tex));
-                stack.set_visible_child_name("image");
-            } else {
-                pic.set_paintable(gdk::Paintable::NONE);
-                stack.set_visible_child_name("fallback");
-            }
-            if (imp.vertical_focal_point.get() - 0.5).abs() > 1e-4 {
-                self.queue_allocate();
-                self.queue_draw();
-            }
+    fn refresh_crop(&self) {
+        if (self.imp().vertical_focal_point.get() - 0.5).abs() > 1e-4 {
+            self.queue_allocate();
+            self.queue_draw();
         }
     }
 
     pub fn picture(&self) -> Option<&gtk::Picture> {
-        self.imp().picture.get()
+        if self.showing_motion() {
+            self.imp().motion.get()
+        } else {
+            self.imp().picture.get()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_motion_frame_crossfades_from_the_poster_even_on_hero() {
+        crate::run_gtk_test(|| {
+            let window = gtk::Window::new();
+            let frame = HesperArtworkFrame::new();
+            let settings = frame.settings();
+            let animations = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(true);
+            frame.set_transition_enabled(false);
+            let texture = |value: u8| {
+                gdk::MemoryTexture::new(
+                    1,
+                    1,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &glib::Bytes::from_owned(vec![value, value, value, 255]),
+                    4,
+                )
+                .upcast::<gdk::Texture>()
+            };
+            let poster = texture(0);
+            frame.set_texture(Some(&poster));
+            window.set_child(Some(&frame));
+            window.present();
+            let stack = frame.imp().stack.get().unwrap();
+            let video = texture(255);
+            frame.set_motion(Some(video.upcast_ref()));
+            assert_eq!(stack.visible_child_name().as_deref(), Some("motion"));
+            assert_eq!(stack.transition_duration(), 200);
+            assert!(stack.is_transition_running());
+            assert_eq!(
+                frame.imp().picture.get().unwrap().paintable(),
+                Some(poster.clone().upcast())
+            );
+            frame.set_motion(None);
+            assert_eq!(stack.visible_child_name().as_deref(), Some("image"));
+            assert_eq!(frame.picture().unwrap().paintable(), Some(poster.upcast()));
+            settings.set_gtk_enable_animations(animations);
+            window.close();
+        });
+    }
 
     #[test]
     fn artist_hero_focal_point_keeps_portrait_head_in_frame() {

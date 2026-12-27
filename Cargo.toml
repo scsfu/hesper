@@ -35,7 +35,7 @@ glow = { version = "0.18.0", default-features = false }
 material-colors = { version = "0.5.0", features = ["quantize", "std"] }
 roxmltree = "0.21.2"
 wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }
 
 # 音频解码与 PipeWire（D1 选定 ffmpeg-next 9.1.0，pipewire 启用 v0_3_50）
 ffmpeg-next = "9.1.0"

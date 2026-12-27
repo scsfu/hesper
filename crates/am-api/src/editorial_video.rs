@@ -4,8 +4,12 @@
 //! 并从 HLS Master Playlist 中筛选低开销循环视频变体；在无动态资源或低功耗/减动画
 //! 场景下优雅回退至静态封面。
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 use url::Url;
+
+use crate::stream::normalize_cdn_cache_key;
 
 /// 动态封面槽位类型（区分专辑方形封面与艺人 Hero 封面）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,13 +160,26 @@ fn parse_preview_frame(value: &Value) -> Option<MotionPreviewFrame> {
     })
 }
 
+/// 调用方从本机 FFmpeg 探测的可用视频解码器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MotionCodecs {
+    pub av1: bool,
+    pub vp9: bool,
+    pub hevc: bool,
+    pub h264: bool,
+}
+
 /// 动态封面播放策略（用于在低功耗、系统减少动画或用户关闭开关时回退静态图）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MotionArtworkPolicy {
     pub enabled: bool,
     pub reduced_motion: bool,
     pub low_power_mode: bool,
-    pub max_height_px: u32,
+    /// 目标控件物理长边（已分桶）。
+    pub target_px: u32,
+    /// 仅当显示器和纹理管线均支持 HDR 时开启。
+    pub hdr: bool,
+    pub supported: MotionCodecs,
     pub max_bandwidth_bps: u64,
 }
 
@@ -172,7 +189,14 @@ impl Default for MotionArtworkPolicy {
             enabled: true,
             reduced_motion: false,
             low_power_mode: false,
-            max_height_px: 1080,
+            target_px: 1080,
+            hdr: false,
+            supported: MotionCodecs {
+                av1: true,
+                vp9: true,
+                hevc: true,
+                h264: true,
+            },
             max_bandwidth_bps: 6_000_000,
         }
     }
@@ -197,18 +221,48 @@ pub struct HlsVideoVariant {
     pub video_range: Option<String>,
 }
 
+/// 同尺寸的视频按压缩效率排序；未声明 CODECS 时由解码器检查实际编码。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CodecRank {
+    Av1,
+    Vp9,
+    Hevc,
+    H264,
+    Unknown,
+}
+
 impl HlsVideoVariant {
-    /// 是否为优先选择的 SDR H.264（`avc1`）流，桌面端软/硬解兼容性与功耗最稳。
-    pub fn is_sdr_avc(&self) -> bool {
-        let is_sdr = self
-            .video_range
+    fn is_sdr(&self) -> bool {
+        self.video_range
             .as_deref()
-            .is_none_or(|r| r.eq_ignore_ascii_case("SDR"));
-        let is_avc = self
-            .codecs
-            .as_deref()
-            .is_some_and(|c| c.to_ascii_lowercase().contains("avc1"));
-        is_sdr && is_avc
+            .is_none_or(|r| r.eq_ignore_ascii_case("SDR"))
+    }
+
+    fn codec_tags(&self) -> impl Iterator<Item = &str> {
+        self.codecs
+            .iter()
+            .flat_map(|codecs| codecs.split(','))
+            .filter_map(|codec| codec.trim().split(['.', '/']).next())
+    }
+
+    fn is_dolby_vision(&self) -> bool {
+        // 即使同时列出 HEVC 基础层，也不尝试 Dolby Vision。
+        self.codec_tags()
+            .any(|tag| tag.eq_ignore_ascii_case("dvh1") || tag.eq_ignore_ascii_case("dvhe"))
+    }
+
+    fn codec_rank(&self, supported: MotionCodecs) -> Option<CodecRank> {
+        if self.codecs.is_none() {
+            return Some(CodecRank::Unknown);
+        }
+        self.codec_tags()
+            .find_map(|tag| match tag.to_ascii_lowercase().as_str() {
+                "av01" if supported.av1 => Some(CodecRank::Av1),
+                "vp09" if supported.vp9 => Some(CodecRank::Vp9),
+                "hvc1" | "hev1" if supported.hevc => Some(CodecRank::Hevc),
+                "avc1" | "avc3" if supported.h264 => Some(CodecRank::H264),
+                _ => None,
+            })
     }
 }
 
@@ -250,8 +304,12 @@ pub fn parse_motion_hls_master(master_url: &str, playlist: &str) -> Vec<HlsVideo
                 .map_or((None, None), |(w, h)| (Some(w), Some(h)));
             let codecs = attrs
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("CODECS"))
-                .map(|(_, v)| v.clone());
+                .filter(|(k, _)| {
+                    k.eq_ignore_ascii_case("CODECS")
+                        || k.eq_ignore_ascii_case("SUPPLEMENTAL-CODECS")
+                })
+                .map(|(_, v)| v.clone())
+                .reduce(|base, extra| format!("{base},{extra}"));
             let frame_rate = attrs
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("FRAME-RATE"))
@@ -276,38 +334,56 @@ pub fn parse_motion_hls_master(master_url: &str, playlist: &str) -> Vec<HlsVideo
     variants
 }
 
-/// 根据策略选择最适合桌面低开销循环播放的动态封面变体。
-///
-/// 策略返回 `should_play_motion() == false` 时直接返回 `None`，由调用方回退静态封面。
-pub fn select_motion_video_variant(
+/// 先选覆盖控件的最小长边（允许小 10%），若全都不够则从最高清开始。
+/// 缺 RESOLUTION 的候选最后按码率从低到高尝试，重复的变体不占重试名额。
+pub fn rank_motion_video_variants(
     variants: &[HlsVideoVariant],
     policy: MotionArtworkPolicy,
-) -> Option<HlsVideoVariant> {
-    if !policy.should_play_motion() || variants.is_empty() {
-        return None;
+) -> Vec<HlsVideoVariant> {
+    if !policy.should_play_motion() {
+        return Vec::new();
     }
-
-    let within_budget: Vec<&HlsVideoVariant> = variants
+    // 检查整条 Master，不能因 SDR 编码不支持或超预算而误选 HDR。
+    let allow_hdr = policy.hdr || !variants.iter().any(|v| v.is_sdr() && !v.is_dolby_vision());
+    let mut candidates: Vec<_> = variants
         .iter()
         .filter(|v| {
-            let height_ok = v.height.is_none_or(|h| h <= policy.max_height_px);
-            let bw_ok = v.bandwidth == 0 || v.bandwidth <= policy.max_bandwidth_bps;
-            height_ok && bw_ok
+            !v.is_dolby_vision()
+                && (allow_hdr || v.is_sdr())
+                && v.bandwidth <= policy.max_bandwidth_bps
+        })
+        .filter_map(|v| {
+            let edge = v.width.zip(v.height).map(|(w, h)| w.max(h));
+            Some((v, edge, v.codec_rank(policy.supported)?))
         })
         .collect();
-
-    if !within_budget.is_empty() {
-        return within_budget
-            .into_iter()
-            .max_by_key(|v| (v.is_sdr_avc(), v.height.unwrap_or(0), v.bandwidth))
-            .cloned();
-    }
-
-    // 若所有变体均高于预算上限，挑选码率最低的一条作为兜底
-    variants
+    let target = policy.target_px;
+    let minimum = if candidates
         .iter()
-        .min_by_key(|v| (!v.is_sdr_avc(), v.height.unwrap_or(u32::MAX), v.bandwidth))
-        .cloned()
+        .any(|(_, edge, _)| edge.is_some_and(|px| px >= target))
+    {
+        target - target / 10
+    } else {
+        target
+    };
+    candidates.sort_by_key(|(v, edge, codec)| {
+        let bitrate = if v.bandwidth == 0 {
+            u64::MAX
+        } else {
+            v.bandwidth
+        };
+        match edge {
+            Some(px) if *px >= minimum => (0, u64::from(*px), *codec, bitrate),
+            Some(px) => (1, u64::from(u32::MAX - *px), *codec, bitrate),
+            None => (2, bitrate, *codec, bitrate),
+        }
+    });
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|(v, _, _)| seen.insert(normalize_cdn_cache_key(&v.uri, None)))
+        .map(|(v, _, _)| v.clone())
+        .collect()
 }
 
 fn resolve_uri(base: Option<&Url>, raw: &str) -> String {
@@ -524,15 +600,101 @@ mod tests {
             "https://mvod.itunes.apple.com/assets/1080p_sdr/prog.m3u8"
         );
 
-        let chosen = select_motion_video_variant(&variants, MotionArtworkPolicy::default())
-            .expect("should choose 1080p SDR AVC");
-        assert_eq!(chosen.height, Some(1080));
-        assert!(chosen.is_sdr_avc());
+        let ranked = rank_motion_video_variants(&variants, MotionArtworkPolicy::default());
+        assert_eq!(ranked, variants[1..]);
 
         let low_power = MotionArtworkPolicy {
             low_power_mode: true,
             ..MotionArtworkPolicy::default()
         };
-        assert!(select_motion_video_variant(&variants, low_power).is_none());
+        assert!(rank_motion_video_variants(&variants, low_power).is_empty());
+    }
+
+    fn variants(entries: &[&str]) -> Vec<HlsVideoVariant> {
+        let mut playlist = String::from("#EXTM3U\n");
+        for (i, attrs) in entries.iter().enumerate() {
+            playlist.push_str(&format!("#EXT-X-STREAM-INF:{attrs}\n{i}.m3u8\n"));
+        }
+        parse_motion_hls_master("https://example.com/master.m3u8", &playlist)
+    }
+
+    #[test]
+    fn ranks_supported_sdr_codecs_by_efficiency_and_excludes_dolby_vision() {
+        let streams = variants(&[
+            r#"RESOLUTION=720x720,CODECS="AVC1.42,mp4a.40.2""#,
+            r#"RESOLUTION=720x720,CODECS="mp4a.40.2,hvc1.1",VIDEO-RANGE=SDR"#,
+            r#"RESOLUTION=720x720,CODECS="vp09.00""#,
+            r#"RESOLUTION=720x720,CODECS="av01.0""#,
+            r#"RESOLUTION=720x720,CODECS="dvh1.05""#,
+            r#"RESOLUTION=720x720,CODECS="hvc1.2",SUPPLEMENTAL-CODECS="DVHE.08/db4h""#,
+            r#"RESOLUTION=720x720,CODECS="mp4a.40.2""#,
+        ]);
+        let mut policy = MotionArtworkPolicy::default();
+        let ranked = rank_motion_video_variants(&streams, policy);
+        assert_eq!(
+            ranked,
+            streams[..4].iter().rev().cloned().collect::<Vec<_>>()
+        );
+        policy.supported.av1 = false;
+        policy.supported.vp9 = false;
+        policy.supported.hevc = false;
+        assert_eq!(rank_motion_video_variants(&streams, policy), streams[..1]);
+    }
+
+    #[test]
+    fn uses_hdr_only_with_a_capable_pipeline_or_an_hdr_only_master() {
+        let streams = variants(&[
+            r#"RESOLUTION=1080x1080,CODECS="hev1.2",VIDEO-RANGE=PQ"#,
+            r#"RESOLUTION=720x720,CODECS="avc3.1",VIDEO-RANGE=HLG"#,
+            r#"RESOLUTION=480x480,CODECS="avc1.1""#,
+        ]);
+        let policy = MotionArtworkPolicy::default();
+        assert_eq!(rank_motion_video_variants(&streams, policy), streams[2..]);
+        assert_eq!(
+            rank_motion_video_variants(&streams[..2], policy),
+            streams[..2]
+        );
+        assert_eq!(
+            rank_motion_video_variants(
+                &streams,
+                MotionArtworkPolicy {
+                    hdr: true,
+                    ..policy
+                }
+            ),
+            streams
+        );
+        let mut no_avc = policy;
+        no_avc.supported.h264 = false;
+        assert!(rank_motion_video_variants(&streams, no_avc).is_empty());
+    }
+
+    #[test]
+    fn uses_physical_long_edge_with_tolerance_and_highest_available_below_target() {
+        let streams = variants(&[
+            "RESOLUTION=971x500",
+            "RESOLUTION=500x972",
+            "RESOLUTION=1024x576",
+            "RESOLUTION=1280x720",
+            "RESOLUTION=1080x1080,BANDWIDTH=6000001",
+        ]);
+        let policy = MotionArtworkPolicy::default();
+        let ranked = rank_motion_video_variants(&streams, policy);
+        assert_eq!(ranked.len(), 4);
+        assert_eq!(ranked[0], streams[1]);
+        let ranked = rank_motion_video_variants(&streams[..3], policy);
+        assert_eq!(ranked[0], streams[2]);
+    }
+
+    #[test]
+    fn missing_resolution_uses_lowest_bitrate_and_skips_duplicate_signed_uris() {
+        let mut streams = variants(&[
+            r#"BANDWIDTH=2000,CODECS="hvc1""#,
+            r#"BANDWIDTH=1000,CODECS="avc1""#,
+            r#"BANDWIDTH=3000,CODECS="avc3""#,
+        ]);
+        streams[2].uri = format!("{}?expires=123", streams[1].uri);
+        let ranked = rank_motion_video_variants(&streams, MotionArtworkPolicy::default());
+        assert_eq!(ranked, [streams[1].clone(), streams[0].clone()]);
     }
 }

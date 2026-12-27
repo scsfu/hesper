@@ -47,7 +47,7 @@ mod library_pagination;
 mod models;
 pub use models::*;
 mod motion;
-pub use motion::{MotionRequest, MotionSource, MotionVideoFrame};
+pub use motion::{MotionRequest, MotionSource, MotionVideoFrame, motion_bucket};
 mod nav_row;
 mod queue_drag;
 mod queue_row;

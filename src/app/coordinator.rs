@@ -1245,14 +1245,12 @@ impl BackendCoordinator {
             }
             #[cfg(feature = "online")]
             BackendAction::LoadMotion(request) => {
-                let album_id = match &request.source {
-                    am_ui::window::MotionSource::Lyrics { track_id } => self
-                        .queue_engine
+                let album_id = request.track_id().and_then(|id| {
+                    self.queue_engine
                         .current_track()
-                        .filter(|track| track.id == *track_id)
-                        .and_then(|track| track.album_id.clone()),
-                    _ => None,
-                };
+                        .filter(|track| track.id == id)
+                        .and_then(|track| track.album_id.clone())
+                });
                 let cached_url = album_id
                     .as_deref()
                     .and_then(|id| self.lib_cache.collection(id))
@@ -1264,7 +1262,7 @@ impl BackendCoordinator {
                     self.storefront.clone(),
                     album_id,
                     cached_url,
-                    self.cache_store.clone(),
+                    self.artwork_sources.clone(),
                     self.ui_tx.clone(),
                 );
             }

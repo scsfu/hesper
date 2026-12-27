@@ -63,7 +63,7 @@ impl MotionPaintable {
     }
 }
 
-/// 详情页已知视频地址，歌词页按当前曲目按需解析专辑，避免后台播放时请求视频。
+/// 详情页已知视频地址，歌词页按当前曲目解析专辑。
 #[derive(Clone, PartialEq, Eq)]
 pub enum MotionSource {
     Artist(String),
@@ -71,7 +71,53 @@ pub enum MotionSource {
     Lyrics { track_id: String },
 }
 
+/// 用同一档位比较重绑和选择变体，避免每个像素的拖动都重启解码。
+pub const fn motion_bucket(px: u32) -> u32 {
+    match px {
+        ..=480 => 480,
+        481..=720 => 720,
+        721..=1080 => 1080,
+        _ => 1440,
+    }
+}
+
+fn physical_long_edge(width: i32, height: i32, scale: f64) -> u32 {
+    (f64::from(width.max(height)) * scale).ceil() as u32
+}
+
+const MOTION_FORMAT: gdk::MemoryFormat = gdk::MemoryFormat::R8g8b8a8;
+
+fn output_hdr(surface: &gdk::Surface) -> Option<bool> {
+    // GTK 4.16 的标准 Surface/Monitor 没有公开输出色彩状态。
+    // 仅在后端明确提供 ColorState 且纹理有足够精度时才允许 HDR。
+    let color_state = |obj: &glib::Object| {
+        obj.has_property_with_type("color-state", gdk::ColorState::static_type())
+            .then(|| {
+                obj.property_value("color-state")
+                    .get::<gdk::ColorState>()
+                    .ok()
+            })
+            .flatten()
+    };
+    let state = color_state(surface.upcast_ref()).or_else(|| {
+        let monitor = surface.display().monitor_at_surface(surface)?;
+        color_state(monitor.upcast_ref())
+    });
+    state.map(|state| {
+        state == gdk::ColorState::rec2100_pq()
+            || state == gdk::ColorState::rec2100_linear()
+            || state
+                .create_cicp_params()
+                .is_some_and(|p| matches!(p.transfer_function(), 16 | 18))
+    })
+}
+
 pub struct MotionRequest {
+    /// 实际渲染物理长边，选档时通过 motion_bucket 量化。
+    pub target_px: u32,
+    pub output_hdr: Option<bool>,
+    pub hdr_texture: bool,
+    pub connector: Option<String>,
     pub source: MotionSource,
     pub cancel: Arc<AtomicBool>,
     pub frames: async_channel::Sender<MotionVideoFrame>,
@@ -121,12 +167,14 @@ fn memory_texture(width: i32, height: i32, stride: usize, rgba: Vec<u8>) -> gdk:
     gdk::MemoryTexture::new(
         width,
         height,
-        gdk::MemoryFormat::R8g8b8a8,
+        MOTION_FORMAT,
         &glib::Bytes::from_owned(rgba),
         stride,
     )
     .upcast()
 }
+
+type Preloader = Box<dyn Fn(String, u32)>;
 
 #[derive(Default)]
 pub(super) struct MotionArtwork {
@@ -135,6 +183,8 @@ pub(super) struct MotionArtwork {
     // 只跟随 TrackSelected，切歌时先到的旧播放快照不能重启上一首视频。
     lyrics_track: RefCell<Option<String>>,
     loader: OnceCell<Box<dyn Fn(MotionRequest)>>,
+    preloader: OnceCell<Preloader>,
+    preloaded: Cell<bool>,
     enabled: Cell<bool>,
     power: OnceCell<gio::PowerProfileMonitor>,
     active: RefCell<Option<Playback>>,
@@ -144,6 +194,7 @@ pub(super) struct MotionArtwork {
 
 struct Playback {
     source: MotionSource,
+    bucket: u32,
     cancel: Arc<AtomicBool>,
     frames: async_channel::Receiver<MotionVideoFrame>,
     tick: Option<gtk::TickCallbackId>,
@@ -187,6 +238,13 @@ impl HesperWindow {
         ] {
             let sync = sync.clone();
             frame.connect_unmap(move |_| sync());
+            // 歌词布局也会在窗口尺寸不变时切换，分配后与滚动检查合并。
+            let weak = self.downgrade();
+            frame.on_allocate(move || {
+                if let Some(win) = weak.upgrade() {
+                    win.queue_thumbnail_refresh();
+                }
+            });
         }
         let power = gio::PowerProfileMonitor::get_default();
         let on_power = sync.clone();
@@ -195,12 +253,23 @@ impl HesperWindow {
         let on_settings = sync.clone();
         self.settings()
             .connect_gtk_enable_animations_notify(move |_| on_settings());
+        self.connect_is_active_notify(|window| window.sync_motion_artwork());
+        self.connect_map(|window| window.sync_motion_artwork());
         self.connect_realize(move |window| {
-            if let Some(surface) = window.surface().and_downcast::<gdk::Toplevel>() {
-                let sync = sync.clone();
-                surface.connect_state_notify(move |_| sync());
+            if let Some(surface) = window.surface() {
+                let on_scale = sync.clone();
+                surface.connect_scale_notify(move |_| on_scale());
+                if let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() {
+                    let sync = sync.clone();
+                    toplevel.connect_state_notify(move |_| sync());
+                }
             }
         });
+    }
+
+    pub fn set_motion_preloader(&self, preloader: impl Fn(String, u32) + 'static) {
+        let _ = self.imp().motion.preloader.set(Box::new(preloader));
+        self.sync_motion_artwork();
     }
 
     pub fn set_motion_artwork(&self, enabled: bool) {
@@ -222,14 +291,15 @@ impl HesperWindow {
 
     pub(super) fn bind_lyrics_motion(&self, track_id: Option<&str>) {
         let track_id = track_id.filter(|id| !am_core::is_live_track_id(id));
-        self.imp()
-            .motion
-            .lyrics_track
-            .replace(track_id.map(str::to_owned));
+        let motion = &self.imp().motion;
+        if motion.lyrics_track.borrow().as_deref() != track_id {
+            motion.lyrics_track.replace(track_id.map(str::to_owned));
+            motion.preloaded.set(false);
+        }
         self.sync_motion_artwork();
     }
 
-    fn motion_target(&self) -> Result<MotionSource, &'static str> {
+    fn motion_allowed(&self) -> Result<(), &'static str> {
         let imp = self.imp();
         let motion = &imp.motion;
         if !motion.enabled.get() {
@@ -249,12 +319,38 @@ impl HesperWindow {
         {
             return Err("power saver");
         }
-        if self
+        Ok(())
+    }
+
+    fn motion_target(&self) -> Result<MotionSource, &'static str> {
+        let imp = self.imp();
+        let motion = &imp.motion;
+        self.motion_allowed()?;
+        // 预热与视口、焦点无关。TrackSelected 也覆盖启动时恢复的暂停曲目。
+        if !motion.preloaded.get()
+            && let Some(preload) = motion.preloader.get()
+            && let Some(track) = motion.lyrics_track.borrow().as_ref()
+        {
+            motion.preloaded.set(true);
+            let (width, height) = if self.width() > 0 && self.height() > 0 {
+                (self.width(), self.height())
+            } else {
+                self.default_size()
+            };
+            let side = crate::compute_lyrics_cover_side(width, height);
+            preload(
+                track.clone(),
+                physical_long_edge(side, side, self.motion_scale()),
+            );
+        }
+        // 部分 Wayland 合成器仅通过 Toplevel 报告焦点，GtkWindow:is-active 可能始终为 false。
+        let state = self
             .surface()
             .and_downcast::<gdk::Toplevel>()
             .ok_or("no surface")?
-            .state()
-            .intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
+            .state();
+        if state.intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
+            || !(self.is_active() || state.contains(gdk::ToplevelState::FOCUSED))
         {
             return Err("window inactive");
         }
@@ -295,6 +391,11 @@ impl HesperWindow {
         source.ok_or("no editorialVideo")
     }
 
+    fn motion_scale(&self) -> f64 {
+        self.surface()
+            .map_or_else(|| f64::from(self.scale_factor()), |s| s.scale())
+    }
+
     pub(super) fn sync_motion_artwork(&self) {
         let imp = self.imp();
         let motion = &imp.motion;
@@ -310,25 +411,53 @@ impl HesperWindow {
             tracing::debug!(reason, page = ?imp.root_view_stack.visible_child_name(),
                 detail = ?imp.content_stack.visible_child_name(), "motion_target blocked");
         }
-        let target = target.ok();
-        if motion.active.borrow().as_ref().map(|p| &p.source) == target.as_ref() {
+        let target = target.ok().map(|source| {
+            let frame = self.motion_frame(&source);
+            let px = physical_long_edge(frame.width(), frame.height(), self.motion_scale());
+            (source, px)
+        });
+        if motion
+            .active
+            .borrow()
+            .as_ref()
+            .map(|p| (&p.source, p.bucket))
+            == target
+                .as_ref()
+                .map(|(source, px)| (source, motion_bucket(*px)))
+        {
             return;
         }
         if let Some(old) = motion.active.take() {
             self.restore_poster(&old.source);
             drop(old);
         }
-        let Some(source) = target else { return };
+        let Some((source, target_px)) = target else {
+            return;
+        };
         let (tx, frames) = async_channel::bounded(2);
         let cancel = Arc::new(AtomicBool::new(false));
         motion.active.replace(Some(Playback {
             source: source.clone(),
+            bucket: motion_bucket(target_px),
             cancel: cancel.clone(),
             frames: frames.clone(),
             tick: None,
         }));
+        let surface = self.surface();
+        let connector = surface
+            .as_ref()
+            .and_then(|s| s.display().monitor_at_surface(s))
+            .and_then(|m| m.connector())
+            .map(|name| name.to_string());
         loader(MotionRequest {
+            output_hdr: surface.as_ref().and_then(output_hdr),
+            connector,
+            hdr_texture: matches!(
+                MOTION_FORMAT,
+                gdk::MemoryFormat::R16g16b16a16Float | gdk::MemoryFormat::R32g32b32a32Float
+            ),
             source: source.clone(),
+            target_px,
             cancel: cancel.clone(),
             frames: tx,
         });
@@ -436,6 +565,24 @@ mod tests {
     }
 
     #[test]
+    fn motion_buckets_use_the_physical_long_edge_including_fractional_scale() {
+        for (width, height, scale, physical, bucket) in [
+            (224, 224, 2.0, 448, 480),
+            (320, 210, 1.5, 480, 480),
+            (210, 321, 1.5, 482, 720),
+            (576, 400, 1.25, 720, 720),
+            (721, 400, 1.0, 721, 1080),
+            (720, 720, 1.5, 1080, 1080),
+            (721, 720, 1.5, 1082, 1440),
+            (1920, 1080, 2.0, 3840, 1440),
+        ] {
+            let px = physical_long_edge(width, height, scale);
+            assert_eq!(px, physical);
+            assert_eq!(motion_bucket(px), bucket);
+        }
+    }
+
+    #[test]
     fn motion_shares_one_slot_across_artist_album_and_lyrics_and_restores_posters() {
         crate::run_gtk_test(|| {
             crate::load_base_stylesheet();
@@ -451,6 +598,10 @@ mod tests {
             settings.set_gtk_enable_animations(true);
             let (tx, rx) = async_channel::unbounded();
             win.set_motion_loader(move |req| tx.try_send(req).unwrap());
+            let (preload, warm) = async_channel::unbounded();
+            win.set_motion_preloader(move |track, px| preload.try_send((track, px)).unwrap());
+            win.set_active_track_id(Some("restored"));
+            assert!(warm.is_empty());
             win.set_motion_artwork(true);
             win.present_artist_detail(&ArtistDetailViewModel {
                 id: "1".into(),
@@ -466,9 +617,22 @@ mod tests {
                 win.close();
                 return;
             }
+            wait_until(|| !warm.is_empty());
+            let (track, target) = warm.try_recv().unwrap();
+            assert_eq!(track, "restored");
+            assert!(target > 0);
             wait_until(|| !rx.is_empty());
             let artist = rx.try_recv().unwrap();
             assert!(matches!(artist.source, MotionSource::Artist(_)));
+            assert!(!artist.hdr_texture);
+            assert_eq!(
+                artist.target_px,
+                physical_long_edge(
+                    imp.artist_artwork.width(),
+                    imp.artist_artwork.height(),
+                    win.motion_scale()
+                )
+            );
             let frame = |is_artist| {
                 MotionVideoFrame::new(Duration::ZERO, 16, 9, 64, vec![255; 16 * 9 * 4], is_artist)
             };
@@ -520,6 +684,7 @@ mod tests {
             });
             // 详情与歌词即使属于同一专辑也不能共享正在显示的画面。
             win.set_active_track_id(Some("100"));
+            assert_eq!(warm.try_recv().unwrap().0, "100");
             win.set_artwork_texture(Some(&poster));
             let lyrics = imp.lyrics_page.cover_frame();
             let bar = imp.player_bar.artwork_frame();
@@ -537,8 +702,9 @@ mod tests {
             wait_until(|| current(lyrics).is_some_and(|p| p.is::<MotionPaintable>()));
             assert_eq!(current(bar), static_poster);
             win.set_active_track_id(Some("100"));
-            assert!(rx.is_empty());
+            assert!(rx.is_empty() && warm.is_empty());
             win.set_active_track_id(Some("101"));
+            assert_eq!(warm.try_recv().unwrap().0, "101");
             assert!(playing.cancel.load(Ordering::Acquire) && playing.frames.is_closed());
             assert_eq!(current(lyrics), static_poster);
             let missing = rx.try_recv().unwrap();
@@ -554,7 +720,7 @@ mod tests {
             assert!(rx.is_empty());
             win.set_motion_artwork(false);
             win.set_active_track_id(Some("102"));
-            assert!(rx.is_empty());
+            assert!(rx.is_empty() && warm.is_empty());
             win.set_motion_artwork(true);
             let last = rx.try_recv().unwrap();
             last.frames.try_send(frame(false)).unwrap();
