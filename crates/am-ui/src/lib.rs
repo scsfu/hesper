@@ -159,41 +159,60 @@ mod tests {
     }
 
     #[test]
-    fn lossless_waveform_keeps_three_distinct_bands_at_native_and_double_scale() {
+    fn quality_symbols_keep_their_bands_and_center_gap_at_desktop_scales() {
         run_gtk_test(|| {
             use gtk4::{cairo, prelude::*};
-
             load_base_stylesheet();
             let theme = gtk4::IconTheme::for_display(&gdk::Display::default().unwrap());
-            for scale in [1, 2] {
-                let icon = theme.lookup_icon(
-                    "hesper-lossless-symbolic",
-                    &[],
-                    19,
-                    scale,
-                    gtk4::TextDirection::None,
-                    gtk4::IconLookupFlags::FORCE_SYMBOLIC,
-                );
-                let snapshot = gtk4::Snapshot::new();
-                snapshot.scale(scale as f32, scale as f32);
-                icon.snapshot_symbolic(&snapshot, 19.0, 12.0, &[gdk::RGBA::WHITE]);
-                let node = snapshot.to_node().unwrap();
-                let mut surface =
-                    cairo::ImageSurface::create(cairo::Format::A8, 19 * scale, 12 * scale).unwrap();
-                node.draw(&cairo::Context::new(&surface).unwrap());
-                let stride = surface.stride() as usize;
-                let pixels = surface.data().unwrap();
-                let scale = scale as usize;
-                let alpha = |x: usize| pixels[6 * scale * stride + x * scale + scale / 2];
-                // Sample the three descending ribbons, their gaps and the thinner outer tails.
-                for x in [5, 9, 13] {
-                    assert!(alpha(x) > 205, "faint ribbon at {x} on {scale}×");
-                }
-                for x in [2, 7, 11, 16] {
-                    assert!(alpha(x) < 48, "filled gap at {x} on {scale}×");
-                }
-                for x in [0, 18] {
-                    assert!(alpha(x) > 150, "faint tail at {x} on {scale}×");
+            for scale in [1.0_f32, 1.5, 2.0] {
+                for (name, width) in [
+                    ("hesper-lossless-symbolic", 19),
+                    ("hesper-dolby-atmos-symbolic", 17),
+                ] {
+                    let icon = theme.lookup_icon(
+                        name,
+                        &[],
+                        width,
+                        scale.ceil() as i32,
+                        gtk4::TextDirection::None,
+                        gtk4::IconLookupFlags::FORCE_SYMBOLIC,
+                    );
+                    let snapshot = gtk4::Snapshot::new();
+                    snapshot.scale(scale, scale);
+                    icon.snapshot_symbolic(&snapshot, f64::from(width), 12., &[gdk::RGBA::WHITE]);
+                    let w = (width as f32 * scale).ceil() as i32;
+                    let h = (12. * scale) as i32;
+                    let mut surface = cairo::ImageSurface::create(cairo::Format::A8, w, h).unwrap();
+                    snapshot
+                        .to_node()
+                        .unwrap()
+                        .draw(&cairo::Context::new(&surface).unwrap());
+                    let stride = surface.stride() as usize;
+                    let pixels = surface.data().unwrap();
+                    let mid = h as usize / 2 * stride;
+                    let row = &pixels[mid..mid + w as usize];
+                    let sample = |x: f32| row[(x * scale) as usize];
+                    if width == 19 {
+                        // The thin returns flank three descending ribbons.
+                        for x in [7., 9.5, 12.1] {
+                            assert!(sample(x) > 205, "faint ribbon at {x} on {scale}×");
+                        }
+                        for x in [8.25, 10.95] {
+                            assert!(sample(x) < 150, "merged ribbons at {x} on {scale}×");
+                        }
+                        for x in [0.35, 2.94, 5.51, 13.4, 15.93, 18.43] {
+                            assert!(sample(x) > 75, "missing return at {x} on {scale}×");
+                        }
+                        for x in [1.5, 4.5, 14.5, 17.5] {
+                            assert!(sample(x) < 48, "filled gap at {x} on {scale}×");
+                        }
+                    } else {
+                        assert!(sample(8.5) < 16, "closed double D at {scale}×");
+                        assert!(sample(6.) > 240 && sample(10.) > 240);
+                        let ink = row.iter().map(|&a| f32::from(a) / 255.).sum::<f32>();
+                        let gap = 1. - ink / (16.98 * scale);
+                        assert!((gap - 0.0933).abs() < 0.01, "gap={gap} on {scale}×");
+                    }
                 }
             }
         });
@@ -246,6 +265,7 @@ mod tests {
         for path in [
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-explicit-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-lossless-symbolic.svg",
+            "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-dolby-atmos-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-radio-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-link-symbolic.svg",
             "/io/github/scsfu/Hesper/icons/scalable/actions/hesper-station-symbolic.svg",

@@ -81,16 +81,9 @@ mod imp {
                 let scale = gtk::pango::SCALE as f32;
                 let mut left = ink.x() as f32 / scale;
                 let mut right = text_width as f32 - (ink.x() + ink.width()) as f32 / scale;
-                if let Some(icon) = &icon {
-                    // Double D starts at x=.818 in a 17-unit viewBox. The
-                    // lossless waveform extends to both edges of its viewBox.
-                    let inset =
-                        if icon.icon_name().as_deref() == Some("hesper-dolby-atmos-symbolic") {
-                            size as f32 * 0.818 / 17.0
-                        } else {
-                            0.0
-                        };
-                    if rtl { right = inset } else { left = inset }
+                if icon.is_some() {
+                    // Both marks reach the horizontal edge to within 0.01px.
+                    if rtl { right = 0.0 } else { left = 0.0 }
                 }
                 (right - left) * 0.5
             });
