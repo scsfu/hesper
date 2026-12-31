@@ -3585,33 +3585,20 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
             !win.imp().artist_hero.vexpands(),
             "artist hero must not vexpand and stretch over highlights"
         );
-        assert!(
-            (ARTIST_HERO_MIN_HEIGHT..=ARTIST_HERO_MAX_HEIGHT)
-                .contains(&win.imp().artist_hero.height_request()),
-            "first-frame artist hero height {}px out of expected range",
-            win.imp().artist_hero.height_request()
-        );
         let scroll = win.imp().artist_scroll.vadjustment();
+        let height = f64::from(imp.artist_hero.height_request());
+        assert!((470.0..=705.0).contains(&height));
         for viewport_height in [500.0, 760.0, 1200.0] {
             scroll.configure(0.0, 0.0, 2000.0, 1.0, 100.0, viewport_height);
-            let height = f64::from(win.imp().artist_hero.height_request());
-            let expected = f64::from(artist_hero_target_height(viewport_height));
-            assert_eq!(height, expected);
-            assert!(
-                height <= f64::from(ARTIST_HERO_MAX_HEIGHT),
-                "artist hero height {height}px exceeds cap at {viewport_height}px viewport"
-            );
-            assert!(
-                viewport_height - height >= 210.0,
-                "viewport {viewport_height}px minus hero {height}px should expose Latest Release & Top Songs"
-            );
-            assert_eq!(win.imp().artist_blurred_artwork.opacity(), 0.0);
+            assert_eq!(f64::from(imp.artist_hero.height_request()), height);
+            let blur = || imp.artist_blurred_artwork.hero_alpha_at_center(height as f32 - 20., 0.);
+            assert_eq!(blur(), 0.0);
             scroll.set_value(height / 3.0);
-            let light_blur = win.imp().artist_blurred_artwork.opacity();
+            let light_blur = blur();
             let light_shade = win.imp().artist_scroll_shade.opacity();
             assert!(light_blur > 0.0 && light_shade > 0.0);
             scroll.set_value(height * 0.67);
-            assert!(win.imp().artist_blurred_artwork.opacity() > light_blur);
+            assert!(blur() > light_blur);
             assert!(win.imp().artist_scroll_shade.opacity() > light_shade);
             scroll.set_value(height);
             assert_eq!(win.imp().artist_scroll_shade.opacity(), 1.0);
@@ -5006,12 +4993,7 @@ fn ui_polish_header_alignment_card_spacing_hero_fold_and_explicit_badge() {
         );
         assert!(cover_to_title > title_to_sub);
 
-        // 3. Artist Hero golden fold height & official Explicit SVG + multi-line Latest Release badge proximity.
-        assert_eq!(artist_hero_target_height(664.0), 402);
-        assert_eq!(artist_hero_target_height(760.0), 498);
-        assert_eq!(artist_hero_target_height(960.0), 698);
-        assert_eq!(artist_hero_target_height(1200.0), 702);
-
+        // 3. Explicit SVG and multi-line Latest Release badge proximity.
         let song = |idx: usize| TrackListItem {
             track_id: format!("ts.{idx}"),
             title: format!("Top Song {idx}"),
@@ -5859,8 +5841,8 @@ fn regression_audit_narrow_width_menus_i18n_and_visual_layout() {
                 "3x3 child {idx} last-row class mismatch"
             );
         }
-        assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.5);
-        assert_eq!(imp.artist_blurred_artwork.vertical_focal_point(), 0.5);
+        assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.0);
+        assert_eq!(imp.artist_blurred_artwork.vertical_focal_point(), 0.0);
         // Narrow 2-col hides the 9th song so bottom-right corner never looks orphaned.
         win.sync_artist_highlights_layout(550);
         assert!(
@@ -9373,7 +9355,7 @@ fn window_syncs_atmos_quality_state_to_player_bar_and_lyrics_page() {
 }
 
 #[test]
-fn portrait_artist_header_matches_the_window_breakpoint() {
+fn artist_header_geometry_matches_all_three_states() {
     crate::run_gtk_test(|| {
         crate::load_base_stylesheet();
         let app = adw::Application::builder()
@@ -9383,49 +9365,116 @@ fn portrait_artist_header_matches_the_window_breakpoint() {
         app.register(None::<&gio::Cancellable>).unwrap();
         let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
         let imp = win.imp();
-        win.present_artist_detail(&ArtistDetailViewModel {
-            id: "504189".into(),
-            name: "赫伯特·冯·卡拉扬".into(),
-            avatar_only: true,
-            top_songs: sample_playlist().tracks,
-            ..Default::default()
-        });
-        for (width, height, top, diameter, gap) in [
-            (500, 400, 40, 174, 41),
-            (999, 400, 40, 174, 41),
-            (1000, 486, 94, 190, 57),
-            (1200, 486, 94, 190, 57),
-            (800, 400, 40, 174, 41),
-        ] {
-            win.allocate(width, 760, -1, None);
-            let hero = &*imp.artist_hero;
-            let page = hero.parent().unwrap();
-            let content_width = imp.artist_scroll.width();
-            let page_height = page.measure(gtk::Orientation::Vertical, content_width).1;
-            page.allocate(content_width, page_height, -1, None);
-            let bounds = |w: &gtk::Widget| w.compute_bounds(hero).unwrap();
-            let avatar = bounds(imp.artist_avatar.upcast_ref());
-            let name = bounds(imp.artist_title_label.upcast_ref());
-            let info = bounds(imp.artist_bio_btn.upcast_ref());
-            let play = bounds(imp.artist_play_btn.upcast_ref());
-            let star = bounds(imp.artist_favorite_btn.upcast_ref());
-            let shelf = bounds(imp.artist_highlights.upcast_ref());
-            assert_eq!(hero.height(), height);
-            assert_eq!(
-                (avatar.y(), avatar.width(), avatar.height()),
-                (top as f32, diameter as f32, diameter as f32)
-            );
-            assert_eq!(name.y() - avatar.bottom_left().y(), gap as f32);
-            assert_eq!(name.height(), 50.);
-            assert_eq!(play.y() - name.bottom_left().y(), 16.);
-            for (item, side) in [(info, 36.), (play, 56.), (star, 36.)] {
-                assert_eq!((item.width(), item.height()), (side, side));
-                assert_eq!(item.center().y(), play.center().y());
+        for (avatar_only, video) in [(true, false), (false, false), (false, true)] {
+            win.present_artist_detail(&ArtistDetailViewModel {
+                id: "504189".into(),
+                name: "赫伯特·冯·卡拉扬".into(),
+                avatar_only,
+                motion_artwork_url: video.then(|| "movie.m3u8".into()),
+                logo_url: Some("logo.png".into()),
+                top_songs: sample_playlist().tracks,
+                ..Default::default()
+            });
+            for (width, portrait_h, top, diameter, gap, still_h) in [
+                (500, 400, 40, 174, 41, 470),
+                (999, 400, 40, 174, 41, 470),
+                (1000, 486, 94, 190, 57, 472),
+                (1200, 486, 94, 190, 57, 566),
+                (1259, 486, 94, 190, 57, 594),
+                (1260, 486, 94, 190, 57, 529),
+                (1440, 486, 94, 190, 57, 604),
+                (800, 400, 40, 174, 41, 470),
+            ] {
+                win.allocate(width, 500, -1, None);
+                let hero = &*imp.artist_hero;
+                let page = hero.parent().unwrap();
+                let content_width = imp.artist_scroll.width();
+                let page_height = page.measure(gtk::Orientation::Vertical, content_width).1;
+                page.allocate(content_width, page_height, -1, None);
+                let bounds = |w: &gtk::Widget| w.compute_bounds(hero).unwrap();
+                let height = if avatar_only {
+                    portrait_h
+                } else if video {
+                    if width >= 1260 {
+                        if width == 1260 { 528 } else { 604 }
+                    } else {
+                        (content_width as f64 * 0.47188).max(470.).round() as i32
+                    }
+                } else {
+                    still_h
+                };
+                let name = bounds(imp.artist_title_label.upcast_ref());
+                let info = bounds(imp.artist_bio_btn.upcast_ref());
+                let play = bounds(imp.artist_play_btn.upcast_ref());
+                let star = bounds(imp.artist_favorite_btn.upcast_ref());
+                let shelf = bounds(imp.artist_highlights.upcast_ref());
+                assert_eq!(
+                    hero.height(),
+                    height,
+                    "{width} {content_width} {avatar_only} {video}"
+                );
+                assert_eq!(bounds(imp.artist_actions.upcast_ref()).width(), 160.);
+                if avatar_only {
+                    let avatar = bounds(imp.artist_avatar.upcast_ref());
+                    assert_eq!(
+                        (avatar.y(), avatar.width(), avatar.height()),
+                        (top as f32, diameter as f32, diameter as f32)
+                    );
+                    assert_eq!(name.y() - avatar.bottom_left().y(), gap as f32);
+                } else {
+                    let inset = if video { (height - 470).min(20) } else { 20 };
+                    for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+                        let rect = bounds(layer.upcast_ref());
+                        assert_eq!((rect.y(), rect.height()), (0., (height - inset) as f32));
+                        assert_eq!(layer.vertical_focal_point(), 0.);
+                    }
+                }
+                assert_eq!(name.height(), 50.);
+                assert_eq!(play.y() - name.bottom_left().y(), 16.);
+                for (item, side) in [(info, 36.), (play, 56.), (star, 36.)] {
+                    assert_eq!((item.width(), item.height()), (side, side));
+                    assert_eq!(item.center().y(), play.center().y());
+                }
+                assert_eq!(play.x() - info.top_right().x(), 16.);
+                assert_eq!(star.x() - play.top_right().x(), 16.);
+                assert_eq!(hero.height() as f32 - play.bottom_left().y(), 23.);
+                assert_eq!(shelf.y() - play.bottom_left().y(), 35.);
+                let texture = gdk::MemoryTexture::new(
+                    4,
+                    2,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &glib::Bytes::from_owned([255; 32]),
+                    16,
+                );
+                imp.artist_logo.set_texture(Some(texture.upcast_ref()));
+                page.allocate(content_width, page_height, -1, None);
+                let logo = bounds(imp.artist_logo.upcast_ref());
+                assert_eq!(
+                    logo.height(),
+                    if avatar_only && width < 1000 {
+                        76.
+                    } else {
+                        94.
+                    }
+                );
+                assert_eq!(logo.width(), 282.min(content_width - 44) as f32);
+                assert_eq!(play.y() - logo.bottom_left().y(), 16.);
+                assert_eq!(bounds(imp.artist_play_btn.upcast_ref()), play);
+                let wide = gdk::MemoryTexture::new(
+                    5,
+                    1,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &glib::Bytes::from_owned([255; 20]),
+                    20,
+                );
+                imp.artist_logo.set_texture(Some(wide.upcast_ref()));
+                page.allocate(content_width, page_height, -1, None);
+                let wordmark = bounds(imp.artist_logo.upcast_ref());
+                assert_eq!(wordmark.height(), (wordmark.width() / 5.).round());
+                assert_eq!(play.y() - wordmark.bottom_left().y(), 16.);
+                imp.artist_logo.set_texture(None);
+                assert_eq!(imp.artist_title_label.opacity(), 1.);
             }
-            assert_eq!(play.x() - info.top_right().x(), 16.);
-            assert_eq!(star.x() - play.top_right().x(), 16.);
-            assert_eq!(hero.height() as f32 - play.bottom_left().y(), 23.);
-            assert_eq!(shelf.y() - play.bottom_left().y(), 35.);
         }
         win.close();
     });

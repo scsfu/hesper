@@ -57,34 +57,7 @@ const LUMINANCE_BANDS: usize = 24;
 #[derive(Clone, Debug)]
 pub struct ArtworkLuminance {
     aspect_ratio: f32,
-    pub(crate) letterbox_inset: f32,
     bands: [(f32, f32); LUMINANCE_BANDS],
-}
-
-// Sample a few columns per row on the decoder thread. A fade to black,
-// one-sided shadow or dark scene without clear edges isn't a letterbox.
-fn letterbox_inset(rgba: &image::RgbaImage) -> f32 {
-    let (width, height) = rgba.dimensions();
-    if height < 24 || width <= height {
-        return 0.0;
-    }
-    let step = (width / 48).max(1) as usize;
-    let black = |y: &u32| {
-        (0..width).step_by(step).all(|x| {
-            let [r, g, b, a] = rgba.get_pixel(x, *y).0;
-            a >= 250 && r.max(g).max(b) <= 8
-        })
-    };
-    let limit = height / 3;
-    let top = (0..limit).take_while(black).count() as u32;
-    if top < height / 16 || top == limit {
-        return 0.0;
-    }
-    let bottom = (height - limit..height).rev().take_while(black).count() as u32;
-    if top.abs_diff(bottom) > (height / 100).max(1) || bottom == limit {
-        return 0.0;
-    }
-    top.min(bottom) as f32 / height as f32
 }
 
 impl ArtworkLuminance {
@@ -106,46 +79,27 @@ impl ArtworkLuminance {
         });
         Self {
             aspect_ratio: width as f32 / height as f32,
-            letterbox_inset: letterbox_inset(rgba),
             bands,
         }
     }
 
-    /// Sample the slice of the focal-aligned cover crop currently behind the toolbar.
-    #[allow(clippy::too_many_arguments)]
+    /// Sample the same top-aligned cover used for posters and video frames.
     pub(crate) fn behind_header(
         &self,
         width: f32,
         height: f32,
-        overscan: f32,
         scroll: f32,
-        progress: f32,
         header_height: f32,
-        focal_y: f32,
         background: f32,
-        inset: f32,
     ) -> f32 {
-        let (cover_height, crop_top) = if inset > 0.0 {
-            let crop = crate::artwork::letterboxed_crop(width, height, self.aspect_ratio, inset);
-            (crop.height, crop.top)
-        } else {
-            let cover = (height + overscan).max(width / self.aspect_ratio);
-            let top = crate::artwork::vertical_cover_top(
-                cover - height,
-                focal_y.clamp(0.0, 1.0),
-                overscan,
-                progress * overscan,
-            );
-            (cover, top)
-        };
+        let cover_height = height.max((width / self.aspect_ratio).ceil());
         let average = (0..4)
             .map(|sample| {
                 let y = scroll + header_height * (sample as f32 + 0.5) / 4.0;
                 if y >= height {
                     return background;
                 }
-                let index = ((crop_top + y).max(0.0) / cover_height * LUMINANCE_BANDS as f32)
-                    .floor() as usize;
+                let index = (y.max(0.0) / cover_height * LUMINANCE_BANDS as f32).floor() as usize;
                 let (value, alpha) = self.bands[index.min(LUMINANCE_BANDS - 1)];
                 value + background * (1.0 - alpha)
             })
@@ -1053,18 +1007,14 @@ mod tests {
     }
 
     #[test]
-    fn artist_framing_removes_only_paired_black_bars_at_source_resolution() {
-        let profile = |top: u32, end: u32| {
-            let image = image::RgbaImage::from_fn(320, 180, |_, y| {
-                let level = if (top..end).contains(&y) { 24 } else { 0 };
-                image::Rgba([level, level, level, 255])
-            });
-            ArtworkLuminance::from_rgba(&image).letterbox_inset
-        };
-        assert_eq!(profile(47, 133), 47.0 / 180.0);
-        assert_eq!(profile(0, 180), 0.0);
-        assert_eq!(profile(47, 180), 0.0);
-        assert_eq!(profile(0, 0), 0.0);
+    fn artist_header_samples_the_encoded_top_even_with_paired_dark_bands() {
+        let image = image::RgbaImage::from_fn(320, 180, |_, y| {
+            let level = if (47..133).contains(&y) { 255 } else { 0 };
+            image::Rgba([level, level, level, 255])
+        });
+        let profile = ArtworkLuminance::from_rgba(&image);
+        assert_eq!(profile.behind_header(320., 120., 0., 32., 1.), 0.);
+        assert!(profile.behind_header(320., 120., 60., 32., 0.) > 0.99);
     }
 
     #[test]

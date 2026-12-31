@@ -63,7 +63,7 @@ use thumbnails::{ThumbKey, Thumbnails, thumbnail_bucket_px};
 mod track_table;
 mod widgets;
 #[cfg(test)]
-use artist::{ARTIST_HERO_MAX_HEIGHT, ARTIST_TOP_SONGS_PREVIEW, artist_hero_target_height};
+use artist::ARTIST_TOP_SONGS_PREVIEW;
 use collection::CollectionPendingRows;
 #[cfg(test)]
 use collection::{CollectionAudioBadgeKind, resolve_collection_audio_badges};
@@ -84,10 +84,7 @@ pub use widgets::SymbolicAspectIcon;
 
 pub const ARTIST_BLUR_THUMBNAIL_PX: u32 = 96;
 pub const ARTIST_HERO_THUMBNAIL_PX: u32 = 1440;
-/// 海报与动态视频没有各自的官方焦点时均居中裁剪。
-const ARTIST_HERO_DEFAULT_FOCAL_Y: f32 = 0.5;
 const ARTIST_LATEST_COVER_PX: i32 = 156;
-const ARTIST_HERO_MIN_HEIGHT: i32 = 240;
 /// Navigation (docked or overlaid) and the library artist list use the same logical width.
 const SIDEBAR_WIDTH_PX: i32 = 256;
 /// A 220px pitch gives six regular or five artist covers at 1600px.
@@ -1254,15 +1251,16 @@ impl HesperWindow {
         for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
             // Scroll already blends the two layers. Never fade either through its placeholder.
             artwork.set_transition_enabled(false);
-            artwork.set_responsive_dimensions(
-                32,
-                32,
-                ARTIST_HERO_MIN_HEIGHT - 2,
-                ARTIST_HERO_MIN_HEIGHT - 2,
-                None,
-            );
-            artwork.set_vertical_focal_point(ARTIST_HERO_DEFAULT_FOCAL_Y);
+            artwork.set_responsive_dimensions(32, 32, 24, 24, None);
+            artwork.set_vertical_focal_point(0.0);
+            artwork.set_motion_focal_point(0.0);
         }
+        let attrs = gtk::pango::AttrList::new();
+        // Center mixed CJK and Latin runs inside the 50px title row.
+        attrs.insert(gtk::pango::AttrInt::new_line_height_absolute(
+            42 * gtk::pango::SCALE,
+        ));
+        imp.artist_title_label.set_attributes(Some(&attrs));
         imp.artist_blurred_artwork.hide_placeholder_icon();
         imp.artist_logo.hide_placeholder_icon();
         imp.artist_logo.set_transition_enabled(false);
@@ -1271,17 +1269,13 @@ impl HesperWindow {
         imp.artist_logo.set_picture_fit(gtk::ContentFit::Contain);
         // The label remains the accessible title and the fallback until the
         // PNG has actually decoded, including when a request fails.
-        let title = imp.artist_title_label.downgrade();
+        let weak = window.downgrade();
         imp.artist_logo
             .picture()
             .unwrap()
-            .connect_paintable_notify(move |picture| {
-                if let Some(title) = title.upgrade() {
-                    title.set_opacity(if picture.paintable().is_some() {
-                        0.0
-                    } else {
-                        1.0
-                    });
+            .connect_paintable_notify(move |_| {
+                if let Some(win) = weak.upgrade() {
+                    win.sync_artist_logo();
                 }
             });
         imp.artist_latest_artwork
@@ -2319,29 +2313,6 @@ impl HesperWindow {
             .connect_value_changed(move |_| {
                 if let Some(window) = weak.upgrade() {
                     window.sync_artist_scroll();
-                }
-            });
-        let weak = self.downgrade();
-        imp.artist_scroll
-            .vadjustment()
-            .connect_page_size_notify(move |adjustment| {
-                if let Some(window) = weak.upgrade() {
-                    let page_size = adjustment.page_size();
-                    if page_size <= 1.0 {
-                        return;
-                    }
-                    if window.imp().artist_scroll.is_mapped() {
-                        let win_weak = window.downgrade();
-                        glib::idle_add_local_once(move || {
-                            if let Some(win) = win_weak.upgrade()
-                                && win.sync_artist_hero_height(page_size)
-                            {
-                                win.imp().artist_hero.queue_resize();
-                            }
-                        });
-                    } else {
-                        window.sync_artist_hero_height(page_size);
-                    }
                 }
             });
         self.attach_right_click_menu(&*imp.artist_hero, move |win, rect| {

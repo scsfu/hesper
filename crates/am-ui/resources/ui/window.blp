@@ -1942,7 +1942,6 @@ template $HesperWindow: Adw.ApplicationWindow {
                                         halign: fill;
                                         valign: fill;
                                         can-target: false;
-                                        opacity: 0.0;
                                         styles ["hesper-artist-artwork"]
                                       }
 
@@ -1958,22 +1957,24 @@ template $HesperWindow: Adw.ApplicationWindow {
                                       }
 
                                       [overlay]
+                                      $HesperArtworkFrame artist_avatar {
+                                        visible: false;
+                                        can-target: false;
+                                        halign: center;
+                                        valign: start;
+                                        styles ["hesper-artist-avatar"]
+                                      }
+
+                                      [overlay]
                                       Gtk.Box artist_hero_controls {
                                         orientation: vertical;
                                         halign: fill;
                                         valign: end;
-                                        spacing: 12;
-                                        margin-bottom: 28;
+                                        spacing: 16;
+                                        margin-bottom: 23;
                                         margin-start: 22;
                                         margin-end: 22;
                                         styles ["hesper-artist-hero-controls"]
-
-                                        $HesperArtworkFrame artist_avatar {
-                                          visible: false;
-                                          can-target: false;
-                                          halign: center;
-                                          styles ["hesper-artist-avatar"]
-                                        }
 
                                         Gtk.Overlay {
                                           Gtk.Label artist_title_label {
@@ -1987,14 +1988,14 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           [overlay]
                                           $HesperArtworkFrame artist_logo {
                                             visible: false;
-                                            halign: fill;
-                                            valign: fill;
+                                            halign: center;
+                                            valign: end;
                                             can-target: false;
                                           }
                                         }
 
                                         Gtk.Box artist_actions {
-                                          spacing: 14;
+                                          spacing: 16;
                                           halign: center;
 
                                           Gtk.Button artist_bio_btn {
@@ -2039,7 +2040,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                     Gtk.Box artist_shelves {
                                       orientation: vertical;
                                       spacing: 24;
-                                      margin-top: 18;
+                                      margin-top: 12;
                                       margin-bottom: 24;
                                       margin-start: 36;
                                       margin-end: 36;

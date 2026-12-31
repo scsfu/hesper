@@ -1,53 +1,33 @@
 use super::*;
 
-const ARTIST_HERO_PARALLAX_PX: i32 = 38;
-const PORTRAIT_TITLE_HEIGHT: i32 = 50;
-const ARTIST_ACTION_GAP: i32 = 16;
-const ARTIST_ACTION_BOTTOM: i32 = 23;
 pub(super) const ARTIST_TOP_SONGS_PREVIEW: usize = 9;
 const ARTIST_HIGHLIGHTS_SIDE_BY_SIDE_PX: i32 = 940;
 const ARTIST_TOP_SONGS_WIDE_PX: i32 = 820;
 const ARTIST_TOP_SONGS_TWO_COLUMNS_MIN_PX: i32 = 280;
-pub(super) const ARTIST_HERO_MAX_HEIGHT: i32 = 702;
-const ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX: f64 = 262.0;
 
-pub(super) fn artist_hero_target_height(viewport_height: f64) -> i32 {
-    if !viewport_height.is_finite() || viewport_height <= 0.0 {
-        return 402;
+// Window and content widths differ when the navigation pane is docked.
+// See docs/research/artist-hero-audit.md for the two CSS curves.
+fn static_hero_height(window: i32) -> i32 {
+    let w = f64::from(window.min(1680));
+    match window {
+        ..1000 => 470,
+        1000..1260 => (w * 151.0 / 320.0).round() as i32,
+        _ => (w * 151.0 / 360.0).round() as i32,
     }
-    (viewport_height - ARTIST_HIGHLIGHTS_FOLD_RESERVE_PX)
-        .round()
-        .clamp(
-            f64::from(ARTIST_HERO_MIN_HEIGHT),
-            f64::from(ARTIST_HERO_MAX_HEIGHT),
-        ) as i32
 }
 
-// Apple uses the window width at the desktop breakpoint, and the content
-// width below it. The dock is outside the scroller, so reserve room inside
-// the actual viewport for the shelf heading and the first rows on short tiles.
-fn video_hero_height(
-    window_width: i32,
-    content_width: i32,
-    viewport_height: f64,
-    stacked: bool,
-) -> i32 {
-    let web = if window_width >= 1260 {
-        f64::from(window_width) * 0.419444
+fn video_hero_height(window: i32, content: i32) -> i32 {
+    let height = if window < 1260 {
+        f64::from(content) * 0.47188
     } else {
-        f64::from(content_width) * 0.47188
+        f64::from(window) * 0.4194444
     };
-    // The stacked layout also needs space for the release card above Top Songs.
-    let reserve = 140.0
-        + if stacked {
-            f64::from(ARTIST_LATEST_COVER_PX)
-        } else {
-            0.0
-        };
-    web.clamp(470.0, 704.667)
-        .min(viewport_height - reserve)
-        .max(f64::from(ARTIST_HERO_MIN_HEIGHT))
-        .round() as i32
+    height.clamp(470.0, 704.66667).round() as i32
+}
+
+fn logo_bounds(window: i32, avatar: bool) -> (i32, i32) {
+    let (width, height) = if window < 484 { (312, 104) } else { (282, 94) };
+    (width, if avatar && window < 1000 { 76 } else { height })
 }
 
 impl HesperWindow {
@@ -127,57 +107,60 @@ impl HesperWindow {
         top_cell.set_row(top_row);
     }
 
-    fn current_artist_viewport_size(&self) -> (i32, f64) {
+    fn artist_content_width(&self) -> i32 {
         let imp = self.imp();
-        let adj_w = imp.artist_scroll.hadjustment().page_size().round() as i32;
-        let width = if adj_w > 1 {
-            adj_w
-        } else if imp.artist_scroll.width() > 1 {
-            imp.artist_scroll.width()
-        } else if imp.artist_stack.width() > 1 {
-            imp.artist_stack.width()
-        } else if imp.content_stack.width() > 1 {
-            imp.content_stack.width()
-        } else {
-            (self.width() - 250).max(480)
-        };
+        [
+            imp.artist_scroll.hadjustment().page_size().round() as i32,
+            imp.artist_scroll.width(),
+            imp.artist_stack.width(),
+            imp.content_stack.width(),
+        ]
+        .into_iter()
+        .find(|&w| w > 1)
+        .unwrap_or_else(|| self.width().max(1))
+    }
 
-        let adj_h = imp.artist_scroll.vadjustment().page_size();
-        let height = if adj_h > 1.0 {
-            adj_h
-        } else if imp.artist_scroll.height() > 1 {
-            f64::from(imp.artist_scroll.height())
-        } else if imp.artist_stack.height() > 1 {
-            f64::from(imp.artist_stack.height())
-        } else if imp.content_stack.height() > 1 {
-            f64::from(imp.content_stack.height())
+    pub(super) fn sync_artist_logo(&self) {
+        self.measure_artist_logo(self.artist_content_width());
+    }
+
+    fn measure_artist_logo(&self, width: i32) {
+        let imp = self.imp();
+        let logo = &imp.artist_logo;
+        let controls = &imp.artist_hero_controls;
+        let available = width - controls.margin_start() - controls.margin_end();
+        let (max_width, max_height) =
+            logo_bounds(self.width().max(width), imp.artist_avatar.get_visible());
+        let logo_width = max_width.min(available.max(1));
+        let image = logo
+            .picture()
+            .and_then(|p| p.paintable())
+            .filter(|_| logo.get_visible());
+        let ratio = image.as_ref().map_or(0., |p| p.intrinsic_aspect_ratio());
+        let logo_height = if ratio > 0. {
+            (f64::from(logo_width) / ratio)
+                .round()
+                .clamp(1., f64::from(max_height)) as i32
         } else {
-            f64::from((self.height() - 84).max(ARTIST_HERO_MIN_HEIGHT))
+            max_height
         };
-        (width, height)
+        logo.set_size_request(logo_width, logo_height);
+        let ready = image.is_some();
+        imp.artist_title_label
+            .set_opacity(if ready { 0.0 } else { 1.0 });
+        imp.artist_title_label
+            .set_height_request(if ready { logo_height } else { 50 });
     }
 
     pub(super) fn sync_artist_width(&self, width: i32) {
-        if self.imp().artist_avatar.get_visible()
-            || self.imp().artist_hero.has_css_class("is-cinematic")
-        {
-            let (_, height) = self.current_artist_viewport_size();
-            self.resize_artist_hero(width, height);
-        }
-    }
-
-    pub(super) fn sync_artist_hero_height(&self, viewport_height: f64) -> bool {
-        self.resize_artist_hero(self.current_artist_viewport_size().0, viewport_height)
-    }
-
-    fn resize_artist_hero(&self, width: i32, viewport_height: f64) -> bool {
         let imp = self.imp();
-        let hero = &imp.artist_hero;
-        let window_width = self.width().max(width);
-        let height = if imp.artist_avatar.get_visible() {
-            // The desktop breakpoint includes the sidebar. Anchor the controls to
-            // the bottom and leave the remaining space between portrait and name.
-            let (height, top, side) = if window_width >= 1000 {
+        let window = self.width().max(width);
+        let avatar = imp.artist_avatar.get_visible();
+        let cinematic = imp.artist_hero.has_css_class("is-cinematic");
+        self.measure_artist_logo(width);
+
+        let (height, inset) = if avatar {
+            let (height, top, side) = if window >= 1000 {
                 (486, 94, 190)
             } else {
                 (400, 40, 174)
@@ -185,32 +168,21 @@ impl HesperWindow {
             if imp.artist_avatar.width_request() != side {
                 imp.artist_avatar.set_fixed_size(side);
             }
-            let name_top =
-                height - ARTIST_ACTION_BOTTOM - 56 - ARTIST_ACTION_GAP - PORTRAIT_TITLE_HEIGHT;
-            imp.artist_avatar
-                .set_margin_bottom(name_top - top - side - ARTIST_ACTION_GAP);
-            height
-        } else if hero.has_css_class("is-cinematic") {
-            let stacked = width - 2 * TRACK_TABLE_CONTENT_MARGIN
-                < ARTIST_HIGHLIGHTS_SIDE_BY_SIDE_PX
-                && imp.artist_latest_release_section.get_visible()
-                && imp.artist_top_songs_section.get_visible();
-            let height = video_hero_height(window_width, width, viewport_height, stacked);
-            // The web artwork container has 20px bottom padding and a 470px minimum.
-            let inset = (height - 470).clamp(0, 20);
-            for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-                layer.set_margin_bottom(inset);
-            }
-            height
+            imp.artist_avatar.set_margin_top(top);
+            (height, 0)
+        } else if cinematic {
+            let height = video_hero_height(window, width);
+            (height, (height - 470).min(20))
         } else {
-            artist_hero_target_height(viewport_height)
+            (static_hero_height(window), 20)
         };
-        if hero.height_request() != height {
-            hero.set_height_request(height);
+        for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
+            layer.set_margin_bottom(inset);
+            layer.set_hero_mask_width(window);
+        }
+        if imp.artist_hero.height_request() != height {
+            imp.artist_hero.set_height_request(height);
             self.sync_artist_scroll();
-            true
-        } else {
-            false
         }
     }
 
@@ -218,8 +190,7 @@ impl HesperWindow {
         let imp = self.imp();
         let offset = imp.artist_scroll.vadjustment().value();
         let avatar = imp.artist_avatar.get_visible();
-        let cinematic = imp.artist_hero.has_css_class("is-cinematic");
-        let height = f64::from(imp.artist_hero.height_request().max(ARTIST_HERO_MIN_HEIGHT));
+        let height = f64::from(imp.artist_hero.height_request().max(1));
         let progress = (offset / height).clamp(0.0, 1.0);
         let ease = |value: f64| {
             let t = value.clamp(0.0, 1.0);
@@ -228,23 +199,12 @@ impl HesperWindow {
         // Fade the stationary backdrop, not just the moving portrait header.
         imp.artist_gradient
             .set_opacity(if avatar { 1.0 - ease(progress) } else { 0.0 });
-        let overscan = if cinematic {
-            0
-        } else {
-            ARTIST_HERO_PARALLAX_PX
-        };
-        let parallax = (progress * f64::from(overscan)) as f32;
-        for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-            artwork.set_vertical_parallax(parallax, overscan);
-        }
-        let blur = ease(progress / 0.68);
         imp.artist_blurred_artwork
-            .set_video_blur(cinematic.then_some(blur as f32));
-        imp.artist_blurred_artwork
-            .set_opacity(if cinematic { 1.0 } else { blur });
+            .set_hero_blur(Some(ease(progress / 0.68) as f32));
         imp.artist_scroll_shade
             .set_opacity(ease((progress - 0.10) / 0.90));
         let controls = 1.0 - ease(progress / 0.88);
+        imp.artist_avatar.set_opacity(controls);
         imp.artist_hero_controls.set_opacity(controls);
         imp.artist_hero_controls.set_can_target(controls > 0.0);
         self.sync_content_header_foreground();
@@ -718,7 +678,7 @@ impl HesperWindow {
         if artist_changed {
             imp.artist_scroll.vadjustment().set_value(0.0);
         }
-        let (viewport_w, viewport_h) = self.current_artist_viewport_size();
+        let viewport_w = self.artist_content_width();
         let avatar = artist.avatar_only;
         let cinematic = !avatar && artist.motion_artwork_url.is_some();
         let changed_layout = avatar != imp.artist_avatar.get_visible()
@@ -735,13 +695,6 @@ impl HesperWindow {
             .set_opacity(if avatar { 0.0 } else { 1.0 });
         imp.artist_blurred_artwork.set_visible(!avatar);
         imp.artist_scroll_shade.set_visible(!avatar);
-        let controls = &imp.artist_hero_controls;
-        if rebind {
-            for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-                layer.set_margin_bottom(0);
-                layer.set_poster_inset(cinematic.then_some(0.0));
-            }
-        }
         for (class, enabled) in [("is-avatar", avatar), ("is-cinematic", cinematic)] {
             if enabled {
                 imp.artist_hero.add_css_class(class);
@@ -749,29 +702,9 @@ impl HesperWindow {
                 imp.artist_hero.remove_css_class(class);
             }
         }
-        let expression = avatar || cinematic;
-        controls.set_margin_bottom(if expression { ARTIST_ACTION_BOTTOM } else { 28 });
-        controls.set_spacing(if expression { ARTIST_ACTION_GAP } else { 12 });
-        imp.artist_actions
-            .set_spacing(if avatar { ARTIST_ACTION_GAP } else { 14 });
-        imp.artist_shelves.set_margin_top(if avatar {
-            35 - ARTIST_ACTION_BOTTOM
-        } else {
-            18
-        });
-        let title_attrs = avatar.then(|| {
-            let attrs = gtk::pango::AttrList::new();
-            attrs.insert(gtk::pango::AttrInt::new_line_height_absolute(
-                // Mixed Latin and CJK runs have different ascents. Use one em
-                // per run and center their union in the fixed 50px title row.
-                42 * gtk::pango::SCALE,
-            ));
-            attrs
-        });
-        imp.artist_title_label.set_attributes(title_attrs.as_ref());
         let has_top_songs = !artist.top_songs.is_empty();
         imp.artist_top_songs_section.set_visible(has_top_songs);
-        self.resize_artist_hero(viewport_w, viewport_h);
+        self.sync_artist_width(viewport_w);
         self.sync_artist_scroll();
         *imp.current_artist_id.borrow_mut() = Some(artist.id.clone());
         let catalog_id = artist.catalog_id.as_ref().or_else(|| {
@@ -785,20 +718,6 @@ impl HesperWindow {
         *imp.current_artist_bio.borrow_mut() = artist.biography.clone();
         imp.current_artist_top_songs
             .replace(artist.top_songs.clone());
-        let focal_y = |value: Option<u16>| {
-            value.map_or(ARTIST_HERO_DEFAULT_FOCAL_Y, |permille| {
-                f32::from(permille.min(1000)) / 1000.0
-            })
-        };
-        for artwork in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-            let anchor = if cinematic {
-                0.0
-            } else {
-                focal_y(artist.artwork_focal_y_permille)
-            };
-            artwork.set_vertical_focal_point(anchor);
-            artwork.set_motion_focal_point(anchor);
-        }
         // 渐进式更新会多次提交同一张 Hero。保留已绑定的两层，避免淘汰后重新经过占位图。
         if rebind {
             let (poster, unused) = if avatar {
@@ -816,17 +735,11 @@ impl HesperWindow {
         }
         let logo = artist.logo_url.as_deref();
         imp.artist_logo.set_visible(logo.is_some());
-        imp.artist_title_label.set_height_request(if avatar {
-            PORTRAIT_TITLE_HEIGHT
-        } else if logo.is_some() {
-            84
-        } else {
-            -1
-        });
         if artist_changed || imp.artist_logo_url.borrow().as_deref() != logo {
             imp.artist_logo_url.replace(artist.logo_url.clone());
             self.bind_static_artwork_url_with_size(&imp.artist_logo, logo, 720);
         }
+        self.sync_artist_logo();
         imp.artist_title_label.set_label(&artist.name);
         imp.artist_bio_btn.set_sensitive(artist.biography.is_some());
 
@@ -956,20 +869,10 @@ impl HesperWindow {
                 &detail.genre
             });
         self.close_navigation_drawer();
-        let (viewport_w, viewport_h) = self.current_artist_viewport_size();
-        self.sync_artist_hero_height(viewport_h);
+        let viewport_w = self.artist_content_width();
+        self.sync_artist_width(viewport_w);
         self.sync_artist_highlights_layout(viewport_w - 2 * TRACK_TABLE_CONTENT_MARGIN);
         self.sync_content_header();
-    }
-
-    pub(super) fn apply_artist_framing(&self, profile: &ArtworkLuminance) {
-        let imp = self.imp();
-        if imp.artist_hero.has_css_class("is-cinematic") {
-            let inset = profile.letterbox_inset;
-            for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-                layer.set_poster_inset(Some(inset));
-            }
-        }
     }
 
     pub(super) fn artist_header_luminance(&self, background: f32) -> Option<f32> {
@@ -986,30 +889,12 @@ impl HesperWindow {
         let height = if allocated_height > 1 {
             allocated_height
         } else {
-            imp.artist_hero.height_request().max(ARTIST_HERO_MIN_HEIGHT)
+            (imp.artist_hero.height_request() - imp.artist_artwork.margin_bottom()).max(1)
         } as f32;
         let width = imp.artist_artwork.width().max(1) as f32;
-        let progress = (scroll / height).clamp(0.0, 1.0);
-        let cinematic = imp.artist_hero.has_css_class("is-cinematic");
-        let overscan = if cinematic {
-            0.0
-        } else {
-            (ARTIST_HERO_PARALLAX_PX as f32).min(height - 1.0)
-        };
         let header_height = imp.content_header.height().max(32) as f32;
-        let focal_y = imp.artist_artwork.vertical_focal_point();
         let sample = |profile: &ArtworkLuminance| {
-            profile.behind_header(
-                width,
-                height,
-                overscan,
-                scroll,
-                progress,
-                header_height,
-                focal_y,
-                background,
-                imp.artist_artwork.hero_inset().unwrap_or_default(),
-            )
+            profile.behind_header(width, height, scroll, header_height, background)
         };
         let (sharp_luminance, blurred_luminance) =
             if let Some((sharp, blur)) = imp.motion.luminance.borrow().as_ref() {
@@ -1025,26 +910,9 @@ impl HesperWindow {
                     .map_or(sharp, sample);
                 (sharp, blur)
             };
-        let blurred = imp
-            .artist_blurred_artwork
-            .video_blur()
-            .unwrap_or_else(|| imp.artist_blurred_artwork.opacity() as f32);
-        let (visible, start) = if cinematic {
-            (
-                imp.artist_artwork.visible_artwork_height(),
-                crate::artwork::VIDEO_FADE_START,
-            )
-        } else {
-            (height, 0.45)
-        };
-        let y = (scroll + header_height * 0.5) / (visible - 2.0).max(1.0);
-        let t = ((y - start) / (1.0 - start)).clamp(0.0, 1.0);
-        let sharp_alpha = crate::artwork::artwork_alpha(t, None);
-        let blur_alpha = if cinematic {
-            crate::artwork::artwork_alpha(t, Some(blurred))
-        } else {
-            sharp_alpha * blurred
-        };
+        let y = scroll + header_height * 0.5;
+        let sharp_alpha = imp.artist_artwork.hero_alpha_at_center(height, y);
+        let blur_alpha = imp.artist_blurred_artwork.hero_alpha_at_center(height, y);
         let image = background + sharp_alpha * (sharp_luminance - background);
         let image = image + blur_alpha * (blurred_luminance - image);
         let shade = imp.artist_scroll_shade.opacity() as f32;
@@ -1074,14 +942,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn video_hero_follows_web_breakpoints_and_leaves_room_above_the_dock() {
-        assert_eq!(video_hero_height(1000, 740, 720.0, false), 470);
-        assert_eq!(video_hero_height(1000, 740, 720.0, true), 424);
-        assert_eq!(video_hero_height(1259, 999, 800.0, false), 471);
-        assert_eq!(video_hero_height(1260, 1000, 800.0, false), 528);
-        assert_eq!(video_hero_height(1440, 1180, 900.0, false), 604);
-        assert_eq!(video_hero_height(1920, 1660, 1080.0, false), 705);
-        assert_eq!(video_hero_height(1440, 1180, 500.0, false), 360);
+    fn desktop_hero_heights_follow_the_two_distinct_web_curves() {
+        for (window, content, still, movie) in [
+            (483, 483, 470, 470),
+            (484, 320, 470, 470),
+            (999, 739, 470, 470),
+            (1000, 740, 472, 470),
+            (1200, 940, 566, 470),
+            (1259, 999, 594, 471),
+            (1260, 1000, 529, 528),
+            (1440, 1180, 604, 604),
+            (1920, 1660, 705, 705),
+        ] {
+            assert_eq!(static_hero_height(window), still);
+            assert_eq!(video_hero_height(window, content), movie);
+        }
+        assert_eq!(logo_bounds(483, false), (312, 104));
+        assert_eq!(logo_bounds(484, false), (282, 94));
+        assert_eq!(logo_bounds(999, true), (282, 76));
+        assert_eq!(logo_bounds(1000, true), (282, 94));
     }
 
     #[test]
@@ -1141,7 +1020,7 @@ mod tests {
                 assert_eq!(video.width(), width as f32);
                 assert!(controls.y() + controls.height() <= video.height());
                 assert_eq!(height as f32 - controls.y() - controls.height(), 23.0);
-                assert!(height <= 705 && viewport - f64::from(height) >= 140.0);
+                assert_eq!(height, video_hero_height(width, width));
                 assert_eq!(
                     imp.artist_artwork.picture().unwrap().content_fit(),
                     gtk::ContentFit::Cover
@@ -1150,22 +1029,12 @@ mod tests {
                 scroll.set_value(f64::from(height));
                 assert_eq!(imp.artist_scroll_shade.opacity(), 1.0);
             }
-            let boxed = image::RgbaImage::from_fn(160, 90, |_, y| {
-                let v = if (23..67).contains(&y) { 40 } else { 0 };
-                image::Rgba([v, v, v, 255])
-            });
-            win.apply_artist_framing(&ArtworkLuminance::from_rgba(&boxed));
-            for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-                assert_eq!(layer.hero_inset(), Some(23.0 / 90.0));
-            }
             win.present_artist_detail(&ArtistDetailViewModel {
                 id: "2".into(),
                 avatar_only: true,
                 ..Default::default()
             });
             assert_eq!(imp.artist_gradient.parent(), imp.artist_scroll.parent());
-            assert_eq!(imp.artist_artwork.hero_inset(), None);
-            assert_eq!(imp.artist_blurred_artwork.video_blur(), None);
             scroll.configure(0.0, 0.0, 2000.0, 1.0, 100.0, 760.0);
             let height = f64::from(imp.artist_hero.height_request());
             for (fraction, opacity) in [(0.0, 1.0), (0.5, 0.5), (1.0, 0.0), (2.0, 0.0), (0.0, 1.0)]

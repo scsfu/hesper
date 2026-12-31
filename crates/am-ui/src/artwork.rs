@@ -39,13 +39,10 @@ mod imp {
         pub fill_allocation: Cell<bool>,
         pub aspect_ratio_wh: Cell<Option<f64>>,
         pub max_height_px: Cell<Option<i32>>,
-        pub vertical_offset_px: Cell<f32>,
-        pub vertical_overscan_px: Cell<i32>,
         pub vertical_focal_point: Cell<f32>,
         pub motion_focal_point: Cell<f32>,
-        pub poster_inset: Cell<Option<f32>>,
-        pub motion_inset: Cell<Option<f32>>,
-        pub video_blur: Cell<Option<f32>>,
+        pub hero_mask_width: Cell<i32>,
+        pub hero_blur: Cell<Option<f32>>,
         pub bottom_scrim_color: Cell<Option<gdk::RGBA>>,
     }
 
@@ -65,13 +62,10 @@ mod imp {
                 fill_allocation: Cell::new(false),
                 aspect_ratio_wh: Cell::new(None),
                 max_height_px: Cell::new(None),
-                vertical_offset_px: Cell::new(0.0),
-                vertical_overscan_px: Cell::new(0),
                 vertical_focal_point: Cell::new(0.5),
                 motion_focal_point: Cell::new(0.5),
-                poster_inset: Cell::new(None),
-                motion_inset: Cell::new(None),
-                video_blur: Cell::new(None),
+                hero_mask_width: Cell::new(0),
+                hero_blur: Cell::new(None),
                 bottom_scrim_color: Cell::new(None),
             }
         }
@@ -236,29 +230,36 @@ mod imp {
             // 施加半像素裁剪时产生的 Porter-Duff 混色 1px 灰框（左/右/底 90° 直角细线）。
             if scrim.is_some() && w > 0.0 && h > 0.0 {
                 let bleed_rect = gtk::graphene::Rect::new(-1.0, -1.0, w + 2.0, h + 2.0);
-                // Fade before the last active scanline. Use the same vertical
-                // ramp on both layers so neither can draw an arc around the name.
-                let visible = widget.visible_artwork_height();
-                let fade_end = (visible - 2.0).max(1.0);
-                let start = if widget.hero_inset().is_some() {
-                    VIDEO_FADE_START
-                } else {
-                    0.45
-                };
-                let mask_stops: [_; 11] = std::array::from_fn(|i| {
-                    let t = i as f32 / 10.0;
-                    let alpha = artwork_alpha(t, self.video_blur.get());
-                    gtk::gsk::ColorStop::new(t, gdk::RGBA::new(1.0, 1.0, 1.0, alpha))
-                });
+                let mask = widget.hero_mask(h);
+                let stops = mask
+                    .stops()
+                    .map(|(t, a)| gtk::gsk::ColorStop::new(t, gdk::RGBA::new(1.0, 1.0, 1.0, a)));
+                // Intersect the ellipse with a short bottom fade. At fractional
+                // scales the final two scanlines must contribute no color.
                 snapshot.push_mask(gtk::gsk::MaskMode::Alpha);
                 snapshot.append_linear_gradient(
                     &bleed_rect,
-                    &gtk::graphene::Point::new(0.0, fade_end * start),
-                    &gtk::graphene::Point::new(0.0, fade_end),
-                    &mask_stops,
+                    &gtk::graphene::Point::new(0., mask.end * EDGE_START),
+                    &gtk::graphene::Point::new(0., mask.end),
+                    &[
+                        gtk::gsk::ColorStop::new(0., gdk::RGBA::WHITE),
+                        gtk::gsk::ColorStop::new(1., gdk::RGBA::TRANSPARENT),
+                    ],
+                );
+                snapshot.pop();
+                snapshot.push_mask(gtk::gsk::MaskMode::Alpha);
+                snapshot.append_radial_gradient(
+                    &bleed_rect,
+                    &gtk::graphene::Point::new(w * 0.5, mask.center_y),
+                    mask.rx,
+                    mask.ry,
+                    0.,
+                    1.,
+                    &stops,
                 );
                 snapshot.pop();
                 draw_artwork(snapshot);
+                snapshot.pop();
                 snapshot.pop();
             } else {
                 draw_artwork(snapshot);
@@ -276,109 +277,56 @@ mod imp {
             let size = picture
                 .and_then(|p| p.paintable())
                 .map(|p| (p.intrinsic_width(), p.intrinsic_height()));
-            let inset = if motion {
-                self.motion_inset.get()
-            } else {
-                self.poster_inset.get()
-            };
-            if let Some(inset) = inset.filter(|v| *v > 0.0) {
-                let aspect = size
-                    .filter(|&(w, h)| w > 0 && h > 0)
-                    .map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
-                let crop = letterboxed_crop(width as f32, height as f32, aspect, inset);
-                return (crop.height as i32, -crop.top);
-            }
-            let overscan = self.vertical_overscan_px.get();
-            super::compute_vertical_cover_layout(
-                width,
-                height,
-                overscan,
-                self.vertical_offset_px.get(),
-                focal_y,
-                size,
-            )
+            super::compute_vertical_cover_layout(width, height, focal_y, size)
         }
     }
 }
 
-pub(crate) const VIDEO_FADE_START: f32 = 0.52;
+const EDGE_START: f32 = 0.90;
 
-// The soft layer is already baked on the decoder thread. Bring it in gently
-// at the foot of the sharp layer, retaining the independent scroll blend.
-pub(crate) fn artwork_alpha(t: f32, blur: Option<f32>) -> f32 {
-    let fade = t * t * (3.0 - 2.0 * t);
-    let weight = blur.map_or(1.0, |blur| blur + (1.0 - blur) * fade);
-    (1.0 - fade) * weight
+struct HeroMask {
+    center_y: f32,
+    rx: f32,
+    ry: f32,
+    end: f32,
+    blur: Option<f32>,
 }
 
-pub(crate) struct LetterboxedCrop {
-    pub height: f32,
-    pub top: f32,
-}
-
-// The 16:9 video can contain a much wider film (e.g. 1920×512 inside
-// 1920×1080). Limit zoom relative to a normal cover, then align the
-// active image to the top and leave the rest of the stage for the title.
-pub(crate) fn letterboxed_crop(
-    width: f32,
-    height: f32,
-    aspect: f32,
-    inset: f32,
-) -> LetterboxedCrop {
-    let fit_width = width / aspect;
-    let cover = fit_width.max(height);
-    let active = 1.0 - 2.0 * inset;
-    let full = (height / active).min(cover * 1.3).max(fit_width).ceil();
-    let visible = height.min(full * active);
-    LetterboxedCrop {
-        height: full,
-        top: (full - visible) * 0.5,
+impl HeroMask {
+    // Reuse the cached soft texture for the web blur frame. The sharp
+    // texture fades to the page tint through the wider ellipse.
+    fn stops(&self) -> [(f32, f32); 5] {
+        let alpha = |a| match self.blur {
+            None => 1.0 - 0.95 * a,
+            Some(scroll) => scroll + (1.0 - scroll) * a,
+        };
+        [
+            (0., alpha(0.)),
+            (0.53, alpha(0.)),
+            (0.61, alpha(0.10)),
+            (0.74, alpha(0.92)),
+            (1., alpha(0.92)),
+        ]
     }
 }
 
-/// 让海报和视频各自按源图比例覆盖视口，并以各自焦点作为静止态裁剪锚点。
-pub(crate) fn compute_vertical_cover_layout(
+fn compute_vertical_cover_layout(
     width: i32,
     height: i32,
-    overscan: i32,
-    vertical_offset_px: f32,
     focal_y: f32,
     paintable_size: Option<(i32, i32)>,
 ) -> (i32, f32) {
     let height = height.max(1);
-    let overscan = overscan.max(0).min(height - 1);
-    let base_h = height.saturating_add(overscan);
-    let focal = focal_y.clamp(0.0, 1.0);
-    if overscan == 0 && focal == 0.5 {
-        // 普通卡片由 GtkPicture 的 Cover 直接居中，避免分配过大的子控件。
+    if focal_y == 0.5 {
+        // Ordinary cards already center the cover in GtkPicture.
         return (height, 0.0);
     }
-    let alloc_h = if let Some((iw, ih)) = paintable_size
-        && width > 0
-        && iw > 0
-        && ih > 0
-    {
-        let cover_h = ((width as f32) * (ih as f32) / (iw as f32)).ceil() as i32;
-        cover_h.max(base_h)
-    } else {
-        base_h
+    let Some((iw, ih)) = paintable_size.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (height, 0.);
     };
-    let top = vertical_cover_top(
-        (alloc_h - height) as f32,
-        focal,
-        overscan as f32,
-        vertical_offset_px,
-    );
-    (alloc_h, -top)
-}
-
-pub(crate) fn vertical_cover_top(extra_height: f32, focal: f32, overscan: f32, offset: f32) -> f32 {
-    let top = extra_height * focal;
-    if overscan > 0.0 {
-        top - top.min(overscan) * (offset / overscan).clamp(0.0, 1.0)
-    } else {
-        top
-    }
+    let cover = (width as f32 * ih as f32 / iw as f32).ceil() as i32;
+    let alloc = height.max(cover);
+    (alloc, -((alloc - height) as f32) * focal_y)
 }
 
 glib::wrapper! {
@@ -399,61 +347,49 @@ impl HesperArtworkFrame {
         glib::Object::new()
     }
 
-    /// None for non-video art, otherwise the fraction occupied by each black bar.
-    pub(crate) fn set_poster_inset(&self, inset: Option<f32>) {
-        if self.imp().poster_inset.replace(inset) != inset {
-            self.queue_allocate();
+    pub(crate) fn set_hero_mask_width(&self, width: i32) {
+        if self.imp().hero_mask_width.replace(width) != width {
             self.queue_draw();
         }
     }
 
-    // A fallback poster and the movie may have different framing and can
-    // arrive in either order. Keep each crop with the layer it describes.
-    pub(crate) fn set_motion_inset(&self, inset: f32) {
-        self.imp().motion_inset.set(Some(inset));
-        self.queue_allocate();
-        self.queue_draw();
+    pub(crate) fn set_hero_blur(&self, alpha: Option<f32>) {
+        if self.imp().hero_blur.replace(alpha) != alpha {
+            self.queue_draw();
+        }
     }
 
-    pub(crate) fn hero_inset(&self) -> Option<f32> {
-        self.imp()
-            .motion_inset
-            .get()
-            .or(self.imp().poster_inset.get())
-    }
-
-    pub(crate) fn visible_artwork_height(&self) -> f32 {
-        let height = self.height();
-        if self.hero_inset().is_some_and(|inset| inset > 0.0) {
-            let (full, offset) =
-                self.imp()
-                    .cover_layout(self.width(), height, self.showing_motion());
-            full as f32 + 2.0 * offset
+    fn hero_mask(&self, h: f32) -> HeroMask {
+        let window = self.imp().hero_mask_width.get().max(self.width());
+        let blur = self.imp().hero_blur.get();
+        let (scale, cy, rx, ry) = if window < 484 {
+            (2.2, -0.03, 1.12, 0.56)
+        } else if blur.is_some() {
+            (3.0, -0.13, 0.8, 0.6)
         } else {
-            height as f32
+            (3.0, -0.13, 1.6, 0.65)
+        };
+        let stage = (h + self.margin_bottom() as f32) * scale;
+        HeroMask {
+            center_y: stage * cy,
+            rx: window.max(1) as f32 * rx,
+            ry: stage * ry,
+            end: (h - 2.).max(1.),
+            blur,
         }
     }
 
-    pub(crate) fn set_video_blur(&self, alpha: Option<f32>) {
-        if self.imp().video_blur.replace(alpha) != alpha {
-            self.queue_draw();
+    pub(crate) fn hero_alpha_at_center(&self, height: f32, y: f32) -> f32 {
+        let mask = self.hero_mask(height);
+        let radius = (y - mask.center_y).abs() / mask.ry;
+        let edge = ((1. - y / mask.end) / (1. - EDGE_START)).clamp(0., 1.);
+        let stops = mask.stops();
+        for &[(start, a), (end, b)] in stops.array_windows() {
+            if radius <= end {
+                return edge * (a + (b - a) * (radius - start) / (end - start));
+            }
         }
-    }
-
-    pub(crate) fn video_blur(&self) -> Option<f32> {
-        self.imp().video_blur.get()
-    }
-
-    pub(crate) fn set_vertical_parallax(&self, offset: f32, overscan: i32) {
-        let overscan = overscan.max(0);
-        let offset = offset.clamp(0.0, overscan as f32);
-        let imp = self.imp();
-        if imp.vertical_overscan_px.replace(overscan) != overscan {
-            self.queue_allocate();
-        }
-        if imp.vertical_offset_px.replace(offset) != offset {
-            self.queue_draw();
-        }
+        edge * stops[4].1
     }
 
     /// 设置竖向 `Cover` 裁剪焦点（`0.0` 顶对齐，`0.5` 默认居中，`1.0` 底对齐）。
@@ -689,7 +625,7 @@ impl HesperArtworkFrame {
             // Unmapped stacks and disabled animations have no completion signal.
             Self::release_hidden_pictures(stack);
         }
-        if imp.vertical_overscan_px.get() > 0 || imp.vertical_focal_point.get() != 0.5 {
+        if imp.vertical_focal_point.get() != 0.5 {
             self.queue_allocate();
         }
     }
@@ -730,9 +666,7 @@ impl HesperArtworkFrame {
             // Hero 视频早于海报时保留最后一帧，直到海报到达或艺人解绑。
             if poster.paintable().is_none() && self.bottom_scrim_color().is_some() {
                 poster.set_paintable(Some(&video.current_image()));
-                imp.poster_inset.set(self.hero_inset());
             }
-            imp.motion_inset.take();
             let name = if poster.paintable().is_some() {
                 "image"
             } else {
@@ -774,7 +708,6 @@ mod tests {
             frame.set_valign(gtk::Align::Fill);
             frame.set_transition_enabled(false);
             frame.set_vertical_focal_point(0.21);
-            frame.set_vertical_parallax(0.0, 38);
             let poster = gdk::MemoryTexture::new(
                 1,
                 1,
@@ -801,7 +734,7 @@ mod tests {
             assert_eq!(stack.visible_child_name().as_deref(), Some("image"));
             frame.allocate(320, 108, -1, None);
             assert_eq!(stack.height(), 320);
-            assert_eq!(motion.height(), 180);
+            assert_eq!(motion.height(), 108);
             // A 16:9 video must fill both narrower and wider viewports, even during the fade.
             for (width, height) in [(320, 108), (160, 240)] {
                 frame.allocate(width, height, -1, None);
@@ -839,56 +772,25 @@ mod tests {
     }
 
     #[test]
-    fn artist_hero_focal_point_keeps_portrait_head_in_frame() {
-        // 1:1 艺人肖像（720x720）渲染在 1000x420 Hero 容器内，overscan = 64
-        let (alloc_h, rest_y) =
-            compute_vertical_cover_layout(1000, 420, 64, 0.0, 0.21, Some((720, 720)));
-        assert_eq!(alloc_h, 1000);
-        // 静止态顶部裁切 = (1000 - 420) * 0.21 = 121.8px（远小于居中 290px，确保人像头部完整露出）
-        assert!((rest_y + 121.8).abs() < 0.1, "got rest_y={rest_y}");
-        let (_, scrolled_y) =
-            compute_vertical_cover_layout(1000, 420, 64, 64.0, 0.21, Some((720, 720)));
-        assert!(
-            scrolled_y <= 0.0 && scrolled_y > rest_y,
-            "parallax scroll must move smoothly upward without exposing top edge: {scrolled_y}"
-        );
-        assert!(
-            scrolled_y >= -((alloc_h - 420) as f32),
-            "must never expose bottom edge"
-        );
-    }
-
-    #[test]
-    fn moderate_wide_hero_respects_focal_point_without_bottom_bias() {
-        // 2:1 艺人 Hero（1440x720）渲染在 1000x420 容器内：alloc_h = 500, max_top = 80
-        let (alloc_h, rest_y) =
-            compute_vertical_cover_layout(1000, 420, 64, 0.0, 0.21, Some((1440, 720)));
-        assert_eq!(alloc_h, 500);
-        // 80 * 0.21 = 16.8px，不因 overscan=64 被迫推到底部
-        assert!((rest_y + 16.8).abs() < 0.1, "got rest_y={rest_y}");
-        let (_, scrolled_y) =
-            compute_vertical_cover_layout(1000, 420, 64, 64.0, 0.21, Some((1440, 720)));
-        assert!(
-            scrolled_y.abs() < 0.1,
-            "full scroll should land at y=0, got {scrolled_y}"
-        );
-    }
-
-    #[test]
-    fn center_focal_includes_parallax_in_the_resting_crop() {
-        for (width, height) in [(1000, 420), (480, 600)] {
-            let layout = |offset| {
-                compute_vertical_cover_layout(width, height, 38, offset, 0.5, Some((16, 9)))
-            };
-            let (alloc_h, rest_y) = layout(0.0);
-            assert_eq!(rest_y, -((alloc_h - height) as f32) / 2.0);
-            let (_, end_y) = layout(38.0);
-            assert!(rest_y < end_y && end_y <= 0.0);
+    fn top_cover_preserves_source_aspect_and_never_zooms_black_bars() {
+        for size in [(1920, 1080), (1440, 810), (96, 54)] {
+            assert_eq!(
+                compute_vertical_cover_layout(1180, 584, 0., Some(size)),
+                (664, 0.)
+            );
+            assert_eq!(
+                compute_vertical_cover_layout(320, 470, 0., Some(size)),
+                (470, 0.)
+            );
         }
+        assert_eq!(
+            compute_vertical_cover_layout(1000, 420, 0.25, Some((1440, 720))),
+            (500, -20.)
+        );
     }
 
     #[test]
-    fn bottom_scrim_paints_linear_gradient_in_same_snapshot_pass() {
+    fn bottom_scrim_paints_radial_gradient_in_same_snapshot_pass() {
         crate::run_gtk_test(|| {
             let win = gtk::Window::new();
             let frame = HesperArtworkFrame::new();
@@ -907,7 +809,7 @@ mod tests {
             let snap = gtk::Snapshot::new();
             win.snapshot_child(&frame, &snap);
             fn find_gradient_bounds(node: &gtk::gsk::RenderNode) -> Option<gtk::graphene::Rect> {
-                if let Some(grad) = node.downcast_ref::<gtk::gsk::LinearGradientNode>() {
+                if let Some(grad) = node.downcast_ref::<gtk::gsk::RadialGradientNode>() {
                     return Some(grad.bounds());
                 }
                 if let Some(cn) = node.downcast_ref::<gtk::gsk::ContainerNode>() {
@@ -932,7 +834,7 @@ mod tests {
             }
             let root = snap.to_node().expect("artwork snapshot root");
             let grad_bounds =
-                find_gradient_bounds(&root).expect("linear gradient node in same snapshot");
+                find_gradient_bounds(&root).expect("radial gradient node in same snapshot");
             assert!(
                 (grad_bounds.x() + 1.0).abs() <= 0.1
                     && (grad_bounds.y() + 1.0).abs() <= 0.1
@@ -945,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn cinematic_masks_fade_vertically_without_cropping_the_whole_letterbox() {
+    fn hero_masks_fade_radially_and_clear_the_bottom_edge() {
         crate::run_gtk_test(|| {
             let frame = HesperArtworkFrame::new();
             frame.set_transition_enabled(false);
@@ -973,9 +875,8 @@ mod tests {
                     192 * 4,
                 );
                 frame.set_texture(Some(texture.upcast_ref()));
-                frame.set_poster_inset(Some(bar as f32 / 108.));
                 for blur in [None, Some(0.35)] {
-                    frame.set_video_blur(blur);
+                    frame.set_hero_blur(blur);
                     frame.allocate(1180, 584, -1, None);
                     let snap = gtk::Snapshot::new();
                     host.snapshot_child(&frame, &snap);
@@ -985,16 +886,22 @@ mod tests {
                     );
                     let mut data = vec![0; 1180 * 584 * 4];
                     texture.download(&mut data, 1180 * 4);
-                    let sample = |x: usize, y: usize| data[(y * 1180 + x) * 4];
-                    let y = if bar > 0 { 365 } else { 460 };
-                    assert!((1..255).contains(&sample(590, y)));
-                    assert!(sample(590, y).abs_diff(sample(28, y)) <= 1);
-                    if bar > 0 {
-                        let full = frame.picture().unwrap().height();
-                        assert!((790..=930).contains(&full), "{full}");
-                        assert!(sample(590, 10) > 70 && sample(590, 300) > 70);
+                    let alpha = |x: usize, y: usize| data[(y * 1180 + x) * 4 + 3];
+                    let mid = alpha(590, 460);
+                    assert!((1..255).contains(&mid));
+                    if blur.is_some() {
+                        assert!(alpha(28, 460) > mid);
+                    } else {
+                        assert!(alpha(28, 460) < mid);
                     }
-                    assert_eq!(sample(590, 583), 0);
+                    assert!(
+                        (mid as f32 - 255. * frame.hero_alpha_at_center(584., 460.5)).abs() < 3.
+                    );
+                    assert_eq!(alpha(590, 583), 0);
+                    assert_eq!(frame.picture().unwrap().height(), 666);
+                    if bar > 0 {
+                        assert_eq!(data[(10 * 1180 + 590) * 4], 0);
+                    }
                 }
             }
             host.close();

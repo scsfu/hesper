@@ -1133,28 +1133,13 @@ button.hesper-full-lyrics:hover label {
 .hesper-artist-title {
   color: #fff;
   text-shadow: 0 2px 12px alpha(#000, 0.72);
-  font-size: 44px;
-  font-weight: 800;
-}
-
-.hesper-artist-hero.is-avatar .hesper-artist-title {
   font-size: 42px;
   font-weight: 600;
 }
 
-.hesper-artist-hero.is-avatar button.hesper-artist-play {
+button.hesper-artist-play {
   min-width: 56px;
   min-height: 56px;
-}
-
-.hesper-artist-hero.is-avatar button.hesper-artist-secondary {
-  min-width: 36px;
-  min-height: 36px;
-}
-
-button.hesper-artist-play {
-  min-width: 62px;
-  min-height: 62px;
   padding: 0;
   border: none;
   color: #161419;
@@ -1183,8 +1168,6 @@ button.hesper-artist-secondary {
 .hesper-artist-hero-controls button.hesper-artist-secondary {
   color: #ffffff;
   background-color: alpha(#121218, 0.74);
-  min-width: 40px;
-  min-height: 40px;
   transition: background-color 140ms ease, color 140ms ease, transform 110ms ease;
 }
 

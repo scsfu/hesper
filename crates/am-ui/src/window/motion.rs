@@ -600,12 +600,6 @@ impl HesperWindow {
                 sharp.present(win.motion_frame(&source), frame.texture);
                 if let Some((texture, a, b)) = frame.hero {
                     blur.present(&imp.artist_blurred_artwork, texture);
-                    // Lock framing once, even if later scenes fade through black.
-                    if imp.motion.luminance.borrow().is_none() {
-                        for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-                            layer.set_motion_inset(a.letterbox_inset);
-                        }
-                    }
                     imp.motion.luminance.replace(Some((a, b)));
                     win.sync_content_header_foreground();
                 }
@@ -764,7 +758,7 @@ mod tests {
                     .unwrap()
                     .is::<MotionPaintable>()
             );
-            assert!(imp.content_header.has_css_class("on-light"));
+            assert!(!imp.content_header.has_css_class("on-light"));
             for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
                 assert_eq!(layer.vertical_focal_point(), 0.0);
                 assert_eq!(layer.picture().unwrap().opacity(), 0.0);
@@ -773,11 +767,10 @@ mod tests {
             assert_eq!(imp.artist_blurred_artwork.picture().unwrap().opacity(), 1.0);
             let poster = memory_texture(1, 1, 4, vec![0, 0, 0, 255]);
             // A late, unboxed fallback poster must not change the playing video's crop.
-            assert_eq!(imp.artist_artwork.hero_inset(), Some(14.0 / 54.0));
-            win.apply_artist_framing(&ArtworkLuminance::from_rgba(&image::RgbaImage::new(1, 1)));
             imp.artist_artwork.set_texture(Some(&poster));
             for layer in [&*imp.artist_artwork, &*imp.artist_blurred_artwork] {
-                assert_eq!(layer.hero_inset(), Some(14.0 / 54.0));
+                assert_eq!(layer.vertical_focal_point(), 0.);
+                assert_eq!(layer.margin_bottom(), imp.artist_artwork.margin_bottom());
             }
             assert!(
                 current(&imp.artist_artwork)
@@ -788,7 +781,6 @@ mod tests {
             assert!(artist.cancel.load(Ordering::Acquire) && artist.frames.is_closed());
             assert_eq!(imp.artist_artwork.vertical_focal_point(), 0.0);
             assert_eq!(current(&imp.artist_artwork), Some(poster.clone().upcast()));
-            assert_eq!(imp.artist_artwork.hero_inset(), Some(0.0));
             win.set_motion_artwork(true);
             let restarted = rx.try_recv().unwrap();
             imp.current_collection_id.replace(Some("42".into()));
