@@ -243,7 +243,10 @@ impl AmhelperBackend {
                 response.status()
             )));
         }
-        let track = response.json::<ResolvedTrack>().await?;
+        let track = response
+            .json::<ResolvedTrack>()
+            .await
+            .map_err(|error| AmhelperError::Http(error.without_url()))?;
         Ok((base_url, track))
     }
 

@@ -623,6 +623,10 @@ impl PlaybackAccess {
     }
 
     pub fn available(&self) -> bool {
+        self.state.is_authenticated_online()
+    }
+
+    pub fn helper_available(&self) -> bool {
         self.helper_ready
     }
 
@@ -715,7 +719,7 @@ impl PlaybackAccess {
                 "Preview mode: \"{title}\" ({hint})"
             )))
             .await;
-        if !self.available() {
+        if !self.helper_available() {
             let _ = ui.send(UiUpdate::Toast(self.missing_preview())).await;
         }
     }
