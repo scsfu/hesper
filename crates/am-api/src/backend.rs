@@ -67,6 +67,7 @@ impl<S: SecretStorage> WrapperBackend<S> {
                 .filter_map(|v| variant_tier(v).ok())
                 .collect(),
             input_at: Box::new(move |target_ms| {
+                let target_ms = clamp_seek_target(target_ms, plan.playlist.total_duration_ms);
                 let segments = &plan.playlist.segments;
                 let index = locate_segment_for_ms(segments, target_ms);
                 let start_ms = segments.get(index).map_or(0, |segment| segment.start_ms);
@@ -102,6 +103,14 @@ fn classify(err: StreamError) -> BackendError {
         StreamError::Wrapper(e) if e.is_no_cached_session() => BackendError::SignedOut,
         StreamError::Wrapper(e) if e.is_recoverable_session_error() => BackendError::SessionExpired,
         _ => BackendError::Playback(err.into()),
+    }
+}
+
+fn clamp_seek_target(target_ms: u64, total_duration_ms: u64) -> u64 {
+    if total_duration_ms == 0 {
+        target_ms
+    } else {
+        target_ms.min(total_duration_ms.saturating_sub(1))
     }
 }
 
@@ -153,21 +162,16 @@ impl<S: SecretStorage> PlaybackBackend for WrapperBackend<S> {
             if !self.amp.auth().is_prefetch_allowed().await {
                 return None;
             }
-            let hires = match request.quality {
-                AudioQualityPriority::HiResLossless => true,
-                AudioQualityPriority::Lossless48k => false,
-                _ => return self.resolve(request, ResolvePurpose::Restore).await.ok(),
-            };
             let plan = self
                 .cache
-                .prefetch_upcoming_track(
+                .prefetch_upcoming_track_with_priority(
                     self.amp.auth(),
                     &self.http,
                     Some(&self.amp),
                     &self.client,
                     request.id,
                     request.storefront,
-                    hires,
+                    request.quality,
                     remaining_ms,
                 )
                 .await?;
@@ -187,6 +191,14 @@ impl<S: SecretStorage> PlaybackBackend for WrapperBackend<S> {
 mod tests {
     use super::*;
     use crate::wrapper::WrapperError;
+
+    #[test]
+    fn seek_targets_never_escape_the_known_duration() {
+        assert_eq!(clamp_seek_target(0, 0), 0);
+        assert_eq!(clamp_seek_target(9_000, 10_000), 9_000);
+        assert_eq!(clamp_seek_target(10_000, 10_000), 9_999);
+        assert_eq!(clamp_seek_target(u64::MAX, 10_000), 9_999);
+    }
 
     #[test]
     fn session_errors_are_distinct_from_transient_failures() {

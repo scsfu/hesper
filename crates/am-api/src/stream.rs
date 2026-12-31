@@ -1219,6 +1219,38 @@ impl PrefetchCoordinator {
         prefer_hires: bool,
         remaining_ms: u64,
     ) -> Option<ResolvedOnlineTrackPlan> {
+        let quality = if prefer_hires {
+            am_core::AudioQualityPriority::HiResLossless
+        } else {
+            am_core::AudioQualityPriority::Lossless48k
+        };
+        self.prefetch_upcoming_track_with_priority(
+            auth,
+            http,
+            amp,
+            wrapper,
+            adam_id,
+            storefront,
+            quality,
+            remaining_ms,
+        )
+        .await
+    }
+
+    /// Quality-aware prefetch used by `PlaybackBackend`; the selected tier is
+    /// part of the cache key, so Atmos/AAC entries never alias ALAC entries.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prefetch_upcoming_track_with_priority<S: SecretStorage>(
+        &self,
+        auth: &AuthSessionManager<S>,
+        http: &Client,
+        amp: Option<&AmpClient<S>>,
+        wrapper: &WrapperClient,
+        adam_id: &str,
+        storefront: &str,
+        quality: am_core::AudioQualityPriority,
+        remaining_ms: u64,
+    ) -> Option<ResolvedOnlineTrackPlan> {
         if !auth.is_prefetch_allowed().await {
             return None;
         }
@@ -1230,13 +1262,13 @@ impl PrefetchCoordinator {
             WrapperPriority::P2BackgroundPrefetch
         };
         let (plan, plan_cache_hit) =
-            if let Some(hit) = self.cached_plan(adam_id, prefer_hires).await {
+            if let Some(hit) = self.cached_plan_for_priority(adam_id, quality).await {
                 (hit, true)
             } else {
-                let resolved = resolve_online_track_plan(
+                let resolved = resolve_online_track_plan_with_priority(
                     adam_id,
                     storefront,
-                    prefer_hires,
+                    quality,
                     http,
                     amp,
                     wrapper,
@@ -1245,7 +1277,7 @@ impl PrefetchCoordinator {
                 .await
                 .ok()?;
                 let arc_plan = Arc::new(resolved);
-                self.store_plan(adam_id, prefer_hires, Arc::clone(&arc_plan))
+                self.store_plan_for_priority(adam_id, quality, Arc::clone(&arc_plan))
                     .await;
                 (arc_plan, false)
             };

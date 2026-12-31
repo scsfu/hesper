@@ -27,6 +27,8 @@ pub enum BackendError {
     SignedOut,
     #[error("Playback session expired")]
     SessionExpired,
+    #[error("Playback backend unavailable: {0}")]
+    Unavailable(String),
     #[error(transparent)]
     Playback(#[from] PlaybackError),
 }
