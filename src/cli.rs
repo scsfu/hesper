@@ -628,8 +628,10 @@ async fn run_play_online(args: PlayOnlineArgs) -> Result<()> {
         "us".to_string()
     };
 
-    let backend: Arc<dyn PlaybackBackend> =
-        Arc::new(am_api::backend::WrapperBackend::new(http, amp, wrapper));
+    let backend: Arc<dyn PlaybackBackend> = Arc::new(
+        am_api::amhelper::AmhelperBackend::default_backend()
+            .context("初始化本地 amhelper 播放后端失败")?,
+    );
     let quality = if prefer_hires {
         am_core::AudioQualityPriority::HiResLossless
     } else {
@@ -800,7 +802,11 @@ fn format_online_tier(tier: OnlineQualityTier) -> String {
             "AAC 256 kbps Fallback (无 ALAC 资源，复用 FairPlay 解密链路)".to_string()
         }
         OnlineQualityTier::DolbyAtmosEac3 { channels } => {
-            format!("Dolby Atmos E-AC-3 JOC ({channels}ch / 48kHz)")
+            if channels == 0 {
+                "Dolby Atmos E-AC-3 JOC (48kHz)".to_owned()
+            } else {
+                format!("Dolby Atmos E-AC-3 JOC ({channels}ch / 48kHz)")
+            }
         }
     }
 }

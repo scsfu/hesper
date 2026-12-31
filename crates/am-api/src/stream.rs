@@ -1266,13 +1266,7 @@ impl PrefetchCoordinator {
                 (hit, true)
             } else {
                 let resolved = resolve_online_track_plan_with_priority(
-                    adam_id,
-                    storefront,
-                    quality,
-                    http,
-                    amp,
-                    wrapper,
-                    priority,
+                    adam_id, storefront, quality, http, amp, wrapper, priority,
                 )
                 .await
                 .ok()?;

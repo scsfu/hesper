@@ -607,7 +607,8 @@ pub(super) struct PlaybackAccess {
     pub state: WrapperHealthState,
     pub client: Option<WrapperClient>,
     pub current: Option<(String, Arc<am_core::backend::PlaybackPlan>)>,
-    bound: Option<Arc<am_api::backend::WrapperBackend<KeyringStore>>>,
+    bound: Option<Arc<am_api::amhelper::AmhelperBackend>>,
+    helper_ready: bool,
 }
 
 impl PlaybackAccess {
@@ -617,11 +618,24 @@ impl PlaybackAccess {
             client,
             current: None,
             bound: None,
+            helper_ready: false,
         }
     }
 
     pub fn available(&self) -> bool {
-        self.state.is_authenticated_online()
+        self.helper_ready
+    }
+
+    pub async fn probe_helper_session(&mut self) {
+        if self.bound.is_none() {
+            self.bound = am_api::amhelper::AmhelperBackend::default_backend()
+                .ok()
+                .map(Arc::new);
+        }
+        self.helper_ready = match &self.bound {
+            Some(backend) => backend.has_session().await.unwrap_or(false),
+            None => false,
+        };
     }
 
     pub fn backend(
@@ -629,24 +643,12 @@ impl PlaybackAccess {
         http: Option<&HttpClient>,
         amp: Option<&Arc<AmpClient<KeyringStore>>>,
     ) -> Option<Arc<dyn am_core::PlaybackBackend>> {
-        if !self.available() {
-            self.current = None;
-            self.bound = None;
-            return None;
-        }
-        let client = self.client.as_ref()?;
-        let amp = amp?;
-        if let Some(backend) = &self.bound
-            && backend.matches_session(client, amp)
-        {
+        let _ = (http, amp);
+        if let Some(backend) = &self.bound {
             return Some(backend.clone());
         }
         self.current = None;
-        let backend = Arc::new(am_api::backend::WrapperBackend::new(
-            http?.clone(),
-            amp.clone(),
-            client.clone(),
-        ));
+        let backend = Arc::new(am_api::amhelper::AmhelperBackend::default_backend().ok()?);
         self.bound = Some(backend.clone());
         Some(backend)
     }
@@ -662,31 +664,6 @@ impl PlaybackAccess {
         }
     }
 
-    pub async fn reconnect(
-        &mut self,
-        http: Option<&HttpClient>,
-        amp: Option<&Arc<AmpClient<KeyringStore>>>,
-        config: &HesperConfig,
-        ui: &async_channel::Sender<UiUpdate>,
-    ) {
-        if !matches!(
-            self.state,
-            WrapperHealthState::Error | WrapperHealthState::Offline
-        ) {
-            return;
-        }
-        let (health, restored) =
-            probe_wrapper_health_with_restore(http, &config.wrapper_url, &mut self.client, true)
-                .await;
-        self.state = health.state;
-        let _ = ui.send(UiUpdate::WrapperHealth(health)).await;
-        if self.available()
-            && let Some(amp) = amp
-        {
-            sync_wrapper_credentials_if_needed(amp, self.client.as_ref(), true, restored).await;
-        }
-    }
-
     pub async fn session_error(
         &mut self,
         err: &am_core::backend::BackendError,
@@ -694,6 +671,11 @@ impl PlaybackAccess {
         ui: &async_channel::Sender<UiUpdate>,
     ) -> Option<&'static str> {
         use am_core::backend::BackendError;
+        if matches!(err, BackendError::Unavailable(_)) {
+            self.helper_ready = false;
+            self.current = None;
+            return Some("amhelper is unavailable or has no configured Apple account");
+        }
         let (state, detail, message) = match err {
             BackendError::SignedOut => (
                 WrapperHealthState::Unauthenticated,
@@ -705,7 +687,7 @@ impl PlaybackAccess {
                 "Online — Session expired",
                 "Wrapper v2 session expired — please sign in again under Account & Wrapper",
             ),
-            BackendError::Playback(_) => return None,
+            BackendError::Unavailable(_) | BackendError::Playback(_) => return None,
         };
         self.state = state;
         self.current = None;
@@ -723,26 +705,18 @@ impl PlaybackAccess {
     }
 
     pub fn missing_preview(&self) -> String {
-        self.state.no_preview_url_toast().to_owned()
+        "Configure an amhelper Apple account session to play full tracks".to_owned()
     }
 
     pub async fn announce_preview(&self, title: &str, ui: &async_channel::Sender<UiUpdate>) {
-        let hint = if self.state.is_reachable_unauthenticated() {
-            "sign in to Wrapper v2 under Account & Wrapper for full lossless"
-        } else {
-            "start Wrapper v2 on 127.0.0.1 for full lossless"
-        };
+        let hint = "configure an amhelper Apple account session for full lossless";
         let _ = ui
             .send(UiUpdate::Status(format!(
                 "Preview mode: \"{title}\" ({hint})"
             )))
             .await;
         if !self.available() {
-            let _ = ui
-                .send(UiUpdate::Toast(
-                    self.state.preview_playback_toast().to_string(),
-                ))
-                .await;
+            let _ = ui.send(UiUpdate::Toast(self.missing_preview())).await;
         }
     }
 }

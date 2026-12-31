@@ -12,6 +12,13 @@
 - `am-api` 封装现有 Wrapper v2 实现。GUI 与无头播放共用输入契约，读取器接收原取消令牌，区分实际分片时间基准与绝对精确跳转目标。音频解码、路由、时钟、Strict、队列与直播契约保持不变。
 - 本检查点不改变默认后端、登录方式、配置格式或设置页。
 
+## Issue #49 Stage 2 · 独立 amhelper 后端
+
+- 在线播放主路径由 `am-api::AmhelperBackend` 启动外部 `amhelper` 进程，通过 stdin JSON 初始化、回环 HTTP 协议选流、预热下一首并传输增量解密 MP4。Hesper 通过现有 `PlaybackInput` 将字节流交给 `am-audio` 解码，绝不使用上游 `player` 输出音频。
+- 子进程按需启动，使用随机回环路径握手、健康探测、故障重启和 Drop/父进程退出清理。外部 `amhelper` 原生账号状态位于 Hesper 数据目录下的 `amhelper/`，可用 `HESPER_AMHELPER_STATE_DIR` 指定其他已配置账号目录，执行文件可由 `HESPER_AMHELPER_BIN` 指定。
+- Hesper 通过 `/token` 仅探测 helper 会话是否可用，不搬运会话 token。首次账号 provision 仍由上游 `amcore` 工具写入 helper stateDir，GUI 显示配置提示。
+- `/song` 不支持 Range。Seek 关闭旧读取器并从流头重开，之后由 Hesper 的在线 FFmpeg 前向跳过路径定位。预取使用 `ahead=1`。
+
 ## 1. 决策基线汇总（D1–D7 + Q1–Q5）
 
 | 决策号 | 拍板定案 | 对代码与架构的刚性约束 |

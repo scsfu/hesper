@@ -505,7 +505,11 @@ pub(super) fn build_track_quality_state(
         ),
         OnlineQualityTier::Aac256Fallback => "AAC 256 kbps Fallback".to_string(),
         OnlineQualityTier::DolbyAtmosEac3 { channels } => {
-            format!("Dolby Atmos · E-AC-3 JOC ({channels}ch / 48 kHz)")
+            if channels == 0 {
+                "Dolby Atmos · E-AC-3 JOC (48 kHz)".to_owned()
+            } else {
+                format!("Dolby Atmos · E-AC-3 JOC ({channels}ch / 48 kHz)")
+            }
         }
     };
     TrackQualityState {
@@ -738,11 +742,7 @@ pub(super) async fn start_track_session_with_quality(
         track.id.clone()
     };
 
-    if !is_same_track_seek {
-        access
-            .reconnect(http_client, amp_client, config, ui_tx)
-            .await;
-    }
+    access.probe_helper_session().await;
     if let Some(backend) = access.backend(http_client, amp_client) {
         let target_quality = quality_override.unwrap_or_else(|| engine.audio_quality_priority());
         let reused_plan = if quality_override.is_none() {
@@ -803,13 +803,25 @@ pub(super) async fn start_track_session_with_quality(
                         );
                         match route_state {
                             am_core::AudioFallbackState::PassthroughIec61937 => {
-                                format!("Dolby Atmos ({channels}ch · HDMI IEC 61937)")
+                                if channels == 0 {
+                                    "Dolby Atmos · HDMI IEC 61937".to_owned()
+                                } else {
+                                    format!("Dolby Atmos ({channels}ch · HDMI IEC 61937)")
+                                }
                             }
                             am_core::AudioFallbackState::AtmosSubprocessOrender => {
-                                format!("Dolby Atmos ({channels}ch · Omniphony)")
+                                if channels == 0 {
+                                    "Dolby Atmos · Omniphony".to_owned()
+                                } else {
+                                    format!("Dolby Atmos ({channels}ch · Omniphony)")
+                                }
                             }
                             am_core::AudioFallbackState::CoreEac3PcmFallback { .. } => {
-                                format!("Dolby Atmos ({channels}ch · 5.1 Core PCM Fallback)")
+                                if channels == 0 {
+                                    "Dolby Atmos · 5.1 Core PCM Fallback".to_owned()
+                                } else {
+                                    format!("Dolby Atmos ({channels}ch · 5.1 Core PCM Fallback)")
+                                }
                             }
                             _ => quality_state.stream_description.clone(),
                         }

@@ -452,8 +452,16 @@ pub(super) async fn run_backend_coordinator(
         )
         .await;
         access = PlaybackAccess::new(health.state, wrapper_client);
+        access.probe_helper_session().await;
         active_challenge_id = health.challenge_id.clone();
         let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
+        if !access.available() {
+            let _ = ui_tx
+                .send(UiUpdate::Status(
+                    "Configure amhelper with a native Apple account. Set HESPER_AMHELPER_BIN and HESPER_AMHELPER_STATE_DIR if needed.".to_owned(),
+                ))
+                .await;
+        }
         if let Some(amp) = amp_client.as_ref() {
             sync_wrapper_credentials_if_needed(
                 amp,
