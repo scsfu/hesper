@@ -7,6 +7,8 @@ mod cli;
 mod idle_inhibit;
 #[cfg(feature = "gui")]
 mod mpris;
+#[cfg(feature = "online")]
+mod online;
 
 use clap::Parser;
 use cli::{Cli, RootCommand, run_smoke};

@@ -1,5 +1,6 @@
 //! Hesper 核心契约、状态机、无锁时钟读接口与配置模型。
 
+pub mod backend;
 pub mod cache;
 pub mod clock;
 pub mod config;
@@ -12,6 +13,7 @@ pub mod radio;
 pub mod session;
 pub mod theme;
 
+pub use backend::PlaybackBackend;
 pub use cache::{CacheStats, XdgCacheStore, format_human_size};
 
 pub use clock::{

@@ -14,17 +14,15 @@ use am_api::auth::{
     validate_media_user_token,
 };
 #[cfg(feature = "online")]
-use am_api::stream::{
-    OnlineFragmentReader, OnlineQualityTier, PrefetchCoordinator, resolve_online_track_plan,
-};
-#[cfg(feature = "online")]
-use am_api::wrapper::{WrapperClient, WrapperPriority};
+use am_api::wrapper::WrapperClient;
 use am_audio::LocalPlaybackEngine;
 use am_audio::pipewire_engine::format_strict_mismatch_advice;
 #[cfg(feature = "online")]
 use am_audio::{AudioDecoder, DecoderTrackSource, FfmpegDecoder};
 #[cfg(feature = "online")]
 use am_core::PlaybackError;
+#[cfg(feature = "online")]
+use am_core::backend::{OnlineQualityTier, PlaybackBackend, ResolvePurpose, TrackRequest};
 use am_core::{BitPerfectBadge, HesperConfig};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -630,188 +628,100 @@ async fn run_play_online(args: PlayOnlineArgs) -> Result<()> {
         "us".to_string()
     };
 
-    let prefetch = Arc::new(PrefetchCoordinator::default());
+    let backend: Arc<dyn PlaybackBackend> =
+        Arc::new(am_api::backend::WrapperBackend::new(http, amp, wrapper));
+    let quality = if prefer_hires {
+        am_core::AudioQualityPriority::HiResLossless
+    } else {
+        am_core::AudioQualityPriority::Lossless48k
+    };
     let runtime = tokio::runtime::Handle::current();
     let cancel = spawn_ctrl_c_token();
-
-    // 首曲使用 P0 实时分辨率立刻起播；第二首及后续交给后台任务异步预热，绝不阻塞首曲起播或抢占 P0 锁
     let first_id = &args.adam_ids[0];
-    let first_plan = resolve_online_track_plan(
-        first_id,
-        &storefront,
-        prefer_hires,
-        &http,
-        Some(amp.as_ref()),
-        &wrapper,
-        WrapperPriority::P0Realtime,
-    )
-    .await
-    .with_context(|| format!("解析在线曲目 `{first_id}` 失败"))?;
-
+    let first = backend
+        .resolve(
+            TrackRequest {
+                id: first_id,
+                storefront: &storefront,
+                quality,
+            },
+            ResolvePurpose::Playback,
+        )
+        .await
+        .with_context(|| format!("解析在线曲目 `{first_id}` 失败"))?;
     let seek_ms = args.seek.saturating_mul(1_000);
+    let input = (first.input_at)(seek_ms);
     let mut sources = Vec::with_capacity(args.adam_ids.len());
+    println!(
+        "[plan] id={} tier={} start_ms={}",
+        first.id,
+        format_online_tier(first.quality_tier),
+        input.start_pts_ms
+    );
+    sources.push(crate::online::source(
+        first.id.clone(),
+        first
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("Adam {}", first.id)),
+        first.artist.clone().unwrap_or_else(|| "Apple Music".into()),
+        first.album.clone().unwrap_or_default(),
+        input,
+    ));
 
-    // 构造首曲 DecoderTrackSource
-    {
-        let tier_label = format_online_tier(first_plan.quality_tier);
-        let title = first_plan
-            .song
-            .as_ref()
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| format!("Adam {}", first_plan.adam_id));
-        let artist = first_plan
-            .song
-            .as_ref()
-            .map(|s| s.artist_name.clone())
-            .unwrap_or_else(|| "Apple Music".to_string());
-        let album = first_plan
-            .song
-            .as_ref()
-            .map(|s| s.album_name.clone())
-            .unwrap_or_default();
-
-        let planned_start_seg =
-            am_api::stream::locate_segment_for_ms(&first_plan.playlist.segments, seek_ms);
-        let planned_seg_start_ms = first_plan
-            .playlist
-            .segments
-            .get(planned_start_seg)
-            .map(|s| s.start_ms)
-            .unwrap_or(0);
-        let fine_seek_ms = if seek_ms > planned_seg_start_ms {
-            Some(seek_ms)
-        } else {
-            None
-        };
-
-        println!(
-            "[plan] track=\"{}\" id={} tier=\"{}\" segments={} seek_seg={} seg_start_ms={}ms",
-            title,
-            first_plan.adam_id,
-            tier_label,
-            first_plan.playlist.segments.len(),
-            planned_start_seg,
-            planned_seg_start_ms
-        );
-
-        let rt_h = runtime.clone();
-        let http_c = http.clone();
-        let wrapper_c = wrapper.clone();
-        let prefetch_c = Arc::clone(&prefetch);
+    // One speculative queue, with a foreground retry on a missed prefetch.
+    let mut pending = Vec::new();
+    for id in args.adam_ids.into_iter().skip(1) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending.push((id.clone(), tx));
+        let backend = backend.clone();
+        let sf = storefront.clone();
+        let handle = runtime.clone();
         sources.push(DecoderTrackSource {
-            track_id: first_plan.adam_id.clone(),
-            title,
-            artist,
-            album,
-            start_pts_ms: planned_seg_start_ms,
-            post_open_seek_ms: fine_seek_ms,
+            track_id: id.clone(),
+            title: format!("Adam {id}"),
+            artist: "Apple Music".into(),
+            album: String::new(),
+            start_pts_ms: 0,
+            post_open_seek_ms: None,
             open_decoder: Box::new(move |tok| {
-                let (reader, _actual_ms) = OnlineFragmentReader::open_at_ms(
-                    rt_h,
-                    http_c,
-                    wrapper_c,
-                    prefetch_c,
-                    first_plan,
-                    seek_ms,
-                    Arc::clone(&tok),
+                let plan = match handle.block_on(rx) {
+                    Ok(Some(plan)) => plan,
+                    _ => handle
+                        .block_on(backend.resolve(
+                            TrackRequest {
+                                id: &id,
+                                storefront: &sf,
+                                quality,
+                            },
+                            ResolvePurpose::Playback,
+                        ))
+                        .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?,
+                };
+                println!(
+                    "[plan] id={} tier={}",
+                    plan.id,
+                    format_online_tier(plan.quality_tier)
                 );
-                let dec = FfmpegDecoder::open_reader(reader, Some("stream.m4a"), tok)
-                    .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
-                Ok(Box::new(dec) as Box<dyn AudioDecoder>)
+                crate::online::open((plan.input_at)(0), tok)
             }),
         });
     }
-
-    // 对第 2..N 首启动非阻塞后台 Prefetch 任务（P1/P2），按序通过 oneshot 交付结果，切曲时若未就绪可 P0 兜底
-    if args.adam_ids.len() > 1 {
-        let mut prefetch_rxs = Vec::with_capacity(args.adam_ids.len() - 1);
-        let mut prefetch_txs = Vec::with_capacity(args.adam_ids.len() - 1);
-        for upcoming_id in &args.adam_ids[1..] {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            prefetch_txs.push((upcoming_id.clone(), tx));
-            prefetch_rxs.push((upcoming_id.clone(), rx));
+    let prefetch = tokio::spawn(async move {
+        for (id, tx) in pending {
+            let plan = backend
+                .prefetch(
+                    TrackRequest {
+                        id: &id,
+                        storefront: &storefront,
+                        quality,
+                    },
+                    10_000,
+                )
+                .await;
+            let _ = tx.send(plan);
         }
-
-        let auth_bg = Arc::clone(&auth);
-        let http_bg = http.clone();
-        let amp_bg = Arc::clone(&amp);
-        let wrapper_bg = wrapper.clone();
-        let prefetch_bg = Arc::clone(&prefetch);
-        let sf_bg = storefront.clone();
-        tokio::spawn(async move {
-            for (upcoming_id, tx) in prefetch_txs {
-                let res = prefetch_bg
-                    .prefetch_upcoming_track(
-                        &auth_bg,
-                        &http_bg,
-                        Some(amp_bg.as_ref()),
-                        &wrapper_bg,
-                        &upcoming_id,
-                        &sf_bg,
-                        prefer_hires,
-                        10_000,
-                    )
-                    .await;
-                let _ = tx.send(res);
-            }
-        });
-
-        for (upcoming_id, rx) in prefetch_rxs {
-            let rt_h = runtime.clone();
-            let http_c = http.clone();
-            let amp_c = Arc::clone(&amp);
-            let wrapper_c = wrapper.clone();
-            let prefetch_c = Arc::clone(&prefetch);
-            let sf_c = storefront.clone();
-
-            sources.push(DecoderTrackSource {
-                track_id: upcoming_id.clone(),
-                title: format!("Adam {upcoming_id}"),
-                artist: "Apple Music".to_string(),
-                album: String::new(),
-                start_pts_ms: 0,
-                post_open_seek_ms: None,
-                open_decoder: Box::new(move |tok| {
-                    let plan = match rt_h.block_on(rx) {
-                        Ok(Some(p)) => p,
-                        _ => rt_h
-                            .block_on(resolve_online_track_plan(
-                                &upcoming_id,
-                                &sf_c,
-                                prefer_hires,
-                                &http_c,
-                                Some(amp_c.as_ref()),
-                                &wrapper_c,
-                                WrapperPriority::P0Realtime,
-                            ))
-                            .map_err(PlaybackError::from)?,
-                    };
-                    println!(
-                        "[plan] track=\"{}\" id={} tier=\"{}\" segments={}",
-                        plan.song
-                            .as_ref()
-                            .map(|s| s.name.as_str())
-                            .unwrap_or(&upcoming_id),
-                        plan.adam_id,
-                        format_online_tier(plan.quality_tier),
-                        plan.playlist.segments.len()
-                    );
-                    let (reader, _actual_ms) = OnlineFragmentReader::open_at_ms(
-                        rt_h,
-                        http_c,
-                        wrapper_c,
-                        prefetch_c,
-                        plan,
-                        0,
-                        Arc::clone(&tok),
-                    );
-                    let dec = FfmpegDecoder::open_reader(reader, Some("stream.m4a"), tok)
-                        .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
-                    Ok(Box::new(dec) as Box<dyn AudioDecoder>)
-                }),
-            });
-        }
-    }
+    });
 
     let engine = LocalPlaybackEngine::new(strict, volume)
         .map_err(|e| anyhow::anyhow!("初始化音频引擎失败: {e}"))?;
@@ -845,6 +755,7 @@ async fn run_play_online(args: PlayOnlineArgs) -> Result<()> {
     .await
     .context("在线播放工作线程异常退出")?;
 
+    prefetch.abort();
     match outcome {
         Ok(summary) => {
             println!(

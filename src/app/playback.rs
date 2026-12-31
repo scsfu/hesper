@@ -10,15 +10,10 @@ use am_api::amp::{AmpClient, AmpError, HttpClient, SongRating};
 #[cfg(feature = "online")]
 use am_api::auth::KeyringStore;
 #[cfg(feature = "online")]
-use am_api::stream::{
-    OnlineFragmentReader, OnlineQualityTier, PrefetchCoordinator, ResolvedOnlineTrackPlan,
-    locate_segment_for_ms, resolve_online_track_plan_with_priority,
-};
-#[cfg(feature = "online")]
-use am_api::wrapper::{WrapperClient, WrapperPriority};
-#[cfg(feature = "online")]
 use am_audio::{AudioDecoder, FfmpegDecoder};
 use am_audio::{DecoderTrackSource, InteractiveTrackControl, LocalPlaybackEngine};
+#[cfg(feature = "online")]
+use am_core::backend::{OnlineQualityTier, PlaybackPlan, ResolvePurpose, TrackRequest};
 use am_core::{
     AudioClockReader, HesperConfig, PlaybackQueueEngine, PlaybackSession, PlaybackSnapshot,
     PlaybackState, QueueEntryOrigin,
@@ -30,7 +25,7 @@ use am_lyrics::ParsedLyrics;
 #[cfg(feature = "online")]
 use am_ui::window::TrackCreditsUpdate;
 #[cfg(feature = "online")]
-use am_ui::{SearchResultKind, TrackQualityState, WrapperHealth, WrapperHealthState};
+use am_ui::{SearchResultKind, TrackQualityState};
 use am_ui::{TrackCredits, TrackListItem};
 use gtk4::glib;
 use tracing::warn;
@@ -40,7 +35,7 @@ use crate::mpris::MprisUpdate;
 #[cfg(feature = "online")]
 use super::artwork::spawn_artwork_task;
 #[cfg(feature = "online")]
-use super::auth_wrapper::{probe_wrapper_health_with_restore, sync_wrapper_credentials_if_needed};
+use super::auth_wrapper::PlaybackAccess;
 #[cfg(feature = "online")]
 use super::cache::push_cache_summary;
 use super::types::{PlaybackWorkerOutcome, QueueTrack, UiUpdate};
@@ -455,28 +450,34 @@ fn format_sample_rate_khz(hz: u32) -> String {
 #[cfg(feature = "online")]
 pub(super) fn build_track_quality_state(
     track_id: &str,
-    plan: &ResolvedOnlineTrackPlan,
+    plan: &PlaybackPlan,
     active_override: Option<am_core::AudioQualityPriority>,
     switching: bool,
 ) -> TrackQualityState {
-    let active_tier = active_override.unwrap_or_else(|| plan.active_quality_priority());
+    let active_tier = active_override.unwrap_or_else(|| plan.quality_tier.priority());
     let options = am_core::AudioQualityPriority::ALL
         .into_iter()
         .map(|tier| {
-            let best = plan.best_variant_for_tier(tier);
+            let best = plan.variants.iter().copied().find(|v| v.priority() == tier);
             let available = best.is_some();
-            let detail = best.map(|v| match tier {
-                am_core::AudioQualityPriority::DolbyAtmos => "E-AC-3 JOC".to_string(),
-                am_core::AudioQualityPriority::HiResLossless
-                | am_core::AudioQualityPriority::Lossless48k => {
-                    let rate = format_sample_rate_khz(v.sample_rate_hz);
-                    if v.bit_depth > 0 {
-                        format!("{}-bit / {rate}", v.bit_depth)
+            let detail = best.map(|v| match v {
+                OnlineQualityTier::DolbyAtmosEac3 { .. } => "E-AC-3 JOC".to_string(),
+                OnlineQualityTier::HiResAlac {
+                    sample_rate_hz,
+                    bit_depth,
+                }
+                | OnlineQualityTier::LosslessAlac {
+                    sample_rate_hz,
+                    bit_depth,
+                } => {
+                    let rate = format_sample_rate_khz(sample_rate_hz);
+                    if bit_depth > 0 {
+                        format!("{bit_depth}-bit / {rate}")
                     } else {
                         rate
                     }
                 }
-                am_core::AudioQualityPriority::HighQualityAac => "256 kbps".to_string(),
+                OnlineQualityTier::Aac256Fallback => "256 kbps".to_string(),
             });
             am_ui::TrackQualityOption {
                 tier,
@@ -527,15 +528,12 @@ pub(super) async fn start_track_session(
     volume: f32,
     engine: Arc<LocalPlaybackEngine>,
     active_ctrl: &mut Option<Arc<InteractiveTrackControl>>,
-    current_online_plan: &mut Option<(String, Arc<ResolvedOnlineTrackPlan>)>,
     prefetch_task: &mut Option<tokio::task::JoinHandle<()>>,
     storefront: &str,
     amp_client: Option<&Arc<AmpClient<KeyringStore>>>,
     http_client: Option<&HttpClient>,
-    wrapper_url: &str,
-    wrapper_client: &mut Option<WrapperClient>,
-    prefetch_coord: Option<&Arc<PrefetchCoordinator>>,
-    wrapper_state: &mut WrapperHealthState,
+    config: &HesperConfig,
+    access: &mut PlaybackAccess,
     queue_engine: &PlaybackQueueEngine<QueueTrack>,
     cache_store: Option<&Arc<XdgCacheStore>>,
     ui_tx: &async_channel::Sender<UiUpdate>,
@@ -554,15 +552,12 @@ pub(super) async fn start_track_session(
         false,
         engine,
         active_ctrl,
-        current_online_plan,
         prefetch_task,
         storefront,
         amp_client,
         http_client,
-        wrapper_url,
-        wrapper_client,
-        prefetch_coord,
-        wrapper_state,
+        config,
+        access,
         queue_engine,
         cache_store,
         ui_tx,
@@ -586,15 +581,12 @@ pub(super) async fn start_track_session_with_quality(
     initial_paused: bool,
     engine: Arc<LocalPlaybackEngine>,
     active_ctrl: &mut Option<Arc<InteractiveTrackControl>>,
-    current_online_plan: &mut Option<(String, Arc<ResolvedOnlineTrackPlan>)>,
     prefetch_task: &mut Option<tokio::task::JoinHandle<()>>,
     storefront: &str,
     amp_client: Option<&Arc<AmpClient<KeyringStore>>>,
     http_client: Option<&HttpClient>,
-    wrapper_url: &str,
-    wrapper_client: &mut Option<WrapperClient>,
-    prefetch_coord: Option<&Arc<PrefetchCoordinator>>,
-    wrapper_state: &mut WrapperHealthState,
+    config: &HesperConfig,
+    access: &mut PlaybackAccess,
     queue_engine: &PlaybackQueueEngine<QueueTrack>,
     cache_store: Option<&Arc<XdgCacheStore>>,
     ui_tx: &async_channel::Sender<UiUpdate>,
@@ -705,7 +697,7 @@ pub(super) async fn start_track_session_with_quality(
     *active_ctrl = Some(Arc::clone(&ctrl));
 
     if let Some(station) = live_station {
-        *current_online_plan = None;
+        access.current = None;
         let _ = ui_tx.send(UiUpdate::TrackQualityState(None)).await;
         let (Some(amp), Some(http)) = (amp_client, http_client) else {
             *active_ctrl = None;
@@ -746,38 +738,16 @@ pub(super) async fn start_track_session_with_quality(
         track.id.clone()
     };
 
-    // 启动时若因瞬态错误/离线未能建连，在用户发起播放/切歌时自动重探并尝试恢复缓存会话
-    if !is_same_track_seek
-        && matches!(
-            *wrapper_state,
-            WrapperHealthState::Error | WrapperHealthState::Offline
-        )
-    {
-        let (health, session_restored) =
-            probe_wrapper_health_with_restore(http_client, wrapper_url, wrapper_client, true).await;
-        *wrapper_state = health.state;
-        let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
-        if wrapper_state.is_authenticated_online()
-            && let Some(amp) = amp_client
-        {
-            sync_wrapper_credentials_if_needed(
-                amp,
-                wrapper_client.as_ref(),
-                true,
-                session_restored,
-            )
+    if !is_same_track_seek {
+        access
+            .reconnect(http_client, amp_client, config, ui_tx)
             .await;
-        }
     }
-
-    // 优先走 Wrapper v2 + Temari 完整无损；若 Wrapper 离线或未登录则显式回退 previews 试听
-    if wrapper_state.is_authenticated_online()
-        && let (Some(http), Some(wrapper), Some(prefetch)) =
-            (http_client, wrapper_client.as_ref(), prefetch_coord)
-    {
+    if let Some(backend) = access.backend(http_client, amp_client) {
         let target_quality = quality_override.unwrap_or_else(|| engine.audio_quality_priority());
         let reused_plan = if quality_override.is_none() {
-            current_online_plan
+            access
+                .current
                 .as_ref()
                 .filter(|(id, _)| id == &track.id || id == &effective_adam_id)
                 .map(|(_, p)| Arc::clone(p))
@@ -785,60 +755,41 @@ pub(super) async fn start_track_session_with_quality(
             None
         };
 
-        let plan_hit_in_memory = reused_plan.is_some();
-        let prefetched_plan = match reused_plan {
-            Some(p) => Some(p),
-            None => {
-                prefetch
-                    .cached_plan_for_priority(&effective_adam_id, target_quality)
-                    .await
-            }
-        };
-        let plan_hit_prefetch = !plan_hit_in_memory && prefetched_plan.is_some();
-
         tracing::debug!(
             track_id = %track.id,
             seek_ms,
             is_same_track_seek,
             ?target_quality,
-            plan_hit_in_memory,
-            plan_hit_prefetch,
+            plan_hit_in_memory = reused_plan.is_some(),
             t0_dispatch_ms = t0_start.elapsed().as_millis() as u64,
             "[timing] track_session t0(dispatch)"
         );
 
-        let plan_res = match prefetched_plan {
+        let plan_res = match reused_plan {
             Some(p) => Ok(p),
             None => {
                 let _ = ui_tx
                     .send(UiUpdate::Status(format!(
-                        "Resolving FairPlay stream for \"{}\"…",
+                        "Resolving stream for \"{}\"…",
                         track.title
                     )))
                     .await;
-                let resolved = resolve_online_track_plan_with_priority(
-                    &effective_adam_id,
-                    storefront,
-                    target_quality,
-                    http,
-                    amp_client.map(|a| a.as_ref()),
-                    wrapper,
-                    WrapperPriority::P0Realtime,
-                )
-                .await
-                .map(Arc::new);
-                if let Ok(ref p) = resolved {
-                    prefetch
-                        .store_plan_for_priority(&effective_adam_id, target_quality, Arc::clone(p))
-                        .await;
-                }
-                resolved
+                backend
+                    .resolve(
+                        TrackRequest {
+                            id: &effective_adam_id,
+                            storefront,
+                            quality: target_quality,
+                        },
+                        ResolvePurpose::Playback,
+                    )
+                    .await
             }
         };
 
         match plan_res {
             Ok(plan) => {
-                *current_online_plan = Some((track.id.clone(), Arc::clone(&plan)));
+                access.current = Some((track.id.clone(), Arc::clone(&plan)));
                 let quality_state = build_track_quality_state(&track.id, &plan, None, false);
                 let tier_label = match plan.quality_tier {
                     OnlineQualityTier::DolbyAtmosEac3 { channels } => {
@@ -875,13 +826,11 @@ pub(super) async fn start_track_session_with_quality(
                     )))
                     .await;
 
-                // 延迟 2 秒再在后台预热下一首（Audio Init/Seg0-1/Temari + 歌词 + 封面），绝不与当前首片 P0 抢占网络与 Wrapper
+                // A per-track override must not change the preference for the next song.
                 if let (Some(next_track), Some(amp)) = (next_track, amp_client) {
                     let sf_bg = storefront.to_string();
-                    let http_bg = http.clone();
                     let amp_bg = Arc::clone(amp);
-                    let wrapper_bg = wrapper.clone();
-                    let prefetch_bg = Arc::clone(prefetch);
+                    let quality = engine.audio_quality_priority();
                     let cache_bg = cache_store.cloned();
                     *prefetch_task = Some(tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -893,15 +842,13 @@ pub(super) async fn start_track_session_with_quality(
                         } else {
                             next_track.id.clone()
                         };
-                        let _ = prefetch_bg
-                            .prefetch_upcoming_track(
-                                amp_bg.auth(),
-                                &http_bg,
-                                Some(amp_bg.as_ref()),
-                                &wrapper_bg,
-                                &next_adam_id,
-                                &sf_bg,
-                                true,
+                        let _ = backend
+                            .prefetch(
+                                TrackRequest {
+                                    id: &next_adam_id,
+                                    storefront: &sf_bg,
+                                    quality,
+                                },
                                 20_000,
                             )
                             .await;
@@ -916,46 +863,13 @@ pub(super) async fn start_track_session_with_quality(
                     }));
                 }
 
-                let start_seg = locate_segment_for_ms(&plan.playlist.segments, seek_ms);
-                let seg_start_ms = plan
-                    .playlist
-                    .segments
-                    .get(start_seg)
-                    .map(|s| s.start_ms)
-                    .unwrap_or(0);
-                let fine_seek_ms = if seek_ms > seg_start_ms {
-                    Some(seek_ms)
-                } else {
-                    None
-                };
-
-                let rt_handle = tokio::runtime::Handle::current();
-                let http_c = http.clone();
-                let wrapper_c = wrapper.clone();
-                let prefetch_c = Arc::clone(prefetch);
-                let plan_cloned = (*plan).clone();
-                let source = DecoderTrackSource {
-                    track_id: track.id.clone(),
-                    title: track.title.clone(),
-                    artist: track.artist.clone(),
-                    album: track.album.clone(),
-                    start_pts_ms: seg_start_ms,
-                    post_open_seek_ms: fine_seek_ms,
-                    open_decoder: Box::new(move |tok| {
-                        let (reader, _) = OnlineFragmentReader::open_at_ms(
-                            rt_handle,
-                            http_c,
-                            wrapper_c,
-                            prefetch_c,
-                            plan_cloned,
-                            seek_ms,
-                            Arc::clone(&tok),
-                        );
-                        let dec = FfmpegDecoder::open_reader(reader, Some("stream.m4a"), tok)
-                            .map_err(|e| PlaybackError::AudioFailure(e.to_string()))?;
-                        Ok(Box::new(dec) as Box<dyn AudioDecoder>)
-                    }),
-                };
+                let source = crate::online::source(
+                    track.id.clone(),
+                    track.title.clone(),
+                    track.artist.clone(),
+                    track.album.clone(),
+                    (plan.input_at)(seek_ms),
+                );
 
                 spawn_interactive_worker(
                     session_id,
@@ -969,39 +883,10 @@ pub(super) async fn start_track_session_with_quality(
                 return;
             }
             Err(e) => {
-                warn!(track_id = %track.id, error = %e, "Wrapper 无损流解析失败");
-                let mut auth_lost_toast: Option<&'static str> = None;
-                if let am_api::stream::StreamError::Wrapper(ref w_err) = e {
-                    if w_err.is_no_cached_session() {
-                        *wrapper_state = WrapperHealthState::Unauthenticated;
-                        let _ = ui_tx
-                            .send(UiUpdate::WrapperHealth(WrapperHealth {
-                                url: wrapper_url.to_string(),
-                                state: WrapperHealthState::Unauthenticated,
-                                session_authenticated: false,
-                                detail: "Online — Not signed in".to_string(),
-                                ..WrapperHealth::default()
-                            }))
-                            .await;
-                        auth_lost_toast = Some(
-                            "Wrapper v2 not signed in — please sign in under Account & Wrapper",
-                        );
-                    } else if w_err.is_recoverable_session_error() {
-                        *wrapper_state = WrapperHealthState::SessionExpired;
-                        let _ = ui_tx
-                            .send(UiUpdate::WrapperHealth(WrapperHealth {
-                                url: wrapper_url.to_string(),
-                                state: WrapperHealthState::SessionExpired,
-                                session_authenticated: false,
-                                detail: "Online — Session expired".to_string(),
-                                ..WrapperHealth::default()
-                            }))
-                            .await;
-                        auth_lost_toast = Some(
-                            "Wrapper v2 session expired — please sign in again under Account & Wrapper",
-                        );
-                    }
-                }
+                warn!(track_id = %track.id, error = %e, "在线流解析失败");
+                access.current = None;
+                let _ = ui_tx.send(UiUpdate::TrackQualityState(None)).await;
+                let auth_lost_toast = access.session_error(&e, config, ui_tx).await;
                 if track.preview_url.is_none() && !track.restored_from_disk {
                     let msg = auth_lost_toast
                         .map(str::to_string)
@@ -1015,7 +900,7 @@ pub(super) async fn start_track_session_with_quality(
                 } else {
                     let _ = ui_tx
                         .send(UiUpdate::Toast(format!(
-                            "Wrapper stream unavailable ({e}); falling back to Preview"
+                            "Online stream unavailable ({e}); falling back to Preview"
                         )))
                         .await;
                 }
@@ -1024,7 +909,7 @@ pub(super) async fn start_track_session_with_quality(
     }
 
     // Preview-only 显式兜底：明确区分「Wrapper 未登录/过期」与「Wrapper 离线」（绝不静默伪装无损）
-    *current_online_plan = None;
+    access.current = None;
     let _ = ui_tx.send(UiUpdate::TrackQualityState(None)).await;
     let Some(amp) = amp_client else {
         *active_ctrl = None;
@@ -1041,33 +926,11 @@ pub(super) async fn start_track_session_with_quality(
     };
     let Some(preview_url) = preview_url else {
         *active_ctrl = None;
-        let _ = ui_tx
-            .send(UiUpdate::Toast(
-                wrapper_state.no_preview_url_toast().to_string(),
-            ))
-            .await;
+        let _ = ui_tx.send(UiUpdate::Toast(access.missing_preview())).await;
         return;
     };
 
-    let status_hint = if wrapper_state.is_reachable_unauthenticated() {
-        format!(
-            "Preview mode: \"{}\" (sign in to Wrapper v2 under Account & Wrapper for full lossless)",
-            track.title
-        )
-    } else {
-        format!(
-            "Preview mode: \"{}\" (start Wrapper v2 on 127.0.0.1 for full lossless)",
-            track.title
-        )
-    };
-    let _ = ui_tx.send(UiUpdate::Status(status_hint)).await;
-    if !wrapper_state.is_authenticated_online() {
-        let _ = ui_tx
-            .send(UiUpdate::Toast(
-                wrapper_state.preview_playback_toast().to_string(),
-            ))
-            .await;
-    }
+    access.announce_preview(&track.title, ui_tx).await;
 
     match amp.download_preview_bytes(&preview_url).await {
         Ok(bytes) => {

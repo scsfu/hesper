@@ -72,13 +72,9 @@ pub(super) struct BackendCoordinator {
     worker_done_rx: mpsc::Receiver<PlaybackWorkerOutcome>,
     worker_done_tx: mpsc::Sender<PlaybackWorkerOutcome>,
     #[cfg(feature = "online")]
-    wrapper_state: WrapperHealthState,
-    #[cfg(feature = "online")]
-    wrapper_client: Option<WrapperClient>,
+    access: PlaybackAccess,
     #[cfg(feature = "online")]
     prefetch_task: Option<tokio::task::JoinHandle<()>>,
-    #[cfg(feature = "online")]
-    current_online_plan: Option<(String, Arc<ResolvedOnlineTrackPlan>)>,
     #[cfg(feature = "online")]
     active_2fa_handle: Option<TwoFactorChallengeHandle>,
     #[cfg(feature = "online")]
@@ -107,8 +103,6 @@ pub(super) struct BackendCoordinator {
     search_kind_cache: HashMap<String, SearchResultKind>,
     search_job: std::pin::Pin<Box<dyn Future<Output = SearchOutcome> + Send>>,
     search_song_cache: HashMap<String, QueueTrack>,
-    #[cfg(feature = "online")]
-    prefetch_coord: Option<Arc<PrefetchCoordinator>>,
     #[cfg(feature = "online")]
     amp_client: Option<Arc<AmpClient<KeyringStore>>>,
     #[cfg(feature = "online")]
@@ -243,18 +237,17 @@ pub(super) async fn run_backend_coordinator(
     });
 
     #[cfg(feature = "online")]
-    let (http_client, amp_client, prefetch_coord) = match default_http_client() {
+    let (http_client, amp_client) = match default_http_client() {
         Ok(http) => {
             let dev_provider = Arc::new(DeveloperTokenProvider::from_config(http.clone(), &config));
             let keyring = Arc::new(KeyringStore::new());
             let auth = Arc::new(AuthSessionManager::new(dev_provider, keyring));
             let amp = Arc::new(AmpClient::new(http.clone(), auth));
-            let prefetch = Arc::new(PrefetchCoordinator::default());
-            (Some(http), Some(amp), Some(prefetch))
+            (Some(http), Some(amp))
         }
         Err(e) => {
             warn!(target: "hesper::app", "初始化在线 HTTP 客户端失败: {e}");
-            (None, None, None)
+            (None, None)
         }
     };
 
@@ -367,8 +360,6 @@ pub(super) async fn run_backend_coordinator(
     #[cfg(feature = "online")]
     let active_2fa_handle: Option<TwoFactorChallengeHandle> = None;
     #[cfg(feature = "online")]
-    let current_online_plan: Option<(String, Arc<ResolvedOnlineTrackPlan>)> = None;
-    #[cfg(feature = "online")]
     let prefetch_task: Option<tokio::task::JoinHandle<()>> = None;
 
     #[cfg(feature = "online")]
@@ -376,7 +367,7 @@ pub(super) async fn run_backend_coordinator(
         .as_ref()
         .and_then(|http| WrapperClient::new(&config.wrapper_url, http.clone()).ok());
     #[cfg(feature = "online")]
-    let wrapper_state: WrapperHealthState;
+    let mut access: PlaybackAccess;
 
     let (worker_done_tx, worker_done_rx) = mpsc::channel::<PlaybackWorkerOutcome>(8);
     #[cfg_attr(not(feature = "online"), allow(unused_variables))]
@@ -460,63 +451,41 @@ pub(super) async fn run_backend_coordinator(
             true,
         )
         .await;
-        wrapper_state = health.state;
+        access = PlaybackAccess::new(health.state, wrapper_client);
         active_challenge_id = health.challenge_id.clone();
         let _ = ui_tx.send(UiUpdate::WrapperHealth(health)).await;
         if let Some(amp) = amp_client.as_ref() {
             sync_wrapper_credentials_if_needed(
                 amp,
-                wrapper_client.as_ref(),
-                wrapper_state.is_authenticated_online(),
+                access.client.as_ref(),
+                access.available(),
                 session_restored,
             )
             .await;
-            let (auth_st, detected_sf) = probe_auth_status(
-                amp,
-                &config.device_id,
-                wrapper_state.is_authenticated_online(),
-            )
-            .await;
+            let (auth_st, detected_sf) =
+                probe_auth_status(amp, &config.device_id, access.available()).await;
             if let Some(sf) = detected_sf {
                 storefront = sf;
             }
             // Resolve the restored track's real source tier during startup so the
             // quality badge is populated before the first play action. Keep the
             // resolved plan in the same in-memory prefetch cache used by playback.
-            if wrapper_state.is_authenticated_online()
-                && let (Some(http), Some(wrapper), Some(track), Some(prefetch)) = (
-                    http_client.as_ref(),
-                    wrapper_client.as_ref(),
-                    queue_engine
-                        .current_track()
-                        .filter(|t| !am_core::is_live_track_id(&t.id)),
-                    prefetch_coord.as_ref(),
-                )
+            if let Some(backend) = access.backend(http_client.as_ref(), Some(amp))
+                && let Some(track) = queue_engine
+                    .current_track()
+                    .filter(|t| !am_core::is_live_track_id(&t.id))
             {
-                let target_quality = engine.audio_quality_priority();
-                let http = http.clone();
-                let amp = Arc::clone(amp);
-                let wrapper = wrapper.clone();
-                let prefetch = Arc::clone(prefetch);
+                let quality = engine.audio_quality_priority();
                 let track_id = track.id.clone();
                 let storefront = storefront.clone();
                 let ui_tx = ui_tx.clone();
                 tokio::spawn(async move {
-                    if let Ok(plan) = resolve_online_track_plan_with_priority(
-                        &track_id,
-                        &storefront,
-                        target_quality,
-                        &http,
-                        Some(amp.as_ref()),
-                        &wrapper,
-                        WrapperPriority::P2BackgroundPrefetch,
-                    )
-                    .await
-                    .map(Arc::new)
-                    {
-                        prefetch
-                            .store_plan_for_priority(&track_id, target_quality, Arc::clone(&plan))
-                            .await;
+                    let request = TrackRequest {
+                        id: &track_id,
+                        storefront: &storefront,
+                        quality,
+                    };
+                    if let Ok(plan) = backend.resolve(request, ResolvePurpose::Restore).await {
                         let _ = ui_tx
                             .send(UiUpdate::TrackQualityState(Some(
                                 build_track_quality_state(&track_id, &plan, None, false),
@@ -562,7 +531,7 @@ pub(super) async fn run_backend_coordinator(
                 &config,
                 amp,
                 &storefront,
-                !wrapper_state.is_authenticated_online(),
+                !access.available(),
                 &mut library_signed_in,
                 active_library_tab,
                 &mut lib_cache,
@@ -578,7 +547,7 @@ pub(super) async fn run_backend_coordinator(
                 amp,
                 &storefront,
                 library_signed_in,
-                !wrapper_state.is_authenticated_online(),
+                !access.available(),
                 &mut lib_cache.discovery,
                 &disc_txs,
                 &ui_tx,
@@ -649,13 +618,9 @@ pub(super) async fn run_backend_coordinator(
         worker_done_rx,
         worker_done_tx,
         #[cfg(feature = "online")]
-        wrapper_state,
-        #[cfg(feature = "online")]
-        wrapper_client,
+        access,
         #[cfg(feature = "online")]
         prefetch_task,
-        #[cfg(feature = "online")]
-        current_online_plan,
         #[cfg(feature = "online")]
         active_2fa_handle,
         #[cfg(feature = "online")]
@@ -684,8 +649,6 @@ pub(super) async fn run_backend_coordinator(
         search_kind_cache,
         search_job,
         search_song_cache,
-        #[cfg(feature = "online")]
-        prefetch_coord,
         #[cfg(feature = "online")]
         amp_client,
         #[cfg(feature = "online")]
@@ -821,7 +784,7 @@ impl BackendCoordinator {
                     amp,
                     &self.storefront,
                     self.library_signed_in,
-                    !self.wrapper_state.is_authenticated_online(),
+                    !self.access.available(),
                     &mut self.lib_cache.discovery,
                     &self.disc_txs,
                     &self.ui_tx,

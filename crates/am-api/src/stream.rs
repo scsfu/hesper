@@ -31,23 +31,7 @@ pub const PLAYBACK_YIELD_CAP: Duration = Duration::from_secs(120);
 /// 主播放流并发 lookahead 上限。
 pub const MAX_PLAYBACK_LOOKAHEAD: usize = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OnlineQualityTier {
-    HiResAlac {
-        sample_rate_hz: u32,
-        bit_depth: u8,
-    },
-    LosslessAlac {
-        sample_rate_hz: u32,
-        bit_depth: u8,
-    },
-    /// 无 ALAC 资源的旧曲目自动回退至 Enhanced HLS AAC 256 kbps（复用同一套 FairPlay 解密链路）。
-    Aac256Fallback,
-    /// M3：Dolby Atmos（E-AC-3 JOC 48 kHz）空间音频变体。
-    DolbyAtmosEac3 {
-        channels: u16,
-    },
-}
+pub use am_core::backend::OnlineQualityTier;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyDirective {
@@ -308,12 +292,7 @@ pub struct ResolvedOnlineTrackPlan {
 impl ResolvedOnlineTrackPlan {
     /// 返回当前已选中的音质档位。
     pub fn active_quality_priority(&self) -> am_core::AudioQualityPriority {
-        match self.quality_tier {
-            OnlineQualityTier::DolbyAtmosEac3 { .. } => am_core::AudioQualityPriority::DolbyAtmos,
-            OnlineQualityTier::HiResAlac { .. } => am_core::AudioQualityPriority::HiResLossless,
-            OnlineQualityTier::LosslessAlac { .. } => am_core::AudioQualityPriority::Lossless48k,
-            OnlineQualityTier::Aac256Fallback => am_core::AudioQualityPriority::HighQualityAac,
-        }
+        self.quality_tier.priority()
     }
 
     /// 检查当前曲目在 HLS Master Playlist 中是否存在目标音质档位的原生流。
@@ -344,6 +323,26 @@ impl ResolvedOnlineTrackPlan {
             }
         }
     }
+}
+
+pub(crate) fn variant_tier(chosen: &HlsAudioVariant) -> Result<OnlineQualityTier, StreamError> {
+    Ok(match chosen.codec_kind {
+        AudioCodecKind::Alac if chosen.sample_rate_hz > 48_000 => OnlineQualityTier::HiResAlac {
+            sample_rate_hz: chosen.sample_rate_hz,
+            bit_depth: chosen.bit_depth,
+        },
+        AudioCodecKind::Alac => OnlineQualityTier::LosslessAlac {
+            sample_rate_hz: chosen.sample_rate_hz,
+            bit_depth: chosen.bit_depth,
+        },
+        AudioCodecKind::Aac256 => OnlineQualityTier::Aac256Fallback,
+        AudioCodecKind::AtmosEac3 => OnlineQualityTier::DolbyAtmosEac3 {
+            channels: chosen.channels.max(6),
+        },
+        AudioCodecKind::Unknown => {
+            return Err(StreamError::NoSupportedVariant);
+        }
+    })
 }
 
 /// 解析在线曲目下载/播放方案：
@@ -483,23 +482,7 @@ async fn resolve_online_track_plan_inner<S: SecretStorage>(
     .ok_or(StreamError::NoSupportedVariant)?
     .clone();
 
-    let quality_tier = match chosen.codec_kind {
-        AudioCodecKind::Alac if chosen.sample_rate_hz > 48_000 => OnlineQualityTier::HiResAlac {
-            sample_rate_hz: chosen.sample_rate_hz,
-            bit_depth: chosen.bit_depth,
-        },
-        AudioCodecKind::Alac => OnlineQualityTier::LosslessAlac {
-            sample_rate_hz: chosen.sample_rate_hz,
-            bit_depth: chosen.bit_depth,
-        },
-        AudioCodecKind::Aac256 => OnlineQualityTier::Aac256Fallback,
-        AudioCodecKind::AtmosEac3 => OnlineQualityTier::DolbyAtmosEac3 {
-            channels: chosen.channels.max(6),
-        },
-        AudioCodecKind::Unknown => {
-            return Err(StreamError::NoSupportedVariant);
-        }
-    };
+    let quality_tier = variant_tier(&chosen)?;
 
     let media_m3u8 = http
         .get(&chosen.uri)
@@ -2111,7 +2094,6 @@ seg.m4a
     async fn prefetch_coordinator_caches_and_invalidates_plans_and_reader_spawns_lookahead() {
         use crate::decrypt::SampleDescriptionInfo;
 
-        let coord = Arc::new(PrefetchCoordinator::default());
         let init_ctx = CmafInitContext {
             patched_init_bytes: b"initbytes".to_vec(),
             track_timescale: 44_100,
@@ -2198,39 +2180,71 @@ seg.m4a
             init_ctx,
         });
 
+        let wrapper = WrapperClient::new("http://127.0.0.1:8080", Client::new()).expect("wrapper");
+        use crate::auth::{AuthSessionManager, DeveloperTokenProvider, KeyringStore};
+        use am_core::backend::{PlaybackBackend, ResolvePurpose, TrackRequest};
+        let http = Client::new();
+        let provider = DeveloperTokenProvider::from_config(http.clone(), &Default::default());
+        let auth = Arc::new(AuthSessionManager::new(
+            Arc::new(provider),
+            Arc::new(KeyringStore::new()),
+        ));
+        let amp = Arc::new(AmpClient::new(http.clone(), auth));
+        let adapter =
+            crate::backend::WrapperBackend::new(http.clone(), amp.clone(), wrapper.clone());
+        assert!(adapter.matches_session(&wrapper.clone(), &amp));
+        let replacement = WrapperClient::new("http://127.0.0.1:8080", http).unwrap();
+        assert!(!adapter.matches_session(&replacement, &amp));
+        let coord = adapter.test_cache();
         coord.store_plan("777", true, Arc::clone(&plan)).await;
         assert!(coord.cached_plan("777", true).await.is_some());
         assert!(coord.cached_plan("777", false).await.is_none());
 
-        let wrapper = WrapperClient::new("http://127.0.0.1:8080", Client::new()).expect("wrapper");
+        let backend: Arc<dyn PlaybackBackend> = Arc::new(adapter);
+        let request = TrackRequest {
+            id: "777",
+            storefront: "us",
+            quality: am_core::AudioQualityPriority::HiResLossless,
+        };
+        let restored = backend
+            .resolve(request, ResolvePurpose::Restore)
+            .await
+            .unwrap();
+        assert_eq!(
+            restored.quality_tier.priority(),
+            am_core::AudioQualityPriority::Lossless48k
+        );
+        assert_eq!(restored.variants, [plan.quality_tier]);
+        let exact = (restored.input_at)(4000);
+        assert_eq!(exact.start_pts_ms, 4000);
+        assert_eq!(exact.post_open_seek_ms, None);
+        let inside = (restored.input_at)(4500);
+        assert_eq!(inside.start_pts_ms, 4000);
+        assert_eq!(inside.post_open_seek_ms, Some(4500));
+        let playback = backend
+            .resolve(request, ResolvePurpose::Playback)
+            .await
+            .unwrap();
+        let start = (playback.input_at)(0);
+        assert_eq!(start.start_pts_ms, 0);
+        assert_eq!(start.post_open_seek_ms, None);
+        assert_eq!(hits.load(Ordering::Acquire), 0);
         let cancel = Arc::new(AtomicBool::new(false));
-        let (_reader, start_ms) = OnlineFragmentReader::open_at_ms(
-            tokio::runtime::Handle::current(),
-            Client::new(),
-            wrapper,
-            Arc::clone(&coord),
-            (*plan).clone(),
-            0,
-            cancel,
-        );
-        assert_eq!(start_ms, 0);
+        let _reader = (start.open)(cancel).unwrap();
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for index in 0..2 {
+                let url = format!("{base}/seg{index}.m4a");
+                while coord.cache_get(&url, None).await.is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        })
+        .await
+        .expect("lookahead completed");
         assert!(hits.load(Ordering::Acquire) >= 2);
-        assert!(
-            coord
-                .cache_get(&format!("{base}/seg0.m4a"), None)
-                .await
-                .is_some()
-        );
-        assert!(
-            coord
-                .cache_get(&format!("{base}/seg1.m4a"), None)
-                .await
-                .is_some()
-        );
 
-        coord.invalidate_plan("777").await;
+        backend.invalidate("777").await;
         assert!(coord.cached_plan("777", true).await.is_none());
     }
 

@@ -18,7 +18,7 @@ impl BackendCoordinator {
                                 let (st, sf) = probe_auth_status(
                                     amp,
                                     &self.config.device_id,
-                                    self.wrapper_state.is_authenticated_online(),
+                                    self.access.available(),
                                 )
                                 .await;
                                 if let Some(s) = sf {
@@ -32,7 +32,7 @@ impl BackendCoordinator {
                                     &self.config,
                                     amp,
                                     &self.storefront,
-                                    !self.wrapper_state.is_authenticated_online(),
+                                    !self.access.available(),
                                     &mut self.library_signed_in,
                                     self.active_library_tab,
                                     &mut self.lib_cache,
@@ -81,12 +81,9 @@ impl BackendCoordinator {
                             .send(UiUpdate::Toast(format!("Keyring error: {e}")))
                             .await;
                     } else {
-                        let (st, sf) = probe_auth_status(
-                            amp,
-                            &self.config.device_id,
-                            self.wrapper_state.is_authenticated_online(),
-                        )
-                        .await;
+                        let (st, sf) =
+                            probe_auth_status(amp, &self.config.device_id, self.access.available())
+                                .await;
                         if let Some(s) = sf {
                             self.storefront = s;
                         }
@@ -98,7 +95,7 @@ impl BackendCoordinator {
                             &self.config,
                             amp,
                             &self.storefront,
-                            !self.wrapper_state.is_authenticated_online(),
+                            !self.access.available(),
                             &mut self.library_signed_in,
                             self.active_library_tab,
                             &mut self.lib_cache,
@@ -138,12 +135,9 @@ impl BackendCoordinator {
                             .send(UiUpdate::Toast(format!("Keyring error: {e}")))
                             .await;
                     } else {
-                        let (st, sf) = probe_auth_status(
-                            amp,
-                            &self.config.device_id,
-                            self.wrapper_state.is_authenticated_online(),
-                        )
-                        .await;
+                        let (st, sf) =
+                            probe_auth_status(amp, &self.config.device_id, self.access.available())
+                                .await;
                         if let Some(s) = sf {
                             self.storefront = s;
                         }
@@ -155,7 +149,7 @@ impl BackendCoordinator {
                             &self.config,
                             amp,
                             &self.storefront,
-                            !self.wrapper_state.is_authenticated_online(),
+                            !self.access.available(),
                             &mut self.library_signed_in,
                             self.active_library_tab,
                             &mut self.lib_cache,
@@ -197,27 +191,23 @@ impl BackendCoordinator {
             let (health, session_restored) = probe_wrapper_health_with_restore(
                 self.http_client.as_ref(),
                 &url,
-                &mut self.wrapper_client,
+                &mut self.access.client,
                 true,
             )
             .await;
-            self.wrapper_state = health.state;
+            self.access.state = health.state;
             self.active_challenge_id = health.challenge_id.clone();
             let _ = self.ui_tx.send(UiUpdate::WrapperHealth(health)).await;
             if let Some(amp) = self.amp_client.as_ref() {
                 sync_wrapper_credentials_if_needed(
                     amp,
-                    self.wrapper_client.as_ref(),
-                    self.wrapper_state.is_authenticated_online(),
+                    self.access.client.as_ref(),
+                    self.access.available(),
                     session_restored,
                 )
                 .await;
-                let (auth_st, detected_sf) = probe_auth_status(
-                    amp,
-                    &self.config.device_id,
-                    self.wrapper_state.is_authenticated_online(),
-                )
-                .await;
+                let (auth_st, detected_sf) =
+                    probe_auth_status(amp, &self.config.device_id, self.access.available()).await;
                 if let Some(sf) = detected_sf {
                     self.storefront = sf;
                 }
@@ -229,7 +219,7 @@ impl BackendCoordinator {
                     &self.config,
                     amp,
                     &self.storefront,
-                    !self.wrapper_state.is_authenticated_online(),
+                    !self.access.available(),
                     &mut self.library_signed_in,
                     self.active_library_tab,
                     &mut self.lib_cache,
@@ -256,29 +246,25 @@ impl BackendCoordinator {
             let (health, session_restored) = probe_wrapper_health_with_restore(
                 self.http_client.as_ref(),
                 &url,
-                &mut self.wrapper_client,
+                &mut self.access.client,
                 true,
             )
             .await;
             let restored_state = health.state;
             let restored_detail = health.detail.clone();
-            self.wrapper_state = restored_state;
+            self.access.state = restored_state;
             self.active_challenge_id = health.challenge_id.clone();
             let _ = self.ui_tx.send(UiUpdate::WrapperHealth(health)).await;
             if let Some(amp) = self.amp_client.as_ref() {
                 sync_wrapper_credentials_if_needed(
                     amp,
-                    self.wrapper_client.as_ref(),
-                    self.wrapper_state.is_authenticated_online(),
-                    session_restored || self.wrapper_state.is_authenticated_online(),
+                    self.access.client.as_ref(),
+                    self.access.available(),
+                    session_restored || self.access.available(),
                 )
                 .await;
-                let (auth_st, detected_sf) = probe_auth_status(
-                    amp,
-                    &self.config.device_id,
-                    self.wrapper_state.is_authenticated_online(),
-                )
-                .await;
+                let (auth_st, detected_sf) =
+                    probe_auth_status(amp, &self.config.device_id, self.access.available()).await;
                 if let Some(sf) = detected_sf {
                     self.storefront = sf;
                 }
@@ -290,7 +276,7 @@ impl BackendCoordinator {
                     &self.config,
                     amp,
                     &self.storefront,
-                    !self.wrapper_state.is_authenticated_online(),
+                    !self.access.available(),
                     &mut self.library_signed_in,
                     self.active_library_tab,
                     &mut self.lib_cache,
@@ -331,10 +317,10 @@ impl BackendCoordinator {
                 if let Some(http) = self.http_client.as_ref()
                     && let Ok(c) = WrapperClient::new(&canonical, http.clone())
                 {
-                    self.wrapper_client = Some(c);
+                    self.access.client = Some(c);
                 }
             }
-            if let Some(client) = self.wrapper_client.as_ref() {
+            if let Some(client) = self.access.client.as_ref() {
                 let _ = self
                     .ui_tx
                     .send(UiUpdate::Status("Signing in to Wrapper v2…".to_string()))
@@ -346,24 +332,24 @@ impl BackendCoordinator {
                         let (health, _) = probe_wrapper_health_with_restore(
                             self.http_client.as_ref(),
                             &self.config.wrapper_url,
-                            &mut self.wrapper_client,
+                            &mut self.access.client,
                             false,
                         )
                         .await;
-                        self.wrapper_state = health.state;
+                        self.access.state = health.state;
                         let _ = self.ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                         if let Some(amp) = self.amp_client.as_ref() {
                             sync_wrapper_credentials_if_needed(
                                 amp,
-                                self.wrapper_client.as_ref(),
-                                self.wrapper_state.is_authenticated_online(),
+                                self.access.client.as_ref(),
+                                self.access.available(),
                                 true,
                             )
                             .await;
                             let (auth_st, detected_sf) = probe_auth_status(
                                 amp,
                                 &self.config.device_id,
-                                self.wrapper_state.is_authenticated_online(),
+                                self.access.available(),
                             )
                             .await;
                             if let Some(sf) = detected_sf {
@@ -377,7 +363,7 @@ impl BackendCoordinator {
                                 &self.config,
                                 amp,
                                 &self.storefront,
-                                !self.wrapper_state.is_authenticated_online(),
+                                !self.access.available(),
                                 &mut self.library_signed_in,
                                 self.active_library_tab,
                                 &mut self.lib_cache,
@@ -395,7 +381,7 @@ impl BackendCoordinator {
                     Ok(LoginOutcome::TwoFactorRequired(handle)) => {
                         self.active_challenge_id = Some(handle.challenge_id.clone());
                         self.active_2fa_handle = Some(handle);
-                        self.wrapper_state = WrapperHealthState::Unauthenticated;
+                        self.access.state = WrapperHealthState::Unauthenticated;
                         let health = WrapperHealth {
                             url: self.config.wrapper_url.clone(),
                             state: WrapperHealthState::Unauthenticated,
@@ -417,11 +403,11 @@ impl BackendCoordinator {
                         let (health, _) = probe_wrapper_health_with_restore(
                             self.http_client.as_ref(),
                             &self.config.wrapper_url,
-                            &mut self.wrapper_client,
+                            &mut self.access.client,
                             false,
                         )
                         .await;
-                        self.wrapper_state = health.state;
+                        self.access.state = health.state;
                         let _ = self.ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                         let _ = self
                             .ui_tx
@@ -447,7 +433,7 @@ impl BackendCoordinator {
         {
             let submit_res = if let Some(handle) = self.active_2fa_handle.take() {
                 handle.submit_code(&code).await
-            } else if let Some(client) = self.wrapper_client.as_ref() {
+            } else if let Some(client) = self.access.client.as_ref() {
                 let ch_id = self.active_challenge_id.clone().unwrap_or_default();
                 client.submit_challenge(&ch_id, &code).await
             } else {
@@ -458,27 +444,24 @@ impl BackendCoordinator {
                     let (health, _) = probe_wrapper_health_with_restore(
                         self.http_client.as_ref(),
                         &self.config.wrapper_url,
-                        &mut self.wrapper_client,
+                        &mut self.access.client,
                         false,
                     )
                     .await;
-                    self.wrapper_state = health.state;
+                    self.access.state = health.state;
                     self.active_challenge_id = health.challenge_id.clone();
                     let _ = self.ui_tx.send(UiUpdate::WrapperHealth(health)).await;
                     if let Some(amp) = self.amp_client.as_ref() {
                         sync_wrapper_credentials_if_needed(
                             amp,
-                            self.wrapper_client.as_ref(),
-                            self.wrapper_state.is_authenticated_online(),
+                            self.access.client.as_ref(),
+                            self.access.available(),
                             true,
                         )
                         .await;
-                        let (auth_st, detected_sf) = probe_auth_status(
-                            amp,
-                            &self.config.device_id,
-                            self.wrapper_state.is_authenticated_online(),
-                        )
-                        .await;
+                        let (auth_st, detected_sf) =
+                            probe_auth_status(amp, &self.config.device_id, self.access.available())
+                                .await;
                         if let Some(sf) = detected_sf {
                             self.storefront = sf;
                         }
@@ -490,7 +473,7 @@ impl BackendCoordinator {
                             &self.config,
                             amp,
                             &self.storefront,
-                            !self.wrapper_state.is_authenticated_online(),
+                            !self.access.available(),
                             &mut self.library_signed_in,
                             self.active_library_tab,
                             &mut self.lib_cache,
@@ -524,18 +507,18 @@ impl BackendCoordinator {
         {
             if let Some(handle) = self.active_2fa_handle.take() {
                 let _ = handle.cancel().await;
-            } else if let Some(client) = self.wrapper_client.as_ref() {
+            } else if let Some(client) = self.access.client.as_ref() {
                 let ch_id = self.active_challenge_id.take().unwrap_or_default();
                 let _ = client.submit_challenge(&ch_id, "").await;
             }
             let (health, _) = probe_wrapper_health_with_restore(
                 self.http_client.as_ref(),
                 &self.config.wrapper_url,
-                &mut self.wrapper_client,
+                &mut self.access.client,
                 false,
             )
             .await;
-            self.wrapper_state = health.state;
+            self.access.state = health.state;
             self.active_challenge_id = health.challenge_id.clone();
             let _ = self.ui_tx.send(UiUpdate::WrapperHealth(health)).await;
             let _ = self
@@ -551,27 +534,23 @@ impl BackendCoordinator {
             let (health, session_restored) = probe_wrapper_health_with_restore(
                 self.http_client.as_ref(),
                 &self.config.wrapper_url,
-                &mut self.wrapper_client,
+                &mut self.access.client,
                 true,
             )
             .await;
-            self.wrapper_state = health.state;
+            self.access.state = health.state;
             self.active_challenge_id = health.challenge_id.clone();
             let _ = self.ui_tx.send(UiUpdate::WrapperHealth(health)).await;
             if let Some(amp) = self.amp_client.as_ref() {
                 sync_wrapper_credentials_if_needed(
                     amp,
-                    self.wrapper_client.as_ref(),
-                    self.wrapper_state.is_authenticated_online(),
+                    self.access.client.as_ref(),
+                    self.access.available(),
                     session_restored,
                 )
                 .await;
-                let (st, sf) = probe_auth_status(
-                    amp,
-                    &self.config.device_id,
-                    self.wrapper_state.is_authenticated_online(),
-                )
-                .await;
+                let (st, sf) =
+                    probe_auth_status(amp, &self.config.device_id, self.access.available()).await;
                 if let Some(s) = sf {
                     self.storefront = s;
                 }
@@ -583,7 +562,7 @@ impl BackendCoordinator {
                     &self.config,
                     amp,
                     &self.storefront,
-                    !self.wrapper_state.is_authenticated_online(),
+                    !self.access.available(),
                     &mut self.library_signed_in,
                     self.active_library_tab,
                     &mut self.lib_cache,
@@ -698,12 +677,8 @@ impl BackendCoordinator {
         let _ = self.ui_tx.send(UiUpdate::DeviceId(next_id)).await;
         #[cfg(feature = "online")]
         if let Some(amp) = self.amp_client.as_ref() {
-            let (st, _) = probe_auth_status(
-                amp,
-                &self.config.device_id,
-                self.wrapper_state.is_authenticated_online(),
-            )
-            .await;
+            let (st, _) =
+                probe_auth_status(amp, &self.config.device_id, self.access.available()).await;
             let _ = self.ui_tx.send(UiUpdate::AuthStatus(st)).await;
         }
     }

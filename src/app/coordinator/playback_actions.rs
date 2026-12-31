@@ -143,15 +143,12 @@ impl BackendCoordinator {
                             self.volume,
                             Arc::clone(&self.engine),
                             &mut self.active_ctrl,
-                            &mut self.current_online_plan,
                             &mut self.prefetch_task,
                             &self.storefront,
                             self.amp_client.as_ref(),
                             self.http_client.as_ref(),
-                            &self.config.wrapper_url,
-                            &mut self.wrapper_client,
-                            self.prefetch_coord.as_ref(),
-                            &mut self.wrapper_state,
+                            &self.config,
+                            &mut self.access,
                             &self.queue_engine,
                             self.cache_store.as_ref(),
                             &self.ui_tx,
@@ -185,7 +182,8 @@ impl BackendCoordinator {
                 let handled_online_seek = if self.active_ctrl.is_some()
                     && let Some(track) = self.queue_engine.current_track().cloned()
                     && self
-                        .current_online_plan
+                        .access
+                        .current
                         .as_ref()
                         .is_some_and(|(id, _)| id == &track.id)
                 {
@@ -200,15 +198,12 @@ impl BackendCoordinator {
                         self.volume,
                         Arc::clone(&self.engine),
                         &mut self.active_ctrl,
-                        &mut self.current_online_plan,
                         &mut self.prefetch_task,
                         &self.storefront,
                         self.amp_client.as_ref(),
                         self.http_client.as_ref(),
-                        &self.config.wrapper_url,
-                        &mut self.wrapper_client,
-                        self.prefetch_coord.as_ref(),
-                        &mut self.wrapper_state,
+                        &self.config,
+                        &mut self.access,
                         &self.queue_engine,
                         self.cache_store.as_ref(),
                         &self.ui_tx,
@@ -308,15 +303,12 @@ impl BackendCoordinator {
                                 self.volume,
                                 Arc::clone(&self.engine),
                                 &mut self.active_ctrl,
-                                &mut self.current_online_plan,
                                 &mut self.prefetch_task,
                                 &self.storefront,
                                 self.amp_client.as_ref(),
                                 self.http_client.as_ref(),
-                                &self.config.wrapper_url,
-                                &mut self.wrapper_client,
-                                self.prefetch_coord.as_ref(),
-                                &mut self.wrapper_state,
+                                &self.config,
+                                &mut self.access,
                                 &self.queue_engine,
                                 self.cache_store.as_ref(),
                                 &self.ui_tx,
@@ -470,15 +462,12 @@ impl BackendCoordinator {
                                 self.volume,
                                 Arc::clone(&self.engine),
                                 &mut self.active_ctrl,
-                                &mut self.current_online_plan,
                                 &mut self.prefetch_task,
                                 &self.storefront,
                                 self.amp_client.as_ref(),
                                 self.http_client.as_ref(),
-                                &self.config.wrapper_url,
-                                &mut self.wrapper_client,
-                                self.prefetch_coord.as_ref(),
-                                &mut self.wrapper_state,
+                                &self.config,
+                                &mut self.access,
                                 &self.queue_engine,
                                 self.cache_store.as_ref(),
                                 &self.ui_tx,
@@ -626,15 +615,12 @@ impl BackendCoordinator {
                                             self.volume,
                                             Arc::clone(&self.engine),
                                             &mut self.active_ctrl,
-                                            &mut self.current_online_plan,
                                             &mut self.prefetch_task,
                                             &self.storefront,
                                             self.amp_client.as_ref(),
                                             self.http_client.as_ref(),
-                                            &self.config.wrapper_url,
-                                            &mut self.wrapper_client,
-                                            self.prefetch_coord.as_ref(),
-                                            &mut self.wrapper_state,
+                                            &self.config,
+                                            &mut self.access,
                                             &self.queue_engine,
                                             self.cache_store.as_ref(),
                                             &self.ui_tx,
@@ -844,15 +830,12 @@ impl BackendCoordinator {
                                     self.volume,
                                     Arc::clone(&self.engine),
                                     &mut self.active_ctrl,
-                                    &mut self.current_online_plan,
                                     &mut self.prefetch_task,
                                     &self.storefront,
                                     self.amp_client.as_ref(),
                                     self.http_client.as_ref(),
-                                    &self.config.wrapper_url,
-                                    &mut self.wrapper_client,
-                                    self.prefetch_coord.as_ref(),
-                                    &mut self.wrapper_state,
+                                    &self.config,
+                                    &mut self.access,
                                     &self.queue_engine,
                                     self.cache_store.as_ref(),
                                     &self.ui_tx,
@@ -868,18 +851,8 @@ impl BackendCoordinator {
                     Ok(TrackEndReason::Cancelled) => {}
                     Err(err) => {
                         #[cfg(feature = "online")]
-                        if let Some(prefetch) = self.prefetch_coord.as_ref()
-                            && let Some(track) = self.queue_engine.current_track()
-                        {
-                            prefetch.invalidate_plan(&track.id).await;
-                            prefetch.invalidate_temari(&track.id).await;
-                            if self
-                                .current_online_plan
-                                .as_ref()
-                                .is_some_and(|(id, _)| id == &track.id)
-                            {
-                                self.current_online_plan = None;
-                            }
+                        if let Some(track) = self.queue_engine.current_track() {
+                            self.access.invalidate_current(&track.id).await;
                         }
                         self.engine.snapshot_sender().send_modify(|s| {
                             s.state = PlaybackState::Error(err.clone());
@@ -948,15 +921,12 @@ impl BackendCoordinator {
                     self.volume,
                     Arc::clone(&self.engine),
                     &mut self.active_ctrl,
-                    &mut self.current_online_plan,
                     &mut self.prefetch_task,
                     &self.storefront,
                     self.amp_client.as_ref(),
                     self.http_client.as_ref(),
-                    &self.config.wrapper_url,
-                    &mut self.wrapper_client,
-                    self.prefetch_coord.as_ref(),
-                    &mut self.wrapper_state,
+                    &self.config,
+                    &mut self.access,
                     &self.queue_engine,
                     self.cache_store.as_ref(),
                     &self.ui_tx,
@@ -1011,15 +981,12 @@ impl BackendCoordinator {
                     self.volume,
                     Arc::clone(&self.engine),
                     &mut self.active_ctrl,
-                    &mut self.current_online_plan,
                     &mut self.prefetch_task,
                     &self.storefront,
                     self.amp_client.as_ref(),
                     self.http_client.as_ref(),
-                    &self.config.wrapper_url,
-                    &mut self.wrapper_client,
-                    self.prefetch_coord.as_ref(),
-                    &mut self.wrapper_state,
+                    &self.config,
+                    &mut self.access,
                     &self.queue_engine,
                     self.cache_store.as_ref(),
                     &self.ui_tx,
@@ -1158,15 +1125,12 @@ impl BackendCoordinator {
                 self.volume,
                 Arc::clone(&self.engine),
                 &mut self.active_ctrl,
-                &mut self.current_online_plan,
                 &mut self.prefetch_task,
                 &self.storefront,
                 self.amp_client.as_ref(),
                 self.http_client.as_ref(),
-                &self.config.wrapper_url,
-                &mut self.wrapper_client,
-                self.prefetch_coord.as_ref(),
-                &mut self.wrapper_state,
+                &self.config,
+                &mut self.access,
                 &self.queue_engine,
                 self.cache_store.as_ref(),
                 &self.ui_tx,
@@ -1425,15 +1389,12 @@ impl BackendCoordinator {
                     self.volume,
                     Arc::clone(&self.engine),
                     &mut self.active_ctrl,
-                    &mut self.current_online_plan,
                     &mut self.prefetch_task,
                     &self.storefront,
                     self.amp_client.as_ref(),
                     self.http_client.as_ref(),
-                    &self.config.wrapper_url,
-                    &mut self.wrapper_client,
-                    self.prefetch_coord.as_ref(),
-                    &mut self.wrapper_state,
+                    &self.config,
+                    &mut self.access,
                     &self.queue_engine,
                     self.cache_store.as_ref(),
                     &self.ui_tx,
@@ -1489,15 +1450,12 @@ impl BackendCoordinator {
                             self.volume,
                             Arc::clone(&self.engine),
                             &mut self.active_ctrl,
-                            &mut self.current_online_plan,
                             &mut self.prefetch_task,
                             &self.storefront,
                             self.amp_client.as_ref(),
                             self.http_client.as_ref(),
-                            &self.config.wrapper_url,
-                            &mut self.wrapper_client,
-                            self.prefetch_coord.as_ref(),
-                            &mut self.wrapper_state,
+                            &self.config,
+                            &mut self.access,
                             &self.queue_engine,
                             self.cache_store.as_ref(),
                             &self.ui_tx,
@@ -1610,15 +1568,12 @@ impl BackendCoordinator {
                     self.volume,
                     Arc::clone(&self.engine),
                     &mut self.active_ctrl,
-                    &mut self.current_online_plan,
                     &mut self.prefetch_task,
                     &self.storefront,
                     self.amp_client.as_ref(),
                     self.http_client.as_ref(),
-                    &self.config.wrapper_url,
-                    &mut self.wrapper_client,
-                    self.prefetch_coord.as_ref(),
-                    &mut self.wrapper_state,
+                    &self.config,
+                    &mut self.access,
                     &self.queue_engine,
                     self.cache_store.as_ref(),
                     &self.ui_tx,
@@ -1699,15 +1654,12 @@ impl BackendCoordinator {
                     self.volume,
                     Arc::clone(&self.engine),
                     &mut self.active_ctrl,
-                    &mut self.current_online_plan,
                     &mut self.prefetch_task,
                     &self.storefront,
                     self.amp_client.as_ref(),
                     self.http_client.as_ref(),
-                    &self.config.wrapper_url,
-                    &mut self.wrapper_client,
-                    self.prefetch_coord.as_ref(),
-                    &mut self.wrapper_state,
+                    &self.config,
+                    &mut self.access,
                     &self.queue_engine,
                     self.cache_store.as_ref(),
                     &self.ui_tx,
@@ -1757,7 +1709,7 @@ impl BackendCoordinator {
                 clock_position_ms(self.engine.clock_reader().as_ref()),
                 track.duration_ms,
             );
-            if let Some((id, plan)) = self.current_online_plan.as_ref()
+            if let Some((id, plan)) = self.access.current.as_ref()
                 && id == &track.id
             {
                 let switching_state = build_track_quality_state(&track.id, plan, Some(tier), true);
@@ -1767,7 +1719,7 @@ impl BackendCoordinator {
                     .await;
             }
             // 仅临时切换当前曲目流，绝不修改全局 config.audio_quality_priority
-            self.current_online_plan = None;
+            self.access.current = None;
             self.active_session_id = self.active_session_id.wrapping_add(1);
             let was_paused = matches!(snap.state, PlaybackState::Paused);
             start_track_session_with_quality(
@@ -1782,15 +1734,12 @@ impl BackendCoordinator {
                 was_paused,
                 Arc::clone(&self.engine),
                 &mut self.active_ctrl,
-                &mut self.current_online_plan,
                 &mut self.prefetch_task,
                 &self.storefront,
                 self.amp_client.as_ref(),
                 self.http_client.as_ref(),
-                &self.config.wrapper_url,
-                &mut self.wrapper_client,
-                self.prefetch_coord.as_ref(),
-                &mut self.wrapper_state,
+                &self.config,
+                &mut self.access,
                 &self.queue_engine,
                 self.cache_store.as_ref(),
                 &self.ui_tx,

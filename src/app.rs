@@ -19,15 +19,13 @@ use am_api::auth::{
     parse_media_user_token_from_netscape_cookies, validate_media_user_token,
 };
 #[cfg(feature = "online")]
-use am_api::stream::{
-    PrefetchCoordinator, ResolvedOnlineTrackPlan, resolve_online_track_plan_with_priority,
-};
-#[cfg(feature = "online")]
-use am_api::wrapper::{LoginOutcome, TwoFactorChallengeHandle, WrapperClient, WrapperPriority};
+use am_api::wrapper::{LoginOutcome, TwoFactorChallengeHandle, WrapperClient};
 use am_audio::{
     AudioDecoder, DecoderTrackSource, FfmpegDecoder, InteractiveTrackControl, LocalPlaybackEngine,
     TrackEndReason,
 };
+#[cfg(feature = "online")]
+use am_core::backend::{ResolvePurpose, TrackRequest};
 use am_core::{
     AudioClockReader, HesperConfig, OutputRouteMode, PlaybackCommand, PlaybackError, PlaybackEvent,
     PlaybackQueueEngine, PlaybackSession, PlaybackState, QueueAdvance, QueueSource,
@@ -73,7 +71,7 @@ use artwork::ThumbnailInstallPacer;
 use artwork::{ArtworkSources, spawn_artwork_task, spawn_artwork_thumbnail_task};
 #[cfg(feature = "online")]
 use auth_wrapper::{
-    handle_auth_state_update, probe_auth_status, probe_wrapper_health_with_restore,
+    PlaybackAccess, handle_auth_state_update, probe_auth_status, probe_wrapper_health_with_restore,
     sync_wrapper_credentials_if_needed,
 };
 use cache::push_cache_summary;

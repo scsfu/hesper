@@ -56,7 +56,7 @@ impl BackendCoordinator {
                             &self.config,
                             amp,
                             &self.storefront,
-                            !self.wrapper_state.is_authenticated_online(),
+                            !self.access.available(),
                             &mut self.library_signed_in,
                             self.active_library_tab,
                             &mut self.lib_cache,
@@ -118,7 +118,7 @@ impl BackendCoordinator {
                             &self.config,
                             amp,
                             &self.storefront,
-                            !self.wrapper_state.is_authenticated_online(),
+                            !self.access.available(),
                             &mut self.library_signed_in,
                             self.active_library_tab,
                             &mut self.lib_cache,
@@ -329,7 +329,7 @@ impl BackendCoordinator {
                                 &self.config,
                                 amp,
                                 &self.storefront,
-                                !self.wrapper_state.is_authenticated_online(),
+                                !self.access.available(),
                                 &mut self.library_signed_in,
                                 self.active_library_tab,
                                 &mut self.lib_cache,
@@ -356,7 +356,7 @@ impl BackendCoordinator {
         if self.library_signed_in
             && let Some(amp) = self.amp_client.as_ref()
         {
-            let preview_mode = !self.wrapper_state.is_authenticated_online();
+            let preview_mode = !self.access.available();
             match mut_ev {
                 LibraryMutationEvent::AddedTrackToLibrary
                 | LibraryMutationEvent::RemovedTrackFromLibrary { .. }
@@ -447,12 +447,8 @@ impl BackendCoordinator {
         #[cfg(feature = "online")]
         if let Some(amp) = self.amp_client.as_ref() {
             if !self.library_signed_in {
-                let (auth_st, detected_sf) = probe_auth_status(
-                    amp,
-                    &self.config.device_id,
-                    self.wrapper_state.is_authenticated_online(),
-                )
-                .await;
+                let (auth_st, detected_sf) =
+                    probe_auth_status(amp, &self.config.device_id, self.access.available()).await;
                 if let Some(sf) = detected_sf {
                     self.storefront = sf;
                 }
@@ -464,7 +460,7 @@ impl BackendCoordinator {
                     &self.config,
                     amp,
                     &self.storefront,
-                    !self.wrapper_state.is_authenticated_online(),
+                    !self.access.available(),
                     &mut self.library_signed_in,
                     self.active_library_tab,
                     &mut self.lib_cache,
@@ -477,7 +473,7 @@ impl BackendCoordinator {
                 spawn_library_prefetch_all(
                     amp,
                     &self.storefront,
-                    !self.wrapper_state.is_authenticated_online(),
+                    !self.access.available(),
                     &mut self.lib_cache.pages,
                     &self.lib_fetch_tx,
                 );
@@ -491,12 +487,8 @@ impl BackendCoordinator {
             self.active_library_tab = tab;
             let tab_idx = library_tab_index(tab);
             if !self.library_signed_in {
-                let (auth_st, detected_sf) = probe_auth_status(
-                    amp,
-                    &self.config.device_id,
-                    self.wrapper_state.is_authenticated_online(),
-                )
-                .await;
+                let (auth_st, detected_sf) =
+                    probe_auth_status(amp, &self.config.device_id, self.access.available()).await;
                 if let Some(sf) = detected_sf {
                     self.storefront = sf;
                 }
@@ -508,7 +500,7 @@ impl BackendCoordinator {
                     &self.config,
                     amp,
                     &self.storefront,
-                    !self.wrapper_state.is_authenticated_online(),
+                    !self.access.available(),
                     &mut self.library_signed_in,
                     self.active_library_tab,
                     &mut self.lib_cache,
@@ -529,7 +521,7 @@ impl BackendCoordinator {
                     tab,
                     0,
                     true,
-                    !self.wrapper_state.is_authenticated_online(),
+                    !self.access.available(),
                     &mut self.lib_cache.pages[tab_idx],
                     &self.lib_fetch_tx,
                 );
@@ -545,7 +537,7 @@ impl BackendCoordinator {
                             tab,
                             0,
                             true,
-                            !self.wrapper_state.is_authenticated_online(),
+                            !self.access.available(),
                             &mut self.lib_cache.pages[tab_idx],
                             &self.lib_fetch_tx,
                         );
@@ -557,7 +549,7 @@ impl BackendCoordinator {
                         tab,
                         0,
                         true,
-                        !self.wrapper_state.is_authenticated_online(),
+                        !self.access.available(),
                         &mut self.lib_cache.pages[tab_idx],
                         &self.lib_fetch_tx,
                     );
@@ -595,7 +587,7 @@ impl BackendCoordinator {
                     tab,
                     offset,
                     reset,
-                    !self.wrapper_state.is_authenticated_online(),
+                    !self.access.available(),
                     state,
                     &self.lib_fetch_tx,
                 );
@@ -619,7 +611,7 @@ impl BackendCoordinator {
             let cached = self.search_song_cache.get(&item.id).cloned();
             match cached {
                 Some(mut q) => {
-                    if !self.wrapper_state.is_authenticated_online()
+                    if !self.access.available()
                         && q.preview_url.is_none()
                         && let Some(amp) = self.amp_client.as_ref()
                         && let Ok(full_song) = amp.fetch_catalog_song(&self.storefront, &q.id).await
@@ -685,15 +677,12 @@ impl BackendCoordinator {
                     self.volume,
                     Arc::clone(&self.engine),
                     &mut self.active_ctrl,
-                    &mut self.current_online_plan,
                     &mut self.prefetch_task,
                     &self.storefront,
                     self.amp_client.as_ref(),
                     self.http_client.as_ref(),
-                    &self.config.wrapper_url,
-                    &mut self.wrapper_client,
-                    self.prefetch_coord.as_ref(),
-                    &mut self.wrapper_state,
+                    &self.config,
+                    &mut self.access,
                     &self.queue_engine,
                     self.cache_store.as_ref(),
                     &self.ui_tx,
@@ -1202,15 +1191,12 @@ impl BackendCoordinator {
                     self.volume,
                     Arc::clone(&self.engine),
                     &mut self.active_ctrl,
-                    &mut self.current_online_plan,
                     &mut self.prefetch_task,
                     &self.storefront,
                     self.amp_client.as_ref(),
                     self.http_client.as_ref(),
-                    &self.config.wrapper_url,
-                    &mut self.wrapper_client,
-                    self.prefetch_coord.as_ref(),
-                    &mut self.wrapper_state,
+                    &self.config,
+                    &mut self.access,
                     &self.queue_engine,
                     self.cache_store.as_ref(),
                     &self.ui_tx,

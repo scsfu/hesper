@@ -2,6 +2,7 @@
 
 pub mod amp;
 pub mod auth;
+pub mod backend;
 pub mod decrypt;
 pub mod editorial_video;
 pub mod motion;

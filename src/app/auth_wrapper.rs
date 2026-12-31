@@ -601,3 +601,148 @@ pub(super) async fn probe_wrapper_health_with_timeouts(
         ),
     }
 }
+
+/// Bind the active plan and speculative cache to one client and login.
+pub(super) struct PlaybackAccess {
+    pub state: WrapperHealthState,
+    pub client: Option<WrapperClient>,
+    pub current: Option<(String, Arc<am_core::backend::PlaybackPlan>)>,
+    bound: Option<Arc<am_api::backend::WrapperBackend<KeyringStore>>>,
+}
+
+impl PlaybackAccess {
+    pub fn new(state: WrapperHealthState, client: Option<WrapperClient>) -> Self {
+        Self {
+            state,
+            client,
+            current: None,
+            bound: None,
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        self.state.is_authenticated_online()
+    }
+
+    pub fn backend(
+        &mut self,
+        http: Option<&HttpClient>,
+        amp: Option<&Arc<AmpClient<KeyringStore>>>,
+    ) -> Option<Arc<dyn am_core::PlaybackBackend>> {
+        if !self.available() {
+            self.current = None;
+            self.bound = None;
+            return None;
+        }
+        let client = self.client.as_ref()?;
+        let amp = amp?;
+        if let Some(backend) = &self.bound
+            && backend.matches_session(client, amp)
+        {
+            return Some(backend.clone());
+        }
+        self.current = None;
+        let backend = Arc::new(am_api::backend::WrapperBackend::new(
+            http?.clone(),
+            amp.clone(),
+            client.clone(),
+        ));
+        self.bound = Some(backend.clone());
+        Some(backend)
+    }
+
+    pub async fn invalidate_current(&mut self, track_id: &str) {
+        if let Some((id, plan)) = &self.current
+            && id == track_id
+        {
+            if let Some(backend) = &self.bound {
+                am_core::PlaybackBackend::invalidate(backend.as_ref(), &plan.id).await;
+            }
+            self.current = None;
+        }
+    }
+
+    pub async fn reconnect(
+        &mut self,
+        http: Option<&HttpClient>,
+        amp: Option<&Arc<AmpClient<KeyringStore>>>,
+        config: &HesperConfig,
+        ui: &async_channel::Sender<UiUpdate>,
+    ) {
+        if !matches!(
+            self.state,
+            WrapperHealthState::Error | WrapperHealthState::Offline
+        ) {
+            return;
+        }
+        let (health, restored) =
+            probe_wrapper_health_with_restore(http, &config.wrapper_url, &mut self.client, true)
+                .await;
+        self.state = health.state;
+        let _ = ui.send(UiUpdate::WrapperHealth(health)).await;
+        if self.available()
+            && let Some(amp) = amp
+        {
+            sync_wrapper_credentials_if_needed(amp, self.client.as_ref(), true, restored).await;
+        }
+    }
+
+    pub async fn session_error(
+        &mut self,
+        err: &am_core::backend::BackendError,
+        config: &HesperConfig,
+        ui: &async_channel::Sender<UiUpdate>,
+    ) -> Option<&'static str> {
+        use am_core::backend::BackendError;
+        let (state, detail, message) = match err {
+            BackendError::SignedOut => (
+                WrapperHealthState::Unauthenticated,
+                "Online — Not signed in",
+                "Wrapper v2 not signed in — please sign in under Account & Wrapper",
+            ),
+            BackendError::SessionExpired => (
+                WrapperHealthState::SessionExpired,
+                "Online — Session expired",
+                "Wrapper v2 session expired — please sign in again under Account & Wrapper",
+            ),
+            BackendError::Playback(_) => return None,
+        };
+        self.state = state;
+        self.current = None;
+        self.bound = None;
+        let _ = ui
+            .send(UiUpdate::WrapperHealth(WrapperHealth {
+                url: config.wrapper_url.clone(),
+                state,
+                session_authenticated: false,
+                detail: detail.to_owned(),
+                ..Default::default()
+            }))
+            .await;
+        Some(message)
+    }
+
+    pub fn missing_preview(&self) -> String {
+        self.state.no_preview_url_toast().to_owned()
+    }
+
+    pub async fn announce_preview(&self, title: &str, ui: &async_channel::Sender<UiUpdate>) {
+        let hint = if self.state.is_reachable_unauthenticated() {
+            "sign in to Wrapper v2 under Account & Wrapper for full lossless"
+        } else {
+            "start Wrapper v2 on 127.0.0.1 for full lossless"
+        };
+        let _ = ui
+            .send(UiUpdate::Status(format!(
+                "Preview mode: \"{title}\" ({hint})"
+            )))
+            .await;
+        if !self.available() {
+            let _ = ui
+                .send(UiUpdate::Toast(
+                    self.state.preview_playback_toast().to_string(),
+                ))
+                .await;
+        }
+    }
+}
