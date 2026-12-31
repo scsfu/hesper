@@ -348,6 +348,7 @@ mod tests {
                 let path = target.split('?').next().unwrap();
                 let body = match path {
                     "/v1/catalog/us/artists/123" => {
+                        assert!(target.contains("artistBio,hero,keyColor"));
                         r#"{"data":[{"id":"123","views":{"latest-release":{"data":[{"id":"42","attributes":{"name":"Latest"}}]}}}]}"#
                     }
                     "/v1/catalog/us/artists/123/view/top-songs" => r#"{"data":[]}"#,

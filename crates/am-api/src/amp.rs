@@ -151,7 +151,7 @@ pub struct ArtistDetail {
     pub motion_artwork_url: Option<String>,
     pub logo_url: Option<String>,
     pub avatar_only: bool,
-    /// 海报与所选视频预览帧分别提供竖向焦点（千分比 `0..=1000`），缺省时各自居中。
+    /// 保留原图与预览帧焦点元数据（千分比 `0..=1000`）。桌面宽幅 Hero 统一顶对齐。
     pub artwork_focal_y_permille: Option<u16>,
     pub motion_focal_y_permille: Option<u16>,
     pub biography: Option<String>,
@@ -1423,7 +1423,7 @@ impl<S: SecretStorage> AmpClient<S> {
     fn catalog_artist_detail_url(&self, sf: &str, id: &str) -> String {
         let lang = amp_locale_tag();
         format!(
-            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,editorialVideo,artistBio&l={lang}&platform=web",
+            "{}/v1/catalog/{sf}/artists/{id}?views=latest-release,top-songs,full-albums,singles,appears-on-albums&include[songs]=artists,albums&limit[views]=12&extend=extendedAssetUrls,editorialArtwork,editorialVideo,artistBio,hero,keyColor&l={lang}&platform=web",
             self.base_url
         )
     }
@@ -4473,41 +4473,37 @@ pub fn parse_catalog_artist_detail_json(
     });
     let motion_focal_y_permille = preview.and_then(extract_artwork_focal_y_permille);
     let motion_artwork_url = motion.map(|asset| asset.video_hls_url);
-    let artwork = attrs.and_then(|a| a.get("artwork"));
-    // Exclude originalFlowcaseBrick promotional tiles, even if very wide.
-    let wide = [
-        "/editorialArtwork/staticDetailHero",
-        "/editorialArtwork/subscriptionHero",
-        "/editorialArtwork/storeFlowcase",
-        "/editorialArtwork/superHeroWide",
-    ]
-    .into_iter()
-    .filter_map(|path| attrs?.pointer(path))
-    .filter(|art| artwork_obj_aspect_ratio(art).is_none_or(|ratio| ratio >= 1.35))
-    .chain(artwork.filter(|art| artwork_obj_is_wide(art)));
-    // Keep the preview and its focal point coupled to the selected video.
-    // Missing or malformed previews fall through to real static artwork.
-    let poster = preview
+    let hero = attrs.and_then(|a| a.pointer("/hero/0/content/0/artwork"));
+    let background =
+        attrs.and_then(|a| a.pointer("/editorialArtwork/centeredFullscreenBackground"));
+    let gallery = hero.filter(|art| {
+        art.get("recommendedCropCodes")
+            .and_then(Value::as_array)
+            .is_some_and(|codes| codes.iter().any(|code| code == "vf"))
+    });
+    // The selected preview owns the video crop. Promotional banners and
+    // uncropped portraits are never evidence of a desktop background.
+    let poster = [(preview, "sr"), (background, "sr"), (gallery, "vf")]
         .into_iter()
-        .map(|art| (art, 810))
-        .chain(wide.map(|art| (art, 720)))
-        .find_map(|(art, default_height)| {
-            let height = artwork_obj_aspect_ratio(art)
-                .map(|ratio| (1440.0 / ratio).round() as u32)
-                .unwrap_or(default_height);
-            let url = format_artwork_url_wh(non_empty_str(art.get("url"))?, 1440, height)?;
+        .find_map(|(art, crop)| {
+            let art = art?;
+            let url = format_artwork_url_crop(non_empty_str(art.get("url"))?, 1440, 810, crop)?;
             Some((url, extract_artwork_focal_y_permille(art)))
         });
-    let avatar_only = motion_artwork_url.is_none()
-        && poster.is_none()
-        && artwork.is_some_and(|art| non_empty_str(art.get("url")).is_some());
-    let (artwork_url, artwork_focal_y_permille) = match poster {
-        Some((url, focal)) => (Some(url), focal),
-        None => (
-            artwork.and_then(|art| format_artwork_url(non_empty_str(art.get("url"))?, 600)),
-            artwork.and_then(extract_artwork_focal_y_permille),
-        ),
-    };
+    let avatar_only = motion_artwork_url.is_none() && poster.is_none();
+    let (artwork_url, artwork_focal_y_permille) = poster
+        .map(|(url, focal)| (Some(url), focal))
+        .or_else(|| {
+            [hero, attrs.and_then(|a| a.get("artwork"))]
+                .into_iter()
+                .flatten()
+                .find_map(|art| {
+                    let url =
+                        format_artwork_url_crop(non_empty_str(art.get("url"))?, 600, 600, "sr")?;
+                    Some((Some(url), extract_artwork_focal_y_permille(art)))
+                })
+        })
+        .unwrap_or_default();
     let logo_url = attrs
         .and_then(|a| a.pointer("/editorialArtwork/musicContentColorLogoTrimmed"))
         .and_then(|logo| {
@@ -6992,7 +6988,7 @@ track_gr128.m3u8
         let mut payload = serde_json::json!({"data": [{"attributes": {
             "artwork": {"url": "https://example.com/avatar/{w}x{h}.jpg", "width": 600, "height": 600},
             "editorialArtwork": {
-                "storeFlowcase": {"url": "https://example.com/hero.jpg", "width": 2040, "height": 1170, "focalPoint": {"y": 0.31}},
+                "centeredFullscreenBackground": {"url": "https://example.com/hero.jpg", "width": 2040, "height": 1170, "focalPoint": {"y": 0.31}},
                 "musicContentColorLogoTrimmed": {
                     "url": "https://example.com/logo/{w}x{h}{c}.{f}", "width": 3000, "height": 1605
                 }
@@ -7041,19 +7037,86 @@ track_gr128.m3u8
     }
 
     #[test]
-    fn artist_promo_brick_is_not_a_detail_hero() {
-        let payload = serde_json::json!({"data": [{"id": "504189", "attributes": {
-            "artwork": {"url": "https://example.org/avatar/{w}x{h}.jpg", "width": 1719, "height": 1719},
-            "editorialArtwork": {
-                "originalFlowcaseBrick": {"url": "https://example.org/promo.jpg", "width": 1778, "height": 600}
-            }
-        }}]});
-        let artist = parse_catalog_artist_detail_json(&payload, "504189").unwrap();
-        assert!(artist.avatar_only);
+    fn artist_hero_requires_an_explicit_background_or_gallery_crop() {
+        let mut attrs = serde_json::json!({
+            "artwork": {"url": "https://example.org/avatar/{w}x{h}.jpg", "width": 4320, "height": 1080},
+            "hero": [{"content":[{"artwork":{
+                "url":"https://example.org/face/{w}x{h}{c}.{f}", "recommendedCropCodes":["va","vn"]
+            }}]}]
+        });
+        let parse = |attrs: &Value| {
+            parse_catalog_artist_detail_json(
+                &serde_json::json!({"data":[{"attributes":attrs}]}),
+                "504189",
+            )
+            .unwrap()
+        };
+        for key in [
+            "originalFlowcaseBrick",
+            "storeFlowcase",
+            "staticDetailHero",
+            "subscriptionHero",
+            "superHeroWide",
+        ] {
+            attrs["editorialArtwork"][key] = serde_json::json!({
+                "url":"https://example.org/promo.jpg","width":1778,"height":600
+            });
+        }
+        let avatar = parse(&attrs);
+        assert!(avatar.avatar_only);
         assert_eq!(
-            artist.artwork_url.as_deref(),
-            Some("https://example.org/avatar/600x600.jpg")
+            avatar.artwork_url.as_deref(),
+            Some("https://example.org/face/600x600sr.jpg")
         );
+        attrs["hero"][0]["content"][0]["artwork"]["recommendedCropCodes"] =
+            serde_json::json!(["va", "vf"]);
+        attrs["editorialArtwork"]["centeredFullscreenBackground"]["url"] = "bad".into();
+        let cropped = parse(&attrs);
+        assert!(!cropped.avatar_only);
+        assert_eq!(cropped.motion_artwork_url, None);
+        assert_eq!(
+            cropped.artwork_url.as_deref(),
+            Some("https://example.org/face/1440x810vf.jpg")
+        );
+        attrs["editorialArtwork"]["centeredFullscreenBackground"]["url"] =
+            "https://example.org/wide/{w}x{h}{c}.{f}".into();
+        let still = parse(&attrs);
+        assert_eq!(
+            still.artwork_url.as_deref(),
+            Some("https://example.org/wide/1440x810sr.jpg")
+        );
+        attrs["editorialArtwork"] = Value::Null;
+        attrs["hero"] = Value::Null;
+        assert!(parse(&attrs).avatar_only);
+        assert!(parse(&Value::Null).avatar_only);
+    }
+
+    #[test]
+    fn artist_desktop_video_and_poster_share_the_first_available_variant() {
+        let mut attrs = serde_json::json!({});
+        let keys = [
+            "motionArtistFullscreen16x9",
+            "motionArtistWide16x9",
+            "motionArtistSingular16x9",
+        ];
+        for key in keys {
+            attrs["editorialVideo"][key] = serde_json::json!({
+                "video":key, "previewFrame":{"url":format!("https://example.org/{key}/{{w}}x{{h}}{{c}}.jpg")}
+            });
+        }
+        for key in keys {
+            let artist = parse_catalog_artist_detail_json(
+                &serde_json::json!({"data":[{"attributes":attrs}]}),
+                "1",
+            )
+            .unwrap();
+            assert_eq!(artist.motion_artwork_url.as_deref(), Some(key));
+            assert_eq!(
+                artist.artwork_url,
+                Some(format!("https://example.org/{key}/1440x810sr.jpg"))
+            );
+            attrs["editorialVideo"][key]["video"] = " ".into();
+        }
     }
 
     #[test]
@@ -7080,7 +7143,7 @@ track_gr128.m3u8
             "data": [{"id": "123", "attributes": {
                 "artwork": {"url": "https://example.com/{w}x{h}.jpg"},
                 "editorialArtwork": {
-                    "staticDetailHero": {"url": "https://example.com/hero/{w}x{h}.jpg"}
+                    "centeredFullscreenBackground": {"url": "https://example.com/hero/{w}x{h}.jpg"}
                 },
                 "editorialVideo": {
                     "motionArtistWide16x9": {"video": "https://example.com/wide.m3u8"},
@@ -7101,7 +7164,7 @@ track_gr128.m3u8
         let artist = parse_catalog_artist_detail_json(&payload, "123").unwrap();
         assert_eq!(
             artist.artwork_url.as_deref(),
-            Some("https://example.com/hero/1440x720.jpg")
+            Some("https://example.com/hero/1440x810.jpg")
         );
         assert_eq!(
             artist.motion_artwork_url.as_deref(),
