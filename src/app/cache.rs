@@ -459,7 +459,7 @@ impl OnlineLibraryCache {
                         self.artist_catalog_ids
                             .get(&item.id)
                             .and_then(|id| id.clone())
-                            .map_or_else(|| DetailKey::LibraryArtist(item.id), DetailKey::Artist)
+                            .map_or(DetailKey::LibraryArtist(item.id), DetailKey::Artist)
                     } else {
                         DetailKey::Artist(item.id)
                     }

@@ -6288,10 +6288,10 @@ mod tests {
     async fn playlist_write_locks_serialize_same_id_without_blocking_other_playlists() {
         let locks = PlaylistWriteLocks::default();
         let first = locks.lock("p.shared").await;
-        let mut same_playlist = Box::pin(locks.lock(" p.shared "));
+        let mut same_playlist = std::pin::pin!(locks.lock(" p.shared "));
         assert!(futures_util::poll!(same_playlist.as_mut()).is_pending());
 
-        let mut other_playlist = Box::pin(locks.lock("p.other"));
+        let mut other_playlist = std::pin::pin!(locks.lock("p.other"));
         let std::task::Poll::Ready(other) = futures_util::poll!(other_playlist.as_mut()) else {
             panic!("another playlist must have an independent write lock");
         };
