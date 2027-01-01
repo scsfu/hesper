@@ -621,6 +621,8 @@ mod imp {
         pub drawer_history_list: TemplateChild<gtk::ListBox>,
 
         pub(super) queue_drag_scroller: OnceCell<Rc<QueueDragAutoScroller>>,
+        pub(super) live_row: RefCell<Option<drawer::LiveRow>>,
+        pub(super) live_metadata: RefCell<Option<am_core::TrackMetadata>>,
         pub(super) active_queue_drag_group: RefCell<Option<Rc<QueueDragGroup>>>,
 
         pub lyrics_view: OnceCell<LyricsView>,
@@ -969,6 +971,8 @@ mod imp {
                 drawer_history_subtitle_label: Default::default(),
                 drawer_history_list: Default::default(),
                 queue_drag_scroller: OnceCell::new(),
+                live_row: RefCell::default(),
+                live_metadata: RefCell::default(),
                 active_queue_drag_group: RefCell::new(None),
                 lyrics_view: OnceCell::new(),
                 lyrics_requested_fullscreen: Cell::new(false),
@@ -1889,6 +1893,7 @@ impl HesperWindow {
     /// 将完整 [`PlaybackSnapshot`] 绑定到播放栏与全屏歌词页。
     pub fn bind_playback_snapshot(&self, snapshot: &PlaybackSnapshot) {
         let imp = self.imp();
+        self.sync_live_row(snapshot.current_track.as_ref().filter(|t| t.is_live()));
         imp.player_bar.bind_snapshot(snapshot);
         imp.lyrics_page.bind_snapshot(snapshot);
         imp.settings_page

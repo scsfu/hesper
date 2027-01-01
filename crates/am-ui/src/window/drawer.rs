@@ -1,6 +1,103 @@
 use super::*;
+use crate::artwork::ARTWORK_CROSSFADE_MS;
+use crate::player_bar::TrackText;
+
+// Only the current live row receives changing stream metadata. Ordinary
+// queues can contain thousands of rows and need no extra animation widgets.
+pub(super) struct LiveRow {
+    track_id: String,
+    title: LiveText,
+    artist: LiveText,
+    slide: gtk::Revealer,
+    fade: gtk::Revealer,
+}
+
+struct LiveText {
+    stack: gtk::Stack,
+    labels: [gtk::Label; 2],
+}
+
+impl LiveText {
+    fn new(style: &str) -> Self {
+        let stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(ARTWORK_CROSSFADE_MS)
+            .hhomogeneous(false)
+            .build();
+        let labels = std::array::from_fn(|_| {
+            let label = gtk::Label::builder()
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .single_line_mode(true)
+                .build();
+            label.add_css_class(style);
+            stack.add_child(&label);
+            label
+        });
+        Self { stack, labels }
+    }
+
+    fn update(&self, value: &str) {
+        TrackText::new(&self.stack, &self.labels[0], &self.labels[1]).update(value);
+    }
+}
+
+impl LiveRow {
+    fn mount(meta: &gtk::Box, track: &TrackListItem) -> Self {
+        let title = LiveText::new("heading");
+        let artist = LiveText::new("caption");
+        artist.stack.add_css_class("dim-label");
+        artist.stack.set_margin_top(2);
+        let fade = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::Crossfade)
+            .transition_duration(ARTWORK_CROSSFADE_MS)
+            .child(&artist.stack)
+            .build();
+        let slide = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(ARTWORK_CROSSFADE_MS)
+            .child(&fade)
+            .build();
+        meta.set_spacing(0);
+        meta.append(&title.stack);
+        meta.append(&slide);
+        let row = Self {
+            track_id: track.track_id.clone(),
+            title,
+            artist,
+            slide,
+            fade,
+        };
+        row.update(&track.title, &track.artist);
+        row
+    }
+
+    fn update(&self, title: &str, artist: &str) {
+        self.title.update(title);
+        self.title.stack.set_tooltip_text(Some(title));
+        let show = !artist.trim().is_empty();
+        if show {
+            self.artist.update(artist);
+        }
+        self.fade.set_reveal_child(show);
+        self.slide.set_reveal_child(show);
+    }
+}
 
 impl HesperWindow {
+    pub(super) fn sync_live_row(&self, track: Option<&am_core::TrackMetadata>) {
+        let imp = self.imp();
+        if imp.live_metadata.borrow().as_ref() == track {
+            return;
+        }
+        imp.live_metadata.replace(track.cloned());
+        if let Some(row) = imp.live_row.borrow().as_ref()
+            && let Some(track) = track.filter(|t| t.track_id == row.track_id)
+        {
+            row.update(&track.title, &track.artist);
+        }
+    }
+
     /// 同步待播队列至右侧柔和抽屉 Up Next 视图（含来源标题与 `∞` 自动推荐分割行）。
     pub fn set_queue(&self, tracks: &[TrackListItem], source_header: Option<&str>) {
         let imp = self.imp();
@@ -39,6 +136,7 @@ impl HesperWindow {
         if let Some(group) = imp.active_queue_drag_group.take() {
             group.finish_drag();
         }
+        imp.live_row.take();
         clear_list_box(&imp.drawer_up_next_list);
         self.prune_dead_thumb_slots();
 
@@ -257,18 +355,32 @@ fn build_drawer_track_row(
     meta_box.set_hexpand(true);
     meta_box.set_valign(gtk::Align::Center);
 
-    let title =
-        track_table::track_title_cell(&track.title, track.row_metadata.explicit, Some("heading"));
+    if track.is_current && drag_group.is_some() && am_core::is_live_track_id(&track.track_id) {
+        let row = LiveRow::mount(&meta_box, track);
+        if let Some(live) = win.imp().live_metadata.borrow().as_ref()
+            && live.track_id == track.track_id
+        {
+            row.update(&live.title, &live.artist);
+        }
+        win.imp().live_row.replace(Some(row));
+    } else {
+        let title = track_table::track_title_cell(
+            &track.title,
+            track.row_metadata.explicit,
+            Some("heading"),
+        );
 
-    let artist_lbl = gtk::Label::new(Some(&track.artist));
-    artist_lbl.set_xalign(0.0);
-    artist_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    artist_lbl.set_single_line_mode(true);
-    artist_lbl.add_css_class("caption");
-    artist_lbl.add_css_class("dim-label");
+        let artist_lbl = gtk::Label::new(Some(&track.artist));
+        artist_lbl.set_xalign(0.0);
+        artist_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        artist_lbl.set_single_line_mode(true);
+        artist_lbl.add_css_class("caption");
+        artist_lbl.add_css_class("dim-label");
 
-    meta_box.append(&title);
-    meta_box.append(&artist_lbl);
+        meta_box.append(&title);
+        artist_lbl.set_visible(!track.artist.trim().is_empty());
+        meta_box.append(&artist_lbl);
+    }
     outer.append(&meta_box);
 
     let trail_stack = gtk::Stack::new();

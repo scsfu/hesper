@@ -43,6 +43,9 @@ use crate::rate_switch::{
 };
 
 const RING_BUFFER_SECONDS: usize = 2;
+// Allow a prefetched successor to open and verify its clock before the
+// boundary. Keep the full ring for network jitter during normal playback.
+const HANDOFF_LEAD_MS: usize = 150;
 const SINK_MAX_CHANNELS: usize = 8;
 const PREFILL_FRAME_LIMIT: usize = 4_096;
 
@@ -1864,7 +1867,9 @@ impl LocalPlaybackEngine {
             };
         }
 
+        let mut t5_drain_ms = 0;
         if let RateSwitchAction::DrainAndRecreate { from_hz, to_hz } = action {
+            let drain_started = Instant::now();
             self.update_snapshot_if_owner(my_owner, |s| {
                 s.state = PlaybackState::DrainingForRateSwitch {
                     from_hz,
@@ -1872,26 +1877,44 @@ impl LocalPlaybackEngine {
                     next_track_id: track.track_id.clone(),
                 };
             });
-            drop(prev_state.active_producer.take());
-            prev_state.active_iec958_passthrough = false;
+            *prev_state = InteractiveAudioState::default();
+            self.pw
+                .send(PwCmd::TransferOwner(my_owner))
+                .map_err(PlaybackError::AudioFailure)?;
             let (d_tx, d_rx) = std::sync::mpsc::channel();
             self.pw
                 .send(PwCmd::DrainAndClose { reply: d_tx })
                 .map_err(PlaybackError::AudioFailure)?;
-            let drain_deadline = Instant::now() + Duration::from_secs(3);
+            drop(prev_state);
+            let mut drain_budget = Duration::from_secs(3);
             loop {
                 if ctrl.is_cancelled() || !self.is_active_owner(my_owner) {
                     return Ok(TrackEndReason::Cancelled);
                 }
+                let started = Instant::now();
                 match d_rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if Instant::now() >= drain_deadline {
-                            break;
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !drain_budget.is_zero() => {
+                        if !ctrl.is_paused() {
+                            drain_budget = drain_budget.saturating_sub(started.elapsed());
                         }
+                    }
+                    Err(err) => {
+                        if !self.is_active_owner(my_owner) || ctrl.is_cancelled() {
+                            return Ok(TrackEndReason::Cancelled);
+                        }
+                        let error =
+                            PlaybackError::AudioFailure(format!("PipeWire 切率排空失败: {err}"));
+                        self.finish_owned_stream_on_stop(my_owner, Some(error.clone()));
+                        return Err(error);
                     }
                 }
             }
+            t5_drain_ms = drain_started.elapsed().as_millis() as u64;
+            prev_state = self
+                .interactive
+                .lock()
+                .map_err(|_| PlaybackError::AudioFailure("播放引擎状态锁已损坏".to_string()))?;
             if ctrl.is_cancelled() || !self.is_active_owner(my_owner) {
                 return Ok(TrackEndReason::Cancelled);
             }
@@ -1971,7 +1994,8 @@ impl LocalPlaybackEngine {
 
         // 非 Strict 新开流场景下在等流收敛前先预填首批 PCM，消除首个 PipeWire process() 静音缓冲帧
         let frames_before_prefill = total_pushed_frames;
-        let mut pre_eof = false;
+        let mut decoder_eof = false;
+        let mut tail_progress = None;
         let mut force_stream_reconnect = false;
         let mut pending_samples: Option<(Vec<i32>, usize, u64)> = None;
         if !matches!(action, RateSwitchAction::ReuseGapless)
@@ -2087,7 +2111,7 @@ impl LocalPlaybackEngine {
                         }
                     }
                     Ok(None) => {
-                        pre_eof = true;
+                        decoder_eof = true;
                         break;
                     }
                     Err(crate::decoder::DecoderError::Cancelled) => {
@@ -2145,10 +2169,10 @@ impl LocalPlaybackEngine {
         }) {
             return Ok(TrackEndReason::Cancelled);
         }
-        if start_paused && !open_paused {
+        if start_paused != open_paused || matches!(action, RateSwitchAction::ReuseGapless) {
             let _ = self.pw.send(PwCmd::SetPaused {
                 owner_id: Some(my_owner),
-                paused: true,
+                paused: start_paused,
             });
         }
         let _ = self
@@ -2170,6 +2194,7 @@ impl LocalPlaybackEngine {
             })
         };
 
+        let streaming_started = Instant::now();
         let mut needs_clock_verify = false;
         let mut telemetry = if start_paused {
             needs_clock_verify = true;
@@ -2203,6 +2228,9 @@ impl LocalPlaybackEngine {
             prefilled_frames = total_pushed_frames,
             t5_decoder_open_ms,
             t5_post_open_seek_ms,
+            ?action,
+            t5_drain_ms,
+            t5_streaming_ms = streaming_started.elapsed().as_millis() as u64,
             t5_first_frame_ms = t5_start.elapsed().as_millis() as u64,
             "[timing] play_interactive_source t5(FFmpeg open + PipeWire streaming ready)"
         );
@@ -2258,17 +2286,6 @@ impl LocalPlaybackEngine {
             && let Some(started) = on_started.take()
         {
             started();
-        }
-        if pre_eof {
-            if let Ok(mut st) = self.interactive.lock() {
-                if !self.is_active_owner(my_owner) {
-                    return Ok(TrackEndReason::Cancelled);
-                }
-                st.active_producer = Some(producer);
-                st.active_anchor = active_anchor;
-                st.total_pushed_frames = total_pushed_frames;
-            }
-            return Ok(TrackEndReason::Completed);
         }
         loop {
             if ctrl.is_cancelled() || !self.is_active_owner(my_owner) {
@@ -2365,6 +2382,8 @@ impl LocalPlaybackEngine {
                                     }
                                 }
                                 pending_samples = None;
+                                decoder_eof = false;
+                                tail_progress = None;
                                 base_pts_ms = resume_ms;
                                 logical_base_pts_ns = base_pts_ms.saturating_mul(1_000_000);
                                 total_pushed_frames = 0;
@@ -2603,6 +2622,8 @@ impl LocalPlaybackEngine {
 
             if let Some(target_ms) = ctrl.take_pending_seek_ms() {
                 pending_samples = None;
+                decoder_eof = false;
+                tail_progress = None;
                 if ctrl.is_cancelled() || !self.is_active_owner(my_owner) {
                     return Ok(TrackEndReason::Cancelled);
                 }
@@ -2808,6 +2829,7 @@ impl LocalPlaybackEngine {
             }
 
             if want_paused {
+                tail_progress = None;
                 std::thread::sleep(Duration::from_millis(12));
                 continue;
             }
@@ -2868,6 +2890,44 @@ impl LocalPlaybackEngine {
                         }
                     }
                 }
+            }
+
+            // Decoder EOF may arrive two seconds ahead of the sink. Continue
+            // servicing commands and hotplug on the outgoing worker until the
+            // tail fits the handoff window, without reading past decoder EOF.
+            if decoder_eof {
+                if producer.is_abandoned() {
+                    force_stream_reconnect = true;
+                    continue;
+                }
+                let queued = producer.buffer().capacity() - producer.slots();
+                let lead_frames = stream_rate_hz as usize * HANDOFF_LEAD_MS / 1000;
+                if queued > lead_frames * stream_channels as usize {
+                    // A connected but stalled sink must not keep the worker
+                    // alive indefinitely. Pauses and seeks reset this deadline.
+                    let (previous, since) = tail_progress.get_or_insert((queued, Instant::now()));
+                    if *previous != queued {
+                        *previous = queued;
+                        *since = Instant::now();
+                    } else if since.elapsed() >= Duration::from_secs(3) {
+                        let error = PlaybackError::AudioFailure("PipeWire 尾音排空停滞".into());
+                        self.finish_owned_stream_on_stop(my_owner, Some(error.clone()));
+                        return Err(error);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                let mut state = self
+                    .interactive
+                    .lock()
+                    .map_err(|_| PlaybackError::AudioFailure("播放引擎状态锁已损坏".to_string()))?;
+                if !self.is_active_owner(my_owner) {
+                    return Ok(TrackEndReason::Cancelled);
+                }
+                state.active_producer = Some(producer);
+                state.active_anchor = active_anchor;
+                state.total_pushed_frames = total_pushed_frames;
+                return Ok(TrackEndReason::Completed);
             }
 
             let next_chunk = if let Some((samples, offset, frames)) = pending_samples.take() {
@@ -2970,17 +3030,7 @@ impl LocalPlaybackEngine {
                         }
                     }
                 }
-                Ok(None) => {
-                    if let Ok(mut st) = self.interactive.lock() {
-                        if !self.is_active_owner(my_owner) {
-                            return Ok(TrackEndReason::Cancelled);
-                        }
-                        st.active_producer = Some(producer);
-                        st.active_anchor = active_anchor;
-                        st.total_pushed_frames = total_pushed_frames;
-                    }
-                    return Ok(TrackEndReason::Completed);
-                }
+                Ok(None) => decoder_eof = true,
                 Err(crate::decoder::DecoderError::Cancelled) => {
                     self.finish_owned_stream_on_stop(my_owner, None);
                     return Ok(TrackEndReason::Cancelled);
@@ -3997,6 +4047,70 @@ mod tests {
         ctrl.request_cancel();
         let res = worker.join().expect("join interactive playback thread");
         assert!(matches!(res, Ok(TrackEndReason::Cancelled)));
+    }
+
+    #[test]
+    fn automatic_rate_switch_keeps_the_tail_on_the_outgoing_clock() {
+        let Ok(engine) = LocalPlaybackEngine::new(false, 0.0) else {
+            return;
+        };
+        if !wait_for_pipewire_sink(&engine) {
+            return;
+        }
+        let play = |id: &str, rate, frames| {
+            let wav = crate::decoder::tests::synthesize_wav_pcm(rate, 2, 16, frames);
+            let source = DecoderTrackSource {
+                track_id: id.into(),
+                title: id.into(),
+                artist: String::new(),
+                album: String::new(),
+                start_pts_ms: 0,
+                post_open_seek_ms: None,
+                open_decoder: Box::new(move |cancel| {
+                    Ok(Box::new(FfmpegDecoder::open_reader(
+                        std::io::Cursor::new(wav),
+                        Some("transition.wav"),
+                        cancel,
+                    )?))
+                }),
+            };
+            let ctrl = Arc::new(InteractiveTrackControl::new(false, 0.0));
+            let started = Instant::now();
+            let mut ready = None;
+            let end = engine
+                .play_interactive_source_with_start(source, ctrl, true, || {
+                    ready = Some(started.elapsed());
+                })
+                .unwrap();
+            assert_eq!(end, TrackEndReason::Completed);
+            ready.unwrap()
+        };
+        let start = Instant::now();
+        play("first", 48_000, 120_000);
+        let handoff = start.elapsed();
+        engine.reset_clock_for_track_transition(0);
+        let ready = play("next", 44_100, 11_025);
+        let anchor = engine
+            .interactive
+            .lock()
+            .unwrap()
+            .active_anchor
+            .clone()
+            .unwrap();
+        let reset = engine.reset_clock_for_track_transition(0);
+        let same_rate = play("gapless", 44_100, 22_050);
+        {
+            let state = engine.interactive.lock().unwrap();
+            assert!(Arc::ptr_eq(state.active_anchor.as_ref().unwrap(), &anchor));
+            assert_eq!(state.total_pushed_frames, 33_075);
+        }
+        assert!(engine.clock_reader().read_snapshot().generation > reset);
+        engine.finish_eof(engine.active_owner_id.load(Ordering::Acquire));
+        eprintln!("handoff={handoff:?} next ready={ready:?} same rate={same_rate:?}");
+        assert!(handoff >= Duration::from_millis(2200));
+        assert!(ready < Duration::from_millis(800));
+        assert!(same_rate < Duration::from_millis(800));
+        assert_eq!(engine.controller().snapshot().state, PlaybackState::Idle);
     }
 
     #[test]

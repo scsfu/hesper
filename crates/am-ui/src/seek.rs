@@ -370,6 +370,21 @@ impl SeekScaleController {
             .accept_clock_position_f64(position_ms, duration_ms, Instant::now())
     }
 
+    pub(crate) fn sync_scale_position(scale: &gtk::Scale, position_ms: f64, duration_ms: u64) {
+        // GtkRange queues allocation on every adjustment change. Keep the
+        // fractional clock for labels and scrubbing, but only allocate when
+        // the thumb moves on screen or reaches an endpoint.
+        let width = f64::from(scale.width()) * f64::from(scale.scale_factor());
+        let adjustment = scale.adjustment();
+        let pixels = |ms: f64| (ms * width / duration_ms.max(1) as f64).round();
+        if position_ms == 0.0
+            || position_ms >= duration_ms as f64
+            || pixels(adjustment.value()) != pixels(position_ms)
+        {
+            adjustment.set_value(position_ms);
+        }
+    }
+
     /// 仅在整秒变化时刷新左侧时间文本，避免 240Hz 帧循环触发 Pango 重排。
     pub fn sync_position_label_if_changed(&self, lbl: &gtk::Label, position_ms: u64) {
         let sec = position_ms / 1000;
@@ -659,6 +674,30 @@ mod tests {
 
         st.reset();
         assert_eq!(st.accept_clock_position(0, 210_000, t0), Some(0));
+    }
+
+    #[test]
+    fn progress_adjustment_changes_only_for_visible_motion_and_endpoints() {
+        crate::run_gtk_test(|| {
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 180000.0, 1.0);
+            scale.allocate(400, 36, -1, None);
+            let changes = Rc::new(Cell::new(0));
+            let count = changes.clone();
+            scale.connect_value_changed(move |_| count.set(count.get() + 1));
+            for frame in 0..240 {
+                SeekScaleController::sync_scale_position(
+                    &scale,
+                    f64::from(frame) * 1000.0 / 240.0,
+                    180000,
+                );
+            }
+            eprintln!("progress writes per 240 samples: {}", changes.get());
+            assert!((1..=4 * scale.scale_factor()).contains(&changes.get()));
+            SeekScaleController::sync_scale_position(&scale, 180000.0, 180000);
+            assert_eq!(scale.value(), 180000.0);
+            SeekScaleController::sync_scale_position(&scale, 0.0, 180000);
+            assert_eq!(scale.value(), 0.0);
+        });
     }
 
     #[test]

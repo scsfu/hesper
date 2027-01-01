@@ -213,6 +213,7 @@ impl SeekDetector {
 #[derive(Debug, Default)]
 pub struct ClockTracker {
     last_generation: u64,
+    last_offset_ms: i32,
     last_effective_ms: u64,
     last_effective_ms_f64: f64,
     last_snap_key: (u64, i64, u64),
@@ -234,11 +235,16 @@ pub struct ClockSample {
 impl ClockTracker {
     pub fn reset(&mut self) {
         self.last_generation = 0;
+        self.last_offset_ms = 0;
         self.last_effective_ms = 0;
         self.last_effective_ms_f64 = 0.0;
         self.last_snap_key = (0, 0, 0);
         self.snap_observed_mono_ns = 0;
         self.seek_detector.reset();
+    }
+
+    pub(crate) fn last_generation(&self) -> u64 {
+        self.last_generation
     }
 
     pub fn reset_seek_baseline(&mut self) {
@@ -308,15 +314,24 @@ impl ClockTracker {
         let audible_pts_ns = (snap.logical_base_pts_ns as i128 + played_ns + delta_ns
             - snap.pw_delay_ns as i128
             - buffered_ns)
-            .max(0);
+            .max(i128::from(snap.logical_base_pts_ns));
 
         let position_ms = (audible_pts_ns / 1_000_000) as u64;
-        let effective_ms_f64 =
+        let mut effective_ms_f64 =
             ((audible_pts_ns as f64) / 1_000_000.0 + f64::from(offset_ms)).max(0.0);
-        let eff = effective_ms_f64.floor() as u64;
-
         let generation_jumped =
             self.last_generation != 0 && snap.generation != self.last_generation;
+        // Graph delay corrections can move the cursor behind the previous
+        // VSync. Replaying that line boundary would restart its highlights.
+        if !generation_jumped
+            && self.last_offset_ms == offset_ms
+            && self.last_effective_ms_f64 - effective_ms_f64 <= SeekDetector::JITTER_TOLERANCE_MS
+        {
+            effective_ms_f64 = effective_ms_f64.max(self.last_effective_ms_f64);
+        }
+        self.last_offset_ms = offset_ms;
+        let eff = effective_ms_f64.floor() as u64;
+
         self.last_generation = snap.generation;
         self.last_effective_ms = eff;
         self.last_effective_ms_f64 = effective_ms_f64;
@@ -425,6 +440,31 @@ mod tests {
         assert!(f2.effective_ms_f64 > f1.effective_ms_f64 + 4.0);
         assert!(!f1.seek_detected);
         assert!(!f2.seek_detected);
+    }
+
+    #[test]
+    fn graph_jitter_cannot_replay_a_highlight_but_seek_and_offset_can_move_back() {
+        let store = AtomicClockStore::new();
+        let mut tracker = ClockTracker::default();
+        let mut read = |generation, base_ms, ticks, delay_ms, offset| {
+            store.publish(AudioClockSnapshot {
+                generation,
+                logical_base_pts_ns: base_ms * 1_000_000u64,
+                pw_rate_num: 1,
+                pw_rate_denom: 48_000,
+                sample_rate_hz: 48_000,
+                pw_ticks: ticks,
+                pw_delay_ns: delay_ms * 1_000_000i64,
+                ..Default::default()
+            });
+            tracker.sample(&store, 0, offset, 0.0, false)
+        };
+        assert_eq!(read(1, 0u64, 192_048, 0i64, 0).effective_ms, 4001);
+        let jitter = read(1, 0, 192_096, 6, 0);
+        assert!(!jitter.seek_detected);
+        assert_eq!(jitter.effective_ms, 4001);
+        assert_eq!(read(2, 3990, 0, 15, 0).effective_ms, 3990);
+        assert_eq!(read(2, 3990, 0, 15, -40).effective_ms, 3950);
     }
 
     #[test]

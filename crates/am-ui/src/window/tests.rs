@@ -7390,6 +7390,25 @@ fn drawer_rows_match_layout_alignment_divider_and_double_click_playback() {
         let q_outer_b = q_outer.compute_bounds(drawer_ref).unwrap();
         let q_thumb_b = q_thumb.compute_bounds(drawer_ref).unwrap();
         let q_meta_b = q_meta.compute_bounds(drawer_ref).unwrap();
+        for row in [&q_row0, &q_row2] {
+            let (_, thumb, meta, _, _) = row_parts(row);
+            let cover = thumb.compute_bounds(row).unwrap();
+            let top = meta
+                .first_child()
+                .unwrap()
+                .first_child()
+                .unwrap()
+                .compute_bounds(row)
+                .unwrap();
+            let bottom = meta.last_child().unwrap().compute_bounds(row).unwrap();
+            let gap = top.x() - cover.x() - cover.width();
+            let line_gap = bottom.y() - top.y() - top.height();
+            let upper = top.y();
+            let lower = row.height() as f32 - bottom.y() - bottom.height();
+            eprintln!("drawer gap={gap} top={upper} bottom={lower} lines={line_gap}");
+            assert_eq!((gap, line_gap), (10.0, 2.0));
+            assert!((upper - lower).abs() <= 1.0);
+        }
         let q_dur_b = q_dur.compute_bounds(drawer_ref).unwrap();
         let q_outer2_b = q_outer2.compute_bounds(drawer_ref).unwrap();
         let q_thumb2_b = q_thumb2.compute_bounds(drawer_ref).unwrap();
@@ -7721,6 +7740,89 @@ fn drawer_rows_match_layout_alignment_divider_and_double_click_playback() {
         assert_eq!(rx.try_recv(), Ok(UiAction::RemoveHistoryIndex(0)));
         assert!(rx.try_recv().is_err());
         let _ = (q_stack, h_stack);
+
+        imp.drawer_tab_up_next.set_active(true);
+        let mut episode = make_track("episode", "Episode", 0, true, false);
+        episode.artist.clear();
+        win.set_queue(&[episode], None);
+        layout_drawer();
+        let row = imp.drawer_up_next_list.row_at_index(0).unwrap();
+        let (_, cover, meta, _, _) = row_parts(&row);
+        let middle = |w: &gtk::Widget| w.compute_bounds(&row).unwrap().center().y();
+        assert!(!meta.last_child().unwrap().get_visible());
+        assert!((middle(&meta.first_child().unwrap()) - middle(cover.upcast_ref())).abs() <= 0.5);
+
+        let mut radio = make_track("live:ra.1", "Radio", 0, true, false);
+        radio.artist = "  ".into();
+        win.set_queue(std::slice::from_ref(&radio), None);
+        layout_drawer();
+        let row = imp.drawer_up_next_list.row_at_index(0).unwrap();
+        let (_, cover, meta, _, _) = row_parts(&row);
+        let title = meta.first_child().and_downcast::<gtk::Stack>().unwrap();
+        let slide = meta.last_child().and_downcast::<gtk::Revealer>().unwrap();
+        let fade = slide.child().and_downcast::<gtk::Revealer>().unwrap();
+        let artist = fade.child().and_downcast::<gtk::Stack>().unwrap();
+        let shown = |stack: &gtk::Stack| {
+            stack
+                .visible_child()
+                .and_downcast::<gtk::Label>()
+                .unwrap()
+                .label()
+        };
+        let middle = |w: &gtk::Widget| w.compute_bounds(&row).unwrap().center().y();
+        assert!(!slide.reveals_child());
+        assert!((middle(title.upcast_ref()) - middle(cover.upcast_ref())).abs() <= 0.5);
+        assert_eq!(
+            slide.transition_type(),
+            gtk::RevealerTransitionType::SlideDown
+        );
+        assert_eq!(
+            fade.transition_type(),
+            gtk::RevealerTransitionType::Crossfade
+        );
+        for stack in [&title, &artist] {
+            assert_eq!(stack.transition_duration(), 200);
+            assert_eq!(stack.transition_type(), gtk::StackTransitionType::Crossfade);
+        }
+        let update = |id: &str, title: &str, artist: &str| {
+            win.bind_playback_snapshot(&PlaybackSnapshot {
+                state: PlaybackState::Playing,
+                current_track: Some(am_core::TrackMetadata {
+                    track_id: id.into(),
+                    title: title.into(),
+                    artist: artist.into(),
+                    album: String::new(),
+                    codec: "aac".into(),
+                    sample_rate_hz: 48000,
+                    bit_depth: 16,
+                    channels: 2,
+                    duration_ms: 0,
+                }),
+                ..Default::default()
+            });
+        };
+        update(&radio.track_id, "Song", "Artist");
+        assert!(slide.reveals_child() && fade.reveals_child());
+        assert_eq!(shown(&title), "Song");
+        assert_eq!(shown(&artist), "Artist");
+        update(&radio.track_id, "Next", "Other");
+        let page = title.visible_child();
+        update(&radio.track_id, "Next", "Other");
+        assert_eq!(title.visible_child(), page);
+        update("live:ra.2", "Stale", "");
+        assert_eq!(shown(&title), "Next");
+        assert_eq!(shown(&artist), "Other");
+        update(&radio.track_id, "Show", " ");
+        assert!(!slide.reveals_child() && !fade.reveals_child());
+        assert_eq!(shown(&artist), "Other");
+        assert_eq!(row, imp.drawer_up_next_list.row_at_index(0).unwrap());
+        win.set_queue(&[], None);
+        win.set_queue(&[radio], None);
+        let rebuilt = row_parts(&imp.drawer_up_next_list.row_at_index(0).unwrap()).2;
+        assert_eq!(
+            shown(&rebuilt.first_child().and_downcast().unwrap()),
+            "Show"
+        );
 
         win.close();
     });

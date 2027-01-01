@@ -44,7 +44,7 @@ use am_ui::{
     TrackMenuCapabilities, UiAction, present_hires_guide_dialog, validate_wrapper_loopback_url,
 };
 use gtk4 as gtk;
-use gtk4::{gdk, glib, prelude::*};
+use gtk4::{glib, prelude::*};
 use libadwaita as adw;
 use tracing::warn;
 

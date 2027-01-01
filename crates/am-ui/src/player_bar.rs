@@ -359,14 +359,14 @@ impl OpticalCenterLayout {
 
 // Keep the outgoing label intact for GtkStack's native crossfade. Only
 // switch pages when the displayed string changes, never on clock updates.
-struct TrackText<'a> {
+pub(crate) struct TrackText<'a> {
     stack: &'a gtk::Stack,
     current: &'a gtk::Label,
     next: &'a gtk::Label,
 }
 
 impl<'a> TrackText<'a> {
-    fn new(stack: &'a gtk::Stack, a: &'a gtk::Label, b: &'a gtk::Label) -> Self {
+    pub(crate) fn new(stack: &'a gtk::Stack, a: &'a gtk::Label, b: &'a gtk::Label) -> Self {
         let (current, next) = if stack.visible_child().as_ref() == Some(b.upcast_ref()) {
             (b, a)
         } else {
@@ -379,7 +379,7 @@ impl<'a> TrackText<'a> {
         }
     }
 
-    fn update(self, text: &str) {
+    pub(crate) fn update(self, text: &str) {
         if self.current.label() == text {
             return;
         }
@@ -716,9 +716,7 @@ impl HesperPlayerBar {
                 .accept_clock_position_f64(pos_f64, dur_ms)
             {
                 let prev = imp.suppress_signals.replace(true);
-                if (imp.seek_adjustment.value() - accepted_f64).abs() > 0.05 {
-                    imp.seek_adjustment.set_value(accepted_f64);
-                }
+                SeekScaleController::sync_scale_position(&imp.seek_scale, accepted_f64, dur_ms);
                 imp.seek_controller.sync_position_label_if_changed(
                     &imp.position_label,
                     accepted_f64.round() as u64,

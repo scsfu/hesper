@@ -451,11 +451,18 @@ pub(super) fn spawn_artwork_task(
             }
         };
 
+        // GdkTexture is immutable and thread safe. Keep compressed cover
+        // decoding off the same GTK thread that animates both page transitions.
+        let texture = tokio::task::spawn_blocking(move || {
+            gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
         let _ = ui_art
             .send(UiUpdate::ArtworkLoaded {
                 session_id,
                 track_id: tid_art,
-                bytes,
+                texture,
                 palette_pair,
                 mesh,
             })

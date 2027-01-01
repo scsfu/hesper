@@ -109,8 +109,12 @@ fn apply_metadata(s: &mut am_core::PlaybackSnapshot, id: &str, metadata: LiveMet
     else {
         return false;
     };
+    let artist = metadata.artist.unwrap_or_default();
+    if track.title == metadata.title && track.artist == artist {
+        return false;
+    }
     track.title = metadata.title;
-    track.artist = metadata.artist.unwrap_or_default();
+    track.artist = artist;
     true
 }
 
@@ -153,6 +157,11 @@ mod tests {
         let update = |title: &str| LiveMetadata::from_extinf(title).unwrap();
         assert!(apply_metadata(&mut snapshot, &track.id, update("A - Song")));
         assert_eq!(snapshot.current_track.as_ref().unwrap().artist, "A");
+        assert!(!apply_metadata(
+            &mut snapshot,
+            &track.id,
+            update("A - Song")
+        ));
         assert!(apply_metadata(&mut snapshot, &track.id, update("Show")));
         assert_eq!(snapshot.current_track.as_ref().unwrap().artist, "");
         assert!(!apply_metadata(&mut snapshot, "live:ra.2", update("stale")));

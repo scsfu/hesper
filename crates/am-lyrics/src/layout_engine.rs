@@ -878,6 +878,8 @@ impl LyricsLayoutEngine {
             cached.main_words_built = true;
             anim.main_anim.floats = floats;
             anim.main_anim.emp_chars = emp_chars;
+            anim.main_anim
+                .sync_words_active(anim.main_anim.frozen_wave_ms);
         }
 
         if !cached.bg_words_built
@@ -897,6 +899,7 @@ impl LyricsLayoutEngine {
             cached.bg_words_built = true;
             anim.bg_anim.floats = floats;
             anim.bg_anim.emp_chars = emp_chars;
+            anim.bg_anim.sync_words_active(anim.bg_anim.frozen_wave_ms);
         }
     }
 

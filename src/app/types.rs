@@ -784,7 +784,7 @@ pub(super) enum UiUpdate {
     ArtworkLoaded {
         session_id: u64,
         track_id: String,
-        bytes: Vec<u8>,
+        texture: Result<gtk4::gdk::Texture, String>,
         palette_pair: PalettePair,
         mesh: Option<am_lyrics::CoverMesh>,
     },
@@ -935,7 +935,6 @@ pub(super) struct UiBridgeState {
     pub(super) active_session_id: u64,
     visuals_session_id: u64,
     pub(super) active_track_id: Option<String>,
-    pub(super) active_duration_ms: u64,
     pub(super) active_track_favorite: bool,
     pub(super) active_track_disliked: bool,
     pub(super) rating_op_seq: u64,
@@ -947,7 +946,6 @@ pub(super) struct UiBridgeState {
     pub(super) artist_favorite_changes: HashMap<String, bool>,
     pub(super) detail_history: HashMap<u64, (DetailTarget, SearchResultItem, SidebarPage)>,
     pub(super) last_error_key: Option<String>,
-    pub(super) current_lyrics_generation: u64,
     pub(super) sleep_timer_label: Option<String>,
 }
 

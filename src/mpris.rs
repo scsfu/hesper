@@ -30,6 +30,7 @@ pub struct MprisSharedData {
     pub can_go_previous: bool,
     pub can_seek: bool,
     clock_generation: u64,
+    continuing_playback: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -141,7 +142,7 @@ impl MprisPlayer {
     }
 
     async fn play_pause(&self) -> fdo::Result<()> {
-        if self.controller.snapshot().state == PlaybackState::Playing {
+        if self.playback_status().await == "Playing" {
             self.pause().await
         } else {
             self.play().await
@@ -214,7 +215,7 @@ impl MprisPlayer {
     #[zbus(property)]
     async fn playback_status(&self) -> String {
         let guard = self.shared.read().unwrap_or_else(|e| e.into_inner());
-        playback_status_str(&guard.snapshot.state).to_string()
+        guard.status().to_string()
     }
 
     #[zbus(property)]
@@ -504,15 +505,25 @@ fn micros(ms: u64) -> i64 {
 }
 
 impl MprisSharedData {
+    fn status(&self) -> &'static str {
+        match self.snapshot.state {
+            PlaybackState::Playing => "Playing",
+            PlaybackState::Idle | PlaybackState::Error(_) => "Stopped",
+            PlaybackState::Paused => "Paused",
+            _ if self.continuing_playback => "Playing",
+            _ => "Paused",
+        }
+    }
+
     fn playable(&self) -> bool {
         self.track.is_some() || self.can_go_next || self.can_go_previous
     }
 
     fn pausable(&self) -> bool {
         self.track.is_some()
-            && matches!(
+            && !matches!(
                 self.snapshot.state,
-                PlaybackState::Playing | PlaybackState::Paused
+                PlaybackState::Idle | PlaybackState::Error(_)
             )
     }
 
@@ -573,6 +584,15 @@ impl MprisSharedData {
             self.track = None;
             self.artwork_uri = None;
         }
+        // A seek, buffer refill or DAC renegotiation is transparent to the
+        // desktop. Only carry a running transport across these transitions.
+        self.continuing_playback = self.status() == "Playing"
+            && matches!(
+                next.state,
+                PlaybackState::Seeking { .. }
+                    | PlaybackState::PreBuffering { .. }
+                    | PlaybackState::DrainingForRateSwitch { .. }
+            );
         self.snapshot = next;
         match update {
             Some(MprisUpdate::TrackArtwork {
@@ -610,11 +630,18 @@ impl MprisSharedData {
 
     fn changed_properties(&self, before: &Self) -> HashMap<&'static str, Variant<'static>> {
         let mut changes = HashMap::new();
-        let status = playback_status_str(&self.snapshot.state);
-        if status != playback_status_str(&before.snapshot.state) {
+        let status = self.status();
+        // watch can coalesce Seeking -> Playing. Reannounce the complete
+        // card on re-entry or a clock discontinuity, before emitting Seeked.
+        let refresh = self.snapshot.state == PlaybackState::Playing
+            && (before.snapshot.state != PlaybackState::Playing
+                || self.clock_generation != before.clock_generation
+                || self.track.as_ref().map(|t| &t.track_id)
+                    != before.track.as_ref().map(|t| &t.track_id));
+        if refresh || status != before.status() {
             changes.insert("PlaybackStatus", Variant::from(status));
         }
-        if self.track != before.track || self.artwork_uri != before.artwork_uri {
+        if refresh || self.track != before.track || self.artwork_uri != before.artwork_uri {
             changes.insert(
                 "Metadata",
                 Variant::from(build_mpris_metadata(
@@ -647,7 +674,7 @@ impl MprisSharedData {
             ("CanPause", self.pausable(), before.pausable()),
             ("CanSeek", self.seekable(), before.seekable()),
         ] {
-            if value != old {
+            if value != old || (refresh && matches!(name, "CanPlay" | "CanPause" | "CanSeek")) {
                 changes.insert(name, Variant::from(value));
             }
         }
@@ -663,17 +690,6 @@ fn apply_pending_artwork(shared: &mut MprisSharedData, track: &TrackMetadata) {
         && let Some((_, artwork_uri)) = shared.pending_artwork.take()
     {
         shared.artwork_uri = artwork_uri;
-    }
-}
-
-fn playback_status_str(state: &PlaybackState) -> &'static str {
-    match state {
-        PlaybackState::Playing => "Playing",
-        PlaybackState::Paused
-        | PlaybackState::PreBuffering { .. }
-        | PlaybackState::DrainingForRateSwitch { .. }
-        | PlaybackState::Seeking { .. } => "Paused",
-        PlaybackState::Idle | PlaybackState::Error(_) => "Stopped",
     }
 }
 
@@ -846,13 +862,15 @@ mod tests {
                 data.update(snapshot.clone(), None);
                 assert_eq!(data.needs_resync(&before, generation), seeked);
                 data.clock_generation = generation;
-                assert_eq!(playback_status_str(&data.snapshot.state), expected_status);
+                assert_eq!(data.status(), expected_status);
                 let changed = data.changed_properties(&before);
                 assert!(!changed.contains_key("Position"));
-                assert_eq!(
-                    changed.contains_key("PlaybackStatus"),
-                    playback_status_str(&before.snapshot.state) != expected_status
-                );
+                if before.status() != expected_status {
+                    assert!(changed.contains_key("PlaybackStatus"));
+                }
+                if data.continuing_playback {
+                    assert!(data.playable() && data.pausable() && data.seekable());
+                }
                 changed
             };
         let started = step(
@@ -894,6 +912,13 @@ mod tests {
             Some(edited.clone()),
         );
         step(
+            PlaybackState::Seeking { target_ms: 2500 },
+            1,
+            "Paused",
+            true,
+            None,
+        );
+        step(
             PlaybackState::Playing,
             2,
             "Playing",
@@ -903,7 +928,7 @@ mod tests {
         step(
             PlaybackState::Seeking { target_ms: 0 },
             3,
-            "Paused",
+            "Playing",
             true,
             Some(edited.clone()),
         );
@@ -914,7 +939,16 @@ mod tests {
             true,
             Some(edited.clone()),
         );
-        step(PlaybackState::Playing, 5, "Playing", true, Some(edited));
+        let coalesced = step(PlaybackState::Playing, 5, "Playing", true, Some(edited));
+        for key in [
+            "PlaybackStatus",
+            "Metadata",
+            "CanPlay",
+            "CanPause",
+            "CanSeek",
+        ] {
+            assert!(coalesced.contains_key(key));
+        }
         let changed = step(
             PlaybackState::PreBuffering {
                 track_id: "next".into(),
@@ -922,11 +956,22 @@ mod tests {
                 target_bytes: 1,
             },
             6,
-            "Paused",
+            "Playing",
             true,
             Some(song("next")),
         );
         assert!(changed.contains_key("Metadata"));
+        step(
+            PlaybackState::DrainingForRateSwitch {
+                from_hz: 44100,
+                to_hz: 48000,
+                next_track_id: "next".into(),
+            },
+            6,
+            "Playing",
+            false,
+            Some(song("next")),
+        );
         step(
             PlaybackState::Playing,
             7,
@@ -1076,19 +1121,31 @@ mod tests {
             .unwrap();
         signal(&mut stream, "PropertiesChanged").await;
         type Props = HashMap<String, OwnedVariant>;
-        for (id, state, generation, ms, status, new_track) in [
+        for (id, state, generation, ms, status, has_metadata) in [
             ("a", PlaybackState::Playing, 1, 0, "Playing", true),
             (
                 "a",
                 PlaybackState::Seeking { target_ms: 8000 },
                 2,
                 8000,
-                "Paused",
+                "Playing",
                 false,
             ),
-            ("a", PlaybackState::Playing, 3, 8000, "Playing", false),
+            ("a", PlaybackState::Playing, 3, 8000, "Playing", true),
             ("a", PlaybackState::Paused, 3, 9100, "Paused", false),
-            ("a", PlaybackState::Playing, 4, 9100, "Playing", false),
+            ("a", PlaybackState::Playing, 4, 9100, "Playing", true),
+            (
+                "b",
+                PlaybackState::PreBuffering {
+                    track_id: "b".into(),
+                    buffered_bytes: 0,
+                    target_bytes: 1024,
+                },
+                5,
+                0,
+                "Playing",
+                true,
+            ),
             ("b", PlaybackState::Playing, 5, 0, "Playing", true),
             ("b", PlaybackState::Idle, 5, 171000, "Stopped", false),
         ] {
@@ -1100,23 +1157,34 @@ mod tests {
                 ..Default::default()
             });
             tx.send_modify(|snap| {
-                snap.state = state;
+                snap.state = state.clone();
                 snap.current_track = Some(song(id));
             });
-            let changed = signal(&mut stream, "PropertiesChanged").await;
-            let (iface, mut props, invalidated): (String, Props, Vec<String>) =
-                changed.body().deserialize().unwrap();
-            assert_eq!(iface, "org.mpris.MediaPlayer2.Player");
-            assert!(invalidated.is_empty());
-            assert!(!props.contains_key("Position"));
-            assert_eq!(props.contains_key("Metadata"), new_track);
-            if new_track {
-                let metadata = Props::try_from(props.remove("Metadata").unwrap()).unwrap();
-                assert_eq!(<&str>::try_from(&metadata["xesam:title"]).unwrap(), id);
-                assert_eq!(
-                    i64::try_from(&metadata["mpris:length"]).unwrap(),
-                    171_000_000
-                );
+            if !matches!(state, PlaybackState::Seeking { .. }) {
+                let changed = signal(&mut stream, "PropertiesChanged").await;
+                let (iface, mut props, invalidated): (String, Props, Vec<String>) =
+                    changed.body().deserialize().unwrap();
+                assert_eq!(iface, "org.mpris.MediaPlayer2.Player");
+                assert!(invalidated.is_empty());
+                assert!(!props.contains_key("Position"));
+                if state == PlaybackState::Playing {
+                    assert_eq!(
+                        <&str>::try_from(&props["PlaybackStatus"]).unwrap(),
+                        "Playing"
+                    );
+                    for key in ["CanPlay", "CanPause", "CanSeek"] {
+                        assert!(bool::try_from(&props[key]).unwrap());
+                    }
+                }
+                assert_eq!(props.contains_key("Metadata"), has_metadata);
+                if has_metadata {
+                    let metadata = Props::try_from(props.remove("Metadata").unwrap()).unwrap();
+                    assert_eq!(<&str>::try_from(&metadata["xesam:title"]).unwrap(), id);
+                    assert_eq!(
+                        i64::try_from(&metadata["mpris:length"]).unwrap(),
+                        171_000_000
+                    );
+                }
             }
             let seeked = signal(&mut stream, "Seeked").await;
             assert_eq!(seeked.body().deserialize::<i64>().unwrap(), micros(ms));
@@ -1138,6 +1206,11 @@ mod tests {
             assert_eq!(
                 <&str>::try_from(&current_props["PlaybackStatus"]).unwrap(),
                 status
+            );
+            assert!(bool::try_from(&current_props["CanPlay"]).unwrap());
+            assert_eq!(
+                bool::try_from(&current_props["CanPause"]).unwrap(),
+                status != "Stopped"
             );
             let current = Props::try_from(current_props.remove("Metadata").unwrap()).unwrap();
             assert_eq!(<&str>::try_from(&current["xesam:title"]).unwrap(), id);

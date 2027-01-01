@@ -932,6 +932,7 @@ pub(super) fn wire_glib_event_loops(
     let inhib_upd = std::rc::Rc::clone(&idle_inhibitor);
     let backend_for_updates = backend_tx.clone();
     let backend_upd = backend_tx.clone();
+    let clock = Arc::clone(clock_reader);
     let thumb_pacer = ThumbnailInstallPacer::new(window.downgrade());
 
     glib::MainContext::default().spawn_local(async move {
@@ -942,23 +943,28 @@ pub(super) fn wire_glib_event_loops(
             match update {
                 UiUpdate::PlaybackSnapshot(snap) => {
                     win.bind_playback_snapshot(&snap);
+                    if !matches!(snap.state, PlaybackState::Playing)
+                        && let Some(track) = snap.current_track.as_ref()
+                    {
+                        let position = match snap.state {
+                            PlaybackState::Seeking { target_ms } => target_ms,
+                            _ => clock_position_ms(clock.as_ref()),
+                        };
+                        win.set_playback_position_ms(position, track.duration_ms);
+                        if snap.state == PlaybackState::Paused
+                            && let Some(view) = win.lyrics_view()
+                        {
+                            view.sync_clock_position();
+                        }
+                    }
                     inhib_upd
                         .borrow_mut()
                         .set_playing(&win, matches!(snap.state, PlaybackState::Playing));
                     let mut st = state_upd.borrow_mut();
                     let next_track_id = snap.current_track.as_ref().map(|t| t.track_id.clone());
-                    let next_duration_ms = snap
-                        .current_track
-                        .as_ref()
-                        .map(|t| t.duration_ms)
-                        .unwrap_or(0);
                     if st.active_session_id == 0 {
                         st.active_track_id = next_track_id;
-                        st.active_duration_ms = next_duration_ms;
                     } else if next_track_id == st.active_track_id {
-                        if next_duration_ms > 0 {
-                            st.active_duration_ms = next_duration_ms;
-                        }
                         win.set_track_favorite(st.active_track_favorite);
                         win.set_track_disliked(st.active_track_disliked);
                     }
@@ -1019,7 +1025,6 @@ pub(super) fn wire_glib_event_loops(
                 } => {
                     let mut st = state_upd.borrow_mut();
                     st.select_track(session_id, &track_id, reuse_visuals);
-                    st.active_duration_ms = duration_ms;
                     if !reuse_visuals {
                         st.active_track_favorite = false;
                         st.active_track_disliked = false;
@@ -1034,6 +1039,15 @@ pub(super) fn wire_glib_event_loops(
                         win.set_active_track_id(Some(&track_id));
                     }
                     win.set_playback_position_ms(seek_ms, duration_ms);
+                    // Restored sessions seek without an audio worker. Online
+                    // seeks can deliver TrackSelected before resetting the clock.
+                    if reuse_visuals
+                        && !clock.read_snapshot().is_playing
+                        && clock_position_ms(clock.as_ref()) == seek_ms
+                        && let Some(view) = win.lyrics_view()
+                    {
+                        view.sync_clock_position();
+                    }
                     if let Some(cleared) = cleared {
                         let _ = cleared.send(());
                     }
@@ -1237,14 +1251,13 @@ pub(super) fn wire_glib_event_loops(
                 UiUpdate::ArtworkLoaded {
                     session_id,
                     track_id,
-                    bytes,
+                    texture,
                     palette_pair,
                     mesh,
                 } => {
                     let st = state_upd.borrow();
                     if st.accepts_visuals(session_id, &track_id) {
-                        let gbytes = glib::Bytes::from_owned(bytes);
-                        match gdk::Texture::from_bytes(&gbytes) {
+                        match texture {
                             Ok(tex) => win.set_artwork_texture(Some(&tex)),
                             Err(e) => {
                                 win.set_artwork_texture(None);
@@ -1518,23 +1531,6 @@ pub(super) fn wire_glib_event_loops(
                 }
             }
         }
-    });
-
-    // 3. 轻量级 250ms (4 Hz) 状态汇总定时器（播放中进度条由 HesperPlayerBar / HesperLyricsPage 的 GdkFrameClock 帧回调平滑驱动）
-    let win_weak = window.downgrade();
-    let clock_pos = Arc::clone(clock_reader);
-    let state_pos = std::rc::Rc::clone(&bridge_state);
-    glib::timeout_add_local(Duration::from_millis(250), move || {
-        let Some(win) = win_weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        let now_pw_ns = (glib::monotonic_time().max(0) as u64).saturating_mul(1_000);
-        let duration_ms = state_pos.borrow().active_duration_ms;
-        if let Some(reading) = clock_pos.extrapolated_position_ms(now_pw_ns, 0) {
-            state_pos.borrow_mut().current_lyrics_generation = reading.generation;
-            win.set_playback_position_ms(reading.position_ms, duration_ms);
-        }
-        glib::ControlFlow::Continue
     });
 }
 

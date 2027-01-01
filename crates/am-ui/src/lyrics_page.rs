@@ -2344,9 +2344,7 @@ impl HesperLyricsPage {
                 .accept_clock_position_f64(pos_f64, dur_ms)
             {
                 let prev = imp.suppress_signals.replace(true);
-                if (imp.seek_adjustment.value() - accepted_f64).abs() > 0.05 {
-                    imp.seek_adjustment.set_value(accepted_f64);
-                }
+                SeekScaleController::sync_scale_position(&imp.seek_scale, accepted_f64, dur_ms);
                 imp.seek_controller.sync_position_label_if_changed(
                     &imp.position_label,
                     accepted_f64.round() as u64,

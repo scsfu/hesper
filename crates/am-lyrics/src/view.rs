@@ -583,6 +583,7 @@ mod imp {
                 // synchronous texture baking off the visibility animation's
                 // frame path, especially on the first frame after remapping.
                 if !self.visibility_transition.get()
+                    && glib::monotonic_time() >= self.transition_until_us.get()
                     && let Some(renderer) = widget.native().and_then(|n| n.renderer())
                 {
                     let word_bakes = prepare_word_glyph_caches(
@@ -935,6 +936,29 @@ impl LyricsView {
         self.queue_foreground();
     }
 
+    /// Refresh a paused seek even if the view has no running tick callback.
+    pub fn sync_clock_position(&self) {
+        let imp = self.imp();
+        if !self.is_mapped() || !self.has_lyrics() {
+            imp.needs_resume_snap.set(true);
+            return;
+        }
+        // Snapshot notifications (including volume and badge changes) may
+        // repeat while paused. Only a new clock anchor needs a seek layout.
+        let Some(reader) = imp.clock_reader.borrow().clone() else {
+            return;
+        };
+        let clock = reader.read_snapshot();
+        if clock.is_playing || clock.generation == imp.clock_tracker.borrow().last_generation() {
+            return;
+        }
+        let now_ms = self.sample_clock_now_ms();
+        imp.timeline.borrow_mut().sync(now_ms as u64, true);
+        self.sync_timeline_and_layout(LayoutReason::Seek, false, now_ms);
+        self.sync_tick_state();
+        self.queue_foreground();
+    }
+
     pub fn set_playing(&self, playing: bool) {
         let imp = self.imp();
         if imp.is_playing.replace(playing) == playing {
@@ -1262,7 +1286,7 @@ impl LyricsView {
             Some(prev) => ((now_us - prev).max(0) as f64) / 1_000_000.0,
             None => 1.0 / 240.0,
         };
-        let long_gap = raw_dt > RESUME_SNAP_GAP_SECS || imp.needs_resume_snap.take();
+        let long_gap = imp.needs_resume_snap.take() || raw_dt > RESUME_SNAP_GAP_SECS;
         let dt_secs = raw_dt.clamp(0.0, MAX_FRAME_DT_SECS);
         let wall_ms = (glib::monotonic_time() as f64) / 1_000.0;
         let frame_time_ns = (now_us.max(0) as u64).saturating_mul(1_000);
@@ -1310,12 +1334,13 @@ impl LyricsView {
             .sync(effective_ms, seek_detected || long_gap);
         imp.interlude_dots.borrow_mut().sync_clock(effective_ms_f64);
 
-        let is_unsynced = imp
+        let (is_unsynced, is_non_dynamic) = imp
             .engine
             .borrow()
             .processed
             .as_ref()
-            .is_some_and(|p| p.is_unsynced);
+            .map(|p| (p.is_unsynced, p.is_non_dynamic))
+            .unwrap_or_default();
 
         if diff.has_changed || long_gap || resume_follow {
             let snap = imp.timeline.borrow().snapshot().clone();
@@ -1423,7 +1448,14 @@ impl LyricsView {
         };
 
         let active_playing = is_playing || imp.is_playing.get();
-        if (active_playing && !is_unsynced)
+        // The page stack animates a retained foreground. A line-timed
+        // document has no sweep to repaint between changes while baking
+        // is suspended. Keep sampling the clock for actual line changes.
+        let transitioning = imp.visibility_transition.get()
+            || glib::monotonic_time() < imp.transition_until_us.get();
+        let repaint_clock = active_playing && !is_unsynced && !(is_non_dynamic && transitioning);
+        if repaint_clock
+            || long_gap
             || any_anim_moving
             || interlude_moving
             || hover_moved
@@ -1667,8 +1699,11 @@ impl LyricsView {
             sync_line_scale(anim, !is_unsynced && imp.is_playing.get(), immediate);
             anim.blur_px = blur_px;
             anim.in_brightness_window = in_bw;
-            anim.main_anim.set_active(is_active, now_ms, immediate);
-            anim.bg_anim.set_active(is_active, now_ms, immediate);
+            // Seek changes the word mask atomically, while the scroll springs
+            // can still travel to the target. Never fade the old line over it.
+            let snap_highlight = immediate || matches!(reason, LayoutReason::Seek);
+            anim.main_anim.set_active(is_active, now_ms, snap_highlight);
+            anim.bg_anim.set_active(is_active, now_ms, snap_highlight);
 
             if immediate {
                 anim.pos_y.set_position(inst.y);
@@ -1984,6 +2019,45 @@ mod tests {
     }
 
     #[test]
+    fn paused_seek_and_remap_pick_the_new_line_before_the_next_playback_tick() {
+        crate::run_gtk_test(|| {
+            let (window, view) = mapped_paused_view();
+            let clock = Arc::new(am_core::AtomicClockStore::new());
+            view.imp().clock_reader.replace(Some(clock.clone()));
+            let seek = |generation, seconds| {
+                clock.publish(am_core::AudioClockSnapshot {
+                    generation,
+                    logical_base_pts_ns: seconds * 1_000_000_000u64,
+                    pw_rate_num: 1,
+                    pw_rate_denom: 48_000,
+                    sample_rate_hz: 48_000,
+                    ..Default::default()
+                });
+                view.sync_clock_position();
+            };
+            let check = |index: usize| {
+                depth(&view);
+                let engine = view.imp().engine.borrow();
+                for (i, anim) in engine.anims.iter().enumerate() {
+                    assert_eq!(anim.main_anim.bright_mix, f64::from(i == index));
+                }
+            };
+            seek(2, 6u64);
+            check(1);
+            view.set_playing(true);
+            view.set_playing(false);
+            view.sync_clock_position();
+            check(1);
+            view.set_visible(false);
+            seek(3, 10);
+            view.set_visible(true);
+            wait_for_frame(&|| view.is_mapped() && view.width() > 0);
+            check(2);
+            window.close();
+        });
+    }
+
+    #[test]
     fn scrolling_then_leaving_restores_depth_before_follow_resumes() {
         crate::run_gtk_test(|| {
             let (window, view) = mapped_paused_view();
@@ -2174,6 +2248,29 @@ mod tests {
             assert!(engine.cached_lines[1].bg_extra_height > 0.0);
             assert_eq!(inactive.current_height, engine.cached_lines[1].base_height);
             assert!(engine.anims[0].is_active && engine.anims[2].is_active);
+        });
+    }
+
+    #[test]
+    fn first_word_frame_and_seek_use_the_target_time_without_a_stale_highlight() {
+        crate::run_gtk_test(|| {
+            let xml = "<tt><body><div><p begin='0s' end='4s'><span begin='0s' end='1s'>One </span><span begin='1s' end='4s'>two</span></p><p begin='4s' end='8s'>Next</p></div></body></tt>";
+            let view = test_lyrics_view(xml, 1500);
+            let imp = view.imp();
+            {
+                let engine = imp.engine.borrow();
+                let active = &engine.anims[0].main_anim;
+                assert_eq!(active.frozen_wave_ms, 1500.0);
+                assert!(
+                    active.floats.iter().any(|f| f.local_ms > 0.0)
+                        || active.emp_chars.iter().any(|e| e.float_local_ms > 0.0)
+                );
+            }
+            imp.timeline.borrow_mut().sync(5000, true);
+            view.sync_timeline_and_layout(LayoutReason::Seek, false, 5000.0);
+            let engine = imp.engine.borrow();
+            assert_eq!(engine.anims[0].main_anim.bright_mix, 0.0);
+            assert_eq!(engine.anims[1].main_anim.bright_mix, 1.0);
         });
     }
 
