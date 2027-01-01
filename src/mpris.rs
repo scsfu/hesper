@@ -24,6 +24,7 @@ pub struct MprisSharedData {
     pub snapshot: PlaybackSnapshot,
     pub track: Option<TrackMetadata>,
     pub artwork_uri: Option<String>,
+    pending_artwork: Option<(String, Option<String>)>,
     pub controls: PlaybackControlState,
     pub can_go_next: bool,
     pub can_go_previous: bool,
@@ -437,6 +438,9 @@ pub async fn run_mpris_service(
                                 guard.artwork_uri = None;
                             }
                             guard.track = track;
+                            if let Some(current) = guard.track.clone() {
+                                apply_pending_artwork(&mut guard, &current);
+                            }
                         }
                         emit_metadata_changed(&conn).await;
                     }
@@ -477,6 +481,7 @@ async fn handle_mpris_update(
                         guard.artwork_uri = None;
                     }
                     guard.track = Some(t.clone());
+                    apply_pending_artwork(&mut guard, t);
                 } else if matches!(next.state, PlaybackState::Idle) && guard.track.is_none() {
                     guard.artwork_uri = None;
                 }
@@ -508,11 +513,11 @@ async fn handle_mpris_update(
         } => {
             let should_emit = {
                 let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
+                let uri = local_path
+                    .as_deref()
+                    .and_then(file_path_to_uri)
+                    .or(remote_url);
                 if guard.track.as_ref().map(|t| t.track_id.as_str()) == Some(track_id.as_str()) {
-                    let uri = local_path
-                        .as_deref()
-                        .and_then(file_path_to_uri)
-                        .or(remote_url);
                     if guard.artwork_uri != uri {
                         guard.artwork_uri = uri;
                         true
@@ -520,6 +525,7 @@ async fn handle_mpris_update(
                         false
                     }
                 } else {
+                    guard.pending_artwork = Some((track_id, uri));
                     false
                 }
             };
@@ -574,6 +580,17 @@ async fn handle_mpris_update(
                 let _ = iface.shuffle_changed(emitter).await;
             }
         }
+    }
+}
+
+fn apply_pending_artwork(shared: &mut MprisSharedData, track: &TrackMetadata) {
+    if shared
+        .pending_artwork
+        .as_ref()
+        .is_some_and(|(track_id, _)| track_id == &track.track_id)
+        && let Some((_, artwork_uri)) = shared.pending_artwork.take()
+    {
+        shared.artwork_uri = artwork_uri;
     }
 }
 
@@ -743,5 +760,40 @@ mod tests {
         };
         assert_eq!(ctrl.repeat.mpris_loop_status(), "Playlist");
         assert!(ctrl.shuffle);
+    }
+
+    #[test]
+    fn pending_artwork_survives_old_snapshots_until_its_track_arrives() {
+        let artwork_track = TrackMetadata {
+            track_id: "next-track".to_string(),
+            title: "Next".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            codec: "aac".to_string(),
+            sample_rate_hz: 48_000,
+            bit_depth: 16,
+            channels: 2,
+            duration_ms: 120_000,
+        };
+        let old_track = TrackMetadata {
+            track_id: "current-track".to_string(),
+            ..artwork_track.clone()
+        };
+        let mut shared = MprisSharedData {
+            track: Some(old_track.clone()),
+            pending_artwork: Some((
+                "next-track".to_string(),
+                Some("file:///tmp/next.jpg".into()),
+            )),
+            ..MprisSharedData::default()
+        };
+
+        apply_pending_artwork(&mut shared, &old_track);
+        assert!(shared.artwork_uri.is_none());
+        assert!(shared.pending_artwork.is_some());
+
+        apply_pending_artwork(&mut shared, &artwork_track);
+        assert_eq!(shared.artwork_uri.as_deref(), Some("file:///tmp/next.jpg"));
+        assert!(shared.pending_artwork.is_none());
     }
 }

@@ -211,6 +211,16 @@ impl FfmpegDecoder {
         Ok(decoder)
     }
 
+    /// 打开由外部提供的直播 Read + Seek 流，并将其时长标记为未知。
+    pub fn open_live_reader<R: Read + Seek + Send + 'static>(
+        reader: R,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, DecoderError> {
+        let mut decoder = Self::open_reader(reader, None, cancel)?;
+        decoder.info.duration_ms = 0;
+        Ok(decoder)
+    }
+
     /// 打开任意 `Read + Seek` 阻塞流（M1a 本地文件与 M1b 解密内存流共用同一入口）。
     pub fn open_reader<R: Read + Seek + Send + 'static>(
         mut reader: R,
@@ -1428,5 +1438,21 @@ pub(crate) mod tests {
                 .expect("second chunk present");
             assert!(second.pts_ms >= chunk.pts_ms);
         }
+    }
+
+    #[test]
+    fn live_reader_marks_duration_unknown() {
+        let (init, fragments) = synthesize_alac_cmaf_fragments(1, 24);
+        let mut full_fmp4 = init;
+        for fragment in fragments {
+            full_fmp4.extend_from_slice(&fragment);
+        }
+        let decoder = FfmpegDecoder::open_live_reader(
+            Cursor::new(full_fmp4),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("open live reader");
+        assert_eq!(decoder.info.duration_ms, 0);
+        assert!(decoder.live_failure.is_none());
     }
 }

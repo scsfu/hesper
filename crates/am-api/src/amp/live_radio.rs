@@ -123,9 +123,6 @@ impl<S: SecretStorage> AmpClient<S> {
             return Ok(None);
         }
         let catalog_drm = station.pointer("/attributes/playParams/hasDrm");
-        if catalog_drm == Some(&Value::Bool(true)) {
-            return Err(AmpError::UnsupportedLiveDrm);
-        }
         let url = live_assets_url(&self.base_url, station)?;
         let response = self.get_json_for_session(&session, url.as_str()).await?;
         parse_live_asset(&response, catalog_drm).map(Some)

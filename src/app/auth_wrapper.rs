@@ -630,6 +630,15 @@ impl PlaybackAccess {
         self.helper_ready
     }
 
+    pub fn helper_backend(&mut self) -> Option<Arc<am_api::amhelper::AmhelperBackend>> {
+        if self.bound.is_none() {
+            self.bound = am_api::amhelper::AmhelperBackend::default_backend()
+                .ok()
+                .map(Arc::new);
+        }
+        self.bound.clone()
+    }
+
     pub async fn probe_helper_session(&mut self) {
         if self.bound.is_none() {
             self.bound = am_api::amhelper::AmhelperBackend::default_backend()

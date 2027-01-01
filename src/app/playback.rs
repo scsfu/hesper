@@ -718,6 +718,7 @@ pub(super) async fn start_track_session_with_quality(
             http.clone(),
             storefront.to_owned(),
             engine.snapshot_sender(),
+            access.helper_backend(),
         );
         spawn_interactive_worker(
             session_id,

@@ -44,6 +44,7 @@ use crate::rate_switch::{
 
 const RING_BUFFER_SECONDS: usize = 2;
 const SINK_MAX_CHANNELS: usize = 8;
+const PREFILL_FRAME_LIMIT: usize = 4_096;
 
 /// 单曲播放结果报告（供无头 CLI 与日志展示）。
 #[derive(Debug, Clone)]
@@ -248,6 +249,15 @@ fn evaluate_hotplug_transition(
     }
 }
 
+fn bounded_prefill_samples(
+    total_pushed_frames: u64,
+    channels: usize,
+    available_samples: usize,
+) -> usize {
+    let frame_room = PREFILL_FRAME_LIMIT.saturating_sub(total_pushed_frames as usize);
+    available_samples.min(frame_room.saturating_mul(channels.max(1)))
+}
+
 struct SinkInfoCache {
     node_name: String,
     active_rate_hz: u32,
@@ -416,52 +426,18 @@ impl Drop for PipeWireThread {
     }
 }
 
-fn run_pipewire_loop(
-    pw_rx: pw::channel::Receiver<PwCmd>,
-    clock_store: Arc<AtomicClockStore>,
-    active_owner_id: Arc<AtomicU64>,
-    topology_version: Arc<AtomicU64>,
-    ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
-) {
-    pw::init();
-
-    let mainloop = match pw::main_loop::MainLoopRc::new(None) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("创建 PipeWire MainLoop 失败: {e}")));
-            return;
-        }
-    };
-    let context = match pw::context::ContextRc::new(&mainloop, None) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("创建 PipeWire Context 失败: {e}")));
-            return;
-        }
-    };
-    let core = match context.connect_rc(None) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("连接 PipeWire Core 失败: {e}")));
-            return;
-        }
-    };
-    let registry = match core.get_registry_rc() {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("获取 PipeWire Registry 失败: {e}")));
-            return;
-        }
-    };
-
-    let reg_state = Rc::new(RefCell::new(RegistryState::new()));
+fn install_registry_listener(
+    registry: &pw::registry::RegistryRc,
+    reg_state: &Rc<RefCell<RegistryState>>,
+    topology_version: &Arc<AtomicU64>,
+) -> pw::registry::Listener {
     let reg_weak = registry.downgrade();
-    let reg_state_cb = Rc::clone(&reg_state);
-    let reg_state_rm = Rc::clone(&reg_state);
-    let topo_global = Arc::clone(&topology_version);
-    let topo_rm = Arc::clone(&topology_version);
+    let reg_state_cb = Rc::clone(reg_state);
+    let reg_state_rm = Rc::clone(reg_state);
+    let topo_global = Arc::clone(topology_version);
+    let topo_rm = Arc::clone(topology_version);
 
-    let _reg_listener = registry
+    registry
         .add_listener_local()
         .global(move |obj| {
             let Some(reg) = reg_weak.upgrade() else {
@@ -617,11 +593,78 @@ fn run_pipewire_loop(
                 topo_rm.fetch_add(1, Ordering::Release);
             }
         })
-        .register();
+        .register()
+}
+
+fn install_core_error_listener(
+    core: &pw::core::CoreRc,
+    disconnected: Arc<AtomicBool>,
+) -> pw::core::Listener {
+    core.add_listener_local()
+        .error(move |id, _seq, res, _message| {
+            if id != pw::core::PW_ID_CORE {
+                return;
+            }
+            tracing::warn!(res, "PipeWire Core connection failed");
+            disconnected.store(true, Ordering::Release);
+        })
+        .register()
+}
+
+fn next_core_reconnect_delay_ms(current_ms: u64) -> u64 {
+    current_ms.max(100).saturating_mul(2).min(2_000)
+}
+
+fn run_pipewire_loop(
+    pw_rx: pw::channel::Receiver<PwCmd>,
+    clock_store: Arc<AtomicClockStore>,
+    active_owner_id: Arc<AtomicU64>,
+    topology_version: Arc<AtomicU64>,
+    ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
+) {
+    pw::init();
+
+    let mainloop = match pw::main_loop::MainLoopRc::new(None) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("创建 PipeWire MainLoop 失败: {e}")));
+            return;
+        }
+    };
+    let context = match pw::context::ContextRc::new(&mainloop, None) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("创建 PipeWire Context 失败: {e}")));
+            return;
+        }
+    };
+    let core = match context.connect_rc(None) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("连接 PipeWire Core 失败: {e}")));
+            return;
+        }
+    };
+    let registry = match core.get_registry_rc() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("获取 PipeWire Registry 失败: {e}")));
+            return;
+        }
+    };
+
+    let reg_state = Rc::new(RefCell::new(RegistryState::new()));
+    let reg_listener = install_registry_listener(&registry, &reg_state, &topology_version);
 
     let active_stream: Rc<RefCell<Option<ActiveStream>>> = Rc::new(RefCell::new(None));
     let active_stream_cb = Rc::clone(&active_stream);
-    let core_cb = core.clone();
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let core_listener = install_core_error_listener(&core, Arc::clone(&disconnected));
+    let core_cb = Rc::new(RefCell::new(core));
+    let core_reconnect = Rc::clone(&core_cb);
+    let registry_reconnect = RefCell::new(Some(registry));
+    let registry_listener_reconnect = RefCell::new(Some(reg_listener));
+    let core_listener_reconnect = RefCell::new(Some(core_listener));
     let mainloop_cb = mainloop.clone();
     let reg_state_cmd = Rc::clone(&reg_state);
     let clock_store_cb = Arc::clone(&clock_store);
@@ -653,7 +696,7 @@ fn run_pipewire_loop(
                 prev.intentional_close.store(true, Ordering::Release);
             }
             let res = create_and_connect_stream(
-                &core_cb,
+                &core_cb.borrow(),
                 owner_id,
                 rate_hz,
                 channels,
@@ -833,6 +876,65 @@ fn run_pipewire_loop(
     let _ = _timer.update_timer(
         Some(Duration::from_millis(10)),
         Some(Duration::from_millis(10)),
+    );
+
+    let retry_at = std::cell::Cell::new(None);
+    let retry_delay_ms = std::cell::Cell::new(100u64);
+    let _reconnect_timer = mainloop.loop_().add_timer(move |_| {
+        if disconnected.swap(false, Ordering::AcqRel) {
+            if let Some(active) = active_stream.borrow_mut().take() {
+                active.intentional_close.store(true, Ordering::Release);
+            }
+            *registry_listener_reconnect.borrow_mut() = None;
+            *core_listener_reconnect.borrow_mut() = None;
+            *registry_reconnect.borrow_mut() = None;
+            *reg_state.borrow_mut() = RegistryState::new();
+            retry_at.set(Some(Instant::now()));
+            retry_delay_ms.set(100);
+        }
+
+        if retry_at.get().is_none_or(|at| at > Instant::now()) {
+            return;
+        }
+
+        match context.connect_rc(None) {
+            Ok(reconnected_core) => match reconnected_core.get_registry_rc() {
+                Ok(reconnected_registry) => {
+                    disconnected.store(false, Ordering::Release);
+                    let registry_listener = install_registry_listener(
+                        &reconnected_registry,
+                        &reg_state,
+                        &topology_version,
+                    );
+                    let core_listener =
+                        install_core_error_listener(&reconnected_core, Arc::clone(&disconnected));
+                    *core_reconnect.borrow_mut() = reconnected_core;
+                    *registry_reconnect.borrow_mut() = Some(reconnected_registry);
+                    *registry_listener_reconnect.borrow_mut() = Some(registry_listener);
+                    *core_listener_reconnect.borrow_mut() = Some(core_listener);
+                    retry_at.set(None);
+                    retry_delay_ms.set(100);
+                    topology_version.fetch_add(1, Ordering::Release);
+                    tracing::info!("PipeWire Core and Registry reconnected");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "PipeWire Registry recreation failed");
+                    let delay = retry_delay_ms.get().min(2_000);
+                    retry_at.set(Some(Instant::now() + Duration::from_millis(delay)));
+                    retry_delay_ms.set(next_core_reconnect_delay_ms(delay));
+                }
+            },
+            Err(error) => {
+                let delay = retry_delay_ms.get().min(2_000);
+                tracing::warn!(%error, retry_ms = delay, "PipeWire reconnect will retry");
+                retry_at.set(Some(Instant::now() + Duration::from_millis(delay)));
+                retry_delay_ms.set(next_core_reconnect_delay_ms(delay));
+            }
+        }
+    });
+    let _ = _reconnect_timer.update_timer(
+        Some(Duration::from_millis(100)),
+        Some(Duration::from_millis(100)),
     );
 
     let _ = ready_tx.send(Ok(()));
@@ -1805,27 +1907,42 @@ impl LocalPlaybackEngine {
                 }
                 match prefill_res {
                     Ok(Some(chunk)) => {
+                        let channels = (stream_channels as usize).max(1);
+                        let prefill_samples = bounded_prefill_samples(
+                            total_pushed_frames,
+                            channels,
+                            chunk.samples_s32.len(),
+                        );
                         match push_all_blocking_with_pause_and_ctrl(
                             &mut producer,
-                            &chunk.samples_s32,
+                            &chunk.samples_s32[..prefill_samples],
                             &ctrl,
                             &decode_cancel,
                             &self.pw.topology_version,
                             prefill_topo,
                         ) {
                             PushChunkOutcome::Completed => {
-                                total_pushed_frames =
-                                    total_pushed_frames.saturating_add(chunk.frames as u64);
+                                total_pushed_frames = total_pushed_frames
+                                    .saturating_add((prefill_samples / channels) as u64);
+                                if prefill_samples < chunk.samples_s32.len() {
+                                    let remaining_frames =
+                                        (chunk.samples_s32.len() - prefill_samples) / channels;
+                                    pending_samples = Some((
+                                        chunk.samples_s32,
+                                        prefill_samples,
+                                        remaining_frames as u64,
+                                    ));
+                                }
                             }
                             PushChunkOutcome::Paused(written_rel)
                             | PushChunkOutcome::TopologyChanged(written_rel) => {
-                                let ch = (stream_channels as usize).max(1);
-                                total_pushed_frames =
-                                    total_pushed_frames.saturating_add((written_rel / ch) as u64);
-                                if written_rel < chunk.samples_s32.len() {
-                                    let rem = ((chunk.samples_s32.len() - written_rel) / ch) as u64;
-                                    pending_samples = Some((chunk.samples_s32, written_rel, rem));
-                                }
+                                total_pushed_frames = total_pushed_frames
+                                    .saturating_add((written_rel / channels) as u64);
+                                let next_offset = written_rel;
+                                let remaining_frames =
+                                    (chunk.samples_s32.len() - next_offset) / channels;
+                                pending_samples =
+                                    Some((chunk.samples_s32, next_offset, remaining_frames as u64));
                                 break;
                             }
                             PushChunkOutcome::Seek => break,
@@ -1834,13 +1951,13 @@ impl LocalPlaybackEngine {
                                     self.finish_owned_stream_on_stop(my_owner, None);
                                     return Ok(TrackEndReason::Cancelled);
                                 }
-                                let ch = (stream_channels as usize).max(1);
-                                total_pushed_frames =
-                                    total_pushed_frames.saturating_add((written_rel / ch) as u64);
-                                if written_rel < chunk.samples_s32.len() {
-                                    let rem = ((chunk.samples_s32.len() - written_rel) / ch) as u64;
-                                    pending_samples = Some((chunk.samples_s32, written_rel, rem));
-                                }
+                                total_pushed_frames = total_pushed_frames
+                                    .saturating_add((written_rel / channels) as u64);
+                                let next_offset = written_rel;
+                                let remaining_frames =
+                                    (chunk.samples_s32.len() - next_offset) / channels;
+                                pending_samples =
+                                    Some((chunk.samples_s32, next_offset, remaining_frames as u64));
                                 force_stream_reconnect = true;
                                 break;
                             }
@@ -1849,7 +1966,7 @@ impl LocalPlaybackEngine {
                                 return Ok(TrackEndReason::Cancelled);
                             }
                         }
-                        if total_pushed_frames >= 4_096 {
+                        if total_pushed_frames >= PREFILL_FRAME_LIMIT as u64 {
                             break;
                         }
                     }
@@ -3399,6 +3516,22 @@ fn detect_iec958_eac3_from_enum_pod(pod: &spa::pod::Pod) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_is_limited_to_4096_frames_and_keeps_channel_alignment() {
+        assert_eq!(bounded_prefill_samples(0, 2, 10_000_000), 8_192);
+        assert_eq!(bounded_prefill_samples(4_000, 2, 10_000), 192);
+        assert_eq!(bounded_prefill_samples(4_096, 2, 10_000), 0);
+        assert_eq!(bounded_prefill_samples(0, 0, 10_000), 4_096);
+    }
+
+    #[test]
+    fn pipewire_core_reconnect_backoff_is_bounded() {
+        assert_eq!(next_core_reconnect_delay_ms(0), 200);
+        assert_eq!(next_core_reconnect_delay_ms(100), 200);
+        assert_eq!(next_core_reconnect_delay_ms(1_000), 2_000);
+        assert_eq!(next_core_reconnect_delay_ms(2_000), 2_000);
+    }
 
     #[test]
     fn parses_pipewire_metadata_rate_list_and_sink_json() {

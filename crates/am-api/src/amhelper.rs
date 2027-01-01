@@ -3,7 +3,10 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::process::Stdio;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use am_core::backend::{
@@ -19,6 +22,8 @@ use tokio::runtime::Handle;
 use tokio::sync::{Mutex, mpsc};
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+const HELPER_CACHE_LIMIT_BYTES: u64 = 1 << 30;
+static CACHE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum AmhelperError {
@@ -75,6 +80,8 @@ struct ResolvedTrack {
     sample_rate: u32,
     bit_depth: u8,
     seconds: Option<f64>,
+    #[serde(skip)]
+    variants: Vec<OnlineQualityTier>,
 }
 
 impl AmhelperBackend {
@@ -83,7 +90,7 @@ impl AmhelperBackend {
         let state_dir = std::env::var_os("HESPER_AMHELPER_STATE_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| data_dir.join("amhelper"));
-        let cache_dir = state_dir.join("cache");
+        let cache_dir = am_core::HesperConfig::default_cache_dir()?.join("amhelper");
         std::fs::create_dir_all(&state_dir)?;
         std::fs::create_dir_all(&cache_dir)?;
         #[cfg(unix)]
@@ -209,6 +216,37 @@ impl AmhelperBackend {
         Ok(response.status().is_success())
     }
 
+    /// Open the helper's continuous FairPlay-decrypted CMAF stream for a live
+    /// station. The returned reader blocks while the station is broadcasting.
+    pub fn open_radio_reader(
+        &self,
+        station_id: &str,
+        storefront: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Box<dyn am_core::backend::PlaybackReader>, PlaybackError> {
+        if station_id.is_empty()
+            || !station_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            return Err(PlaybackError::AudioFailure("直播电台 ID 无效".to_owned()));
+        }
+        let inner = self.inner.clone();
+        let runtime = Handle::current();
+        let station_id = station_id.to_owned();
+        let storefront = storefront.to_owned();
+        runtime.block_on(async move {
+            let base_url = self
+                .ensure_helper()
+                .await
+                .map_err(|error| PlaybackError::AudioFailure(error.to_string()))?;
+            let mut url = reqwest::Url::parse(&format!("{base_url}/radio/{station_id}.m4a"))
+                .map_err(|_| PlaybackError::AudioFailure("直播电台地址无效".to_owned()))?;
+            url.query_pairs_mut().append_pair("storefront", &storefront);
+            open_stream_reader(inner, url.to_string(), cancel).await
+        })
+    }
+
     async fn resolve_track(
         &self,
         id: &str,
@@ -243,11 +281,53 @@ impl AmhelperBackend {
                 response.status()
             )));
         }
-        let track = response
+        let mut track = response
             .json::<ResolvedTrack>()
             .await
             .map_err(|error| AmhelperError::Http(error.without_url()))?;
+        track.variants = self.probe_variants(&base_url, id).await;
+        let selected = resolved_tier(&track);
+        if !track.variants.contains(&selected) {
+            track.variants.push(selected);
+        }
         Ok((base_url, track))
+    }
+
+    async fn probe_variants(&self, base_url: &str, id: &str) -> Vec<OnlineQualityTier> {
+        let (atmos, hires, lossless, aac) = tokio::join!(
+            self.probe_variant(base_url, id, "ec3", 48_000),
+            self.probe_variant(base_url, id, "alac", 192_000),
+            self.probe_variant(base_url, id, "alac", 48_000),
+            self.probe_variant(base_url, id, "aac", 48_000),
+        );
+        [atmos, hires, lossless, aac]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    async fn probe_variant(
+        &self,
+        base_url: &str,
+        id: &str,
+        kind: &str,
+        max_rate: u32,
+    ) -> Option<OnlineQualityTier> {
+        let url = format!("{base_url}/find/{id}?kind={kind}&maxRate={max_rate}&maxBits=24");
+        let response = self
+            .inner
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let track = response.json::<ResolvedTrack>().await.ok()?;
+        let tier = resolved_tier(&track);
+        (tier.priority() == probe_priority(kind, max_rate)).then_some(tier)
     }
 
     fn make_plan(
@@ -257,18 +337,7 @@ impl AmhelperBackend {
         track: ResolvedTrack,
         _quality: AudioQualityPriority,
     ) -> Arc<PlaybackPlan> {
-        let tier = match track.codec.to_ascii_lowercase().as_str() {
-            "ec3" | "eac3" => OnlineQualityTier::DolbyAtmosEac3 { channels: 0 },
-            "alac" if track.sample_rate > 48_000 => OnlineQualityTier::HiResAlac {
-                sample_rate_hz: track.sample_rate,
-                bit_depth: track.bit_depth,
-            },
-            "alac" => OnlineQualityTier::LosslessAlac {
-                sample_rate_hz: track.sample_rate,
-                bit_depth: track.bit_depth,
-            },
-            _ => OnlineQualityTier::Aac256Fallback,
-        };
+        let tier = resolved_tier(&track);
         let (kind, max_rate, max_bits) = match _quality {
             AudioQualityPriority::DolbyAtmos => ("ec3", 48_000, 24),
             AudioQualityPriority::HiResLossless => ("alac", 192_000, 24),
@@ -283,7 +352,9 @@ impl AmhelperBackend {
             .unwrap_or_default()
             .max(0.0)
             .mul_add(1000.0, 0.0) as u64;
-        let variants = vec![tier];
+        let variants = track.variants;
+        let cache_dir = std::path::PathBuf::from(&self.inner.cache_dir);
+        let cache_name = format!("{id}-{kind}-{max_rate}-{max_bits}.m4a");
         Arc::new(PlaybackPlan {
             id: id.clone(),
             title: None,
@@ -304,11 +375,23 @@ impl AmhelperBackend {
                 let kind = kind;
                 let max_rate = max_rate;
                 let max_bits = max_bits;
+                let cache_path = cache_dir.join(&cache_name);
                 let start_pts_ms = 0;
                 PlaybackInput::new(
                     start_pts_ms,
                     target_ms,
                     Box::new(move |cancel| {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(PlaybackError::AudioFailure("stream cancelled".into()));
+                        }
+                        // /song has no Range or timestamp offset. Keep the first
+                        // stream forward-only for fast startup, then use its
+                        // complete local copy for subsequent random-access seeks.
+                        if let Ok(file) = std::fs::File::open(&cache_path)
+                            && file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+                        {
+                            return Ok(Box::new(file) as Box<dyn am_core::backend::PlaybackReader>);
+                        }
                         let request_inner = inner.clone();
                         let request_url = format!(
                             "{base_url}/song/{id}.m4a?kind={kind}&maxRate={max_rate}&maxBits={max_bits}"
@@ -328,20 +411,53 @@ impl AmhelperBackend {
                                 )));
                             }
                             let mut bytes = response.bytes_stream();
+                            let temp_path = cache_path.with_extension(format!(
+                                "m4a.part-{}-{}",
+                                std::process::id(),
+                                CACHE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                            ));
                             tokio::spawn(async move {
                                 use futures_util::StreamExt;
+                                use tokio::io::AsyncWriteExt;
+                                let mut file = create_private_cache_file(&temp_path).await.ok();
+                                let created = file.is_some();
+                                let mut size = 0u64;
                                 while let Some(chunk) = bytes.next().await {
-                                    match chunk {
-                                        Ok(chunk)
-                                            if sender.send(Ok(chunk.to_vec())).await.is_ok() => {}
-                                        Ok(_) => break,
+                                    let chunk = match chunk {
+                                        Ok(chunk) => chunk,
                                         Err(error) => {
                                             let _ = sender
                                                 .send(Err(error.without_url().to_string()))
                                                 .await;
+                                            file = None;
                                             break;
                                         }
+                                    };
+                                    // A seek may drop the reader while the cache is filling.
+                                    let reader_closed =
+                                        sender.send(Ok(chunk.to_vec())).await.is_err();
+                                    size = size.saturating_add(chunk.len() as u64);
+                                    if let Some(cache) = &mut file
+                                        && (size > HELPER_CACHE_LIMIT_BYTES
+                                            || cache.write_all(&chunk).await.is_err())
+                                    {
+                                        file = None;
                                     }
+                                    if reader_closed && file.is_none() {
+                                        break;
+                                    }
+                                }
+                                if let Some(mut cache) = file
+                                    && size > 0
+                                    && cache.flush().await.is_ok()
+                                    && tokio::fs::rename(&temp_path, &cache_path).await.is_ok()
+                                {
+                                    evict_helper_cache(
+                                        cache_path.parent().unwrap_or(&cache_path),
+                                        &cache_path,
+                                    );
+                                } else if created {
+                                    let _ = tokio::fs::remove_file(&temp_path).await;
                                 }
                             });
                             Ok::<(), PlaybackError>(())
@@ -361,12 +477,118 @@ impl AmhelperBackend {
     }
 }
 
+async fn create_private_cache_file(path: &std::path::Path) -> io::Result<tokio::fs::File> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).await
+}
+
+fn evict_helper_cache(cache_dir: &std::path::Path, keep: &std::path::Path) {
+    let mut files = std::fs::read_dir(cache_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.ends_with(".m4a") || path == keep {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            metadata
+                .is_file()
+                .then_some((path, metadata.len(), metadata.modified().ok()))
+        })
+        .collect::<Vec<_>>();
+    let kept_bytes = keep.metadata().map_or(0, |m| m.len());
+    let mut total_bytes = kept_bytes + files.iter().map(|(_, len, _)| *len).sum::<u64>();
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in files {
+        if total_bytes <= HELPER_CACHE_LIMIT_BYTES {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+fn resolved_tier(track: &ResolvedTrack) -> OnlineQualityTier {
+    match track.codec.to_ascii_lowercase().as_str() {
+        "ec3" | "eac3" => OnlineQualityTier::DolbyAtmosEac3 { channels: 0 },
+        "alac" if track.sample_rate > 48_000 => OnlineQualityTier::HiResAlac {
+            sample_rate_hz: track.sample_rate,
+            bit_depth: track.bit_depth,
+        },
+        "alac" => OnlineQualityTier::LosslessAlac {
+            sample_rate_hz: track.sample_rate,
+            bit_depth: track.bit_depth,
+        },
+        _ => OnlineQualityTier::Aac256Fallback,
+    }
+}
+
+fn probe_priority(kind: &str, max_rate: u32) -> AudioQualityPriority {
+    match kind {
+        "ec3" => AudioQualityPriority::DolbyAtmos,
+        "alac" if max_rate > 48_000 => AudioQualityPriority::HiResLossless,
+        "alac" => AudioQualityPriority::Lossless48k,
+        _ => AudioQualityPriority::HighQualityAac,
+    }
+}
+
 struct HelperStreamReader {
     receiver: mpsc::Receiver<Result<Vec<u8>, String>>,
     pending: Vec<u8>,
     offset: usize,
     position: u64,
     cancel: Arc<AtomicBool>,
+}
+
+async fn open_stream_reader(
+    inner: Arc<AmhelperInner>,
+    url: String,
+    cancel: Arc<AtomicBool>,
+) -> Result<Box<dyn am_core::backend::PlaybackReader>, PlaybackError> {
+    let response = inner
+        .client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| PlaybackError::AudioFailure(error.without_url().to_string()))?;
+    if !response.status().is_success() {
+        return Err(PlaybackError::AudioFailure(format!(
+            "amhelper radio stream HTTP {}",
+            response.status()
+        )));
+    }
+    let mut bytes = response.bytes_stream();
+    let (sender, receiver) = mpsc::channel(4);
+    tokio::spawn(async move {
+        use futures_util::StreamExt;
+        while let Some(chunk) = bytes.next().await {
+            match chunk {
+                Ok(chunk) if sender.send(Ok(chunk.to_vec())).await.is_ok() => {}
+                Ok(_) => break,
+                Err(error) => {
+                    let _ = sender.send(Err(error.without_url().to_string())).await;
+                    break;
+                }
+            }
+        }
+    });
+    Ok(Box::new(HelperStreamReader {
+        receiver,
+        pending: Vec::new(),
+        offset: 0,
+        position: 0,
+        cancel,
+    }))
 }
 
 impl Read for HelperStreamReader {
@@ -452,6 +674,59 @@ impl PlaybackBackend for AmhelperBackend {
 }
 
 #[cfg(all(test, unix))]
+mod xdg_path_tests {
+    #[test]
+    fn default_helper_cache_is_separate_from_persistent_state() {
+        let state_dir = am_core::HesperConfig::default_data_dir()
+            .expect("XDG data directory")
+            .join("amhelper");
+        let cache_dir = am_core::HesperConfig::default_cache_dir()
+            .expect("XDG cache directory")
+            .join("amhelper");
+        assert_ne!(cache_dir, state_dir.join("cache"));
+        assert!(cache_dir.ends_with("hesper/amhelper"));
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    #[test]
+    fn maps_helper_find_results_to_quality_tiers() {
+        let alac_hires = ResolvedTrack {
+            codec: "alac".into(),
+            sample_rate: 96_000,
+            bit_depth: 24,
+            seconds: None,
+            variants: Vec::new(),
+        };
+        assert_eq!(
+            resolved_tier(&alac_hires),
+            OnlineQualityTier::HiResAlac {
+                sample_rate_hz: 96_000,
+                bit_depth: 24,
+            }
+        );
+        let atmos = ResolvedTrack {
+            codec: "eac3".into(),
+            sample_rate: 48_000,
+            bit_depth: 24,
+            seconds: None,
+            variants: Vec::new(),
+        };
+        assert_eq!(
+            resolved_tier(&atmos),
+            OnlineQualityTier::DolbyAtmosEac3 { channels: 0 }
+        );
+        assert_eq!(
+            probe_priority("alac", 48_000),
+            AudioQualityPriority::Lossless48k
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -470,7 +745,7 @@ mod tests {
         let py_path = root.join("mock_helper.py");
         std::fs::write(
             &py_path,
-            r#"import http.server, json, socketserver, sys
+            r#"import http.server, json, socketserver, sys, time
 sys.stdin.readline()
 class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
@@ -481,8 +756,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
   if '/prepare/' in self.path:
    body=json.dumps({'codec':'alac','sampleRate':96000,'bitDepth':24,'seconds':12}).encode()
    self.send_response(200); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body); return
+  if '/find/' in self.path:
+   query=self.path.split('?',1)[1]
+   kind=[part[5:] for part in query.split('&') if part.startswith('kind=')][0]
+   rate=[int(part[8:]) for part in query.split('&') if part.startswith('maxRate=')][0]
+   codec={'ec3':'eac3','alac':'alac','aac':'aac'}[kind]
+   sample_rate=96000 if kind == 'alac' and rate > 48000 else 48000
+   body=json.dumps({'codec':codec,'sampleRate':sample_rate,'bitDepth':24,'seconds':12}).encode()
+   self.send_response(200); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body); return
   if '/song/' in self.path:
    body=b'ftyp-moof-mdat-stream'
+   self.send_response(200); self.send_header('Content-Length',str(len(body))); self.end_headers()
+   self.wfile.write(body[:5]); self.wfile.flush(); time.sleep(0.1)
+   self.wfile.write(body[5:]); self.wfile.flush(); return
+  if '/radio/' in self.path:
+   body=b'ftyp-moof-mdat-live'
    self.send_response(200); self.send_header('Content-Length',str(len(body))); self.end_headers()
    self.wfile.write(body); self.wfile.flush(); return
   self.send_response(404); self.end_headers()
@@ -517,7 +805,35 @@ server.serve_forever()
             .expect("mock prepare request");
         assert_eq!(track.codec, "alac");
         assert_eq!(track.sample_rate, 96_000);
+        assert_eq!(track.variants.len(), 4);
+        assert!(track.variants.contains(&OnlineQualityTier::HiResAlac {
+            sample_rate_hz: 96_000,
+            bit_depth: 24,
+        }));
+        assert!(track.variants.contains(&OnlineQualityTier::LosslessAlac {
+            sample_rate_hz: 48_000,
+            bit_depth: 24,
+        }));
+        assert!(
+            track
+                .variants
+                .contains(&OnlineQualityTier::DolbyAtmosEac3 { channels: 0 })
+        );
+        assert!(track.variants.contains(&OnlineQualityTier::Aac256Fallback));
         assert!(base_url.starts_with("http://127.0.0.1:"));
+
+        let radio_backend = backend.clone();
+        let radio = tokio::task::spawn_blocking(move || {
+            let mut reader = radio_backend
+                .open_radio_reader("ra.1", "us", Arc::new(AtomicBool::new(false)))
+                .expect("mock radio stream");
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).expect("read radio stream");
+            bytes
+        })
+        .await
+        .expect("radio blocking worker");
+        assert_eq!(radio, b"ftyp-moof-mdat-live");
 
         let plan = backend.make_plan(
             "12345",
@@ -528,16 +844,42 @@ server.serve_forever()
         let input = (plan.input_at)(2_000);
         assert_eq!(input.start_pts_ms, 0);
         assert_eq!(input.post_open_seek_ms, Some(2_000));
+        let cache_file = root.join("cache/12345-alac-192000-24.m4a");
+        let first_read_cache_file = cache_file.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let cancel = Arc::new(AtomicBool::new(false));
             let mut reader = (input.open)(cancel).expect("mock stream");
-            let mut bytes = Vec::new();
+            let mut first_bytes = [0; 5];
+            reader
+                .read_exact(&mut first_bytes)
+                .expect("first stream bytes");
+            assert_eq!(&first_bytes, b"ftyp-");
+            assert!(!first_read_cache_file.exists());
+            let mut bytes = first_bytes.to_vec();
             reader.read_to_end(&mut bytes).expect("read stream");
             bytes
         })
         .await
         .expect("blocking worker");
         assert_eq!(opened, b"ftyp-moof-mdat-stream");
+        assert_eq!(
+            std::fs::read(&cache_file).expect("completed stream cache"),
+            opened
+        );
+
+        let cached_input = (plan.input_at)(2_000);
+        let cached_bytes = tokio::task::spawn_blocking(move || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut reader = (cached_input.open)(cancel).expect("cached stream");
+            assert_eq!(reader.seek(SeekFrom::End(0)).expect("cached length"), 21);
+            reader.seek(SeekFrom::Start(5)).expect("random access");
+            let mut bytes = [0; 5];
+            reader.read_exact(&mut bytes).expect("cached read");
+            bytes
+        })
+        .await
+        .expect("cached reader worker");
+        assert_eq!(&cached_bytes, b"moof-");
 
         drop(backend);
         let _ = std::fs::remove_dir_all(root);

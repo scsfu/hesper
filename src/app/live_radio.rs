@@ -25,9 +25,11 @@ pub(super) fn live_source(
     http: HttpClient,
     storefront: String,
     snapshot: tokio::sync::watch::Sender<am_core::PlaybackSnapshot>,
+    helper: Option<Arc<am_api::amhelper::AmhelperBackend>>,
 ) -> DecoderTrackSource {
     let station = station.to_owned();
     let track_id = track.id.clone();
+    let helper_backend = helper;
     DecoderTrackSource {
         track_id: track_id.clone(),
         title: track.title.clone(),
@@ -57,6 +59,13 @@ pub(super) fn live_source(
                     }
                 })?
                 .ok_or_else(|| PlaybackError::AudioFailure("该电台未提供直播流".into()))?;
+            if asset.has_drm {
+                let Some(helper) = helper_backend else {
+                    return Err(PlaybackError::UnsupportedLiveDrm);
+                };
+                let reader = helper.open_radio_reader(&station, &storefront, cancel.clone())?;
+                return Ok(Box::new(FfmpegDecoder::open_live_reader(reader, cancel)?));
+            }
             let active = cancel.clone();
             let reader = LiveHlsReader::new(
                 RadioSource(LiveHlsClient::new(http, asset.url)),
