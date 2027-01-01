@@ -104,6 +104,7 @@ mod imp {
         pub(super) gl_area: RefCell<Option<gtk::GLArea>>,
         pub(super) gl_renderer: RefCell<Option<MeshGlRenderer>>,
         pub(super) gl_available: Cell<bool>,
+        pub(super) gl_not_before_us: Cell<Option<i64>>,
         pub(super) viewport: Cell<(i32, i32)>,
         pub(super) gl_pending_clear_fade: Cell<bool>,
         pub(super) gl_force_snap_mesh: Cell<bool>,
@@ -122,6 +123,7 @@ mod imp {
                 gl_area: RefCell::new(None),
                 gl_renderer: RefCell::new(None),
                 gl_available: Cell::new(true),
+                gl_not_before_us: Cell::default(),
                 viewport: Cell::default(),
                 gl_pending_clear_fade: Cell::new(false),
                 gl_force_snap_mesh: Cell::new(false),
@@ -196,6 +198,7 @@ mod imp {
         }
 
         fn dispose(&self) {
+            self.gl_not_before_us.set(None);
             if let Some(id) = self.tick_id.borrow_mut().take() {
                 id.remove();
             }
@@ -231,11 +234,15 @@ mod imp {
         }
 
         fn unmap(&self) {
+            self.gl_not_before_us.set(None);
             if let Some(id) = self.tick_id.borrow_mut().take() {
                 id.remove();
             }
             self.last_frame_time_us.set(None);
             self.parent_unmap();
+            if let Some(area) = self.gl_area.borrow().as_ref() {
+                area.set_visible(false);
+            }
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -245,23 +252,38 @@ mod imp {
             if w <= 0.0 || h <= 0.0 {
                 return;
             }
+            let bounds = graphene::Rect::new(0.0, 0.0, w, h);
             if widget.should_use_gl_mesh()
                 && let Some(area) = self.gl_area.borrow().as_ref()
-                && area.is_visible()
-                && area.error().is_none()
             {
-                if area.width() <= 0 || area.height() <= 0 {
+                if area.is_mapped()
+                    && area.error().is_none()
+                    && area.width() > 0
+                    && area.height() > 0
+                {
+                    snapshot.save();
+                    snapshot.scale(w / area.width() as f32, h / area.height() as f32);
+                    widget.snapshot_child(area, snapshot);
+                    snapshot.restore();
                     return;
                 }
-                snapshot.save();
-                snapshot.scale(w / area.width() as f32, h / area.height() as f32);
-                widget.snapshot_child(area, snapshot);
-                snapshot.restore();
-                return;
+                // The artwork worker already blurred the cover. Reuse it while
+                // waiting instead of rasterizing a full CPU mesh in snapshot.
+                if let Some(mesh) = self.fluid_bg.borrow().active_mesh() {
+                    let side = crate::mesh::SIDE;
+                    let preview = gdk::MemoryTexture::new(
+                        side as i32,
+                        side as i32,
+                        gdk::MemoryFormat::R8g8b8a8,
+                        &glib::Bytes::from(mesh.prepared_rgba8().as_slice()),
+                        side * 4,
+                    );
+                    snapshot.append_texture(&preview, &bounds);
+                    return;
+                }
             }
             let mut fluid = self.fluid_bg.borrow_mut();
             let tex = fluid.ensure_texture();
-            let bounds = graphene::Rect::new(0.0, 0.0, w, h);
             snapshot.append_texture(tex, &bounds);
         }
     }
@@ -294,6 +316,13 @@ impl FluidBackgroundView {
     #[must_use]
     pub fn is_using_gl_mesh(&self) -> bool {
         self.should_use_gl_mesh()
+            && self.imp().gl_renderer.borrow().is_some()
+            && self
+                .imp()
+                .gl_area
+                .borrow()
+                .as_ref()
+                .is_some_and(WidgetExt::is_mapped)
     }
 
     /// 供 headless 回退与单元测试观察当前 `GtkGLArea` 是否仍可用。
@@ -312,17 +341,51 @@ impl FluidBackgroundView {
     }
 
     fn sync_gl_visibility(&self) {
-        let want_gl = self.should_use_gl_mesh();
-        if let Some(area) = self.imp().gl_area.borrow().as_ref() {
-            if area.is_visible() != want_gl {
-                area.set_visible(want_gl);
-                if want_gl {
-                    self.queue_resize();
-                }
-            }
-            if want_gl && area.error().is_some() {
+        let imp = self.imp();
+        let Some(area) = imp.gl_area.borrow().clone() else {
+            return;
+        };
+        if !self.is_mapped() || !self.should_use_gl_mesh() {
+            imp.gl_not_before_us.set(None);
+            area.set_visible(false);
+        } else if area.is_realized() {
+            area.set_visible(true);
+            if area.error().is_some() {
                 self.disable_gl_fallback("GLArea reported error");
             }
+        } else if imp.gl_not_before_us.get().is_none() {
+            // Realize compiles shaders on the GTK thread. The stack can retain
+            // its outgoing child past the deadline, even during a reversal.
+            imp.gl_not_before_us
+                .set(Some(glib::monotonic_time() + 300_000));
+        }
+    }
+
+    fn try_activate_gl(&self, frame_time_us: i64) {
+        let imp = self.imp();
+        let Some(deadline) = imp.gl_not_before_us.get() else {
+            return;
+        };
+        if frame_time_us < deadline {
+            return;
+        }
+        if let Some(stack) = self
+            .ancestor(gtk::Stack::static_type())
+            .and_downcast::<gtk::Stack>()
+            && (stack.is_transition_running()
+                || !stack
+                    .visible_child()
+                    .is_some_and(|page| page == *self || self.is_ancestor(&page)))
+        {
+            return;
+        }
+        imp.gl_not_before_us.set(None);
+        if self.should_use_gl_mesh()
+            && let Some(area) = imp.gl_area.borrow().clone()
+        {
+            area.set_visible(true);
+            self.queue_resize();
+            self.redraw_background();
         }
     }
 
@@ -532,7 +595,9 @@ impl FluidBackgroundView {
 
     fn sync_tick_state(&self) {
         let imp = self.imp();
-        let needs_tick = self.is_mapped() && imp.fluid_bg.borrow().needs_tick(imp.is_playing.get());
+        let needs_tick = self.is_mapped()
+            && (imp.gl_not_before_us.get().is_some()
+                || imp.fluid_bg.borrow().needs_tick(imp.is_playing.get()));
 
         if needs_tick && imp.tick_id.borrow().is_none() {
             imp.last_frame_time_us.set(None);
@@ -554,6 +619,11 @@ impl FluidBackgroundView {
 
         let imp = self.imp();
         let frame_time_us = frame_clock.frame_time();
+        self.try_activate_gl(frame_time_us);
+        if imp.gl_not_before_us.get().is_some() {
+            // Leave GTK's cached preview in place until the slide has finished.
+            return glib::ControlFlow::Continue;
+        }
         let dt_secs = match imp.last_frame_time_us.replace(Some(frame_time_us)) {
             Some(prev) => ((frame_time_us - prev).max(0) as f64) / 1_000_000.0,
             None => 0.0,
@@ -720,6 +790,63 @@ mod tests {
         });
     }
 
+    fn wait_for_gl(bg: &FluidBackgroundView) {
+        let ctx = glib::MainContext::default();
+        let deadline = glib::monotonic_time() + 2_000_000;
+        while !bg.is_using_gl_mesh() && glib::monotonic_time() < deadline {
+            ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(bg.is_using_gl_mesh(), "GL mesh failed to activate");
+    }
+
+    #[test]
+    fn cold_mesh_waits_for_the_visible_page_and_cancels_on_hide() {
+        crate::run_gtk_test(|| {
+            let bg = FluidBackgroundView::new();
+            bg.set_mesh(Some(crate::CoverMesh::from_cover(&[200; 4096], 1)));
+            let area = bg.imp().gl_area.borrow().clone().unwrap();
+            let stack = gtk::Stack::new();
+            stack.add_named(&gtk::Label::new(None), Some("main"));
+            stack.add_named(&bg, Some("lyrics"));
+            let win = gtk::Window::builder()
+                .child(&stack)
+                .default_width(320)
+                .default_height(200)
+                .build();
+            win.present();
+            stack.set_visible_child_name("lyrics");
+            let deadline = bg.imp().gl_not_before_us.get().unwrap();
+            bg.try_activate_gl(deadline - 1);
+            assert!(!area.is_realized());
+            stack.set_visible_child_name("main");
+            assert!(bg.imp().tick_id.borrow().is_none());
+            assert!(bg.imp().gl_not_before_us.get().is_none());
+
+            stack.set_transition_type(gtk::StackTransitionType::SlideUpDown);
+            stack.set_transition_duration(360);
+            stack.set_visible_child_name("lyrics");
+            if stack.is_transition_running() {
+                bg.try_activate_gl(i64::MAX);
+                assert!(!area.is_realized());
+            }
+            bg.set_settings(am_core::FluidSettings {
+                engine: FluidEngine::Isolation,
+                ..Default::default()
+            });
+            assert!(bg.imp().gl_not_before_us.get().is_none());
+            bg.set_settings(am_core::FluidSettings::default());
+            stack.set_visible_child_name("main");
+            bg.try_activate_gl(i64::MAX);
+            assert!(!area.is_realized());
+            stack.set_visible_child_name("lyrics");
+            wait_for_gl(&bg);
+            assert!(!stack.is_transition_running());
+            assert!(bg.imp().gl_not_before_us.get().is_none());
+            win.close();
+        });
+    }
+
     #[test]
     fn render_scale_changes_gl_allocation_only() {
         use am_core::FluidRenderScale::{Full, Half, ThreeQuarters};
@@ -727,6 +854,9 @@ mod tests {
             let bg = FluidBackgroundView::new();
             bg.set_mesh(Some(crate::CoverMesh::from_cover(&[200; 4096], 1)));
             let area = bg.imp().gl_area.borrow().clone().unwrap();
+            let win = gtk::Window::builder().child(&bg).build();
+            win.present();
+            wait_for_gl(&bg);
             for (render_scale, width, height) in [
                 (Full, 321, 202),
                 (Half, 161, 101),
@@ -741,6 +871,7 @@ mod tests {
                 assert_eq!((area.width(), area.height()), (width, height));
                 assert_eq!((bg.width(), bg.height()), (321, 202));
             }
+            win.close();
         });
     }
 
@@ -817,22 +948,7 @@ mod tests {
                 .build();
             win.present();
             let ctx = glib::MainContext::default();
-            for _ in 0..30 {
-                if bg.imp().gl_renderer.borrow().is_some() || !bg.is_gl_available() {
-                    break;
-                }
-                ctx.iteration(false);
-                std::thread::sleep(std::time::Duration::from_millis(16));
-            }
-            assert!(
-                bg.is_gl_available(),
-                "GtkGLArea unexpectedly fell back to CPU"
-            );
-            assert!(
-                bg.imp().gl_renderer.borrow().is_some(),
-                "MeshGlRenderer failed to realize on live GL context"
-            );
-            assert!(bg.is_using_gl_mesh());
+            wait_for_gl(&bg);
 
             // Drive a second cover mesh to verify crossfade upload + render cleanly.
             bg.set_mesh(Some(crate::CoverMesh::from_cover(&[180; 4096], 1)));

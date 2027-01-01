@@ -1145,8 +1145,8 @@ impl CollectionAudioBadgeKind {
 
     fn icon_size(self) -> (i32, i32) {
         match self {
-            Self::DolbyAtmos => (17, 12),
-            Self::HiResLossless | Self::Lossless => (19, 12),
+            Self::DolbyAtmos => (14, 10),
+            Self::HiResLossless | Self::Lossless => (16, 10),
         }
     }
 

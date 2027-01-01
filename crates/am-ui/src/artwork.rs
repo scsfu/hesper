@@ -282,7 +282,7 @@ mod imp {
     }
 }
 
-const EDGE_START: f32 = 0.90;
+const EDGE_START: f32 = 0.72;
 
 struct HeroMask {
     center_y: f32,
@@ -897,6 +897,11 @@ mod tests {
                     assert!(
                         (mid as f32 - 255. * frame.hero_alpha_at_center(584., 460.5)).abs() < 3.
                     );
+                    for y in [418, 419, 500, 580, 581, 582, 583] {
+                        let expected = 255. * frame.hero_alpha_at_center(584., y as f32 + 0.5);
+                        assert!((alpha(590, y) as f32 - expected).abs() < 3.);
+                    }
+                    assert_eq!(alpha(590, 582), 0);
                     assert_eq!(alpha(590, 583), 0);
                     assert_eq!(frame.picture().unwrap().height(), 666);
                     if bar > 0 {

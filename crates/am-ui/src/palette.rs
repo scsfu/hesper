@@ -230,8 +230,14 @@ fn extract_theme(decoded: &DynamicImage, artist: bool) -> Result<PalettePair, Pa
         return Err(PaletteError::EmptyImage);
     }
 
-    let downscaled = decoded.thumbnail(MAX_QUANTIZE_DIMENSION, MAX_QUANTIZE_DIMENSION);
-    let rgba = downscaled.into_rgba8();
+    // Upscaling a small poster can move a highlight across the coverage cutoff.
+    let rgba = if artist && decoded.width().max(decoded.height()) <= MAX_QUANTIZE_DIMENSION {
+        decoded.to_rgba8()
+    } else {
+        decoded
+            .thumbnail(MAX_QUANTIZE_DIMENSION, MAX_QUANTIZE_DIMENSION)
+            .into_rgba8()
+    };
     if rgba.width() == 0 || rgba.height() == 0 {
         return Err(PaletteError::EmptyImage);
     }
@@ -255,23 +261,37 @@ fn extract_theme(decoded: &DynamicImage, artist: bool) -> Result<PalettePair, Pa
         return Err(PaletteError::EmptyImage);
     }
 
-    // A monochrome photo can have a few colored pixels from JPEG noise.
-    // Ignore near-black letterboxing when estimating the colored fraction.
-    if artist {
-        let mut visible = 0;
-        let mut colored = 0;
-        for pixel in pixels {
-            let high = pixel.red.max(pixel.green).max(pixel.blue);
-            let low = pixel.red.min(pixel.green).min(pixel.blue);
-            if high > 16 && low < 240 {
-                visible += 1;
-                colored += i32::from(high - low > 12);
-            }
-        }
-        if colored * 50 <= visible {
+    // A few bright pixels in an otherwise dark poster should not tint
+    // the whole artist page. Measure coverage against the original image.
+    let visible;
+    let pixels = if artist {
+        visible = pixels
+            .iter()
+            .copied()
+            .filter(|pixel| {
+                luminance(
+                    pixel.red as f32 / 255.0,
+                    pixel.green as f32 / 255.0,
+                    pixel.blue as f32 / 255.0,
+                ) >= 0.12
+            })
+            .collect::<Vec<_>>();
+        let colorful = visible
+            .iter()
+            .filter(|pixel| {
+                let high = pixel.red.max(pixel.green).max(pixel.blue);
+                let low = pixel.red.min(pixel.green).min(pixel.blue);
+                high - low > 12 && low < 240
+            })
+            .count();
+        if colorful * 100 < pixels.len() * 8 {
             return Ok(palette_pair_from_seed(NEUTRAL_ARTIST_SEED, &[]));
         }
-    }
+        &visible
+    } else {
+        pixels
+    };
+
     let quant = QuantizerCelebi::quantize(pixels, 128);
     // Preserve Score's default blue fallback for playback and collections.
     let fallback = artist.then_some(NEUTRAL_ARTIST_SEED);
@@ -1053,6 +1073,30 @@ mod tests {
         let preview = make_synthetic_png(128, 72, [0, 0, 0, 255], [198, 65, 106, 255]);
         let pair = from_hero(&preview);
         assert_eq!(pair.dark.seed_argb, Rgb::new(198, 65, 106).as_argb_u32());
+
+        let light = [231, 182, 142, 255];
+        let bright = from_hero(&make_synthetic_png(128, 72, light, light));
+        assert_eq!(
+            bright.light.seed_argb,
+            Rgb::new(231, 182, 142).as_argb_u32()
+        );
+
+        for columns in [0, 7, 8] {
+            let image = RgbaImage::from_fn(100, 60, |x, _| {
+                if x < columns {
+                    Rgba([224, 46, 108, 255])
+                } else {
+                    Rgba([38, 10, 27, 255])
+                }
+            });
+            let pair = extract_theme(&image.into(), true).unwrap();
+            if columns < 8 {
+                assert_eq!(pair.dark, neutral_artist_palette(true));
+                assert_eq!(pair.light, neutral_artist_palette(false));
+            } else {
+                assert_eq!(pair.dark.seed_argb, Rgb::new(224, 46, 108).as_argb_u32());
+            }
+        }
     }
 
     #[test]

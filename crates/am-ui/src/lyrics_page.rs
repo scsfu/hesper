@@ -5624,7 +5624,15 @@ mod tests {
         assert!((pads[first][0] - pads[1][2]).abs() <= 0.125, "{case}");
         if icon.get_visible() {
             let painted = (rects[0][3] - rects[0][1]) as f32 / SCALE as f32;
-            assert!((painted - 12.).abs() <= 0.5, "{case} height={painted}");
+            // Scale the full 12px SVG height by the native viewBox width.
+            let (size, width) = match icon.icon_name().as_deref() {
+                Some("hesper-dolby-atmos-symbolic") => (13, 17.0),
+                Some("hesper-lossless-symbolic") => (16, 19.0),
+                other => panic!("unexpected quality icon {other:?}"),
+            };
+            assert_eq!(icon.pixel_size(), size);
+            let expected = size as f32 * 12.0 / width;
+            assert!((painted - expected).abs() <= 0.5, "{case} height={painted}");
         }
     }
 
@@ -5758,7 +5766,7 @@ mod tests {
                 page.imp().quality_icon.icon_name().as_deref(),
                 Some("hesper-dolby-atmos-symbolic")
             );
-            assert_eq!(page.imp().quality_icon.pixel_size(), 17);
+            assert_eq!(page.imp().quality_icon.pixel_size(), 13);
 
             // While switching, the requested option must not overwrite the resolved Atmos tier.
             state.switching = true;

@@ -156,11 +156,11 @@ pub(crate) fn apply_quality_badge<'a>(
         None => (am_core::tr("Audio"), None),
     };
     icon.set_icon_name(symbol);
-    // Both marks now use the full 12px height of their native viewBox.
+    // Keep the custom symbols visually close to the 12px badge label.
     icon.set_pixel_size(if matches!(source, Some(Tier(DolbyAtmos))) {
-        17
+        13
     } else {
-        19
+        16
     });
     icon.set_visible(symbol.is_some());
     for tone in [
@@ -1958,7 +1958,7 @@ mod tests {
                 assert_eq!(bar.compact_badge_text(), tier);
                 assert_eq!(icon.get_visible(), symbol.is_some());
                 assert_eq!(icon.icon_name().as_deref(), symbol);
-                assert_eq!(icon.pixel_size(), if tier == "Atmos" { 17 } else { 19 });
+                assert_eq!(icon.pixel_size(), if tier == "Atmos" { 13 } else { 16 });
                 assert!(btn.has_css_class("hesper-quality-warning"));
                 assert!(btn.tooltip_text().unwrap().contains("192"));
                 assert_centered(tier);

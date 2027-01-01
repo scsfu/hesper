@@ -40,6 +40,9 @@ mod wrapped_row_imp {
                 return self.parent_snapshot(snapshot);
             };
             let layout = label.layout();
+            if label.has_css_class("hesper-collection-description") {
+                return self.parent_snapshot(snapshot);
+            }
             let Some((first, last)) = wrapped_ink(&layout) else {
                 return self.parent_snapshot(snapshot);
             };
@@ -105,9 +108,16 @@ impl LabelInk {
             layout.set_height(-label.lines());
         }
         let (ink, logical) = layout.pixel_extents();
-        let (height, last_height) = wrapped_ink(&layout)
-            .map_or((ink.height(), ink.height()), |(first, last)| {
-                (first + COLLECTION_INK_GAP + last, last)
+        let (height, last_height) =
+            wrapped_ink(&layout).map_or((ink.height(), ink.height()), |(first, last)| {
+                // Description leading comes from Pango's CSS line height.
+                // Only wrapped titles use the larger inter-row gap.
+                let height = if label.has_css_class("hesper-collection-description") {
+                    ink.height()
+                } else {
+                    first + COLLECTION_INK_GAP + last
+                };
+                (height, last)
             });
         Self {
             top: ink.y() - logical.y(),

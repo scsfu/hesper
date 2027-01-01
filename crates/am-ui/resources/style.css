@@ -996,16 +996,21 @@ button.hesper-collection-play:hover {
   opacity: 0.50;
 }
 
+.hesper-collection-audio-badge > :first-child {
+  transform: translateY(0.5px);
+}
+
 flowbox.hesper-collection-metadata-flow > flowboxchild {
   padding: 0px;
   margin: 0px;
 }
 
 .hesper-collection-description-row {
-  margin-top: -2px;
-  margin-bottom: -2px;
+  /* Keep the hover padding inside the column's existing 14px ink gaps. */
+  margin-top: -4px;
+  margin-bottom: -4px;
   border-radius: 8px;
-  padding: 2px 6px;
+  padding: 4px 6px;
   margin-left: -6px;
   margin-right: -6px;
   transition: background-color 140ms ease;
@@ -1014,7 +1019,7 @@ flowbox.hesper-collection-metadata-flow > flowboxchild {
 .hesper-collection-description {
   font-size: 13px;
   font-weight: 400;
-  line-height: 1.20;
+  line-height: 1.25;
   color: var(--window-fg-color);
   opacity: 0.72;
 }
@@ -1026,8 +1031,9 @@ flowbox.hesper-collection-metadata-flow > flowboxchild {
 label.hesper-collection-description-more {
   font-size: 12.5px;
   font-weight: 600;
-  line-height: 1.20;
+  line-height: 1.25;
   color: var(--accent-color);
+  padding-left: 2px;
 }
 
 .hesper-collection-description-row.is-expandable:hover label.hesper-collection-description-more {

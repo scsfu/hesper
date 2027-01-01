@@ -871,7 +871,15 @@ fn assert_collection_ink_spacing(win: &HesperWindow) {
                 let row = label.parent().unwrap();
                 let mut last = iter.line_extents().0;
                 gtk::pango::extents_to_pixels(Some(&mut last), None);
-                ink.push((top + row.height() - last.height(), top + row.height()));
+                let description = label.has_css_class("hesper-collection-description");
+                if description {
+                    let gap = last.y() - first.y() - first.height();
+                    assert!(gap >= 1, "overlapping description lines: {gap}px");
+                    assert_eq!(row.height(), first.height() + gap + last.height());
+                    ink.last_mut().unwrap().1 = top + row.height();
+                } else {
+                    ink.push((top + row.height() - last.height(), top + row.height()));
+                }
                 let snap = gtk::Snapshot::new();
                 let parent = row.parent().unwrap();
                 parent.snapshot_child(&row, &snap);
@@ -896,7 +904,8 @@ fn assert_collection_ink_spacing(win: &HesperWindow) {
                         .any(|a| *a > 8)
                 };
                 let start = first.height();
-                assert!((start + 1..start + 13).all(|y| !painted(y)));
+                let second_top = row.height() - last.height();
+                assert!((start + 1..second_top - 1).all(|y| !painted(y)));
                 assert!((0..=1).any(painted));
                 assert!((row.height() - 2..row.height()).any(painted));
             }
@@ -1707,7 +1716,7 @@ fn collection_header_and_song_columns_align_at_tile_widths() {
                             .downcast_ref::<gtk::pango::AttrFloat>()
                             .unwrap()
                             .value();
-                        assert!((factor - 1.20).abs() < 0.001);
+                        assert!((factor - 1.25).abs() < 0.001);
                     }
                 }
                 let snap = gtk::Snapshot::new();
@@ -3846,14 +3855,14 @@ fn check_window_and_dialogs_mount_contract_and_bindings() {
                 (
                     "hesper-dolby-atmos-symbolic".to_string(),
                     "Dolby Atmos".to_string(),
-                    17,
-                    12,
+                    14,
+                    10,
                 ),
                 (
                     "hesper-lossless-symbolic".to_string(),
                     "Hi-Res Lossless".to_string(),
-                    19,
-                    12,
+                    16,
+                    10,
                 ),
             ],
             "Hi-Res Lossless must suppress plain Lossless and keep true aspect-ratio Atmos + Hi-Res badges inline"

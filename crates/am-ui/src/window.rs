@@ -1261,6 +1261,7 @@ impl HesperWindow {
             42 * gtk::pango::SCALE,
         ));
         imp.artist_title_label.set_attributes(Some(&attrs));
+        imp.artist_artwork.hide_placeholder_icon();
         imp.artist_blurred_artwork.hide_placeholder_icon();
         imp.artist_logo.hide_placeholder_icon();
         imp.artist_logo.set_transition_enabled(false);
