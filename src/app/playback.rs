@@ -73,7 +73,7 @@ fn schedule_config_save(config: &HesperConfig, path: &Path) -> tokio::task::Join
     })
 }
 
-pub(super) fn clock_position_ms(clock: &dyn AudioClockReader) -> u64 {
+pub(crate) fn clock_position_ms(clock: &dyn AudioClockReader) -> u64 {
     let now_ns = (glib::monotonic_time().max(0) as u64).saturating_mul(1_000);
     clock
         .extrapolated_position_ms(now_ns, 0)
@@ -544,6 +544,8 @@ pub(super) async fn start_track_session(
     mpris_upd_tx: &async_channel::Sender<MprisUpdate>,
     done_tx: &tokio::sync::mpsc::Sender<PlaybackWorkerOutcome>,
 ) {
+    let initial_paused =
+        is_same_track_seek && engine.controller().snapshot().state == PlaybackState::Paused;
     start_track_session_with_quality(
         session_id,
         track,
@@ -553,7 +555,7 @@ pub(super) async fn start_track_session(
         strict,
         volume,
         None,
-        false,
+        initial_paused,
         engine,
         active_ctrl,
         prefetch_task,
@@ -605,23 +607,10 @@ pub(super) async fn start_track_session_with_quality(
         .and_then(|i| queue_engine.queue().get(i))
         .filter(|t| !am_core::is_live_track_id(&t.id))
         .cloned();
-    if let Some(prev) = active_ctrl.take() {
-        prev.request_cancel();
-    }
+    let previous = active_ctrl.take();
     if let Some(h) = prefetch_task.take() {
         h.abort();
     }
-
-    // 切歌瞬间立即重置原子时钟与歌词基准并封锁旧代 PipeWire 回调，确保自动切歌/手动切歌绝不残留上一首末尾时间戳
-    let eng_reset = Arc::clone(&engine);
-    let _ = tokio::task::spawn_blocking(move || {
-        if is_auto_advance {
-            eng_reset.reset_clock_for_track_transition(seek_ms);
-        } else {
-            eng_reset.discard_active_stream_and_reset_clock(seek_ms);
-        }
-    })
-    .await;
 
     // 在异步封面/歌词与音频流解析启动前先写入 active_session_id 与 active_track_id
     let snapshot = engine.controller().snapshot();
@@ -636,6 +625,9 @@ pub(super) async fn start_track_session_with_quality(
     // lyric click resumes playback without starting a second mesh crossfade
     // or resetting the lyric springs while they move to the selected line.
     let reuse_visuals = is_same_track_seek || resume_restored_track;
+    // GTK can still draw the old document on the very next frame. Clear it
+    // before publishing a clock generation whose position belongs to another track.
+    let (cleared, ready) = tokio::sync::oneshot::channel();
     let _ = ui_tx
         .send(UiUpdate::TrackSelected {
             session_id,
@@ -643,29 +635,49 @@ pub(super) async fn start_track_session_with_quality(
             duration_ms: track.duration_ms,
             seek_ms,
             reuse_visuals,
+            cleared: (!reuse_visuals).then_some(cleared),
         })
         .await;
-
-    if live_station.is_some()
-        || snapshot
-            .current_track
-            .as_ref()
-            .is_some_and(am_core::TrackMetadata::is_live)
-    {
-        engine.snapshot_sender().send_modify(|s| {
-            s.current_track = Some(track.to_metadata());
-            s.badge = am_core::BitPerfectBadge::Inactive;
-            s.state = if live_station.is_some() {
-                PlaybackState::PreBuffering {
-                    track_id: track.id.clone(),
-                    buffered_bytes: 0,
-                    target_bytes: 0,
-                }
-            } else {
-                PlaybackState::Idle
-            };
-        });
+    if !reuse_visuals {
+        // Shutdown can stop the GLib loop while the selection is in flight.
+        let _ = tokio::time::timeout(Duration::from_millis(250), ready).await;
     }
+
+    // 切歌瞬间立即重置原子时钟与歌词基准并封锁旧代 PipeWire 回调，确保自动切歌/手动切歌绝不残留上一首末尾时间戳
+    let eng_reset = Arc::clone(&engine);
+    let _ = tokio::task::spawn_blocking(move || {
+        if is_auto_advance && previous.is_none() {
+            eng_reset.reset_clock_for_track_transition(seek_ms);
+        } else {
+            eng_reset.replace_active_stream(previous.as_deref(), seek_ms);
+        }
+    })
+    .await;
+
+    engine.snapshot_sender().send_modify(|s| {
+        if !reuse_visuals
+            || s.current_track
+                .as_ref()
+                .is_none_or(|t| t.track_id != track.id)
+        {
+            s.current_track = Some(track.to_metadata());
+        }
+        s.badge = am_core::BitPerfectBadge::Inactive;
+        s.state = if is_same_track_seek {
+            PlaybackState::Seeking { target_ms: seek_ms }
+        } else {
+            PlaybackState::PreBuffering {
+                track_id: track.id.clone(),
+                buffered_bytes: 0,
+                target_bytes: 0,
+            }
+        };
+    });
+    let fail_start = |message| {
+        engine.snapshot_sender().send_modify(|s| {
+            s.state = PlaybackState::Error(PlaybackError::AudioFailure(message));
+        });
+    };
     if !reuse_visuals && let Some(amp) = amp_client {
         if live_station.is_none() {
             spawn_lyrics_task(
@@ -904,7 +916,7 @@ pub(super) async fn start_track_session_with_quality(
                     let msg = auth_lost_toast
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("Online playback error: {e}"));
-                    let _ = ui_tx.send(UiUpdate::Toast(msg)).await;
+                    fail_start(msg);
                     *active_ctrl = None;
                     return;
                 }
@@ -925,6 +937,7 @@ pub(super) async fn start_track_session_with_quality(
     access.current = None;
     let _ = ui_tx.send(UiUpdate::TrackQualityState(None)).await;
     let Some(amp) = amp_client else {
+        fail_start(access.missing_preview());
         *active_ctrl = None;
         return;
     };
@@ -939,7 +952,7 @@ pub(super) async fn start_track_session_with_quality(
     };
     let Some(preview_url) = preview_url else {
         *active_ctrl = None;
-        let _ = ui_tx.send(UiUpdate::Toast(access.missing_preview())).await;
+        fail_start(access.missing_preview());
         return;
     };
 
@@ -973,9 +986,7 @@ pub(super) async fn start_track_session_with_quality(
         }
         Err(e) => {
             *active_ctrl = None;
-            let _ = ui_tx
-                .send(UiUpdate::Toast(format!("Failed to download preview: {e}")))
-                .await;
+            fail_start(format!("Failed to download preview: {e}"));
         }
     }
 }

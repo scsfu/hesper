@@ -30,7 +30,7 @@ use crate::palette::{
 };
 use crate::player_bar::{
     HesperPlayerBar, OpticalCenterLayout, format_duration_ms, repeat_mode_icon_name,
-    repeat_mode_tooltip,
+    repeat_mode_tooltip, shuffle_tooltip,
 };
 
 mod artist;
@@ -81,6 +81,19 @@ use track_table::{
 };
 use widgets::CollectionTextLayout;
 pub use widgets::SymbolicAspectIcon;
+
+// Keep short mode names local to the drawer. The general translation pass
+// also visits user content, including song titles such as "One".
+fn drawer_repeat_label(repeat: RepeatMode, lang: am_core::ResolvedLanguage) -> &'static str {
+    use am_core::ResolvedLanguage::{En, ZhCn};
+    match (repeat, lang) {
+        (RepeatMode::Off, _) => am_core::tr_for(lang, "Repeat"),
+        (RepeatMode::All, En) => "All",
+        (RepeatMode::One, En) => "One",
+        (RepeatMode::All, ZhCn) => "列表循环",
+        (RepeatMode::One, ZhCn) => "单曲循环",
+    }
+}
 
 pub const ARTIST_BLUR_THUMBNAIL_PX: u32 = 96;
 pub const ARTIST_HERO_THUMBNAIL_PX: u32 = 1440;
@@ -1950,11 +1963,7 @@ impl HesperWindow {
         let prev = imp.suppress_mode_sync.replace(true);
         imp.drawer_shuffle_btn.set_active(controls.shuffle);
         imp.drawer_shuffle_btn
-            .set_tooltip_text(Some(if controls.shuffle {
-                "Shuffle: On"
-            } else {
-                "Shuffle: Off"
-            }));
+            .set_tooltip_text(Some(shuffle_tooltip(controls.shuffle)));
         if controls.shuffle {
             imp.drawer_shuffle_btn.add_css_class("hesper-mode-active");
         } else {
@@ -1964,11 +1973,10 @@ impl HesperWindow {
 
         imp.drawer_repeat_icon
             .set_icon_name(Some(repeat_mode_icon_name(controls.repeat)));
-        imp.drawer_repeat_label.set_label(match controls.repeat {
-            RepeatMode::Off => "Repeat",
-            RepeatMode::All => "All",
-            RepeatMode::One => "One",
-        });
+        imp.drawer_repeat_label.set_label(drawer_repeat_label(
+            controls.repeat,
+            am_core::active_language(),
+        ));
         imp.drawer_repeat_btn
             .set_tooltip_text(Some(repeat_mode_tooltip(controls.repeat)));
         if controls.repeat == RepeatMode::Off {
@@ -1979,11 +1987,11 @@ impl HesperWindow {
 
         imp.drawer_autoplay_btn.set_active(controls.autoplay);
         imp.drawer_autoplay_btn
-            .set_tooltip_text(Some(if controls.autoplay {
+            .set_tooltip_text(Some(am_core::tr(if controls.autoplay {
                 "∞ Autoplay: On"
             } else {
                 "∞ Autoplay: Off"
-            }));
+            })));
         if controls.autoplay {
             imp.drawer_autoplay_btn.add_css_class("hesper-mode-active");
         } else {
@@ -2994,6 +3002,10 @@ impl HesperWindow {
                 .set_output_status(&imp.player_bar.output_status());
             imp.lyrics_page.refresh_dynamic_translations();
             self.sync_settings_account_summary();
+            imp.drawer_repeat_label.set_label(drawer_repeat_label(
+                imp.playback_controls.get().repeat,
+                resolved,
+            ));
             self.sync_drawer_subtitle();
             self.sync_content_header();
             let (meta_items, traits) = imp.current_collection_meta_items.borrow().clone();

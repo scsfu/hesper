@@ -707,7 +707,7 @@ pub(crate) mod tests {
     use std::io::Cursor;
 
     /// 在代码中离线合成标准 PCM WAV 测试夹具（无需外部二进制资源文件）。
-    fn synthesize_wav_pcm(
+    pub(crate) fn synthesize_wav_pcm(
         sample_rate: u32,
         channels: u16,
         bits_per_sample: u16,

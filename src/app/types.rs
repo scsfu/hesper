@@ -704,6 +704,7 @@ pub(super) enum UiUpdate {
         duration_ms: u64,
         seek_ms: u64,
         reuse_visuals: bool,
+        cleared: Option<tokio::sync::oneshot::Sender<()>>,
     },
     SearchResults {
         request_id: [u8; 16],
@@ -1081,13 +1082,9 @@ impl PrimaryBackend {
 
         let mut snap_rx = controller.subscribe_snapshots();
         let ui_tx_snap = ui_tx.clone();
-        let mpris_upd_snap = mpris_upd_tx.clone();
         rt_handle.spawn(async move {
             loop {
                 let current = snap_rx.borrow_and_update().clone();
-                let _ = mpris_upd_snap
-                    .send(MprisUpdate::Snapshot(current.clone()))
-                    .await;
                 if ui_tx_snap
                     .send(UiUpdate::PlaybackSnapshot(current))
                     .await

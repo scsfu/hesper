@@ -280,7 +280,7 @@ pub fn describe_playback_error_for(err: &PlaybackError, lang: ResolvedLanguage) 
             tone: BadgeTone::Error,
             pill_text: tr_for(lang, "Radio Unavailable").to_string(),
             headline: tr_for(lang, "Radio Unavailable").to_string(),
-            explanation: tr_for(lang, "Encrypted Apple Music live radio stations are not supported yet.").to_string(),
+            explanation: tr_for(lang, "This encrypted radio stream requires amhelper.").to_string(),
             action_hint: None,
             recommends_hires_guide: false,
         },
@@ -520,8 +520,8 @@ mod tests {
     #[test]
     fn encrypted_live_radio_never_suggests_a_wrapper_or_device_fix() {
         for (lang, phrase) in [
-            (ResolvedLanguage::En, "not supported"),
-            (ResolvedLanguage::ZhCn, "暂不支持"),
+            (ResolvedLanguage::En, "requires amhelper"),
+            (ResolvedLanguage::ZhCn, "amhelper"),
         ] {
             let details = describe_playback_error_for(&PlaybackError::UnsupportedLiveDrm, lang);
             assert_eq!(details.tone, BadgeTone::Error);

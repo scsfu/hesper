@@ -1,5 +1,8 @@
-//! Resolve live station play parameters without entering the on-demand queue.
-use super::{AmpClient, AmpError, SecretStorage, Value, non_empty_str, normalize_storefront};
+//! Resolve live and finite station streams without entering the tracks queue.
+use super::{
+    AmpClient, AmpError, BoundAuthSession, SecretStorage, Value, non_empty_str,
+    normalize_storefront,
+};
 use url::Url;
 
 /// The URL can carry a short-lived signature. Keep it out of logs.
@@ -17,13 +20,23 @@ impl std::fmt::Debug for LiveRadioAsset {
     }
 }
 
-pub(super) fn is_live_station(item: &Value) -> bool {
+/// The helper resolves its own asset by station ID. Only a clear HLS source
+/// needs a signed URL in the application.
+pub enum RadioStream {
+    Helper,
+    ClearHls(String),
+}
+
+pub(super) fn is_station_stream(item: &Value) -> bool {
     let attrs = &item["attributes"];
-    attrs["isLive"] == true
-        && attrs["playParams"]["format"] == "stream"
-        && non_empty_str(attrs.get("streamingRadioSubType"))
-            .is_none_or(|s| !s.eq_ignore_ascii_case("Episode"))
+    let params = &attrs["playParams"];
+    non_empty_str(params.get("format")).is_some_and(|s| s.eq_ignore_ascii_case("stream"))
+        && params["mediaType"] != 1
         && non_empty_str(attrs.get("mediaKind")).is_none_or(|k| k.eq_ignore_ascii_case("audio"))
+}
+
+pub(super) fn is_live_station(item: &Value) -> bool {
+    item["attributes"]["isLive"] == true && is_station_stream(item)
 }
 
 fn live_assets_url(base: &str, station: &Value) -> Result<Url, AmpError> {
@@ -94,13 +107,11 @@ fn parse_live_asset(
 }
 
 impl<S: SecretStorage> AmpClient<S> {
-    /// Re-fetch the current play parameters on each start. Signed HLS URLs
-    /// expire and must not be retained in the queue or persisted on disk.
-    pub async fn fetch_live_radio_asset(
+    async fn radio_station(
         &self,
         storefront: &str,
         station_id: &str,
-    ) -> Result<Option<LiveRadioAsset>, AmpError> {
+    ) -> Result<(BoundAuthSession, Value), AmpError> {
         let id = station_id.trim();
         if id.is_empty() {
             return Err(AmpError::NotFound("电台 ID 不能为空".into()));
@@ -113,19 +124,66 @@ impl<S: SecretStorage> AmpClient<S> {
             .map_err(|_| AmpError::Parse("无效的 AMP 地址".into()))?
             .push(id);
         let session = self.auth.bind_session().await?;
-        let response = self
+        let mut response = self
             .get_json_for_session(&session, catalog.as_str())
             .await?;
         let station = response
-            .pointer("/data/0")
+            .pointer_mut("/data/0")
             .ok_or_else(|| AmpError::NotFound(id.into()))?;
-        if !is_live_station(station) {
-            return Ok(None);
-        }
+        Ok((session, station.take()))
+    }
+
+    async fn radio_asset(
+        &self,
+        session: &BoundAuthSession,
+        station: &Value,
+    ) -> Result<LiveRadioAsset, AmpError> {
         let catalog_drm = station.pointer("/attributes/playParams/hasDrm");
         let url = live_assets_url(&self.base_url, station)?;
-        let response = self.get_json_for_session(&session, url.as_str()).await?;
-        parse_live_asset(&response, catalog_drm).map(Some)
+        let response = self.get_json_for_session(session, url.as_str()).await?;
+        parse_live_asset(&response, catalog_drm)
+    }
+
+    pub async fn fetch_live_radio_asset(
+        &self,
+        storefront: &str,
+        station_id: &str,
+    ) -> Result<Option<LiveRadioAsset>, AmpError> {
+        let (session, station) = self.radio_station(storefront, station_id).await?;
+        if !is_live_station(&station) {
+            return Ok(None);
+        }
+        self.radio_asset(&session, &station).await.map(Some)
+    }
+
+    /// Re-fetch play parameters on each start. A protected station does not
+    /// require a second, independent web asset request before helper playback.
+    pub async fn resolve_radio_stream(
+        &self,
+        storefront: &str,
+        station_id: &str,
+    ) -> Result<Option<RadioStream>, AmpError> {
+        if station_id.trim().is_empty() {
+            return Err(AmpError::NotFound("电台 ID 不能为空".into()));
+        }
+        // A native helper session can resolve a station independently of
+        // the library account. Preserve explicit keyring and expiry errors.
+        if self.auth.media_user_token().await?.is_none() {
+            return Ok(Some(RadioStream::Helper));
+        }
+        let (session, station) = self.radio_station(storefront, station_id).await?;
+        if !is_station_stream(&station) {
+            return Ok(None);
+        }
+        if station["attributes"]["playParams"]["hasDrm"] == true {
+            return Ok(Some(RadioStream::Helper));
+        }
+        let asset = self.radio_asset(&session, &station).await?;
+        Ok(Some(if asset.has_drm {
+            RadioStream::Helper
+        } else {
+            RadioStream::ClearHls(asset.url)
+        }))
     }
 }
 
@@ -141,10 +199,10 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        struct ReadOnlyStore;
+        struct ReadOnlyStore(bool);
         impl SecretStorage for ReadOnlyStore {
             async fn load_media_user_token(&self) -> Result<Option<SecretString>, AuthError> {
-                Ok(Some(SecretString::new("test")))
+                Ok(self.0.then(|| SecretString::new("test")))
             }
             async fn save_media_user_token(&self, _: &SecretString) -> Result<(), AuthError> {
                 unreachable!()
@@ -164,7 +222,21 @@ mod tests {
             let asset = json!({"data":[{"type":"assets","attributes":{
                 "hlsUrl":"https://example.com/playlist.m3u8", "hasDrm":false
             }}]});
-            for (step, body) in [catalog, asset].into_iter().enumerate() {
+            let live = json!({"data":[{"id":"ra.live","attributes":{"isLive":true,
+                "playParams":{"format":"stream","hasDrm":true}}}]});
+            let episode = json!({"data":[{"id":"ra.ep","attributes":{"isLive":false,
+                "streamingRadioSubType":"Episode","playParams":{"format":"stream","hasDrm":true}}}]});
+            for (step, body) in [
+                catalog.clone(),
+                asset.clone(),
+                catalog,
+                asset,
+                live,
+                episode,
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 while !request.ends_with(b"\r\n\r\n") {
@@ -173,9 +245,7 @@ mod tests {
                 let mut line = str::from_utf8(&request).unwrap().split_ascii_whitespace();
                 assert_eq!(line.next(), Some("GET"));
                 let target = line.next().unwrap();
-                if step == 0 {
-                    assert_eq!(target, "/v1/catalog/jp/stations/ra.1");
-                } else {
+                if step == 1 || step == 3 {
                     let url = Url::parse(&format!("http://localhost{target}")).unwrap();
                     assert_eq!(url.path(), "/v1/play/assets");
                     let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
@@ -187,6 +257,13 @@ mod tests {
                     assert_eq!(query["context"], "a+b&c");
                     assert_eq!(query["version"], "2");
                     assert_eq!(query["isLibrary"], "false");
+                } else {
+                    let id = match step {
+                        4 => "ra.live",
+                        5 => "ra.ep",
+                        _ => "ra.1",
+                    };
+                    assert_eq!(target, format!("/v1/catalog/jp/stations/{id}"));
                 }
                 let body = body.to_string();
                 let response = format!(
@@ -203,7 +280,18 @@ mod tests {
             Some("test.dev.jwt".into()),
             None,
         );
-        let auth = AuthSessionManager::new(Arc::new(developer), Arc::new(ReadOnlyStore));
+        let developer = Arc::new(developer);
+        let native_auth =
+            AuthSessionManager::new(developer.clone(), Arc::new(ReadOnlyStore(false)));
+        let native = AmpClient::with_base_url(http.clone(), Arc::new(native_auth), base.clone());
+        assert!(matches!(
+            native
+                .resolve_radio_stream("jp", "ra.native")
+                .await
+                .unwrap(),
+            Some(RadioStream::Helper)
+        ));
+        let auth = AuthSessionManager::new(developer, Arc::new(ReadOnlyStore(true)));
         let amp = AmpClient::with_base_url(http, Arc::new(auth), base);
         let asset = amp
             .fetch_live_radio_asset("jp", "ra.1")
@@ -212,21 +300,37 @@ mod tests {
             .unwrap();
         assert!(!asset.has_drm);
         assert_eq!(asset.url, "https://example.com/playlist.m3u8");
+        assert!(matches!(
+            amp.resolve_radio_stream("jp", "ra.1").await.unwrap(),
+            Some(RadioStream::ClearHls(url)) if url == asset.url
+        ));
+        for id in ["ra.live", "ra.ep"] {
+            assert!(matches!(
+                amp.resolve_radio_stream("jp", id).await.unwrap(),
+                Some(RadioStream::Helper)
+            ));
+        }
         server.await.unwrap();
     }
 
     #[test]
-    fn permits_live_audio_and_keeps_episodes_video_and_tracks_out() {
+    fn distinguishes_live_audio_episodes_video_and_tracks() {
         let mut station = json!({"attributes":{"isLive": true, "mediaKind":"audio", "streamingRadioSubType":"Shoutcast", "playParams":{"format":"stream"}}});
         assert!(is_live_station(&station));
         station["attributes"]["mediaKind"] = json!("video");
         assert!(!is_live_station(&station));
+        assert!(!is_station_stream(&station));
         station["attributes"]["mediaKind"] = json!("audio");
+        station["attributes"]["isLive"] = json!(false);
         station["attributes"]["streamingRadioSubType"] = json!("Episode");
         assert!(!is_live_station(&station));
+        assert!(is_station_stream(&station));
+        station["attributes"]["playParams"]["mediaType"] = json!(1);
+        assert!(!is_station_stream(&station));
+        station["attributes"]["playParams"]["mediaType"] = json!(0);
         station["attributes"]["streamingRadioSubType"] = Value::Null;
         station["attributes"]["playParams"]["format"] = json!("tracks");
-        assert!(!is_live_station(&station));
+        assert!(!is_station_stream(&station));
     }
 
     #[test]

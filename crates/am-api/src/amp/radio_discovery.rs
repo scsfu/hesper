@@ -50,13 +50,15 @@ pub(super) fn media_kind(node: &Value, resource: &str, id: &str) -> Option<Disco
     let attrs = &node["attributes"];
     let raw = non_empty_str(attrs.get("url"));
     match resource {
+        "stations" if attrs["isLive"] != true && is_station_stream(node) => {
+            Some(DiscoveryItemKind::RadioEpisodeStream)
+        }
         "stations" | "radio-episodes"
             if attrs["isLive"] != true
                 && (resource == "radio-episodes" || search::is_radio_episode(node)) =>
         {
             // An episode number alone does not disqualify a tracks station.
-            // Never pass an Episode stream to next-tracks or the live player.
-            if is_playable_on_demand_station(node) {
+            if resource == "stations" && is_playable_on_demand_station(node) {
                 Some(DiscoveryItemKind::Station)
             } else {
                 Some(DiscoveryItemKind::RadioEpisode(raw.and_then(music_url)))
@@ -511,11 +513,10 @@ mod tests {
                 Some(format!("https://example.org/{expected}/800x459sr.jpg"))
             );
             assert_eq!(
-                item.kind,
-                DiscoveryItemKind::RadioEpisode(Some(
-                    "https://music.apple.com/us/station/example/ra.sample".into()
-                ))
+                item.station_url.as_deref(),
+                Some("https://music.apple.com/us/station/example/ra.sample")
             );
+            assert_eq!(item.kind, DiscoveryItemKind::RadioEpisodeStream);
             root["resources"]["stations"]["ra.sample"]["attributes"]["editorialArtwork"][remove] =
                 Value::Null;
         }
@@ -653,7 +654,7 @@ mod tests {
         );
         assert_eq!(
             shelves[0].items[0].kind,
-            DiscoveryItemKind::RadioEpisode(None)
+            DiscoveryItemKind::RadioEpisodeStream
         );
         assert_eq!(shelves[0].items[1].kind, DiscoveryItemKind::Station);
         assert_eq!(
@@ -689,7 +690,23 @@ mod tests {
     }
 
     #[test]
-    fn search_uses_the_same_show_destinations_and_only_plays_tracks_episodes() {
+    fn non_station_episodes_and_missing_or_video_streams_stay_out_of_playback() {
+        for (resource, params) in [
+            ("radio-episodes", json!({"format":"stream"})),
+            ("stations", Value::Null),
+            ("stations", json!({"format":"stream","mediaType":1})),
+        ] {
+            let node = json!({"attributes":{"name":"Replay","isLive":false,
+                "streamingRadioSubType":"Episode","playParams":params}});
+            assert_eq!(
+                media_kind(&node, resource, "ra.1"),
+                Some(DiscoveryItemKind::RadioEpisode(None))
+            );
+        }
+    }
+
+    #[test]
+    fn search_distinguishes_show_navigation_tracks_and_episode_streams() {
         let page = search::parse_search_results_json(&json!({"results":{
             "radio_show":{"data":[
                 {"type":"radio-shows","id":"show.a","attributes":{"name":"A","url":"https://music.apple.com/us/curator/a/123"}},
@@ -709,7 +726,9 @@ mod tests {
             Some(BrowseCategoryTarget::RadioShow("456".into()))
         );
         assert!(page.radio_episodes[0].playable);
-        assert!(!page.radio_episodes[1].playable);
+        assert!(!page.radio_episodes[0].is_stream);
+        assert!(page.radio_episodes[1].playable && page.radio_episodes[1].is_stream);
+        assert!(!page.radio_episodes[1].is_live);
     }
 
     #[test]

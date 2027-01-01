@@ -87,13 +87,26 @@ impl BackendCoordinator {
         }
     }
 
+    fn draining_current_track(&self) -> bool {
+        self.draining_session == Some(self.active_session_id)
+    }
+
     pub(super) async fn snapshot_changed(
         &mut self,
         changed: Result<(), tokio::sync::watch::error::RecvError>,
     ) {
         if changed.is_ok() {
             let snap = self.snap_watch.borrow_and_update().clone();
-            self.save_session_now |= matches!(snap.state, PlaybackState::Paused);
+            self.save_session_now |=
+                matches!(snap.state, PlaybackState::Paused | PlaybackState::Idle);
+            if self.draining_current_track()
+                && matches!(snap.state, PlaybackState::Idle | PlaybackState::Error(_))
+            {
+                self.draining_session = None;
+                if snap.state == PlaybackState::Idle {
+                    self.complete_track().await;
+                }
+            }
             let sink_changed =
                 !snap.active_sink_name.is_empty() && snap.active_sink_name != self.active_sink_name;
             let mode_changed = snap.route_mode != self.active_route_mode;
@@ -119,6 +132,8 @@ impl BackendCoordinator {
             PlaybackCommand::Pause => {
                 if let Some(ctrl) = self.active_ctrl.as_ref() {
                     ctrl.set_paused(true);
+                }
+                if self.active_ctrl.is_some() || self.draining_current_track() {
                     let _ = self.engine.set_paused(true);
                 }
                 self.save_session_now = true;
@@ -126,6 +141,8 @@ impl BackendCoordinator {
             PlaybackCommand::Resume => {
                 if let Some(ctrl) = self.active_ctrl.as_ref() {
                     ctrl.set_paused(false);
+                    let _ = self.engine.set_paused(false);
+                } else if self.draining_current_track() {
                     let _ = self.engine.set_paused(false);
                 } else if let Some(track) = self.queue_engine.current_track().cloned() {
                     #[cfg(feature = "online")]
@@ -179,13 +196,21 @@ impl BackendCoordinator {
                     .is_some_and(am_core::TrackMetadata::is_live) => {}
             PlaybackCommand::SeekMs(ms) => {
                 #[cfg(feature = "online")]
-                let handled_online_seek = if self.active_ctrl.is_some()
-                    && let Some(track) = self.queue_engine.current_track().cloned()
-                    && self
-                        .access
-                        .current
-                        .as_ref()
-                        .is_some_and(|(id, _)| id == &track.id)
+                let handled_online_seek = if let Some(track) =
+                    self.queue_engine.current_track().cloned()
+                    && ((self.draining_current_track()
+                        && self
+                            .engine
+                            .controller()
+                            .snapshot()
+                            .current_track
+                            .is_some_and(|t| t.track_id == track.id))
+                        || (self.active_ctrl.is_some()
+                            && self
+                                .access
+                                .current
+                                .as_ref()
+                                .is_some_and(|(id, _)| id == &track.id)))
                 {
                     self.active_session_id = self.active_session_id.wrapping_add(1);
                     start_track_session(
@@ -234,6 +259,7 @@ impl BackendCoordinator {
                             duration_ms: track.duration_ms,
                             seek_ms,
                             reuse_visuals: true,
+                            cleared: None,
                         })
                         .await;
                     let _ = self.engine.event_sender().send(PlaybackEvent::Seeked {
@@ -433,6 +459,7 @@ impl BackendCoordinator {
                             return LoopStep::SelectAgain;
                         }
                     }
+                    self.active_session_id = self.active_session_id.wrapping_add(1);
                     if let Some(ctrl) = self.active_ctrl.take() {
                         ctrl.request_cancel();
                     }
@@ -483,6 +510,8 @@ impl BackendCoordinator {
                 QueueAdvance::NeedAutoplay { .. } | QueueAdvance::Stop => {}
             },
             PlaybackCommand::Stop => {
+                self.autoplay_play_when_ready = false;
+                self.station_cont_play_when_ready = false;
                 self.active_session_id = self.active_session_id.wrapping_add(1);
                 #[cfg(feature = "online")]
                 if let Some(h) = self.prefetch_task.take() {
@@ -546,6 +575,8 @@ impl BackendCoordinator {
             .await;
         if let Some(ctrl) = self.active_ctrl.as_ref() {
             ctrl.set_paused(true);
+        }
+        if self.active_ctrl.is_some() || self.draining_current_track() {
             let _ = self.engine.set_paused(true);
         }
         let _ = self
@@ -571,248 +602,15 @@ impl BackendCoordinator {
                 self.active_ctrl = None;
                 match result {
                     Ok(TrackEndReason::Completed) => {
-                        if self.sleep_after_current_track {
-                            self.sleep_after_current_track = false;
-                            let _ = self
-                                .ui_tx
-                                .send(UiUpdate::SleepTimerStatus { label: None })
-                                .await;
-                            let eng = Arc::clone(&self.engine);
-                            let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
-                            push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false)
-                                .await;
-                            let _ = self
-                                .ui_tx
-                                .send(UiUpdate::Toast(
-                                    "睡眠定时：当前曲目已播完并停止".to_string(),
-                                ))
-                                .await;
-                            return LoopStep::SelectAgain;
-                        }
-                        match self.queue_engine.advance_on_complete() {
-                            QueueAdvance::PlayIndex(next_idx) => {
-                                if let Some(track) =
-                                    self.queue_engine.queue().get(next_idx).cloned()
-                                {
-                                    push_queue(
-                                        &self.ui_tx,
-                                        &self.mpris_upd_tx,
-                                        &self.queue_engine,
-                                        true,
-                                    )
-                                    .await;
-                                    #[cfg(feature = "online")]
-                                    {
-                                        self.active_session_id =
-                                            self.active_session_id.wrapping_add(1);
-                                        start_track_session(
-                                            self.active_session_id,
-                                            track.clone(),
-                                            0,
-                                            true,
-                                            false,
-                                            self.strict,
-                                            self.volume,
-                                            Arc::clone(&self.engine),
-                                            &mut self.active_ctrl,
-                                            &mut self.prefetch_task,
-                                            &self.storefront,
-                                            self.amp_client.as_ref(),
-                                            self.http_client.as_ref(),
-                                            &self.config,
-                                            &mut self.access,
-                                            &self.queue_engine,
-                                            self.cache_store.as_ref(),
-                                            &self.ui_tx,
-                                            &self.mpris_upd_tx,
-                                            &self.worker_done_tx,
-                                        )
-                                        .await;
-                                        if matches!(
-                                            self.queue_engine.source(),
-                                            QueueSource::Station { .. }
-                                        ) {
-                                            maybe_spawn_station_continuation(
-                                                &self.queue_engine,
-                                                &mut self.station_cont_in_flight,
-                                                false,
-                                                &mut self.station_cont_play_when_ready,
-                                                &mut self.station_last_empty_id,
-                                                self.amp_client.as_ref(),
-                                                self.library_signed_in,
-                                                &self.station_next_tx,
-                                            );
-                                        } else {
-                                            maybe_spawn_autoplay_prefill(
-                                                &self.queue_engine,
-                                                &mut self.autoplay_in_flight,
-                                                false,
-                                                &mut self.autoplay_play_when_ready,
-                                                &mut self.last_autoplay_empty_seed,
-                                                self.amp_client.as_ref(),
-                                                &self.storefront,
-                                                Some(&track),
-                                                &self.autoplay_tx,
-                                            );
-                                        }
-                                    }
-                                    #[cfg(not(feature = "online"))]
-                                    let _ = track;
-                                }
-                            }
-                            QueueAdvance::NeedAutoplay { seed_track_id } => {
-                                #[cfg(feature = "online")]
-                                {
-                                    if matches!(
-                                        self.queue_engine.source(),
-                                        QueueSource::Station { .. }
-                                    ) {
-                                        if maybe_spawn_station_continuation(
-                                            &self.queue_engine,
-                                            &mut self.station_cont_in_flight,
-                                            true,
-                                            &mut self.station_cont_play_when_ready,
-                                            &mut self.station_last_empty_id,
-                                            self.amp_client.as_ref(),
-                                            self.library_signed_in,
-                                            &self.station_next_tx,
-                                        ) || self.station_cont_in_flight
-                                        {
-                                            let _ = self
-                                                .ui_tx
-                                                .send(UiUpdate::Status(
-                                                    "Radio station fetching next tracks…"
-                                                        .to_string(),
-                                                ))
-                                                .await;
-                                        } else {
-                                            let eng = Arc::clone(&self.engine);
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                eng.stop_and_drain()
-                                            })
-                                            .await;
-                                            push_queue(
-                                                &self.ui_tx,
-                                                &self.mpris_upd_tx,
-                                                &self.queue_engine,
-                                                false,
-                                            )
-                                            .await;
-                                            let _ = self
-                                                .ui_tx
-                                                .send(UiUpdate::Status(
-                                                    "Playback completed".to_string(),
-                                                ))
-                                                .await;
-                                        }
-                                    } else {
-                                        let seed_track = seed_track_id
-                                            .as_deref()
-                                            .and_then(|id| self.search_song_cache.get(id))
-                                            .or_else(|| self.queue_engine.current_track())
-                                            .or_else(|| self.queue_engine.history().first());
-                                        if maybe_spawn_autoplay_prefill(
-                                            &self.queue_engine,
-                                            &mut self.autoplay_in_flight,
-                                            true,
-                                            &mut self.autoplay_play_when_ready,
-                                            &mut self.last_autoplay_empty_seed,
-                                            self.amp_client.as_ref(),
-                                            &self.storefront,
-                                            seed_track,
-                                            &self.autoplay_tx,
-                                        ) || self.autoplay_in_flight
-                                        {
-                                            let _ = self
-                                                .ui_tx
-                                                .send(UiUpdate::Status(
-                                                    "∞ Autoplay fetching related tracks…"
-                                                        .to_string(),
-                                                ))
-                                                .await;
-                                        } else {
-                                            let eng = Arc::clone(&self.engine);
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                eng.stop_and_drain()
-                                            })
-                                            .await;
-                                            push_queue(
-                                                &self.ui_tx,
-                                                &self.mpris_upd_tx,
-                                                &self.queue_engine,
-                                                false,
-                                            )
-                                            .await;
-                                            let _ = self
-                                                .ui_tx
-                                                .send(UiUpdate::Status(
-                                                    "Playback completed".to_string(),
-                                                ))
-                                                .await;
-                                        }
-                                    }
-                                }
-                                #[cfg(not(feature = "online"))]
-                                {
-                                    let _ = seed_track_id;
-                                    let eng = Arc::clone(&self.engine);
-                                    let _ =
-                                        tokio::task::spawn_blocking(move || eng.stop_and_drain())
-                                            .await;
-                                    push_queue(
-                                        &self.ui_tx,
-                                        &self.mpris_upd_tx,
-                                        &self.queue_engine,
-                                        false,
-                                    )
-                                    .await;
-                                    let _ = self
-                                        .ui_tx
-                                        .send(UiUpdate::Status("Playback completed".to_string()))
-                                        .await;
-                                }
-                            }
-                            QueueAdvance::Stop => {
-                                #[cfg(feature = "online")]
-                                {
-                                    if matches!(
-                                        self.queue_engine.source(),
-                                        QueueSource::Station { .. }
-                                    ) && (maybe_spawn_station_continuation(
-                                        &self.queue_engine,
-                                        &mut self.station_cont_in_flight,
-                                        true,
-                                        &mut self.station_cont_play_when_ready,
-                                        &mut self.station_last_empty_id,
-                                        self.amp_client.as_ref(),
-                                        self.library_signed_in,
-                                        &self.station_next_tx,
-                                    ) || self.station_cont_in_flight)
-                                    {
-                                        let _ = self
-                                            .ui_tx
-                                            .send(UiUpdate::Status(
-                                                "Radio station fetching next tracks…".to_string(),
-                                            ))
-                                            .await;
-                                        return LoopStep::SelectAgain;
-                                    }
-                                }
-                                let eng = Arc::clone(&self.engine);
-                                let _ =
-                                    tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
-                                push_queue(
-                                    &self.ui_tx,
-                                    &self.mpris_upd_tx,
-                                    &self.queue_engine,
-                                    false,
-                                )
-                                .await;
-                                let _ = self
-                                    .ui_tx
-                                    .send(UiUpdate::Status("Playback completed".to_string()))
-                                    .await;
-                            }
+                        // Decide whether to continue only after the last samples have
+                        // played. A ready successor can reuse the current gapless ring.
+                        if self.sleep_after_current_track
+                            || self.queue_engine.peek_next_index().is_none()
+                        {
+                            self.draining_session = Some(session_id);
+                            self.engine.drain_completed_track();
+                        } else {
+                            self.complete_track().await;
                         }
                     }
                     Ok(TrackEndReason::SeekRestartRequired(target_ms)) => {
@@ -862,6 +660,80 @@ impl BackendCoordinator {
             }
         }
         LoopStep::FinishIteration
+    }
+
+    async fn complete_track(&mut self) {
+        if self.sleep_after_current_track {
+            self.sleep_after_current_track = false;
+            let _ = self
+                .ui_tx
+                .send(UiUpdate::SleepTimerStatus { label: None })
+                .await;
+            push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false).await;
+            let _ = self
+                .ui_tx
+                .send(UiUpdate::Toast(
+                    "睡眠定时：当前曲目已播完并停止".to_string(),
+                ))
+                .await;
+            return;
+        }
+        let advance = self.queue_engine.advance_on_complete();
+        if let QueueAdvance::PlayIndex(next_idx) = advance {
+            self.start_queue_track(next_idx, true).await;
+            return;
+        }
+        #[cfg(feature = "online")]
+        if matches!(self.queue_engine.source(), QueueSource::Station { .. }) {
+            if maybe_spawn_station_continuation(
+                &self.queue_engine,
+                &mut self.station_cont_in_flight,
+                true,
+                &mut self.station_cont_play_when_ready,
+                &mut self.station_last_empty_id,
+                self.amp_client.as_ref(),
+                self.library_signed_in,
+                &self.station_next_tx,
+            ) {
+                let _ = self
+                    .ui_tx
+                    .send(UiUpdate::Status(
+                        "Radio station fetching next tracks…".to_string(),
+                    ))
+                    .await;
+                return;
+            }
+        } else if let QueueAdvance::NeedAutoplay { seed_track_id } = advance {
+            let seed_track = seed_track_id
+                .as_deref()
+                .and_then(|id| self.search_song_cache.get(id))
+                .or_else(|| self.queue_engine.current_track())
+                .or_else(|| self.queue_engine.history().first());
+            if maybe_spawn_autoplay_prefill(
+                &self.queue_engine,
+                &mut self.autoplay_in_flight,
+                true,
+                &mut self.autoplay_play_when_ready,
+                &mut self.last_autoplay_empty_seed,
+                self.amp_client.as_ref(),
+                &self.storefront,
+                seed_track,
+                &self.autoplay_tx,
+            ) {
+                let _ = self
+                    .ui_tx
+                    .send(UiUpdate::Status(
+                        "∞ Autoplay fetching related tracks…".to_string(),
+                    ))
+                    .await;
+                return;
+            }
+        }
+        push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false).await;
+        let _ = self
+            .ui_tx
+            .send(UiUpdate::Status("Playback completed".to_string()))
+            .await;
     }
 
     pub(super) async fn shutdown(&mut self, page: Option<&'static str>) {
@@ -1275,12 +1147,17 @@ impl BackendCoordinator {
             }
         }
         self.queue_engine.clear();
+        self.autoplay_play_when_ready = false;
+        self.station_cont_play_when_ready = false;
         self.active_session_id = self.active_session_id.wrapping_add(1);
         if let Some(ctrl) = self.active_ctrl.take() {
             ctrl.request_cancel();
         }
         let eng = Arc::clone(&self.engine);
         let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+        self.engine
+            .snapshot_sender()
+            .send_modify(|s| s.current_track = None);
         push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false).await;
         let _ = self
             .ui_tx
@@ -1374,7 +1251,15 @@ impl BackendCoordinator {
     }
 
     pub(super) async fn play_queue_index(&mut self, idx: usize) {
-        if let Some(track) = self.queue_engine.play_queue_index(idx).cloned() {
+        if self.queue_engine.play_queue_index(idx).is_some() {
+            self.start_queue_track(idx, false).await;
+        }
+    }
+
+    async fn start_queue_track(&mut self, idx: usize, auto_advance: bool) {
+        #[cfg(not(feature = "online"))]
+        let _ = auto_advance;
+        if let Some(track) = self.queue_engine.queue().get(idx).cloned() {
             push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, true).await;
             #[cfg(feature = "online")]
             {
@@ -1383,7 +1268,7 @@ impl BackendCoordinator {
                     self.active_session_id,
                     track.clone(),
                     0,
-                    false,
+                    auto_advance,
                     false,
                     self.strict,
                     self.volume,
@@ -1486,6 +1371,9 @@ impl BackendCoordinator {
                 }
                 let eng = Arc::clone(&self.engine);
                 let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+                self.engine
+                    .snapshot_sender()
+                    .send_modify(|s| s.current_track = None);
                 push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false).await;
             }
             RemoveQueueOutcome::RemovedOther => {
@@ -1627,6 +1515,12 @@ impl BackendCoordinator {
     }
 
     pub(super) async fn resume_or_start_queue(&mut self) -> LoopStep {
+        if self.draining_current_track()
+            && self.engine.controller().snapshot().state == PlaybackState::Paused
+        {
+            let _ = self.engine.set_paused(false);
+            return LoopStep::SelectAgain;
+        }
         if let Some(ctrl) = self.active_ctrl.as_ref() {
             ctrl.set_paused(false);
             let _ = self.engine.set_paused(false);

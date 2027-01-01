@@ -342,6 +342,7 @@ struct StreamUserData {
     consumed_frames: u64,
     gapless_anchor: Arc<GaplessAnchor>,
     is_playing: bool,
+    drain_requested: bool,
     drained_flag: Arc<AtomicBool>,
     is_streaming_flag: Arc<AtomicBool>,
     stream_error_flag: Arc<AtomicBool>,
@@ -350,6 +351,21 @@ struct StreamUserData {
     stream_graph_rate: Arc<AtomicU64>,
     end_of_input: Arc<AtomicBool>,
     intentional_close: Arc<AtomicBool>,
+}
+
+fn frozen_clock(snap: AudioClockSnapshot, now_ns: u64, end_ms: Option<u64>) -> AudioClockSnapshot {
+    let position_ms = end_ms
+        .filter(|&ms| ms > 0)
+        .or_else(|| compute_extrapolated_position(&snap, now_ns, 0).map(|r| r.position_ms))
+        .unwrap_or(snap.logical_base_pts_ns / 1_000_000);
+    AudioClockSnapshot {
+        generation: snap.generation,
+        logical_base_pts_ns: position_ms.saturating_mul(1_000_000),
+        pw_rate_num: 1,
+        pw_rate_denom: snap.pw_rate_denom,
+        sample_rate_hz: snap.sample_rate_hz,
+        ..Default::default()
+    }
 }
 
 struct ActiveStream {
@@ -738,7 +754,7 @@ fn run_pipewire_loop(
                     *slot = None;
                     let _ = reply.send(());
                 } else {
-                    let _ = active.stream.flush(true);
+                    // The process callback submits the remaining ring frames before flushing.
                     active.pending_drain_reply = Some(reply);
                 }
             } else {
@@ -750,7 +766,11 @@ fn run_pipewire_loop(
             if let Some(active) = slot.take() {
                 active.intentional_close.store(true, Ordering::Release);
                 active.end_of_input.store(true, Ordering::Release);
+                let now = stream_get_nsec(&active.stream);
                 let _ = active.stream.flush(false);
+                drop(active);
+                let snap = clock_store_cb.read_snapshot();
+                clock_store_cb.publish(frozen_clock(snap, now, None));
             }
             let _ = reply.send(());
         }
@@ -761,7 +781,11 @@ fn run_pipewire_loop(
             {
                 active.intentional_close.store(true, Ordering::Release);
                 active.end_of_input.store(true, Ordering::Release);
+                let now = stream_get_nsec(&active.stream);
                 let _ = active.stream.flush(false);
+                drop(active);
+                let snap = clock_store_cb.read_snapshot();
+                clock_store_cb.publish(frozen_clock(snap, now, None));
             }
             let _ = reply.send(());
         }
@@ -799,8 +823,8 @@ fn run_pipewire_loop(
                     && let Some(drain_reply) = active.pending_drain_reply.take()
                 {
                     active.intentional_close.store(true, Ordering::Release);
-                    let _ = drain_reply.send(());
                     *slot = None;
+                    let _ = drain_reply.send(());
                 }
             }
 
@@ -869,8 +893,8 @@ fn run_pipewire_loop(
             && let Some(drain_reply) = active.pending_drain_reply.take()
         {
             active.intentional_close.store(true, Ordering::Release);
-            let _ = drain_reply.send(());
             *slot = None;
+            let _ = drain_reply.send(());
         }
     });
     let _ = _timer.update_timer(
@@ -997,6 +1021,7 @@ fn create_and_connect_stream(
         consumed_frames: 0,
         gapless_anchor,
         is_playing: !initial_paused,
+        drain_requested: false,
         drained_flag: Arc::clone(&drained_flag),
         is_streaming_flag: Arc::clone(&is_streaming_flag),
         stream_error_flag: Arc::clone(&stream_error_flag),
@@ -1031,7 +1056,9 @@ fn create_and_connect_stream(
 
             if streaming {
                 let is_resume = data.was_ever_streaming && !prev_streaming;
-                if is_resume {
+                if is_resume
+                    && data.generation >= data.min_publish_generation.load(Ordering::Acquire)
+                {
                     // 暂停恢复：递增 generation，清空 pw_base_ticks 等待首个有效 process() 重锚
                     data.generation = data.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
                     data.logical_base_pts_ns = data.paused_pts_ns;
@@ -1068,7 +1095,7 @@ fn create_and_connect_stream(
                         });
                     }
                 }
-            } else if is_paused {
+            } else if is_paused && !data.drain_requested {
                 // 暂停冻结：按当前流时基或最近一次已发布快照锁存逻辑位置并停用外推
                 let now_ns = stream_get_nsec(stream);
                 let frozen_ns = if prev_streaming {
@@ -1263,8 +1290,14 @@ fn create_and_connect_stream(
                 }
             }
 
-            if data.end_of_input.load(Ordering::Acquire) && data.consumer.slots() < data.channels {
-                let _ = stream.flush(true);
+            // Dropping the PipeWire buffer queues its contents. A drain issued
+            // before this point can complete without playing the final buffer.
+            drop(buffer);
+            if !data.drain_requested
+                && data.end_of_input.load(Ordering::Acquire)
+                && data.consumer.is_empty()
+            {
+                data.drain_requested = stream.flush(true).is_ok();
             }
         })
         .register()
@@ -1536,10 +1569,6 @@ impl LocalPlaybackEngine {
             if !self.is_active_owner(owner_id) {
                 return;
             }
-            let mut frozen = self.clock_store.read_snapshot();
-            frozen.is_playing = false;
-            self.clock_store.publish(frozen);
-
             self.snap_tx.send_if_modified(|s| {
                 if !self.is_active_owner(owner_id) {
                     return false;
@@ -1562,8 +1591,20 @@ impl LocalPlaybackEngine {
 
     /// 立即丢弃当前活动流并重置时钟到 `start_pts_ms`（用于手动切歌/点歌/Seek 瞬时归零与止音）。
     pub fn discard_active_stream_and_reset_clock(&self, start_pts_ms: u64) -> u64 {
-        // 先推进所有权代号，使在途旧解码线程无法再修改快照、时钟或关闭后续新流
+        self.replace_active_stream(None, start_pts_ms)
+    }
+
+    /// Revoke ownership before cancellation, so a fast worker cannot publish
+    /// a transient Idle between the outgoing track and the new selection.
+    pub fn replace_active_stream(
+        &self,
+        previous: Option<&InteractiveTrackControl>,
+        start_pts_ms: u64,
+    ) -> u64 {
         self.active_owner_id.fetch_add(1, Ordering::SeqCst);
+        if let Some(previous) = previous {
+            previous.request_cancel();
+        }
         if let Ok(mut st) = self.interactive.lock() {
             drop(st.active_producer.take());
             st.active_anchor = None;
@@ -1580,7 +1621,86 @@ impl LocalPlaybackEngine {
         }
     }
 
-    /// 排空并复位当前交互式音频流（停止播放时调用）。
+    /// Decoder EOF can precede audible EOF by a full ring. Keep the coordinator
+    /// responsive to a new selection while the last buffers reach the device.
+    pub fn drain_completed_track(self: &Arc<Self>) {
+        let owner = self.active_owner_id.load(Ordering::Acquire);
+        let engine = Arc::clone(self);
+        tokio::task::spawn_blocking(move || engine.finish_eof(owner));
+    }
+
+    fn finish_eof(&self, owner: u64) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let Ok(mut state) = self.interactive.lock() else {
+                return;
+            };
+            if !self.is_active_owner(owner) || state.active_producer.is_none() {
+                return;
+            }
+            *state = InteractiveAudioState::default();
+            let _ = self.pw.send(PwCmd::DrainAndClose { reply: tx });
+        }
+        let mut remaining = Duration::from_secs(RING_BUFFER_SECONDS as u64 + 2);
+        let result = loop {
+            if !self.is_active_owner(owner) {
+                return;
+            }
+            let started = Instant::now();
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self.controller.snapshot().state != PlaybackState::Paused {
+                        remaining = remaining.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            break Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+                        }
+                    }
+                }
+                result => break result,
+            }
+        };
+        let Ok(_guard) = self.interactive.lock() else {
+            return;
+        };
+        if !self.is_active_owner(owner) {
+            return;
+        }
+        let next_state = match result {
+            Ok(()) => {
+                let end = self
+                    .controller
+                    .snapshot()
+                    .current_track
+                    .filter(|track| !track.is_live())
+                    .map(|track| track.duration_ms);
+                let snap = self.clock_store.read_snapshot();
+                self.clock_store
+                    .publish(frozen_clock(snap, snap.pw_now_ns.max(0) as u64, end));
+                PlaybackState::Idle
+            }
+            Err(err) => {
+                let (reply, closed) = std::sync::mpsc::channel();
+                let _ = self.pw.send(PwCmd::DiscardAndCloseIfOwner {
+                    owner_id: owner,
+                    reply,
+                });
+                let _ = closed.recv_timeout(Duration::from_millis(500));
+                PlaybackState::Error(PlaybackError::AudioFailure(format!(
+                    "PipeWire 排空失败: {err}"
+                )))
+            }
+        };
+        if self.update_snapshot_if_owner(owner, |s| {
+            s.state = next_state;
+            s.badge = BitPerfectBadge::Inactive;
+        }) {
+            let _ = self
+                .event_tx
+                .send(PlaybackEvent::StateChanged { is_playing: false });
+        }
+    }
+
+    /// Explicit stop discards queued frames and freezes the current audible position.
     pub fn stop_and_drain(&self) {
         self.active_owner_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut st) = self.interactive.lock() {
@@ -1593,10 +1713,6 @@ impl LocalPlaybackEngine {
             let (d_tx, d_rx) = std::sync::mpsc::channel();
             let _ = self.pw.send(PwCmd::DiscardAndClose { reply: d_tx });
             let _ = d_rx.recv_timeout(Duration::from_millis(500));
-
-            let mut frozen = self.clock_store.read_snapshot();
-            frozen.is_playing = false;
-            self.clock_store.publish(frozen);
 
             self.update_snapshot(|s| {
                 s.state = PlaybackState::Idle;
@@ -1997,6 +2113,17 @@ impl LocalPlaybackEngine {
 
         let start_paused = ctrl.is_paused();
         if !self.update_snapshot_if_owner(my_owner, |s| {
+            // Probing fragmented online MP4 may only see the first fragment.
+            // Previews and local sources have their own decoder duration.
+            if !track.is_live()
+                && !supports_in_place_seek
+                && let Some(current) = s
+                    .current_track
+                    .as_ref()
+                    .filter(|t| t.track_id == track.track_id && t.duration_ms > 0)
+            {
+                track.duration_ms = current.duration_ms;
+            }
             // The first live segment may have published ID3 during FFmpeg probing.
             if track.is_live()
                 && let Some(current) = s
@@ -3167,9 +3294,21 @@ impl LocalPlaybackEngine {
         drop(active_producer.take());
         let (d_tx, d_rx) = std::sync::mpsc::channel();
         let _ = self.pw.send(PwCmd::DrainAndClose { reply: d_tx });
-        let _ = d_rx.recv_timeout(Duration::from_secs(3));
+        d_rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|err| PlaybackError::AudioFailure(format!("PipeWire 排空失败: {err}")))?;
+        let snap = self.clock_store.read_snapshot();
+        let end = reports
+            .last()
+            .filter(|_| max_secs_per_track.is_none() && !cancel.load(Ordering::Acquire))
+            .map(|report| report.track.duration_ms);
+        let frozen = frozen_clock(snap, snap.pw_now_ns.max(0) as u64, end);
+        self.clock_store.publish(frozen);
+        if let Some(report) = reports.last_mut() {
+            report.last_position_ms = frozen.logical_base_pts_ns / 1_000_000;
+        }
         self.update_snapshot(|s| {
             s.state = PlaybackState::Idle;
+            s.badge = BitPerfectBadge::Inactive;
         });
 
         Ok(PlayLocalOutcome { reports })
@@ -3858,6 +3997,99 @@ mod tests {
         ctrl.request_cancel();
         let res = worker.join().expect("join interactive playback thread");
         assert!(matches!(res, Ok(TrackEndReason::Cancelled)));
+    }
+
+    #[test]
+    fn interactive_eof_consumes_the_ring_before_publishing_idle() {
+        let Ok(engine) = LocalPlaybackEngine::new(false, 0.0) else {
+            return;
+        };
+        if !wait_for_pipewire_sink(&engine) {
+            return;
+        }
+        let wav = crate::decoder::tests::synthesize_wav_pcm(48_000, 2, 16, 24_000);
+        let source = DecoderTrackSource {
+            track_id: "eof".into(),
+            title: "EOF".into(),
+            artist: String::new(),
+            album: String::new(),
+            start_pts_ms: 0,
+            post_open_seek_ms: None,
+            open_decoder: Box::new(move |cancel| {
+                Ok(Box::new(FfmpegDecoder::open_reader(
+                    std::io::Cursor::new(wav),
+                    Some("eof.wav"),
+                    cancel,
+                )?))
+            }),
+        };
+        let started = Instant::now();
+        let ctrl = Arc::new(InteractiveTrackControl::new(false, 0.0));
+        assert_eq!(
+            engine.play_interactive_source(source, ctrl, true).unwrap(),
+            TrackEndReason::Completed
+        );
+        assert_eq!(engine.controller().snapshot().state, PlaybackState::Playing);
+        let owner = engine.active_owner_id.load(Ordering::Acquire);
+        engine.finish_eof(owner.wrapping_sub(1));
+        assert_eq!(engine.controller().snapshot().state, PlaybackState::Playing);
+        engine.set_paused(true).unwrap();
+        std::thread::scope(|scope| {
+            let drain = scope.spawn(|| engine.finish_eof(owner));
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(engine.controller().snapshot().state, PlaybackState::Paused);
+            assert!(!drain.is_finished());
+            engine.set_paused(false).unwrap();
+            drain.join().unwrap();
+        });
+        let stopped = engine.controller().snapshot();
+        assert_eq!(stopped.state, PlaybackState::Idle);
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert_eq!(stopped.current_track.unwrap().track_id, "eof");
+        let clock = engine.clock_reader();
+        assert!(!clock.read_snapshot().is_playing);
+        assert_eq!(
+            clock
+                .extrapolated_position_ms(u64::MAX, 0)
+                .unwrap()
+                .position_ms,
+            500
+        );
+    }
+
+    #[test]
+    fn drained_eof_latches_duration_but_manual_stop_preserves_audible_position() {
+        for (duration, ticks) in [(171_000, 169_000), (233_000, 229_000)] {
+            let snap = AudioClockSnapshot {
+                generation: 7,
+                pw_rate_num: 1,
+                pw_rate_denom: 1_000,
+                sample_rate_hz: 48_000,
+                pw_ticks: ticks,
+                pw_now_ns: 1_000_000_000,
+                pw_delay_ns: 20_000_000,
+                pw_buffered_frames: 480,
+                is_playing: true,
+                ..Default::default()
+            };
+            for (end, expected) in [
+                (Some(duration), duration),
+                (None, ticks + 70),
+                (Some(0), ticks + 70),
+            ] {
+                let frozen = frozen_clock(snap, 1_100_000_000, end);
+                assert!(!frozen.is_playing);
+                assert_eq!(frozen.generation, 7);
+                assert_eq!(frozen.pw_buffered_frames, 0);
+                assert_eq!(frozen.pw_delay_ns, 0);
+                assert_eq!(
+                    compute_extrapolated_position(&frozen, 9_000_000_000, 0)
+                        .unwrap()
+                        .position_ms,
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

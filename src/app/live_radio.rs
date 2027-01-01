@@ -1,7 +1,7 @@
 //! Live assets are resolved afresh on the blocking playback worker. Neither
 //! the persisted queue nor the on-demand plan cache sees the signed URL.
 use super::*;
-use am_api::amp::HttpClient;
+use am_api::amp::{HttpClient, RadioStream};
 use am_api::radio_http::LiveHlsClient;
 use am_audio::{LiveHlsReader, LiveHlsSource, LiveMetadata};
 use am_core::radio::LiveHlsWindow;
@@ -29,7 +29,6 @@ pub(super) fn live_source(
 ) -> DecoderTrackSource {
     let station = station.to_owned();
     let track_id = track.id.clone();
-    let helper_backend = helper;
     DecoderTrackSource {
         track_id: track_id.clone(),
         title: track.title.clone(),
@@ -38,10 +37,10 @@ pub(super) fn live_source(
         start_pts_ms: 0,
         post_open_seek_ms: None,
         open_decoder: Box::new(move |cancel| {
-            let asset = tokio::runtime::Handle::current()
+            let stream = tokio::runtime::Handle::current()
                 .block_on(async {
                     tokio::select! {
-                        response = amp.fetch_live_radio_asset(&storefront, &station) => response,
+                        response = amp.resolve_radio_stream(&storefront, &station) => response,
                         () = async {
                             while !cancel.load(std::sync::atomic::Ordering::Acquire) {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -58,18 +57,26 @@ pub(super) fn live_source(
                         PlaybackError::AudioFailure(err.user_toast_message())
                     }
                 })?
-                .ok_or_else(|| PlaybackError::AudioFailure("该电台未提供直播流".into()))?;
-            if asset.has_drm {
-                let Some(helper) = helper_backend else {
-                    return Err(PlaybackError::UnsupportedLiveDrm);
+                .ok_or_else(|| PlaybackError::AudioFailure("该电台未提供可播放的音频流".into()))?;
+            let open_helper = || -> Result<Box<dyn AudioDecoder>, PlaybackError> {
+                let Some(helper) = helper else {
+                    return Err(PlaybackError::AudioFailure(
+                        "电台播放服务 amhelper 不可用".into(),
+                    ));
                 };
                 let reader = helper.open_radio_reader(&station, &storefront, cancel.clone())?;
-                return Ok(Box::new(FfmpegDecoder::open_live_reader(reader, cancel)?));
-            }
+                Ok(Box::new(FfmpegDecoder::open_live_reader(
+                    reader,
+                    cancel.clone(),
+                )?))
+            };
+            let RadioStream::ClearHls(url) = stream else {
+                return open_helper();
+            };
             let active = cancel.clone();
             let reader = LiveHlsReader::new(
-                RadioSource(LiveHlsClient::new(http, asset.url)),
-                asset.has_drm,
+                RadioSource(LiveHlsClient::new(http, url)),
+                false,
                 None,
                 cancel.clone(),
                 move |metadata| {
@@ -81,7 +88,15 @@ pub(super) fn live_source(
                     });
                 },
             )?;
-            Ok(Box::new(FfmpegDecoder::open_live(reader, cancel)?))
+            // Some stations only declare protection in the HLS manifest.
+            match FfmpegDecoder::open_live(reader, cancel.clone()) {
+                Err(PlaybackError::UnsupportedLiveDrm)
+                    if !cancel.load(std::sync::atomic::Ordering::Acquire) =>
+                {
+                    open_helper()
+                }
+                result => Ok(Box::new(result?)),
+            }
         }),
     }
 }

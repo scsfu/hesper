@@ -29,6 +29,7 @@ pub(super) struct BackendCoordinator {
     snap_watch: tokio::sync::watch::Receiver<am_core::PlaybackSnapshot>,
     active_ctrl: Option<Arc<InteractiveTrackControl>>,
     active_session_id: u64,
+    draining_session: Option<u64>,
     sleep_after_current_track: bool,
     sleep_timer_task: Option<tokio::task::JoinHandle<()>>,
     sleep_fire_rx: mpsc::Receiver<()>,
@@ -412,6 +413,7 @@ pub(super) async fn run_backend_coordinator(
                 duration_ms: track.duration_ms,
                 seek_ms: saved_session.position_ms,
                 reuse_visuals: false,
+                cleared: None,
             })
             .await;
         engine.snapshot_sender().send_modify(|snapshot| {
@@ -585,6 +587,7 @@ pub(super) async fn run_backend_coordinator(
         snap_watch,
         active_ctrl,
         active_session_id,
+        draining_session: None,
         sleep_after_current_track,
         sleep_timer_task,
         sleep_fire_rx,

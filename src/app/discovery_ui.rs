@@ -369,12 +369,17 @@ fn discovery_item_to_ui(
         ),
         DiscoveryItemKind::Browse(target) => DiscoveryCardKind::Browse(browse_target_to_ui(target)),
         DiscoveryItemKind::RadioLink(url) => DiscoveryCardKind::AppleMusic(url.clone()),
-        DiscoveryItemKind::Station | DiscoveryItemKind::LiveStation => DiscoveryCardKind::Station,
+        DiscoveryItemKind::Station
+        | DiscoveryItemKind::LiveStation
+        | DiscoveryItemKind::RadioEpisodeStream => DiscoveryCardKind::Station,
     };
     DiscoveryCardItem {
         badge: item.badge.clone(),
         station_url: item.station_url.clone(),
-        id: if item.kind == DiscoveryItemKind::LiveStation {
+        id: if matches!(
+            item.kind,
+            DiscoveryItemKind::LiveStation | DiscoveryItemKind::RadioEpisodeStream
+        ) {
             am_core::live_track_id(&item.id)
         } else {
             item.id.clone()
@@ -390,7 +395,9 @@ fn discovery_item_to_ui(
             DiscoveryItemKind::LiveStation => {
                 format!("{} · {}", am_core::tr("Live Radio"), item.subtitle)
             }
-            DiscoveryItemKind::RadioEpisode(_) if item.subtitle.is_empty() => {
+            DiscoveryItemKind::RadioEpisode(_) | DiscoveryItemKind::RadioEpisodeStream
+                if item.subtitle.is_empty() =>
+            {
                 "Radio Episodes".to_owned()
             }
             DiscoveryItemKind::Browse(
@@ -750,7 +757,7 @@ pub(super) fn search_results_to_ui(
             items
                 .into_iter()
                 .map(|m| SearchMedia {
-                    id: if m.is_live {
+                    id: if m.is_stream {
                         am_core::live_track_id(&m.id)
                     } else {
                         m.id
@@ -970,6 +977,10 @@ mod tests {
         let live = card(DiscoveryItemKind::LiveStation);
         assert_eq!(live.kind, DiscoveryCardKind::Station);
         assert_eq!(am_core::live_station_id(&live.id), Some("ra.demo"));
+        let replay = card(DiscoveryItemKind::RadioEpisodeStream);
+        assert_eq!(replay.kind, DiscoveryCardKind::Station);
+        assert_eq!(am_core::live_station_id(&replay.id), Some("ra.demo"));
+        assert_eq!(replay.subtitle, "Radio Episodes");
         let url = "https://music.apple.com/us/station/demo/ra.demo";
         let episode = card(DiscoveryItemKind::RadioEpisode(Some(url.into())));
         assert_eq!(

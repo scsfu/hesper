@@ -110,8 +110,10 @@ pub struct SearchMedia {
     pub subtitle: String,
     pub artwork_url: Option<String>,
     pub url: Option<String>,
-    /// On-demand track stations and live audio streams are playable in-app.
+    /// Both tracks stations and audio streams are playable in-app.
     pub playable: bool,
+    /// Forward-only station playback includes finite episodes as well as live radio.
+    pub is_stream: bool,
     pub is_live: bool,
     pub browse_target: Option<BrowseCategoryTarget>,
 }
@@ -549,11 +551,11 @@ fn parse_media(root: &Value, item: &Value, section: SearchSection) -> Option<Sea
         None
     };
     let url = raw.and_then(radio_discovery::music_url);
-    let is_live = section == SearchSection::Stations && is_live_station(item);
     let station = matches!(
         section,
         SearchSection::Stations | SearchSection::RadioEpisodes
-    );
+    ) && matches!(item_type, None | Some("stations"));
+    let is_stream = station && is_station_stream(item);
     Some(SearchMedia {
         id,
         title: non_empty_str(attrs.get("name"))?.to_owned(),
@@ -565,8 +567,9 @@ fn parse_media(root: &Value, item: &Value, section: SearchSection) -> Option<Sea
             .to_owned(),
         artwork_url: extract_item_artwork_url(root, item, 600),
         url,
-        playable: is_live || (station && is_playable_on_demand_station(item)),
-        is_live,
+        playable: is_stream || (station && is_playable_on_demand_station(item)),
+        is_stream,
+        is_live: is_stream && attrs["isLive"] == true,
         browse_target,
     })
 }
@@ -776,7 +779,7 @@ mod tests {
         assert!(r.stations[0].playable);
         assert!(r.stations[0].browse_target.is_none());
         assert_eq!(r.radio_episodes.len(), 1);
-        assert!(!r.radio_episodes[0].playable);
+        assert!(r.radio_episodes[0].playable && r.radio_episodes[0].is_stream);
         assert_eq!(r.radio_shows.len(), 1);
         assert_eq!(r.radio_shows[0].subtitle, "Host A");
         assert_eq!(

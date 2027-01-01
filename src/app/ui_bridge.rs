@@ -1015,6 +1015,7 @@ pub(super) fn wire_glib_event_loops(
                     duration_ms,
                     seek_ms,
                     reuse_visuals,
+                    cleared,
                 } => {
                     let mut st = state_upd.borrow_mut();
                     st.select_track(session_id, &track_id, reuse_visuals);
@@ -1033,6 +1034,9 @@ pub(super) fn wire_glib_event_loops(
                         win.set_active_track_id(Some(&track_id));
                     }
                     win.set_playback_position_ms(seek_ms, duration_ms);
+                    if let Some(cleared) = cleared {
+                        let _ = cleared.send(());
+                    }
                 }
                 UiUpdate::SearchResults { request_id, result } => {
                     let ids = result.as_ref().map(|page| page.items.iter()
@@ -1549,7 +1553,7 @@ fn launch_apple_music(win: &HesperWindow, url: &str) {
 }
 
 fn present_radio_episode(win: &HesperWindow, title: &str, url: Option<String>) {
-    let body = am_core::tr("Hesper can’t play this DRM-protected radio episode.");
+    let body = am_core::tr("This episode has no playable audio station.");
     let dialog = adw::AlertDialog::builder()
         .heading(title)
         .heading_use_markup(false)

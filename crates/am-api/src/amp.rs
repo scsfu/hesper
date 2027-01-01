@@ -24,8 +24,8 @@ mod performance;
 mod radio_discovery;
 mod search;
 pub use credits::{CreditArtist, CreditGroup, SongCredits};
-pub use live_radio::LiveRadioAsset;
-use live_radio::is_live_station;
+pub use live_radio::{LiveRadioAsset, RadioStream};
+use live_radio::{is_live_station, is_station_stream};
 pub use radio_discovery::station_link;
 pub use search::{CatalogSearchResults, SearchMedia, SearchSection};
 
@@ -239,6 +239,7 @@ pub enum DiscoveryItemKind {
     Artist,
     Station,
     LiveStation,
+    RadioEpisodeStream,
     RadioEpisode(Option<String>),
     Browse(BrowseCategoryTarget),
     RadioLink(String),
@@ -528,7 +529,7 @@ pub enum AmpError {
     Parse(String),
     #[error("未找到目标曲目：{0}")]
     NotFound(String),
-    #[error("暂不支持受 DRM 保护的直播电台")]
+    #[error("此加密广播流需要通过 amhelper 播放")]
     UnsupportedLiveDrm,
     #[error("当前播放列表权限不允许此操作：{0}")]
     PermissionDenied(String),
@@ -5080,7 +5081,10 @@ fn parse_discovery_item(
         let (artwork_url, has_portrait_artwork, has_wide_artwork) = resolve_art();
         return Some(DiscoveryItem {
             badge: None,
-            station_url: if kind == DiscoveryItemKind::Station {
+            station_url: if matches!(
+                kind,
+                DiscoveryItemKind::Station | DiscoveryItemKind::RadioEpisodeStream
+            ) {
                 non_empty_str(attrs.get("url")).and_then(radio_discovery::music_url)
             } else {
                 None
@@ -8668,7 +8672,7 @@ track_gr128.m3u8
         assert_eq!(radio_shelves[0].items[0].id, "ra.ok");
         assert!(matches!(
             radio_shelves[0].items[1].kind,
-            DiscoveryItemKind::RadioEpisode(_)
+            DiscoveryItemKind::RadioEpisodeStream
         ));
         assert_eq!(radio_shelves[0].items[2].kind, DiscoveryItemKind::Album);
     }

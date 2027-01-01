@@ -767,6 +767,10 @@ impl LyricsView {
         let line_count = lyrics.as_ref().map(|l| l.lines.len()).unwrap_or(0);
         tracing::debug!(line_count, "LyricsView updated lyrics");
         *imp.lyrics.borrow_mut() = lyrics;
+        // The parent can request a retained layer before our next snapshot,
+        // or while the lyrics slot is hidden and no snapshot will run.
+        imp.render_layer.take();
+        imp.static_foreground.take();
         imp.engine.borrow_mut().invalidate_lyrics();
         imp.timeline.borrow_mut().reset();
         imp.focus_ctrl.borrow_mut().reset();
@@ -775,6 +779,7 @@ impl LyricsView {
         imp.scroll_offset.set(0.0);
         imp.follow.set(LyricFollow::Playback);
         imp.hovered_line.set(None);
+        imp.hover_intensity.set(0.0);
         imp.last_effective_ms.set(0.0);
         imp.last_tick_mono_us.set(None);
         imp.needs_resume_snap.set(true);
@@ -2169,6 +2174,38 @@ mod tests {
             assert!(engine.cached_lines[1].bg_extra_height > 0.0);
             assert_eq!(inactive.current_height, engine.cached_lines[1].base_height);
             assert!(engine.anims[0].is_active && engine.anims[2].is_active);
+        });
+    }
+
+    #[test]
+    fn replacing_lyrics_drops_retained_highlights_before_the_first_new_frame() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(TIMED, 5_000);
+            view.set_external_blend_mode(true);
+            depth(&view);
+            depth(&view);
+            let imp = view.imp();
+            assert!(imp.engine.borrow().anims[1].is_active);
+            assert!(view.render_layer().is_some());
+            assert!(imp.static_foreground.borrow().is_some());
+
+            view.set_lyrics(None);
+            assert!(view.render_layer().is_none());
+            assert!(imp.static_foreground.borrow().is_none());
+            assert!(
+                imp.timeline
+                    .borrow()
+                    .snapshot()
+                    .highlighted_groups
+                    .is_empty()
+            );
+
+            let next = "<tt><body><div><p begin='8s' end='12s'>Intro</p></div></body></tt>";
+            view.set_lyrics(Some(Arc::new(crate::parse_ttml(next).unwrap())));
+            depth(&view);
+            let engine = imp.engine.borrow();
+            assert!(!engine.anims[0].is_active);
+            assert_eq!(engine.anims[0].main_anim.bright_mix, 0.0);
         });
     }
 

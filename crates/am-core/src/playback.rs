@@ -97,10 +97,7 @@ pub enum PlaybackError {
     AuthExpired(String),
     #[error("DRM/解密错误：{0}")]
     DrmFailure(String),
-    #[error(
-        "{}",
-        crate::tr("Encrypted Apple Music live radio stations are not supported yet.")
-    )]
+    #[error("{}", crate::tr("This encrypted radio stream requires amhelper."))]
     UnsupportedLiveDrm,
     #[error("音频设备或解码错误：{0}")]
     AudioFailure(String),

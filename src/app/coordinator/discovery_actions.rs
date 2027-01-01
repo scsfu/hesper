@@ -1,17 +1,35 @@
 use super::*;
 
+#[cfg(feature = "online")]
+fn accepts_autoplay_result(queue: &PlaybackQueueEngine<QueueTrack>) -> bool {
+    queue.controls().autoplay
+        && !matches!(queue.source(), QueueSource::Station { .. })
+        && !queue
+            .current_track()
+            .is_some_and(|track| am_core::is_live_track_id(&track.id))
+}
+
 impl BackendCoordinator {
+    #[cfg(feature = "online")]
+    async fn stop_after_failed_continuation(&mut self) {
+        // A manual Next can leave the previous decoder running. At natural
+        // EOF the ring has already drained and its position is final.
+        if let Some(ctrl) = self.active_ctrl.take() {
+            self.active_session_id = self.active_session_id.wrapping_add(1);
+            ctrl.request_cancel();
+            let eng = Arc::clone(&self.engine);
+            let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
+        }
+        push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false).await;
+    }
+
     pub(super) async fn autoplay_fetched(&mut self, ap_outcome: AutoplayFetchOutcome) {
         self.autoplay_in_flight = false;
         let play_now = self.autoplay_play_when_ready;
         self.autoplay_play_when_ready = false;
 
         #[cfg(feature = "online")]
-        if self
-            .queue_engine
-            .current_track()
-            .is_some_and(|t| am_core::is_live_track_id(&t.id))
-        {
+        if !accepts_autoplay_result(&self.queue_engine) {
             return;
         }
         #[cfg(feature = "online")]
@@ -81,10 +99,7 @@ impl BackendCoordinator {
                 } else {
                     self.last_autoplay_empty_seed = Some(ap_outcome.seed_track_id);
                     if play_now {
-                        let eng = Arc::clone(&self.engine);
-                        let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
-                        push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false)
-                            .await;
+                        self.stop_after_failed_continuation().await;
                         let _ = self
                             .ui_tx
                             .send(UiUpdate::Status(
@@ -97,9 +112,7 @@ impl BackendCoordinator {
             Err(e) => {
                 self.last_autoplay_empty_seed = Some(ap_outcome.seed_track_id);
                 if play_now {
-                    let eng = Arc::clone(&self.engine);
-                    let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
-                    push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false).await;
+                    self.stop_after_failed_continuation().await;
                     let _ = self
                         .ui_tx
                         .send(UiUpdate::Toast(format!("∞ Autoplay failed: {e}")))
@@ -574,10 +587,7 @@ impl BackendCoordinator {
                     } else {
                         self.station_last_empty_id = Some(sc_outcome.station_id);
                         if play_now {
-                            let eng = Arc::clone(&self.engine);
-                            let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
-                            push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false)
-                                .await;
+                            self.stop_after_failed_continuation().await;
                             let _ = self
                                 .ui_tx
                                 .send(UiUpdate::Toast(
@@ -591,10 +601,7 @@ impl BackendCoordinator {
                 Err(e) => {
                     self.station_last_empty_id = Some(sc_outcome.station_id);
                     if play_now {
-                        let eng = Arc::clone(&self.engine);
-                        let _ = tokio::task::spawn_blocking(move || eng.stop_and_drain()).await;
-                        push_queue(&self.ui_tx, &self.mpris_upd_tx, &self.queue_engine, false)
-                            .await;
+                        self.stop_after_failed_continuation().await;
                         let _ = self
                             .ui_tx
                             .send(UiUpdate::Toast(format!(
@@ -910,7 +917,8 @@ impl BackendCoordinator {
                 | DiscoveryCardKind::RadioEpisode(_)
                 | DiscoveryCardKind::AppleMusic(_) => {}
                 DiscoveryCardKind::Station
-                    if self.library_signed_in && am_core::is_live_track_id(&item.id) =>
+                    if am_core::is_live_track_id(&item.id)
+                        && (self.library_signed_in || self.access.helper_available()) =>
                 {
                     let track = QueueTrack::live(item.id, item.title, item.artwork_url);
                     self.queue_engine
@@ -1233,6 +1241,11 @@ impl BackendCoordinator {
             self.last_autoplay_empty_seed = None;
         }
         let trimmed = self.queue_engine.set_autoplay(enabled);
+        // A request made at EOF can outlive the toggle. Cancel its intent
+        // even if autoplay is enabled again before the response arrives.
+        if !enabled {
+            self.autoplay_play_when_ready = false;
+        }
         let next_controls = self.queue_engine.controls();
         self.config.set_playback_controls(next_controls);
         persist_config_async(&self.config, &self.config_path);
@@ -1254,11 +1267,15 @@ impl BackendCoordinator {
         let _ = self
             .ui_tx
             .send(UiUpdate::Status(if enabled {
-                "∞ Autoplay: On".to_string()
+                am_core::tr("∞ Autoplay: On").to_string()
             } else if trimmed > 0 {
-                format!("∞ Autoplay: Off (removed {trimmed} queued suggestions)")
+                if am_core::active_language() == am_core::ResolvedLanguage::ZhCn {
+                    format!("∞ 自动播放：关（已移除 {trimmed} 首待播推荐歌曲）")
+                } else {
+                    format!("∞ Autoplay: Off (removed {trimmed} queued suggestions)")
+                }
             } else {
-                "∞ Autoplay: Off".to_string()
+                am_core::tr("∞ Autoplay: Off").to_string()
             }))
             .await;
         #[cfg(feature = "online")]
@@ -1330,4 +1347,22 @@ impl BackendCoordinator {
                 .await;
         }
     }
+}
+
+#[cfg(all(test, feature = "online"))]
+#[test]
+fn late_autoplay_prefill_cannot_repopulate_a_disabled_queue() {
+    let mut queue = PlaybackQueueEngine::default();
+    queue.set_repeat(am_core::RepeatMode::One);
+    queue.set_autoplay(true);
+    assert!(accepts_autoplay_result(&queue));
+    queue.set_autoplay(false);
+    assert!(!accepts_autoplay_result(&queue));
+    assert_eq!(queue.controls().repeat, am_core::RepeatMode::One);
+    queue.set_autoplay(true);
+    queue.replace_single_track(
+        QueueTrack::live(am_core::live_track_id("ra.1"), "Radio".into(), None),
+        QueueSource::SearchSingle,
+    );
+    assert!(!accepts_autoplay_result(&queue));
 }

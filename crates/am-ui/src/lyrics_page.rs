@@ -547,6 +547,7 @@ struct LyricsBodyFrame {
     placement: CoverPlacement,
     lyrics: Option<LyricsLayer>,
     lyrics_opacity: f64,
+    metadata_mix: f64,
 }
 
 mod body_imp {
@@ -576,6 +577,18 @@ mod body_imp {
     impl BoxImpl for HesperLyricsBody {}
 
     impl HesperLyricsBody {
+        // A visibility toggle can reuse the outgoing text. A track change
+        // must keep only the cover and metadata layout for the transition.
+        pub(super) fn clear_lyrics_layers(&self) {
+            for cached in [&self.last_frame, &self.from_frame] {
+                if let Some(frame) = cached.borrow_mut().as_mut() {
+                    frame.lyrics = None;
+                    frame.lyrics_opacity = 0.0;
+                }
+            }
+            self.obj().queue_draw();
+        }
+
         // GTK caches each child node. Capture it through its immediate parent and
         // place it in body coordinates without including its siblings.
         fn capture(&self, child: &impl IsA<gtk::Widget>) -> Option<gsk::RenderNode> {
@@ -678,6 +691,7 @@ mod body_imp {
                     .then(|| self.capture_lyrics(&lyrics_slot))
                     .flatten(),
                 lyrics_opacity: f64::from(lyrics_visible),
+                metadata_mix: f64::from(lyrics_visible),
             };
             let from_frame = self.from_frame.borrow();
             if let Some(from) = from_frame.as_ref() {
@@ -725,6 +739,10 @@ mod body_imp {
                 }
                 frame.lyrics_opacity =
                     from.lyrics_opacity + (frame.lyrics_opacity - from.lyrics_opacity) * progress;
+                // Text from the old track was discarded, but the cover and
+                // metadata must still interpolate from their actual position.
+                frame.metadata_mix =
+                    from.metadata_mix + (frame.metadata_mix - from.metadata_mix) * progress;
             }
             if !self.suppress_lyrics_draw.get()
                 && let Some(lyrics) = &frame.lyrics
@@ -744,7 +762,7 @@ mod body_imp {
                     snapshot.restore();
                 }
                 snapshot.push_opacity(metadata.opacity());
-                snapshot.push_cross_fade(frame.lyrics_opacity);
+                snapshot.push_cross_fade(frame.metadata_mix);
                 for part in frame.metadata.iter().flatten() {
                     if let Some(layer) = &part.poster {
                         layer.snapshot_at(snapshot, part.anchor, &layer.node);
@@ -758,7 +776,7 @@ mod body_imp {
                 }
                 snapshot.pop();
                 for part in frame.metadata.iter().flatten() {
-                    part.snapshot_icon(snapshot, frame.lyrics_opacity);
+                    part.snapshot_icon(snapshot, frame.metadata_mix);
                 }
                 snapshot.pop();
             } else if let Some(left) = left {
@@ -2593,6 +2611,7 @@ impl HesperLyricsPage {
         if *imp.current_track_id.borrow() == track_id {
             return false;
         }
+        imp.body_box.imp().clear_lyrics_layers();
         imp.decoded_source.take();
         imp.title_badge_row.restart();
         // Never commit a pending edit on behalf of the next track.
@@ -2810,6 +2829,9 @@ impl HesperLyricsPage {
             return;
         }
         let was_visible = self.effective_lyrics_visible();
+        if imp.lyrics_track_id.borrow().is_some() {
+            imp.body_box.imp().clear_lyrics_layers();
+        }
         imp.lyrics_track_id.replace(track_id);
         self.sync_lyrics_visibility(was_visible);
     }
@@ -5075,6 +5097,8 @@ mod tests {
 
             snapshot.current_track.as_mut().unwrap().track_id = "track-0".into();
             page.bind_snapshot(&snapshot);
+            assert!(body.from_frame.borrow().as_ref().unwrap().lyrics.is_none());
+            assert!(body.last_frame.borrow().as_ref().unwrap().lyrics.is_none());
             let first_fade = page.imp().track_fade_anim.borrow().clone().unwrap();
             snapshot.current_track.as_mut().unwrap().track_id = "track-1".into();
             page.bind_snapshot(&snapshot);
@@ -5145,6 +5169,13 @@ mod tests {
             assert_ne!(interrupted, current);
             interrupted.emit_by_name::<()>("done", &[]);
             assert_eq!(imp.poster_anim.borrow().as_ref(), Some(&current));
+
+            // TrackSelected can clear the document in the middle of a
+            // user-triggered fade, before the next snapshot arrives.
+            assert!(body.from_frame.borrow().as_ref().unwrap().lyrics.is_some());
+            page.set_has_lyrics(false);
+            assert!(body.from_frame.borrow().as_ref().unwrap().lyrics.is_none());
+            assert!(draw(800).lyrics.is_none());
 
             for track in 2..14 {
                 snapshot.current_track.as_mut().unwrap().track_id = format!("track-{track}");
@@ -5238,7 +5269,7 @@ mod tests {
                 [2, ALBUM_METADATA_INDEX].map(|index| {
                     let part = frame.metadata[index].as_ref().unwrap();
                     let snapshot = gtk::Snapshot::new();
-                    part.snapshot_icon(&snapshot, frame.lyrics_opacity);
+                    part.snapshot_icon(&snapshot, frame.metadata_mix);
                     let node = snapshot.to_node().unwrap();
                     node.downcast_ref::<gsk::OpacityNode>().unwrap().opacity()
                 })

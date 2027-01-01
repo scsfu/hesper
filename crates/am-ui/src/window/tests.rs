@@ -7187,6 +7187,66 @@ fn content_header_buttons_keep_8px_spacing_across_states() {
 }
 
 #[test]
+fn drawer_repeat_and_autoplay_round_trip_in_both_languages() {
+    use am_core::{AppLanguage, ResolvedLanguage};
+
+    let labels = [
+        (RepeatMode::All, "All", "列表循环"),
+        (RepeatMode::One, "One", "单曲循环"),
+        (RepeatMode::Off, "Repeat", "循环"),
+    ];
+    for (repeat, en, zh) in labels {
+        assert_eq!(drawer_repeat_label(repeat, ResolvedLanguage::En), en);
+        assert_eq!(drawer_repeat_label(repeat, ResolvedLanguage::ZhCn), zh);
+    }
+    crate::run_gtk_test(move || {
+        let app = adw::Application::builder()
+            .application_id("io.github.scsfu.HesperDrawerControlsTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let win = HesperWindow::new(&app, Arc::new(AtomicClockStore::new()));
+        let imp = win.imp();
+        let rx = win.action_receiver();
+        let mut controls = PlaybackControlState::default();
+        win.set_language(AppLanguage::ZhCn);
+        win.set_playback_controls(controls);
+        while rx.try_recv().is_ok() {}
+        for (enabled, tooltip) in [(true, "∞ 自动播放：开"), (false, "∞ 自动播放：关")]
+        {
+            imp.drawer_autoplay_btn.emit_clicked();
+            assert_eq!(rx.try_recv(), Ok(UiAction::SetAutoplay(enabled)));
+            controls.autoplay = enabled;
+            win.set_playback_controls(controls);
+            assert_eq!(imp.drawer_repeat_label.label(), "循环");
+            assert_eq!(
+                imp.drawer_autoplay_btn.tooltip_text().as_deref(),
+                Some(tooltip)
+            );
+            for (repeat, en, zh) in labels {
+                imp.drawer_repeat_btn.emit_clicked();
+                assert_eq!(rx.try_recv(), Ok(UiAction::CycleRepeatMode));
+                assert_eq!(controls.cycle_repeat(), repeat);
+                win.set_playback_controls(controls);
+                assert_eq!(imp.drawer_repeat_label.label(), zh);
+                assert_eq!(imp.drawer_autoplay_btn.is_active(), enabled);
+                assert_eq!(
+                    imp.drawer_repeat_btn.has_css_class("hesper-mode-active"),
+                    repeat != RepeatMode::Off
+                );
+                win.set_language(AppLanguage::En);
+                assert_eq!(imp.drawer_repeat_label.label(), en);
+                win.set_language(AppLanguage::ZhCn);
+                assert_eq!(imp.drawer_repeat_label.label(), zh);
+                assert!(rx.is_empty());
+            }
+        }
+        win.set_language(AppLanguage::En);
+        win.close();
+    });
+}
+
+#[test]
 fn drawer_rows_match_layout_alignment_divider_and_double_click_playback() {
     crate::run_gtk_test(|| {
         crate::load_base_stylesheet();

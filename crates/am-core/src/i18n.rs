@@ -354,8 +354,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Search failed", "搜索失败"),
     ("Press Enter to try again.", "按回车键重试。"),
     (
-        "Hesper can’t play this DRM-protected radio episode.",
-        "Hesper 暂不支持播放此受 DRM 保护的广播单集。",
+        "This episode has no playable audio station.",
+        "此单集未提供可在应用内播放的音频电台。",
     ),
     ("Open in Apple Music", "在 Apple Music 中打开"),
     ("No Results Found", "未找到匹配结果"),
@@ -398,8 +398,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("Loading radio stations...", "正在加载电台…"),
     ("Refresh Radio", "刷新广播"),
     (
-        "Encrypted Apple Music live radio stations are not supported yet.",
-        "暂不支持 Apple Music 加密的第一方直播电台。",
+        "This encrypted radio stream requires amhelper.",
+        "此加密广播流需要通过 amhelper 播放。",
     ),
     (
         "Browse public radio stations below. Sign in via Account & Wrapper to listen.",
@@ -503,6 +503,7 @@ pub const CATALOG: &[(&str, &str)] = &[
         "循环播放：关（点击切换列表循环）",
     ),
     ("Repeat", "循环"),
+    ("∞ Autoplay: On", "∞ 自动播放：开"),
     ("∞ Autoplay: Off", "∞ 自动播放：关"),
     ("Autoplay", "自动播放"),
     ("0 tracks", "0 首歌曲"),

@@ -63,6 +63,7 @@ mod live_radio;
 #[cfg(feature = "online")]
 mod motion_output;
 mod playback;
+pub(crate) use playback::clock_position_ms;
 mod types;
 mod ui_bridge;
 
@@ -98,9 +99,8 @@ use playback::{
 };
 #[cfg(feature = "online")]
 use playback::{
-    build_track_quality_state, clock_position_ms, load_credits, paused_resume_position,
-    spawn_lyrics_task, spawn_track_rating_task, start_track_session,
-    start_track_session_with_quality,
+    build_track_quality_state, load_credits, paused_resume_position, spawn_lyrics_task,
+    spawn_track_rating_task, start_track_session, start_track_session_with_quality,
 };
 use types::{
     AutoplayFetchOutcome, BackendAction, BrowseDrilldownOutcome, DetailFetchOutcome, DetailTarget,
