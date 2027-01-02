@@ -43,8 +43,8 @@ impl LabelInk {
         }
     }
 
-    fn allocate(&self, label: &gtk::Label, x: i32, y: i32, width: i32) {
-        let shift = gtk::graphene::Point::new(x as f32, (y - self.top) as f32);
+    fn allocate(&self, label: &gtk::Label, x: i32, y: f32, width: i32) {
+        let shift = gtk::graphene::Point::new(x as f32, y - self.top as f32);
         label.allocate(
             width,
             self.logical_height,
@@ -129,8 +129,12 @@ mod collection_text_layout_imp {
             }
             let text = LabelInk::measure(&row.text, row.text_width(for_size));
             let mut height = text.height;
-            if let Some(link) = row.extra.and_downcast::<gtk::Label>() {
-                height += (LabelInk::measure(&link, -1).height - text.last_height).max(0);
+            if let Some(extra) = row.extra {
+                if let Some(link) = extra.downcast_ref::<gtk::Label>() {
+                    height += (LabelInk::measure(link, -1).height - text.last_height).max(0);
+                } else {
+                    height = height.max(extra.measure(orientation, -1).1);
+                }
             }
             // A narrow inline label can lose its ascenders or descenders at
             // the ellipsis. Its unbounded ink is not a valid minimum height.
@@ -156,10 +160,13 @@ mod collection_text_layout_imp {
                 let extra_w = (width - text_w - row.gap).max(1);
                 if let Some(link) = extra.downcast_ref::<gtk::Label>() {
                     let ink = LabelInk::measure(link, -1);
-                    ink.allocate(link, text_w + row.gap, height - ink.height, extra_w);
+                    ink.allocate(
+                        link,
+                        text_w + row.gap,
+                        (height - ink.height) as f32,
+                        extra_w,
+                    );
                 } else {
-                    // Keep the icon's native aspect without letting its box
-                    // push the next line down when the glyphs are shorter.
                     let h = extra.measure(gtk::Orientation::Vertical, extra_w).1;
                     let shift = gtk::graphene::Point::new(0., (height - h) as f32 * 0.5);
                     extra.allocate(
@@ -171,7 +178,15 @@ mod collection_text_layout_imp {
                     text_x = extra_w + row.gap;
                 }
             }
-            LabelInk::measure(&row.text, text_w).allocate(&row.text, text_x, 0, text_w);
+            let ink = LabelInk::measure(&row.text, text_w);
+            // Metadata cells fill the FlowBox row. Center the ink and icon
+            // on the same axis, including half pixels on odd-height rows.
+            let y = if row.text.is_single_line_mode() {
+                (height - ink.height) as f32 * 0.5
+            } else {
+                0.0
+            };
+            ink.allocate(&row.text, text_x, y, text_w);
         }
     }
 }
@@ -234,17 +249,27 @@ mod symbolic_aspect_icon_imp {
             if name.is_empty() {
                 return;
             }
+            // GtkIconPaintable fits the SVG into a square. Render at the
+            // native viewBox first, then map both axes to the requested box.
+            let source_w = if name.as_str() == crate::quality_badge_layout::ATMOS.0 {
+                17
+            } else {
+                19
+            };
             let theme = gtk::IconTheme::for_display(&widget.display());
             let paintable = theme.lookup_icon(
                 name.as_str(),
                 &[],
-                w.max(h),
+                source_w,
                 widget.scale_factor().max(1),
                 gtk::TextDirection::None,
                 gtk::IconLookupFlags::FORCE_SYMBOLIC,
             );
             let fg = widget.color();
-            paintable.snapshot_symbolic(snapshot, f64::from(w), f64::from(h), &[fg]);
+            snapshot.save();
+            snapshot.scale(w as f32 / source_w as f32, h as f32 / 12.0);
+            paintable.snapshot_symbolic(snapshot, f64::from(source_w), 12.0, &[fg]);
+            snapshot.restore();
         }
     }
 }

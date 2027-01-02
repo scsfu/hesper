@@ -1,5 +1,7 @@
 use super::*;
 
+const LIBRARY_SONGS_BATCH: usize = 36;
+
 pub(super) enum LibraryContainer<'a> {
     List(&'a gtk::ListBox),
     Grid(&'a CoverGrid),
@@ -251,7 +253,7 @@ impl HesperWindow {
         }
         let existing_rows = list.observe_children().n_items();
         if existing_rows == 0 {
-            self.append_next_library_songs_batch(COLLECTION_INITIAL_BATCH);
+            self.append_next_library_songs_batch(LIBRARY_SONGS_BATCH);
         } else {
             self.maybe_append_library_songs_rows();
         }
@@ -272,7 +274,7 @@ impl HesperWindow {
         {
             return 0;
         }
-        self.append_next_library_songs_batch(COLLECTION_SCROLL_BATCH)
+        self.append_next_library_songs_batch(LIBRARY_SONGS_BATCH)
     }
 
     fn append_next_library_songs_batch(&self, limit: usize) -> usize {

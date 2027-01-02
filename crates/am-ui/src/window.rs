@@ -108,8 +108,10 @@ const WIDE_ARTWORK_HEIGHT: i32 = COVER_CARD_PX;
 const WIDE_ARTWORK_WIDTH: i32 = (WIDE_ARTWORK_HEIGHT as f64 * WIDE_ARTWORK_ASPECT).round() as i32;
 const COVER_MIN_SIDE: i32 = 100;
 const COVER_CARD_SPACING: i32 = 16;
-const COLLECTION_INITIAL_BATCH: usize = 36;
-const COLLECTION_SCROLL_BATCH: usize = 36;
+// Limit synchronous widget construction. The adjustment tops up tall
+// viewports after allocation and prefetches the next rows as we scroll.
+const COLLECTION_INITIAL_BATCH: usize = 10;
+const COLLECTION_SCROLL_BATCH: usize = 6;
 const TRACK_SCROLL_PREFETCH_PX: f64 = 640.0;
 
 fn switch_stack_page(stack: &gtk::Stack, name: &str, crossfade_ms: u32) {
@@ -424,7 +426,7 @@ mod imp {
         #[template_child]
         pub collection_header_content: TemplateChild<gtk::Box>,
         #[template_child]
-        pub collection_tint: TemplateChild<gtk::DrawingArea>,
+        pub collection_tint: TemplateChild<collection::CollectionTint>,
         #[template_child]
         pub collection_info_scroll: TemplateChild<gtk::ScrolledWindow>,
         #[template_child]
@@ -1079,6 +1081,7 @@ mod imp {
 
         fn class_init(klass: &mut Self::Class) {
             HesperArtworkFrame::ensure_type();
+            collection::CollectionTint::ensure_type();
             CoverGrid::ensure_type();
             CoverRail::ensure_type();
             nav_row::NavRowBox::ensure_type();
@@ -1512,7 +1515,7 @@ impl HesperWindow {
         let win_weak = self.downgrade();
         imp.collection_scroll
             .vadjustment()
-            .connect_page_size_notify(move |_| {
+            .connect_changed(move |_| {
                 if let Some(win) = win_weak.upgrade() {
                     win.schedule_collection_rows_append();
                 }
@@ -2252,24 +2255,6 @@ impl HesperWindow {
 
     fn wire_detail_headers(&self) {
         let imp = self.imp();
-        let weak = self.downgrade();
-        imp.collection_tint
-            .set_draw_func(move |_, context, width, height| {
-                if width <= 0 || height <= 0 {
-                    return;
-                }
-                let Some(window) = weak.upgrade() else { return };
-                let imp = window.imp();
-                let color = imp.collection_artwork_color.get().or_else(|| {
-                    let tint = imp.global_palette.borrow().as_ref()?.surface_tint;
-                    Some((f64::from(tint.r), f64::from(tint.g), f64::from(tint.b)))
-                });
-                if let Some(rgb) = color
-                    && let Err(err) = collection::paint_collection_tint(context, height, rgb)
-                {
-                    tracing::warn!(%err, "Could not draw collection backdrop");
-                }
-            });
         let weak = self.downgrade();
         imp.collection_complete_btn.connect_clicked(move |_| {
             if let Some(window) = weak.upgrade()

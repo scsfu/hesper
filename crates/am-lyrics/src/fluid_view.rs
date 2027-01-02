@@ -104,6 +104,7 @@ mod imp {
         pub(super) gl_area: RefCell<Option<gtk::GLArea>>,
         pub(super) gl_renderer: RefCell<Option<MeshGlRenderer>>,
         pub(super) gl_available: Cell<bool>,
+        pub(super) warmup_queued: Cell<bool>,
         pub(super) gl_not_before_us: Cell<Option<i64>>,
         pub(super) viewport: Cell<(i32, i32)>,
         pub(super) gl_pending_clear_fade: Cell<bool>,
@@ -123,6 +124,7 @@ mod imp {
                 gl_area: RefCell::new(None),
                 gl_renderer: RefCell::new(None),
                 gl_available: Cell::new(true),
+                warmup_queued: Cell::default(),
                 gl_not_before_us: Cell::default(),
                 viewport: Cell::default(),
                 gl_pending_clear_fade: Cell::new(false),
@@ -340,6 +342,47 @@ impl FluidBackgroundView {
         fluid.engine() == FluidEngine::Mesh && fluid.active_mesh().is_some()
     }
 
+    // The first artwork normally arrives while the library is visible.
+    // Realize only the hidden area during idle, so loading GL entry points
+    // and linking both programs stay out of the lyrics transition.
+    fn schedule_gl_warmup(&self) {
+        let imp = self.imp();
+        if self.is_mapped()
+            || !self.should_use_gl_mesh()
+            || imp.gl_renderer.borrow().is_some()
+            || imp.warmup_queued.replace(true)
+        {
+            return;
+        }
+        let weak = self.downgrade();
+        glib::idle_add_local_once(move || {
+            let Some(view) = weak.upgrade() else { return };
+            view.imp().warmup_queued.set(false);
+            if view.is_mapped()
+                || !view.should_use_gl_mesh()
+                || !view.root().is_some_and(|root| root.is_mapped())
+                || view
+                    .ancestor(gtk::Stack::static_type())
+                    .and_downcast::<gtk::Stack>()
+                    .is_some_and(|stack| stack.is_transition_running())
+            {
+                return;
+            }
+            let Some(area) = view.imp().gl_area.borrow().clone() else {
+                return;
+            };
+            if !area.is_realized() {
+                let previous = gdk::GLContext::current();
+                area.realize();
+                if let Some(ctx) = previous {
+                    ctx.make_current();
+                } else {
+                    gdk::GLContext::clear_current();
+                }
+            }
+        });
+    }
+
     fn sync_gl_visibility(&self) {
         let imp = self.imp();
         let Some(area) = imp.gl_area.borrow().clone() else {
@@ -348,14 +391,17 @@ impl FluidBackgroundView {
         if !self.is_mapped() || !self.should_use_gl_mesh() {
             imp.gl_not_before_us.set(None);
             area.set_visible(false);
-        } else if area.is_realized() {
+        } else if area.is_realized()
+            && (area.is_mapped() || self.ancestor(gtk::Stack::static_type()).is_none())
+        {
             area.set_visible(true);
             if area.error().is_some() {
                 self.disable_gl_fallback("GLArea reported error");
             }
         } else if imp.gl_not_before_us.get().is_none() {
-            // Realize compiles shaders on the GTK thread. The stack can retain
-            // its outgoing child past the deadline, even during a reversal.
+            // Even a warm mesh competes with the stack animation. Mapping
+            // happens before GtkStack sets transition-running, so recheck
+            // from the frame clock, including after a reversal.
             imp.gl_not_before_us
                 .set(Some(glib::monotonic_time() + 300_000));
         }
@@ -536,6 +582,7 @@ impl FluidBackgroundView {
             self.imp().gl_pending_clear_fade.set(true);
         }
         self.sync_gl_visibility();
+        self.schedule_gl_warmup();
         self.sync_tick_state();
         self.redraw_background();
     }
@@ -547,6 +594,7 @@ impl FluidBackgroundView {
             self.imp().gl_force_snap_mesh.set(true);
         }
         self.sync_gl_visibility();
+        self.schedule_gl_warmup();
         self.sync_tick_state();
         self.redraw_background();
     }
@@ -798,6 +846,33 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(bg.is_using_gl_mesh(), "GL mesh failed to activate");
+    }
+
+    #[test]
+    fn artwork_warms_the_hidden_gl_context_without_starting_animation() {
+        crate::run_gtk_test(|| {
+            let bg = FluidBackgroundView::new();
+            let stack = gtk::Stack::new();
+            stack.add_named(&gtk::Label::new(None), Some("main"));
+            stack.add_named(&bg, Some("lyrics"));
+            let win = gtk::Window::builder().child(&stack).build();
+            win.present();
+            bg.set_mesh(Some(crate::CoverMesh::from_cover(&[200; 4096], 1)));
+            let area = bg.imp().gl_area.borrow().clone().unwrap();
+            assert!(!area.is_realized());
+            let ctx = glib::MainContext::default();
+            while bg.imp().warmup_queued.get() {
+                ctx.iteration(true);
+            }
+            assert!(bg.imp().gl_renderer.borrow().is_some());
+            assert!(!area.is_mapped() && bg.imp().tick_id.borrow().is_none());
+            let context = area.context().unwrap();
+            stack.set_visible_child_name("lyrics");
+            assert!(!area.is_mapped());
+            wait_for_gl(&bg);
+            assert_eq!(area.context(), Some(context));
+            win.close();
+        });
     }
 
     #[test]

@@ -520,8 +520,12 @@ impl LyricsForeground {
             if opacity < 1.0 {
                 snapshot.push_opacity(opacity);
             }
-            if group.feather.is_some() {
+            if let Some(feather) = &group.feather {
+                // GTK records the mask first. Preserve the entire group's
+                // RGB, including the cover ink and white emphasis shadow.
                 snapshot.push_mask(gsk::MaskMode::Alpha);
+                snapshot.append_node(feather);
+                snapshot.pop();
             }
             if let Some(pill) = &group.hover_pill {
                 snapshot.append_node(pill);
@@ -546,9 +550,7 @@ impl LyricsForeground {
             } else {
                 snapshot.append_node(&group.sharp);
             }
-            if let Some(feather) = &group.feather {
-                snapshot.pop();
-                snapshot.append_node(feather);
+            if group.feather.is_some() {
                 snapshot.pop();
             }
             if opacity < 1.0 {
@@ -888,6 +890,7 @@ fn capture_single_line_group(
     };
     let line_spacing_pad = main_font_px * LINE_PAD_EM;
     let bg_gap = cached.bg_extra_height - cached.bg_height;
+    let bg_pad = cached.bg_padding;
 
     // 背景人声几何计算（bgSlideY + bgScale）
     let slide_y = anim.bg_slide_y.position() as f32;
@@ -918,10 +921,15 @@ fn capture_single_line_group(
         anim.hover_alpha * hover_intensity
     };
 
+    // AMLL applies opacity once to the whole highlighted wrapper,
+    // including the bright/dark sweep, sublines and shadow.
+    if anim.main_anim.is_active {
+        snapshot.push_opacity(0.85);
+    }
     let mut cur_y = line_spacing_pad;
     if bg_visible && line.is_bg_first {
         let bg_total = cached.bg_height + bg_gap;
-        let bg_y = cur_y + (slide_y / 100.0) * bg_total;
+        let bg_y = cur_y + bg_pad + (slide_y / 100.0) * bg_total;
         draw_bg_line(
             &snapshot,
             cached,
@@ -942,9 +950,9 @@ fn capture_single_line_group(
             logical_box.include(
                 bg_y,
                 scaled_span_y(
-                    (0.0, cached.bg_height),
+                    (-bg_pad, cached.bg_height - bg_pad),
                     0.0,
-                    cached.bg_height * 0.5,
+                    cached.bg_height * 0.5 - bg_pad,
                     bg_scale,
                 ),
             );
@@ -1002,7 +1010,7 @@ fn capture_single_line_group(
     }
 
     if bg_visible && !line.is_bg_first {
-        let bg_y = cur_y + bg_gap + (slide_y / 100.0) * (cached.bg_height + bg_gap);
+        let bg_y = cur_y + bg_gap + bg_pad + (slide_y / 100.0) * (cached.bg_height + bg_gap);
         draw_bg_line(
             &snapshot,
             cached,
@@ -1023,9 +1031,9 @@ fn capture_single_line_group(
             logical_box.include(
                 bg_y,
                 scaled_span_y(
-                    (0.0, cached.bg_height),
+                    (-bg_pad, cached.bg_height - bg_pad),
                     0.0,
-                    cached.bg_height * 0.5,
+                    cached.bg_height * 0.5 - bg_pad,
                     bg_scale,
                 ),
             );
@@ -1072,6 +1080,9 @@ fn capture_single_line_group(
         None
     };
 
+    if anim.main_anim.is_active {
+        snapshot.pop();
+    }
     let sharp = snapshot.to_node()?;
     let ink_bounds = cached.ink_bounds.scale(main_scale, main_scale).offset_r(
         h_pad + anchor_x * (1.0 - main_scale),
@@ -1196,7 +1207,11 @@ fn draw_main_line(
         return;
     }
 
-    let mix = anim.main_anim.bright_mix as f32;
+    let mix = if anim.is_active && !anim.main_anim.is_active && !is_non_dynamic {
+        1.0
+    } else {
+        anim.main_anim.bright_mix as f32
+    };
     let rest_alpha = lerp_f32(MAIN_ALPHA_INACTIVE, 0.50, hover_boost);
 
     if is_non_dynamic || !cached.main_words_built || cached.main_words.is_empty() {
@@ -1274,13 +1289,17 @@ fn draw_bg_line(
     };
     let bg_spring_scale = ((anim.bg_scale.position() as f32) / 100.0).clamp(0.5, 1.2);
     let bg_scale = bg_spring_scale * (0.8 + 0.2 * bg_active_prog);
-    let mix = anim.bg_anim.bright_mix as f32;
+    let mix = if anim.is_active && !anim.bg_anim.is_active && !is_non_dynamic {
+        1.0
+    } else {
+        anim.bg_anim.bright_mix as f32
+    };
     let base_op = (0.4 * bg_active_prog).clamp(0.0, 1.0);
     let rest_alpha = lerp_f32(MAIN_ALPHA_INACTIVE, 0.45, hover_boost) * base_op;
 
     snapshot.save();
     snapshot.translate(&graphene::Point::new(line_x_off, y_top));
-    let ay = cached.bg_height * 0.5;
+    let ay = cached.bg_height * 0.5 - cached.bg_padding;
     if (bg_scale - 1.0).abs() > 1e-5 {
         snapshot.translate(&graphene::Point::new(local_anchor_x, ay));
         snapshot.scale(bg_scale, bg_scale);
@@ -1761,6 +1780,66 @@ mod tests {
                         assert!((f32::from(alpha) / 255.0 - expected).abs() < 0.01);
                     }
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn viewport_feather_preserves_the_sweeping_rows_ink() {
+        crate::run_gtk_test(|| {
+            let label = gtk::Label::new(None);
+            let layout = label.create_pango_layout(Some("MMMM"));
+            let (w, h) = layout.pixel_size();
+            let ink = gdk::RGBA::new(1.0, 0.65, 0.25, 1.0);
+            let bounds = graphene::Rect::new(0., 0., w as f32, h as f32);
+            let feather = gsk::ColorNode::new(&with_alpha(gdk::RGBA::WHITE, 0.6), &bounds);
+            for (front, mask) in [
+                (w as f32 + 24., None),
+                (w as f32 * 0.5, Some(feather.upcast())),
+            ] {
+                let sharp = gtk::Snapshot::new();
+                draw_swept_layout(
+                    &sharp,
+                    &layout,
+                    None,
+                    w as f32,
+                    h as f32,
+                    0.,
+                    front,
+                    6.,
+                    ink,
+                    with_alpha(ink, 0.4),
+                );
+                let foreground = LyricsForeground {
+                    groups: vec![ForegroundGroup {
+                        sharp: sharp.to_node().unwrap(),
+                        ink_bounds: bounds,
+                        depth_radius: 0.,
+                        cached_depth: None,
+                        hover_pill: None,
+                        feather: mask,
+                    }],
+                    fade_blur_allowed: true,
+                };
+                let snapshot = gtk::Snapshot::new();
+                foreground.snapshot(&snapshot, 1., 0.);
+                let mut surface =
+                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h).unwrap();
+                snapshot
+                    .to_node()
+                    .unwrap()
+                    .draw(&gtk::cairo::Context::new(&surface).unwrap());
+                let pixels = surface.data().unwrap();
+                let mut count = 0;
+                for pixel in pixels.as_chunks::<4>().0 {
+                    let [alpha, _, green, blue] = u32::from_ne_bytes(*pixel).to_be_bytes();
+                    if alpha > 40 {
+                        assert!((f32::from(green) - ink.green() * f32::from(alpha)).abs() < 4.);
+                        assert!((f32::from(blue) - ink.blue() * f32::from(alpha)).abs() < 4.);
+                        count += 1;
+                    }
+                }
+                assert!(count > 10);
             }
         });
     }

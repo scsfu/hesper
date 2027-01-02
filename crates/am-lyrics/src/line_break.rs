@@ -1,76 +1,8 @@
-//! AMLL Core 0.7.2 lyric-line-break.ts. Positions outside ICU are UTF-8 bytes.
+//! Balance Pango rows without changing UTF-8 offsets used by timed sweeps.
 
 use crate::ttml::LyricSyllable;
 use crate::word_anim::{is_cjk_char, split_syllables_for_line};
 use gtk4::pango;
-
-mod icu {
-    use std::ffi::{c_char, c_void};
-
-    #[link(name = "icuuc")]
-    unsafe extern "C" {
-        #[link_name = concat!("ubrk_open_", env!("ICU_MAJOR"))]
-        fn open(
-            kind: i32,
-            locale: *const c_char,
-            text: *const u16,
-            len: i32,
-            status: *mut i32,
-        ) -> *mut c_void;
-        #[link_name = concat!("ubrk_next_", env!("ICU_MAJOR"))]
-        fn next(iter: *mut c_void) -> i32;
-        #[link_name = concat!("ubrk_getRuleStatus_", env!("ICU_MAJOR"))]
-        fn rule_status(iter: *mut c_void) -> i32;
-        #[link_name = concat!("ubrk_close_", env!("ICU_MAJOR"))]
-        fn close(iter: *mut c_void);
-    }
-
-    struct Words(*mut c_void);
-
-    impl Drop for Words {
-        fn drop(&mut self) {
-            // SAFETY: this guard exclusively owns a successful ubrk_open result.
-            unsafe { close(self.0) }
-        }
-    }
-
-    // Dictionary word boundaries as in Intl.Segmenter, including CJK.
-    pub(super) fn segments(text: &str) -> Vec<(usize, bool)> {
-        const UBRK_WORD: i32 = 1;
-        const UBRK_WORD_NONE_LIMIT: i32 = 100;
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let mut error = 0;
-        // SAFETY: length is in UTF-16 units. The immutable buffer outlives
-        // the iterator, which is closed on this thread.
-        let ptr = unsafe {
-            open(
-                UBRK_WORD,
-                std::ptr::null(),
-                units.as_ptr(),
-                units.len() as i32,
-                &mut error,
-            )
-        };
-        if ptr.is_null() || error > 0 {
-            tracing::warn!(error, "ICU word segmentation failed, using Pango wrapping");
-            return Vec::new();
-        }
-        let words = Words(ptr);
-        let mut result = Vec::new();
-        let mut offset = 0;
-        let mut chars = text.char_indices().peekable();
-        // SAFETY: both calls use the live, uniquely owned iterator above.
-        while let end @ 0.. = unsafe { next(words.0) } {
-            while offset < end {
-                offset += chars.next().unwrap().1.len_utf16() as i32;
-            }
-            let byte = chars.peek().map_or(text.len(), |&(i, _)| i);
-            let word_like = unsafe { rule_status(words.0) } >= UBRK_WORD_NONE_LIMIT;
-            result.push((byte, word_like));
-        }
-        result
-    }
-}
 
 struct Unit {
     end: usize,
@@ -129,63 +61,77 @@ pub(super) fn balance(layout: &pango::Layout, syllables: &[LyricSyllable], non_d
     if !layout.is_wrapped() || layout.width() <= 0 {
         return;
     }
-    let measure = layout.copy();
-    measure.set_width(-1);
-    if measure.line_count() != 1 || measure.size().0 <= layout.width() {
-        return;
-    }
     let text = layout.text();
-    let segments = icu::segments(&text);
-    if segments.is_empty() {
+    if text.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
         return;
     }
-    let mut cjk_starts = Vec::new();
-    let mut start = 0;
-    for &(end, word_like) in &segments {
-        if word_like && text[start..end].chars().any(is_cjk_char) {
-            cjk_starts.push(start);
+    let rows = layout.lines_readonly();
+    let breaks = if non_dynamic || syllables.is_empty() {
+        // Let Pango choose legal boundaries at the average row width. Keep
+        // its original wrapping when that narrower measure adds a row.
+        let total: i64 = rows
+            .iter()
+            .map(|row| i64::from(row.extents().1.width()))
+            .sum();
+        let target = ((total / rows.len() as i64) as i32).saturating_add(pango::SCALE);
+        if target >= layout.width() {
+            return;
         }
-        start = end;
-    }
-
-    // Timed DOM children correspond to the sweep's syllable tokens.
-    // Line-timed lyrics use dictionary segments directly.
-    let ends: Vec<usize> = if non_dynamic || syllables.is_empty() {
-        segments.iter().map(|&(end, _)| end).collect()
+        let balanced = layout.copy();
+        balanced.set_wrap(pango::WrapMode::Word);
+        balanced.set_width(target);
+        if balanced.line_count() != rows.len() as i32 || balanced.size().0 > target {
+            return;
+        }
+        balanced
+            .lines_readonly()
+            .iter()
+            .skip(1)
+            .map(|row| row.start_index() as usize)
+            .collect()
     } else {
         let (joined, tokens) = split_syllables_for_line(syllables);
         if joined != text.as_str() {
             return;
         }
-        tokens.iter().map(|token| token.byte_end).collect()
+        // Accumulate the existing shaped clusters in logical byte order.
+        // Visual order can reverse within a bidi row. Never split a cluster.
+        let mut advances = vec![0.0; text.len() + 1];
+        let mut iter = layout.iter();
+        loop {
+            let index = iter.index() as usize;
+            advances[index] += f64::from(iter.cluster_extents().1.width());
+            if !iter.next_cluster() {
+                break;
+            }
+        }
+        let width = f64::from(layout.width());
+        let mut start = 0;
+        let mut units = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let end = token.byte_end;
+            if end != text.len() && advances[end] == 0.0 {
+                continue;
+            }
+            units.push(Unit {
+                end,
+                width: advances[start..end].iter().sum(),
+                penalty: penalty(
+                    &text[start..end],
+                    text[end..].starts_with(is_cjk_char),
+                    width,
+                ),
+            });
+            start = end;
+        }
+        balanced_breaks(&units, width)
     };
-
-    let width = f64::from(layout.width());
-    let line = measure.line_readonly(0).unwrap();
-    let mut units = Vec::with_capacity(ends.len());
-    let mut start = 0;
-    for end in ends {
-        // Sum visual ranges so a bidi boundary cannot invert a word's width.
-        let advance = line
-            .x_ranges(start as i32, end as i32)
-            .as_chunks::<2>()
-            .0
+    if breaks.is_empty()
+        || breaks
             .iter()
-            .map(|pair| f64::from(pair[1].abs_diff(pair[0])))
-            .sum();
-        units.push(Unit {
-            end,
-            width: advance,
-            penalty: penalty(
-                &text[start..end],
-                cjk_starts.binary_search(&end).is_ok(),
-                width,
-            ),
-        });
-        start = end;
-    }
-    let breaks = balanced_breaks(&units, width);
-    if breaks.is_empty() {
+            .copied()
+            .eq(rows.iter().skip(1).map(|row| row.start_index() as usize))
+    {
         return;
     }
 
@@ -245,18 +191,26 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_offsets_preserve_emoji_and_combining_marks() {
-        let text = "🎵 cafe\u{301}，中文";
-        let mut start = 0;
-        let parts: Vec<_> = icu::segments(text)
-            .into_iter()
-            .map(|(end, _)| {
-                let part = &text[start..end];
-                start = end;
-                part
-            })
-            .collect();
-        assert_eq!(&parts[..4], ["🎵", " ", "cafe\u{301}", "，"]);
-        assert_eq!(start, text.len());
+    fn native_wrap_preserves_clusters_and_explicit_breaks() {
+        crate::run_gtk_test(|| {
+            use gtk4::prelude::WidgetExt;
+            let view = gtk4::Label::new(None);
+            for text in [
+                "🎵 cafe\u{301}，中文测试 hello world",
+                "one\ntwo three four",
+            ] {
+                let layout = view.create_pango_layout(Some(text));
+                layout.set_width(75 * pango::SCALE);
+                layout.set_wrap(pango::WrapMode::WordChar);
+                let count = layout.line_count();
+                assert!(count > 1);
+                balance(&layout, &[], true);
+                assert_eq!(layout.text(), text);
+                assert_eq!(layout.line_count(), count);
+                for row in layout.lines_readonly() {
+                    assert!(!text[row.start_index() as usize..].starts_with('\u{301}'));
+                }
+            }
+        });
     }
 }

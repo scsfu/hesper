@@ -996,10 +996,6 @@ button.hesper-collection-play:hover {
   opacity: 0.50;
 }
 
-.hesper-collection-audio-badge > :first-child {
-  transform: translateY(0.5px);
-}
-
 flowbox.hesper-collection-metadata-flow > flowboxchild {
   padding: 0px;
   margin: 0px;
@@ -1029,7 +1025,7 @@ flowbox.hesper-collection-metadata-flow > flowboxchild {
 }
 
 label.hesper-collection-description-more {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   line-height: 1.25;
   color: var(--accent-color);

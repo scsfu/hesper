@@ -980,7 +980,7 @@ fn album_header_aligns_ink_including_description_and_wrapped_title() {
                     }],
                     genre: Some(genre.into()),
                     year: Some("2025".into()),
-                    audio_traits: vec!["lossless".into()],
+                    audio_traits: vec!["atmos".into(), "lossless".into()],
                     ..Default::default()
                 }),
                 ..sample_playlist()
@@ -1029,14 +1029,18 @@ fn album_metadata_keeps_mixed_scripts_on_the_same_baseline() {
             let delta = ((middle - first) - (last - middle)).abs() as f32 / scale;
             assert!(delta <= 0.5, "uneven leading for {text:?}: {delta}px");
         }
-        win.render_collection_metadata_flow(&["流派".into(), "2024".into()], &["lossless".into()]);
+        win.render_collection_metadata_flow(
+            &["流派".into(), "2024".into()],
+            &["atmos".into(), "lossless".into()],
+        );
         let flow = &imp.collection_metadata_flow;
         let cell = |index| flow.child_at_index(index).unwrap().child().unwrap();
         let genre = find_search_widget::<gtk::Label>(&cell(0)).unwrap();
         let year = find_search_widget::<gtk::Label>(&cell(1)).unwrap();
-        let icon = cell(2).first_child().unwrap().first_child().unwrap();
+        let atmos = cell(2).first_child().unwrap().first_child().unwrap();
+        let icon = cell(3).first_child().unwrap().first_child().unwrap();
         let badge = find_search_widget::<gtk::Label>(&icon.next_sibling().unwrap()).unwrap();
-        let dot = find_search_widget::<gtk::Label>(&cell(0).last_child().unwrap()).unwrap();
+        let dot = find_search_widget::<gtk::Label>(&cell(2).last_child().unwrap()).unwrap();
         badge.set_label(
             CollectionAudioBadgeKind::Lossless.label_for(am_core::ResolvedLanguage::ZhCn),
         );
@@ -1048,6 +1052,18 @@ fn album_metadata_keeps_mixed_scripts_on_the_same_baseline() {
         );
         let icon_bounds = icon.compute_bounds(&**flow).unwrap();
         let icon_y = icon_bounds.center().y();
+        assert_eq!(atmos.compute_bounds(&**flow).unwrap().center().y(), icon_y);
+        assert_eq!((atmos.width(), atmos.height()), (14, 10));
+        assert_eq!((icon.width(), icon.height()), (16, 10));
+        assert_eq!(
+            dot.parent()
+                .unwrap()
+                .compute_bounds(&**flow)
+                .unwrap()
+                .center()
+                .y(),
+            icon_y
+        );
         assert_eq!(
             badge.compute_bounds(&**flow).unwrap().x() - icon_bounds.bottom_right().x(),
             4.0
@@ -5193,7 +5209,7 @@ fn big_playlist_batches_lazily_keeps_single_eq_and_aligns_album_vs_playlist_rows
             },
         };
 
-        // 1. Cold big playlist (120 tracks): lazy TrackMenu + bounded initial mount (36 tracks + 1 header),
+        // 1. Cold big playlist (120 tracks): lazy TrackMenu + bounded initial mount,
         //    zero background idle storm, and smooth scroll-driven incremental mounting.
         let big_playlist = CollectionViewModel {
             id: "p.big120".into(),
@@ -5224,6 +5240,7 @@ fn big_playlist_batches_lazily_keeps_single_eq_and_aligns_album_vs_playlist_rows
             1 + COLLECTION_INITIAL_BATCH,
             "draining idle loop must NOT eagerly mount all 120 tracks before scrolling"
         );
+        assert!(count_rows(&imp.collection_tracks_list) <= 12);
         // Scrolling near the bottom appends the next batch smoothly on demand (at most one batch per frame).
         imp.collection_scroll
             .vadjustment()
@@ -9677,6 +9694,13 @@ fn album_and_playlist_tints_reach_the_song_area() {
             win.present();
             imp.collection_stack.allocate(960, 760, -1, None);
             imp.collection_stack.allocate(960, 760, -1, None);
+            let tint = gtk::Snapshot::new();
+            imp.collection_stage
+                .snapshot_child(&*imp.collection_tint, &tint);
+            let node = tint.to_node().unwrap();
+            let repeat = node.downcast_ref::<gtk::gsk::RepeatNode>().unwrap();
+            assert_eq!(repeat.child_bounds().width(), 4.0);
+            assert!(repeat.child().is::<gtk::gsk::TextureNode>());
             let snap = gtk::Snapshot::new();
             imp.collection_stack
                 .snapshot_child(&*imp.collection_stage, &snap);

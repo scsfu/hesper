@@ -12,7 +12,6 @@ depends=(
   'glibc'
   'gtk4'
   'hicolor-icon-theme'
-  'icu'
   'libadwaita'
   'libgcc'
   'libpipewire'

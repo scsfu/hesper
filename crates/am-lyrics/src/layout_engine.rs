@@ -135,6 +135,7 @@ pub struct CachedLineVisuals {
 
     pub bg_layout: Option<pango::Layout>,
     pub bg_height: f32,
+    pub(crate) bg_padding: f32,
     pub bg_ink_y: Option<(f32, f32)>,
     pub bg_words: Vec<WordUnit>,
     pub bg_wave_spans: Vec<WaveWordSpan>,
@@ -607,7 +608,7 @@ impl LyricsLayoutEngine {
             pango::Weight::Bold
         };
         self.bg_font_px = (self.main_font_px * 0.7).max(10.0);
-        self.sub_font_px = (self.main_font_px * 0.5).max(if immersive_style { 12.0 } else { 10.0 });
+        self.sub_font_px = (self.main_font_px * 0.5).max(10.0);
 
         let dot_d = self.main_font_px * 0.3;
         let dot_gap = self.main_font_px * 0.18;
@@ -731,6 +732,9 @@ impl LyricsLayoutEngine {
                     l.set_wrap(pango::WrapMode::WordChar);
                     l.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
                     l.set_text(tr);
+                    if sub_attrs.is_some() {
+                        normalize_row_heights(&l, self.sub_font_px * 1.5);
+                    }
                     let (tx0, tx1, th, ty) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
                     raw_min_x = raw_min_x.min(tx0);
                     raw_max_x = raw_max_x.max(tx1);
@@ -749,6 +753,9 @@ impl LyricsLayoutEngine {
                     l.set_wrap(pango::WrapMode::WordChar);
                     l.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
                     l.set_text(rm);
+                    if sub_attrs.is_some() {
+                        normalize_row_heights(&l, self.sub_font_px * 1.5);
+                    }
                     let (rx0, rx1, rh, ry) = measure_layout_bounds(&l, self.sub_font_px * 1.15);
                     raw_min_x = raw_min_x.min(rx0);
                     raw_max_x = raw_max_x.max(rx1);
@@ -780,6 +787,14 @@ impl LyricsLayoutEngine {
             };
 
             let base_h = main_h + trans_h + roman_h + line_spacing_pad * 2.0;
+            // AMLL's background main line uses 1.2em vertical padding
+            // against -1em margins, in addition to the wrapper gap.
+            let bg_padding = if bg_layout.is_some() && bg_attrs.is_some() {
+                self.bg_font_px * 0.2
+            } else {
+                0.0
+            };
+            let bg_h = bg_h + 2.0 * bg_padding;
             let bg_gap = self.main_font_px * 0.3;
             let bg_extra_height = if bg_layout.is_some() {
                 bg_h + bg_gap
@@ -815,6 +830,7 @@ impl LyricsLayoutEngine {
                 main_words_built: false,
                 bg_layout,
                 bg_height: bg_h,
+                bg_padding,
                 bg_ink_y,
                 bg_words: Vec::new(),
                 bg_wave_spans: Vec::new(),
@@ -1524,7 +1540,7 @@ mod tests {
             let viewport = height - if narrow { 154 } else { 136 };
             assert!(engine.ensure_measured(&context, column, viewport, None, true, true));
             assert_eq!(engine.main_font_px, px);
-            assert_eq!(engine.sub_font_px, (px * 0.5).max(12.0));
+            assert_eq!(engine.sub_font_px, (px * 0.5).max(10.0));
             assert_eq!(engine.bg_font_px, (px * 0.7).max(10.0));
             assert!(!engine.set_fullscreen_size(width, height));
             assert!(!engine.ensure_measured(&context, column, viewport, None, true, true));

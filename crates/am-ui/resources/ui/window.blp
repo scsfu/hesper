@@ -1594,7 +1594,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                             Gtk.StackPage {
                               name: "loaded";
                               child: Gtk.Overlay collection_stage {
-                                Gtk.DrawingArea collection_tint {
+                                $HesperCollectionTint collection_tint {
                                   can-target: false;
                                 }
 

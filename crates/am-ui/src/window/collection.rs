@@ -1,26 +1,75 @@
 use super::*;
 
-// A viewport-sized fade stays continuous under the header and every track,
-// regardless of pagination. At 14% opacity a plain A8 ramp only has 36 steps.
-// Repeat a four-pixel ordered dither horizontally to break up those bands.
-pub(super) fn paint_collection_tint(
-    context: &gtk::cairo::Context,
-    height: i32,
-    (r, g, b): (f64, f64, f64),
-) -> Result<(), gtk::cairo::Error> {
-    use gtk::cairo::{Extend, Format, ImageSurface, SurfacePattern};
+// Keep the ordered dither in a four-pixel texture. A Cairo recording
+// would replay the repeating alpha mask over the full viewport on each
+// frame of the outgoing stack page.
+mod tint {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct CollectionTint;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for CollectionTint {
+        const NAME: &'static str = "HesperCollectionTint";
+        type Type = super::CollectionTint;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for CollectionTint {}
+
+    impl WidgetImpl for CollectionTint {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let widget = self.obj();
+            let (width, height) = (widget.width(), widget.height());
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let Some(window) = widget.root().and_downcast::<HesperWindow>() else {
+                return;
+            };
+            let imp = window.imp();
+            let color = imp.collection_artwork_color.get().or_else(|| {
+                let tint = imp.global_palette.borrow().as_ref()?.surface_tint;
+                Some((f64::from(tint.r), f64::from(tint.g), f64::from(tint.b)))
+            });
+            if let Some(rgb) = color {
+                let texture = tint_strip(height, rgb);
+                let bounds = gtk::graphene::Rect::new(0., 0., width as f32, height as f32);
+                let tile = gtk::graphene::Rect::new(0., 0., 4., height as f32);
+                snapshot.push_repeat(&bounds, Some(&tile));
+                snapshot.append_texture(&texture, &tile);
+                snapshot.pop();
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct CollectionTint(ObjectSubclass<tint::CollectionTint>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+fn tint_strip(height: i32, (r, g, b): (f64, f64, f64)) -> gdk::MemoryTexture {
+    let [r, g, b] = [r, g, b].map(|c| (c * 255.).round() as u8);
     const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-    let mut alpha = Vec::with_capacity(height as usize * 4);
+    let mut pixels = Vec::with_capacity(height as usize * 16);
     for y in 0..height {
         let t = (f64::from(y) + 0.5) / f64::from(height);
         let value = 255.0 * 0.14 * (1.0 - t * t * (3.0 - 2.0 * t));
-        alpha.extend(BAYER[y as usize % 4].map(|v| (value + (f64::from(v) + 0.5) / 16.0) as u8));
+        for threshold in BAYER[y as usize % 4] {
+            let alpha = (value + (f64::from(threshold) + 0.5) / 16.0) as u8;
+            pixels.extend_from_slice(&[r, g, b, alpha]);
+        }
     }
-    let mask = ImageSurface::create_for_data(alpha, Format::A8, 4, height, 4)?;
-    let pattern = SurfacePattern::create(&mask);
-    pattern.set_extend(Extend::Repeat);
-    context.set_source_rgb(r, g, b);
-    context.mask(&pattern)
+    gdk::MemoryTexture::new(
+        4,
+        height,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(pixels),
+        16,
+    )
 }
 
 fn collection_text_slot(label: &gtk::Label) -> gtk::Box {
@@ -134,7 +183,6 @@ impl HesperWindow {
 
         let append_entry = |widget: &gtk::Widget, idx: usize| {
             let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            cell.set_valign(gtk::Align::Center);
             cell.append(widget);
             if idx + 1 < total_items {
                 let sep = gtk::Label::builder()
@@ -143,7 +191,9 @@ impl HesperWindow {
                     .valign(gtk::Align::Center)
                     .build();
                 sep.add_css_class("hesper-collection-meta-sep");
-                cell.append(&collection_text_slot(&sep));
+                let dot = collection_text_slot(&sep);
+                dot.set_valign(gtk::Align::Fill);
+                cell.append(&dot);
             }
             flow.insert(&cell, -1);
             if let Some(child) = cell.parent().and_downcast::<gtk::FlowBoxChild>() {
@@ -159,7 +209,9 @@ impl HesperWindow {
                 .valign(gtk::Align::Center)
                 .build();
             lbl.add_css_class("hesper-collection-meta-item");
-            append_entry(collection_text_slot(&lbl).upcast_ref(), item_idx);
+            let slot = collection_text_slot(&lbl);
+            slot.set_valign(gtk::Align::Fill);
+            append_entry(slot.upcast_ref(), item_idx);
             item_idx += 1;
         }
 
@@ -168,11 +220,11 @@ impl HesperWindow {
                 gtk::Orientation::Horizontal,
                 crate::quality_badge_layout::GAP,
             );
-            item.set_valign(gtk::Align::Center);
             item.add_css_class("hesper-collection-audio-badge");
 
             let (name, width, height) = kind.icon();
             let icon = SymbolicAspectIcon::new(name, width, height);
+            icon.set_valign(gtk::Align::Fill);
             item.append(&icon);
 
             let label = gtk::Label::builder()
@@ -629,7 +681,7 @@ impl HesperWindow {
 
     /// 更新专辑/歌单详情视图（点播列表内任一曲目自动将该合集余曲加入队列）。
     ///
-    /// 对大歌单采用首屏同步挂载（36 行）+ 滚动按需增量挂载（每批 36 行），彻底消除冷进入时的主线程空转与掉帧。
+    /// 对大歌单采用小批量首屏挂载和滚动按需增量挂载，避免冷进入时阻塞主线程。
     pub fn set_collection(&self, collection: Option<&CollectionViewModel>) {
         let imp = self.imp();
         self.bind_album_motion(
@@ -641,7 +693,7 @@ impl HesperWindow {
         imp.collection_render_gen.set(render_gen);
         *imp.collection_pending_rows.borrow_mut() = None;
         imp.collection_library_btn.set_sensitive(true);
-        clear_list_box(&imp.collection_tracks_list);
+        imp.collection_tracks_list.remove_all();
         self.prune_dead_thumb_slots();
         self.prune_track_table_widgets();
         self.prune_dead_track_row_refs();
@@ -783,17 +835,18 @@ impl HesperWindow {
             *imp.collection_pending_rows.borrow_mut() = Some(CollectionPendingRows {
                 collection_id: col.id.clone(),
                 album_number_width,
-                tracks: col.tracks.clone(),
-                base_index: 0,
-                next_index: initial_end,
+                tracks: col.tracks[initial_end..].to_vec(),
+                base_index: initial_end,
+                next_index: 0,
             });
         }
         switch_stack_page(&imp.collection_stack, "loaded", 140);
+        if imp.collection_scroll.is_mapped() {
+            self.schedule_collection_rows_append();
+        }
     }
 
-    /// Append a fetched collection page without clearing mounted rows or moving
-    /// the collection scroll position. The existing idle batcher still mounts
-    /// rows in fixed-size groups.
+    /// Append a fetched page without moving the scroll position.
     pub fn append_collection_tracks(
         &self,
         collection_id: &str,

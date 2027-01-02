@@ -2900,6 +2900,7 @@ impl HesperLyricsPage {
             .set_margin_end(if wide { WIDE_LYRICS_END } else { 0 });
         // PlayerData: gap-[0.5em], my-1 on both sides of the badge row.
         let em = (f64::from(height) * 14.0 / 1080.0).clamp(12.0, 16.0);
+        self.quality().set_font_px(if wide { em } else { 12.0 });
         let gap = if wide { (em * 0.5).round() as i32 } else { 6 };
         // PlayerData sizes Lucide icons at 1em of the subtitle font.
         // Both glyphs occupy 22 of the 24 viewBox units vertically.
@@ -5630,13 +5631,26 @@ mod tests {
                 "hesper-lossless-symbolic" => 16,
                 other => panic!("unexpected quality icon {other:?}"),
             };
-            assert_eq!((icon.width(), icon.height()), (width, 10));
+            let font_px = if fullscreen {
+                (f64::from(
+                    button
+                        .ancestor(HesperLyricsPage::static_type())
+                        .unwrap()
+                        .height(),
+                ) * 14.0
+                    / 1080.0)
+                    .clamp(12.0, 16.0)
+            } else {
+                12.0
+            };
+            let scaled = |px: i32| (f64::from(px) * font_px / 12.0).round() as i32;
+            assert_eq!((icon.width(), icon.height()), (scaled(width), scaled(10)));
             let slot = label.parent().unwrap().compute_bounds(button).unwrap();
             assert_eq!(
                 slot.x() - icon.compute_bounds(button).unwrap().bottom_right().x(),
                 4.0
             );
-            let expected = 10.0;
+            let expected = scaled(10) as f32;
             assert!((painted - expected).abs() <= 0.5, "{case} height={painted}");
         }
     }

@@ -1,5 +1,7 @@
 //! Center the painted icon and label together inside either quality button.
 
+use std::cell::Cell;
+
 use gtk4 as gtk;
 use gtk4::subclass::prelude::*;
 use gtk4::{glib, graphene, gsk, prelude::*};
@@ -12,6 +14,7 @@ pub(crate) const LOSSLESS: (&str, i32, i32) = ("hesper-lossless-symbolic", 16, 1
 
 pub(crate) struct BadgePage {
     row: gtk::Box,
+    symbol: Cell<Option<(&'static str, i32, i32)>>,
     pub icon: SymbolicAspectIcon,
     pub label: gtk::Label,
 }
@@ -33,12 +36,18 @@ impl BadgePage {
         slot.append(&label);
         row.append(&slot);
         stack.add_named(&row, Some(name));
-        Self { row, icon, label }
+        Self {
+            row,
+            icon,
+            label,
+            symbol: Cell::default(),
+        }
     }
 }
 
 pub(crate) struct QualityBadge {
     stack: gtk::Stack,
+    scale: Cell<f64>,
     pub pages: [BadgePage; 2],
 }
 
@@ -46,6 +55,7 @@ impl QualityBadge {
     pub fn new(stack: &gtk::Stack) -> Self {
         Self {
             stack: stack.clone(),
+            scale: Cell::new(1.0),
             pages: [BadgePage::new(stack, "a"), BadgePage::new(stack, "b")],
         }
     }
@@ -58,16 +68,33 @@ impl QualityBadge {
         &self.pages[self.current_index()]
     }
 
-    pub fn update(&self, text: &str, symbol: Option<(&str, i32, i32)>) {
+    // Both sides of a running crossfade share the label's scale.
+    pub fn set_font_px(&self, px: f64) {
+        let scale = px / 12.0;
+        if self.scale.replace(scale) != scale {
+            for page in &self.pages {
+                if let Some(symbol) = page.symbol.get() {
+                    self.size_icon(page, symbol);
+                }
+            }
+        }
+    }
+
+    fn size_icon(&self, page: &BadgePage, (name, width, height): (&str, i32, i32)) {
+        let scaled = |value| (f64::from(value) * self.scale.get()).round() as i32;
+        page.icon.set_icon(name, scaled(width), scaled(height));
+    }
+
+    pub fn update(&self, text: &str, symbol: Option<(&'static str, i32, i32)>) {
         let index = self.current_index();
         let current = &self.pages[index];
-        if current.label.label() == text && current.icon.icon_name() == symbol.map_or("", |s| s.0) {
+        if current.label.label() == text && current.symbol.get() == symbol {
             return;
         }
         // Keep both outgoing widgets intact while GtkStack fades their row.
         let next = &self.pages[1 - index];
-        let (name, width, height) = symbol.unwrap_or(("", 1, 1));
-        next.icon.set_icon(name, width, height);
+        next.symbol.set(symbol);
+        self.size_icon(next, symbol.unwrap_or(("", 1, 1)));
         next.icon.set_visible(symbol.is_some());
         next.label.set_label(text);
         self.stack.set_visible_child(&next.row);

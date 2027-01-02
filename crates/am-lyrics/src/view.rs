@@ -1575,8 +1575,11 @@ impl LyricsView {
         {
             let mut engine = imp.engine.borrow_mut();
             for i in 0..line_count {
-                // Simultaneous vocals can straddle an already finished line.
-                let is_active = !is_unsynced && snap.highlighted_groups.contains(&i);
+                // AMLL resolveIsActive keeps the visual span between
+                // overlapping singers in focus, even across an expired row.
+                let is_active = !is_unsynced
+                    && (snap.highlighted_groups.contains(&i)
+                        || (snap.scroll_to_index..latest_idx).contains(&i));
                 engine.anims[i].is_active = is_active;
                 let bg_expanded = engine.cached_lines[i].bg_layout.is_some() && is_active;
                 let h = engine.cached_lines[i].base_height
@@ -1702,8 +1705,12 @@ impl LyricsView {
             // Seek changes the word mask atomically, while the scroll springs
             // can still travel to the target. Never fade the old line over it.
             let snap_highlight = immediate || matches!(reason, LayoutReason::Seek);
-            anim.main_anim.set_active(is_active, now_ms, snap_highlight);
-            anim.bg_anim.set_active(is_active, now_ms, snap_highlight);
+            // Only highlighted groups drive word motion. A completed line
+            // inside the focused span retains its mask at the last word.
+            let highlighted = !is_unsynced && snap.highlighted_groups.contains(&i);
+            anim.main_anim
+                .set_active(highlighted, now_ms, snap_highlight);
+            anim.bg_anim.set_active(highlighted, now_ms, snap_highlight);
 
             if immediate {
                 anim.pos_y.set_position(inst.y);
@@ -1846,7 +1853,7 @@ mod tests {
                 view.set_narrow_fullscreen_layout(stacked);
                 view.allocate(width, 800, -1, None);
                 let filters = depth(&view);
-                assert!(filters.opacities.is_empty());
+                assert_eq!(filters.opacities, [0.85]);
                 assert!(!filters.radii.is_empty());
                 let expected = if width <= 1024 {
                     [4.0, 3.2, 2.4, 0.0, 1.6, 2.4, 3.2, 4.0, 4.8, 5.0]
@@ -2080,7 +2087,13 @@ mod tests {
                 "hover must hold the manual anchor"
             );
             assert_eq!(imp.hover_intensity.get(), 1.0);
-            assert_eq!(depth(&view), Depth::default());
+            assert_eq!(
+                depth(&view),
+                Depth {
+                    opacities: vec![0.85],
+                    ..Depth::default()
+                }
+            );
             let before_leave = glib::monotonic_time();
             view.clear_pointer_hover();
             let LyricFollow::ReturningAt(deadline) = imp.follow.get() else {
@@ -2199,6 +2212,10 @@ mod tests {
                     assert_eq!(line.trans_layout.is_some(), show);
                     assert_eq!(line.roman_layout.is_some(), show);
                     assert_eq!(line.bg_layout.is_some(), bg_start.is_some());
+                    if bg_start.is_some() {
+                        let expected = 1.6 * engine.bg_font_px + 0.3 * engine.main_font_px;
+                        assert!((line.bg_extra_height - expected).abs() < 0.01);
+                    }
                     let first = bg_start == Some(0);
                     assert_eq!(
                         engine.processed.as_ref().unwrap().lines[0].is_bg_first,
@@ -2222,7 +2239,38 @@ mod tests {
     }
 
     #[test]
-    fn inactive_depth_survives_overlapping_vocals() {
+    fn finished_lead_lingers_through_harmony_then_fades_on_next_activation() {
+        crate::run_gtk_test(|| {
+            let view = test_lyrics_view(
+                "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
+                 <p begin='0s' end='6s'><span begin='0s' end='1s'>One </span><span begin='1s' end='2s'>two</span>\
+                 <span ttm:role='x-bg'><span begin='2s' end='6s'>echo</span></span></p>\
+                 <p begin='4s' end='8s'>Next</p><p begin='9s' end='12s'>Later</p>\
+                 </div></body></tt>",
+                4500,
+            );
+            let imp = view.imp();
+            assert_eq!(depth(&view).opacities, [0.85, 0.85]);
+            let advance = |ms| {
+                imp.timeline.borrow_mut().sync(ms, false);
+                view.sync_timeline_and_layout(LayoutReason::PlaybackTick, false, ms as f64);
+            };
+            advance(6500);
+            assert_eq!(imp.timeline.borrow().snapshot().playing_groups, [1].into());
+            assert!(imp.engine.borrow().anims[0].main_anim.is_active);
+            advance(9100);
+            let mut engine = imp.engine.borrow_mut();
+            let lead = &mut engine.anims[0];
+            assert!(!lead.is_active && !lead.main_anim.is_active);
+            lead.main_anim.step(0.225);
+            assert!((0.0..1.0).contains(&lead.main_anim.bright_mix));
+            lead.main_anim.step(0.225);
+            assert_eq!(lead.main_anim.bright_mix, 0.0);
+        });
+    }
+
+    #[test]
+    fn overlapping_vocals_keep_the_visual_span_without_restarting_expired_words() {
         crate::run_gtk_test(|| {
             let view = test_lyrics_view(
                 "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
@@ -2237,16 +2285,14 @@ mod tests {
                 imp.timeline.borrow().snapshot().highlighted_groups,
                 [0, 2].into()
             );
-            assert_eq!(
-                depth(&view).radii.len(),
-                1,
-                "expired line between vocals lost blur"
-            );
+            let filters = depth(&view);
+            assert!(filters.radii.is_empty());
+            assert_eq!(filters.opacities, [0.85, 0.85]);
             let engine = imp.engine.borrow();
-            let inactive = &engine.anims[1];
-            assert!(!inactive.is_active && inactive.blur_px > 0.0);
-            assert!(engine.cached_lines[1].bg_extra_height > 0.0);
-            assert_eq!(inactive.current_height, engine.cached_lines[1].base_height);
+            let middle = &engine.anims[1];
+            assert!(middle.is_active && middle.blur_px == 0.0);
+            assert!(!middle.main_anim.is_active && !middle.bg_anim.is_active);
+            assert!(middle.current_height > engine.cached_lines[1].base_height);
             assert!(engine.anims[0].is_active && engine.anims[2].is_active);
         });
     }
@@ -2398,7 +2444,13 @@ mod tests {
                 before.radii.iter().map(|r| r * 0.5).collect::<Vec<_>>()
             );
             imp.hover_intensity.set(1.0);
-            assert_eq!(depth(&view), Depth::default());
+            assert_eq!(
+                depth(&view),
+                Depth {
+                    opacities: vec![0.85],
+                    ..Depth::default()
+                }
+            );
             imp.hover_intensity.set(0.0);
             assert_eq!(depth(&view), warm);
 
