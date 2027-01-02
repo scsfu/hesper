@@ -547,7 +547,6 @@ mod tests {
         assert!(!lyrics_ui.contains("id=\"blend_mode_switch\""));
         assert!(!lyrics_ui.contains("id=\"translations_switch\""));
         assert!(lyrics_ui.contains("id=\"title_badge_row\""));
-        assert!(lyrics_ui.contains("id=\"quality_label_stack\""));
         assert!(lyrics_ui.contains("id=\"shuffle_button\""));
         assert!(lyrics_ui.contains("id=\"repeat_button\""));
         assert!(!lyrics_ui.contains("id=\"mode_cycle_button\""));
@@ -574,6 +573,10 @@ mod tests {
         )
         .expect("lookup player_bar.ui");
         let player_ui = std::str::from_utf8(&player_ui_bytes).expect("utf-8 player_bar.ui");
+        for template in [lyrics_ui, player_ui] {
+            assert!(template.contains("class=\"GtkStack\" id=\"quality_label_stack\""));
+            assert!(!template.contains("class=\"GtkImage\" id=\"quality_icon\""));
+        }
         assert!(player_ui.contains("id=\"track_meta_box\""));
         assert!(player_ui.contains("id=\"shuffle_button\""));
         assert!(player_ui.contains("id=\"repeat_button\""));

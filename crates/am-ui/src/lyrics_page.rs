@@ -1217,13 +1217,8 @@ mod imp {
         #[template_child]
         pub quality_badge_button: TemplateChild<gtk::MenuButton>,
         #[template_child]
-        pub quality_icon: TemplateChild<gtk::Image>,
-        #[template_child]
         pub quality_label_stack: TemplateChild<gtk::Stack>,
-        #[template_child]
-        pub quality_label_a: TemplateChild<gtk::Label>,
-        #[template_child]
-        pub quality_label_b: TemplateChild<gtk::Label>,
+        pub(super) quality: std::cell::OnceCell<crate::quality_badge_layout::QualityBadge>,
         #[template_child]
         pub artist_row: TemplateChild<gtk::Box>,
         #[template_child]
@@ -1319,8 +1314,6 @@ mod imp {
         pub track_disliked: Cell<bool>,
         pub track_library_id: RefCell<Option<String>>,
         pub menu_capabilities: Cell<TrackMenuCapabilities>,
-        pub quality_label_slot_a: Cell<bool>,
-        pub last_quality_text: RefCell<String>,
         pub track_quality_state: RefCell<Option<TrackQualityState>>,
         pub(super) decoded_source: RefCell<Option<SourceQuality>>,
         pub resolved_tier: Cell<Option<AudioQualityPriority>>,
@@ -1398,10 +1391,8 @@ mod imp {
                 secondary_meta_box: Default::default(),
                 badge_row: Default::default(),
                 quality_badge_button: Default::default(),
-                quality_icon: Default::default(),
                 quality_label_stack: Default::default(),
-                quality_label_a: Default::default(),
-                quality_label_b: Default::default(),
+                quality: Default::default(),
                 artist_row: Default::default(),
                 artist_icon: Default::default(),
                 subtitle_label: Default::default(),
@@ -1454,8 +1445,6 @@ mod imp {
                 track_disliked: Cell::new(false),
                 track_library_id: RefCell::new(None),
                 menu_capabilities: Cell::new(TrackMenuCapabilities::none()),
-                quality_label_slot_a: Cell::new(true),
-                last_quality_text: RefCell::new("Audio".to_string()),
                 track_quality_state: RefCell::new(None),
                 decoded_source: RefCell::new(None),
                 resolved_tier: Cell::new(None),
@@ -1514,7 +1503,9 @@ mod imp {
     impl ObjectImpl for HesperLyricsPage {
         fn constructed(&self) {
             self.parent_constructed();
-            crate::quality_badge_layout::install(&self.quality_badge_button);
+            self.quality.get_or_init(|| {
+                crate::quality_badge_layout::QualityBadge::new(&self.quality_label_stack)
+            });
             for row in [&*self.artist_row, &*self.album_row] {
                 row.set_layout_manager(Some(glib::Object::new::<MetaRowLayout>()));
             }
@@ -1651,7 +1642,7 @@ mod imp {
 }
 
 glib::wrapper! {
-    /// 全屏沉浸歌词页（宽度 `< 880px` 时将紧凑曲目头放在歌词上方）。
+    /// 全屏沉浸歌词页（宽度 `< 840px` 时将紧凑曲目头放在歌词上方）。
     pub struct HesperLyricsPage(ObjectSubclass<imp::HesperLyricsPage>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
@@ -2526,28 +2517,6 @@ impl HesperLyricsPage {
         }
     }
 
-    fn update_quality_badge_text_smooth(&self, next_text: &str) {
-        let imp = self.imp();
-        let mut last = imp.last_quality_text.borrow_mut();
-        if last.as_str() == next_text {
-            return;
-        }
-        *last = next_text.to_string();
-        drop(last);
-
-        let showing_a = imp.quality_label_slot_a.get();
-        if showing_a {
-            imp.quality_label_b.set_label(next_text);
-            imp.quality_label_stack.set_visible_child_name("b");
-            imp.quality_label_slot_a.set(false);
-        } else {
-            imp.quality_label_a.set_label(next_text);
-            imp.quality_label_stack.set_visible_child_name("a");
-            imp.quality_label_slot_a.set(true);
-        }
-        imp.quality_label_stack.queue_allocate();
-    }
-
     /// 更新全屏歌词页当前曲目临时音质档位状态，与 `HesperPlayerBar::set_track_quality_state` 保持一致。
     pub fn set_track_quality_state(&self, state: Option<&TrackQualityState>) {
         let imp = self.imp();
@@ -2584,13 +2553,7 @@ impl HesperLyricsPage {
             .map(SourceQuality::Tier);
         let decoded = imp.decoded_source.borrow();
         let source = decoded.as_ref().or(resolved.as_ref());
-        let label = apply_quality_badge(
-            &imp.quality_badge_button,
-            &imp.quality_icon,
-            source,
-            &details,
-        );
-        self.update_quality_badge_text_smooth(label);
+        apply_quality_badge(&imp.quality_badge_button, self.quality(), source, &details);
     }
 
     /// 配置 `⋮` 更多菜单已接通的能力集合（未接通项自动隐藏，绝不展示空壳按钮）。
@@ -2958,8 +2921,8 @@ impl HesperLyricsPage {
         });
         for (label, factor, leading) in [
             (&*imp.live_label, 1.0, 1.0),
-            (&*imp.quality_label_a, 1.0, 1.0),
-            (&*imp.quality_label_b, 1.0, 1.0),
+            (&self.quality().pages[0].label, 1.0, 1.0),
+            (&self.quality().pages[1].label, 1.0, 1.0),
             (&*imp.title_label, 2.0, 1.25),
             (&*imp.subtitle_label, 1.2, 1.5),
             (&*imp.album_label, 1.2, 1.5),
@@ -3499,8 +3462,12 @@ impl HesperLyricsPage {
         &self.imp().quality_badge_button
     }
 
+    pub(crate) fn quality(&self) -> &crate::quality_badge_layout::QualityBadge {
+        self.imp().quality.get().expect("constructed quality badge")
+    }
+
     pub fn quality_badge_text(&self) -> String {
-        self.imp().last_quality_text.borrow().clone()
+        self.quality().current().label.label().to_string()
     }
 
     pub fn seek_scale(&self) -> &gtk::Scale {
@@ -3904,7 +3871,7 @@ mod tests {
             while ctx.pending() {
                 ctx.iteration(false);
             }
-            for width in [1280, 880, 879, 580, 579, 500] {
+            for width in [1280, 840, 839, 580, 579, 500] {
                 page.prepare_for_window_size(width, 800);
                 page.allocate(width, 800, -1, None);
                 page.allocate(width, 800, -1, None);
@@ -4360,7 +4327,7 @@ mod tests {
                     }
                     edges
                 };
-                for (width, height) in [(500, 800), (700, 900), (879, 1080), (1280, 800)] {
+                for (width, height) in [(500, 800), (700, 900), (839, 1080), (1280, 800)] {
                     page.prepare_for_window_size(width, height);
                     page.allocate(width, height, -1, None);
                     let [left, up, end, bottom] = ink(imp.collapse_button.upcast_ref());
@@ -4442,7 +4409,7 @@ mod tests {
             assert!(page.measure(gtk::Orientation::Horizontal, -1).0 <= 500);
             assert_narrow_insets(500);
 
-            allocate(879);
+            allocate(839);
             assert!(page.seek_scale().width() > compact_seek_width);
             assert!(page.is_narrow());
             assert!(page.lyrics_slot().is_visible());
@@ -4467,19 +4434,19 @@ mod tests {
                 (page.cover_frame().width(), page.cover_frame().height()),
                 (COMPACT_COVER_SIDE, COMPACT_COVER_SIDE)
             );
-            assert_narrow_insets(879);
+            assert_narrow_insets(839);
             page.set_has_lyrics(false);
-            allocate(879);
+            allocate(839);
             assert!(page.is_poster_mode());
             assert!(!page.lyrics_slot().is_visible());
             assert_eq!(imp.left_column.halign(), gtk::Align::Center);
             assert!(page.cover_frame().width() > COMPACT_COVER_SIDE);
             page.set_has_lyrics(true);
-            allocate(879);
+            allocate(839);
             assert!(page.lyrics_slot().is_visible());
             assert_eq!(page.cover_frame().width(), COMPACT_COVER_SIDE);
 
-            allocate(880);
+            allocate(840);
             assert!(!page.is_narrow());
             assert_eq!(imp.body_box.orientation(), gtk::Orientation::Horizontal);
             assert_eq!(
@@ -4501,7 +4468,8 @@ mod tests {
             // Calibrated Classic geometry, including a height-only resize
             // at fixed width where the left column limits the cover.
             for (width, height, side, center_y) in [
-                (880, 500, 250, 183.0_f32),
+                (840, 800, 240, 300.0_f32),
+                (880, 500, 250, 183.0),
                 (880, 800, 255, 300.0),
                 (1120, 740, 347, 276.6),
                 (1120, 900, 347, 339.0),
@@ -4794,7 +4762,7 @@ mod tests {
             page.set_position_ms(3_723_000, 7_200_000);
             let height = 800;
             for width in [
-                500, 530, 579, 580, 620, 700, 800, 879, 880, 1280, 1600, 1920, 500,
+                500, 530, 579, 580, 620, 700, 800, 839, 840, 1280, 1600, 1920, 500,
             ] {
                 page.prepare_for_window_size(width, height);
                 page.allocate(width, height, -1, None);
@@ -4938,7 +4906,7 @@ mod tests {
             let window = gtk::Window::builder().child(&page).build();
             window.present();
 
-            for width in [500, 800, 879, 880, 1280, 500] {
+            for width in [500, 800, 839, 840, 1280, 500] {
                 page.prepare_for_window_size(width, 800);
                 page.allocate(width, 800, -1, None);
                 let expected_px = if width < NARROW_LYRICS_WIDTH {
@@ -5587,7 +5555,11 @@ mod tests {
     // Sample the content independently of the outline. Subpixel positions are
     // significant here: an odd-height glyph on an even-height row may cover
     // half a device pixel on each side. Measure at 1/8 px, with 50% coverage.
-    fn check_badge_ink(button: &gtk::MenuButton, icon: &gtk::Image, label: &gtk::Label) {
+    fn check_badge_ink(
+        button: &gtk::MenuButton,
+        icon: &crate::window::SymbolicAspectIcon,
+        label: &gtk::Label,
+    ) {
         const SCALE: i32 = 8;
         let row = button.child().unwrap();
         let parent = row.parent().unwrap();
@@ -5653,14 +5625,18 @@ mod tests {
         assert!((pads[first][0] - pads[1][2]).abs() <= 0.125, "{case}");
         if icon.get_visible() {
             let painted = (rects[0][3] - rects[0][1]) as f32 / SCALE as f32;
-            // Scale the full 12px SVG height by the native viewBox width.
-            let (size, width) = match icon.icon_name().as_deref() {
-                Some("hesper-dolby-atmos-symbolic") => (13, 17.0),
-                Some("hesper-lossless-symbolic") => (16, 19.0),
+            let width = match icon.icon_name().as_str() {
+                "hesper-dolby-atmos-symbolic" => 14,
+                "hesper-lossless-symbolic" => 16,
                 other => panic!("unexpected quality icon {other:?}"),
             };
-            assert_eq!(icon.pixel_size(), size);
-            let expected = size as f32 * 12.0 / width;
+            assert_eq!((icon.width(), icon.height()), (width, 10));
+            let slot = label.parent().unwrap().compute_bounds(button).unwrap();
+            assert_eq!(
+                slot.x() - icon.compute_bounds(button).unwrap().bottom_right().x(),
+                4.0
+            );
+            let expected = 10.0;
             assert!((painted - expected).abs() <= 0.5, "{case} height={painted}");
         }
     }
@@ -5689,6 +5665,7 @@ mod tests {
             let host = gtk::Window::builder().child(&root).build();
             let imp = page.imp();
             imp.quality_label_stack.set_transition_duration(0);
+            bar.imp().quality_label_stack.set_transition_duration(0);
             host.present();
             let mut snap = playing_snapshot("badge-insets");
             for (codec, hz) in [
@@ -5704,22 +5681,16 @@ mod tests {
                 page.set_has_lyrics(true);
                 bar.bind_snapshot(&snap);
                 bar.allocate(1200, 86, -1, None);
-                check_badge_ink(
-                    bar.quality_menu_button(),
-                    &bar.imp().quality_icon,
-                    &bar.imp().badge_label,
-                );
-                let label = if imp.quality_label_slot_a.get() {
-                    &*imp.quality_label_a
-                } else {
-                    &*imp.quality_label_b
-                };
+                let dock = bar.quality().current();
+                check_badge_ink(bar.quality_menu_button(), &dock.icon, &dock.label);
+                let badge = page.quality().current();
+                let label = &badge.label;
                 assert_eq!(label.text(), bar.compact_badge_text());
-                assert_eq!(imp.quality_icon.get_visible(), codec != "AAC");
+                assert_eq!(badge.icon.get_visible(), codec != "AAC");
                 for h in [800, 1000, 1080, 1200, 1440] {
                     page.prepare_for_window_size(1920, h);
                     page.allocate(1920, h, -1, None);
-                    check_badge_ink(page.quality_badge_button(), &imp.quality_icon, label);
+                    check_badge_ink(page.quality_badge_button(), &badge.icon, label);
                 }
                 let ink = palette.lyric_active;
                 for (widget, alpha) in [
@@ -5729,7 +5700,7 @@ mod tests {
                     (imp.artist_icon.upcast_ref(), 0.4),
                     (imp.album_icon.upcast_ref(), 0.4),
                     (label.upcast_ref(), 0.6),
-                    (imp.quality_icon.upcast_ref(), 0.6),
+                    (badge.icon.upcast_ref(), 0.6),
                 ] {
                     let color = widget.color();
                     assert_eq!(color, gdk::RGBA::new(ink.r, ink.g, ink.b, alpha));
@@ -5790,12 +5761,10 @@ mod tests {
             bar.set_track_quality_state(Some(&state));
             assert_eq!(page.quality_badge_text(), "Atmos");
             assert_eq!(page.quality_badge_text(), bar.compact_badge_text());
-            assert!(page.imp().quality_icon.is_visible());
-            assert_eq!(
-                page.imp().quality_icon.icon_name().as_deref(),
-                Some("hesper-dolby-atmos-symbolic")
-            );
-            assert_eq!(page.imp().quality_icon.pixel_size(), 13);
+            let icon = &page.quality().current().icon;
+            assert!(icon.is_visible());
+            assert_eq!(icon.icon_name(), "hesper-dolby-atmos-symbolic");
+            assert_eq!(icon.measure(gtk::Orientation::Horizontal, -1).1, 14);
 
             // While switching, the requested option must not overwrite the resolved Atmos tier.
             state.switching = true;

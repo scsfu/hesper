@@ -1082,7 +1082,6 @@ mod imp {
             CoverGrid::ensure_type();
             CoverRail::ensure_type();
             nav_row::NavRowBox::ensure_type();
-            widgets::WrappedRow::ensure_type();
             HesperPlayerBar::ensure_type();
             HesperLyricsPage::ensure_type();
             HesperSettingsPage::ensure_type();

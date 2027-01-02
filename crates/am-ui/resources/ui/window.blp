@@ -1631,7 +1631,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                           orientation: vertical;
                                           hexpand: true;
 
-                                          $HesperCollectionWrappedRow collection_title_slot {
+                                          Gtk.Box collection_title_slot {
                                             hexpand: true;
                                             valign: start;
 
@@ -1670,7 +1670,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                                 selection-mode: none;
                                                 min-children-per-line: 1;
                                                 max-children-per-line: 30;
-                                                row-spacing: bind collection_meta_column.spacing as <uint>;
+                                                row-spacing: 4;
                                                 halign: start;
                                                 styles ["hesper-album-artist-links"]
                                               }
@@ -1689,7 +1689,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                                 selection-mode: none;
                                                 homogeneous: false;
                                                 column-spacing: 0;
-                                                row-spacing: bind collection_meta_column.spacing as <uint>;
+                                                row-spacing: 4;
                                                 min-children-per-line: 1;
                                                 max-children-per-line: 12;
                                                 halign: start;
@@ -1698,7 +1698,7 @@ template $HesperWindow: Adw.ApplicationWindow {
                                             }
                                           }
 
-                                          $HesperCollectionWrappedRow collection_description_row {
+                                          Gtk.Box collection_description_row {
                                             orientation: horizontal;
                                             spacing: 6;
                                             visible: false;

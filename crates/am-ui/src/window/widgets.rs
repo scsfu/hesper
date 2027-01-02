@@ -2,89 +2,6 @@ use super::*;
 
 pub(super) const COLLECTION_INK_GAP: i32 = 14;
 
-// Titles and description previews are capped at two lines. A single
-// GtkLabel keeps the original wrapping, ellipsis and accessible text.
-fn wrapped_ink(layout: &gtk::pango::Layout) -> Option<(i32, i32)> {
-    if layout.line_count() != 2 {
-        return None;
-    }
-    let mut iter = layout.iter();
-    let mut first = iter.line_extents().0;
-    iter.next_line();
-    let mut last = iter.line_extents().0;
-    gtk::pango::extents_to_pixels(Some(&mut first), None);
-    gtk::pango::extents_to_pixels(Some(&mut last), None);
-    Some((first.height(), last.height()))
-}
-
-mod wrapped_row_imp {
-    use super::*;
-
-    #[derive(Default)]
-    pub struct WrappedRow;
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for WrappedRow {
-        const NAME: &'static str = "HesperCollectionWrappedRow";
-        type Type = super::WrappedRow;
-        type ParentType = gtk::Box;
-    }
-
-    impl ObjectImpl for WrappedRow {}
-    impl BoxImpl for WrappedRow {}
-
-    impl WidgetImpl for WrappedRow {
-        fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            let row = self.obj();
-            let Some(label) = row.first_child().and_downcast::<gtk::Label>() else {
-                return self.parent_snapshot(snapshot);
-            };
-            let layout = label.layout();
-            if label.has_css_class("hesper-collection-description") {
-                return self.parent_snapshot(snapshot);
-            }
-            let Some((first, last)) = wrapped_ink(&layout) else {
-                return self.parent_snapshot(snapshot);
-            };
-            // GtkLabel owns its Pango layout. Keep the first line in place
-            // and shift only the second part of the same styled render node.
-            let ink = layout.pixel_extents().0.height();
-            let offset = row.height() - ink;
-            let split = (first + ink - last) as f32 / 2.;
-            let painted = gtk::Snapshot::new();
-            row.snapshot_child(&label, &painted);
-            if let Some(node) = painted.to_node() {
-                let bounds = node.bounds();
-                for (top, bottom, dy) in [
-                    (bounds.y(), split, 0.),
-                    (split, bounds.bottom_left().y(), offset as f32),
-                ] {
-                    snapshot.save();
-                    snapshot.translate(&gtk::graphene::Point::new(0., dy));
-                    snapshot.push_clip(&gtk::graphene::Rect::new(
-                        bounds.x(),
-                        top,
-                        bounds.width(),
-                        bottom - top,
-                    ));
-                    snapshot.append_node(&node);
-                    snapshot.pop();
-                    snapshot.restore();
-                }
-            }
-            if let Some(more) = label.next_sibling().filter(WidgetExt::should_layout) {
-                row.snapshot_child(&more, snapshot);
-            }
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct WrappedRow(ObjectSubclass<wrapped_row_imp::WrappedRow>)
-        @extends gtk::Box, gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
-}
-
 // The title, artist links, metadata and description all participate in the
 // same vertical rhythm. Allocate GtkLabel its untrimmed logical line box, but
 // reserve only the painted pixels in the parent. Include the final descender
@@ -108,20 +25,19 @@ impl LabelInk {
             layout.set_height(-label.lines());
         }
         let (ink, logical) = layout.pixel_extents();
-        let (height, last_height) =
-            wrapped_ink(&layout).map_or((ink.height(), ink.height()), |(first, last)| {
-                // Description leading comes from Pango's CSS line height.
-                // Only wrapped titles use the larger inter-row gap.
-                let height = if label.has_css_class("hesper-collection-description") {
-                    ink.height()
-                } else {
-                    first + COLLECTION_INK_GAP + last
-                };
-                (height, last)
-            });
+        // Keep Pango leading inside the block. Align “More” to the last row.
+        let last_height = if layout.line_count() == 2 {
+            let mut iter = layout.iter();
+            iter.next_line();
+            let mut last = iter.line_extents().0;
+            gtk::pango::extents_to_pixels(Some(&mut last), None);
+            last.height()
+        } else {
+            ink.height()
+        };
         Self {
             top: ink.y() - logical.y(),
-            height: height.max(1),
+            height: ink.height().max(1),
             last_height,
             logical_height: logical.height().max(1),
         }
@@ -343,12 +259,19 @@ glib::wrapper! {
 impl SymbolicAspectIcon {
     pub fn new(icon_name: &str, width: i32, height: i32) -> Self {
         let obj: Self = glib::Object::new();
-        *obj.imp().icon_name.borrow_mut() = icon_name.to_owned();
-        obj.imp().icon_width.set(width.max(1));
-        obj.imp().icon_height.set(height.max(1));
+        obj.set_icon(icon_name, width, height);
         obj.set_valign(gtk::Align::Center);
         obj.set_halign(gtk::Align::Center);
         obj
+    }
+
+    pub(crate) fn set_icon(&self, name: &str, width: i32, height: i32) {
+        let imp = self.imp();
+        name.clone_into(&mut imp.icon_name.borrow_mut());
+        imp.icon_width.set(width.max(1));
+        imp.icon_height.set(height.max(1));
+        self.queue_resize();
+        self.queue_draw();
     }
 
     pub fn icon_name(&self) -> String {

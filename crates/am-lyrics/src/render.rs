@@ -28,21 +28,15 @@ const REDUCED_GTK_BLUR_RADIUS_PX: f32 = 3.0;
 const MAX_BLUR_HALO_PX: f32 = 24.0;
 /// GTK4 `gsk::Shadow` 同样采用 `2σ` 半径定义，对标 CSS `text-shadow` 需乘以 2.0。
 const GTK_SHADOW_RADIUS_SCALE: f32 = 2.0;
-/// 活跃正在扫光 / 已唱亮词的克制环境辉光强度与 CSS 半径（em）。
-const AMBIENT_GLOW_ALPHA: f32 = 0.24;
-const AMBIENT_GLOW_RADIUS_EM: f32 = 0.28;
 const MAIN_ALPHA_INACTIVE: f32 = 0.20;
-// AMLL applies the highlighted group opacity once, after its 1 / 0.4 mask.
-const MAIN_ALPHA_SUNG: f32 = 0.85;
-const MAIN_ALPHA_UNSUNG: f32 = MAIN_ALPHA_SUNG * 0.4;
+const MAIN_ALPHA_SUNG: f32 = 1.0;
+const MAIN_ALPHA_UNSUNG: f32 = 0.40;
 const MAX_BLUR_BAKES_PER_FRAME: usize = 1;
 /// 逐词/逐字 GPU 白字形纹理四周扩展透明内边距（逻辑 px），防止双线性采样边缘裁切。
 const GLYPH_TEX_PAD_PX: f32 = 2.0;
 const MAX_WORD_TEX_BAKES_PER_FRAME: usize = 1;
 const MAX_FRAME_BAKE_BUDGET_MS: f64 = 1.6;
-/// 翻译/音译副行柔和透底透明度（保持次要层次，避免悬停纯白刺眼）。
-const SUB_ALPHA_INACTIVE: f32 = 0.24;
-const SUB_ALPHA_ACTIVE: f32 = 0.36;
+const SUB_ALPHA: f32 = 0.30;
 
 #[inline]
 fn bake_budget_exhausted(frame_start: Instant) -> bool {
@@ -105,9 +99,9 @@ pub fn build_lyrics_color_set(palette: &DynamicPalette, use_blend: bool) -> Lyri
         inactive: with_alpha(ink, MAIN_ALPHA_INACTIVE),
         bg_active: with_alpha(ink, MAIN_ALPHA_SUNG),
         bg_inactive: with_alpha(ink, MAIN_ALPHA_INACTIVE),
-        sub_active: with_alpha(ink, SUB_ALPHA_ACTIVE),
-        sub_inactive: with_alpha(ink, SUB_ALPHA_INACTIVE),
-        glow: ink,
+        sub_active: with_alpha(ink, SUB_ALPHA),
+        sub_inactive: with_alpha(ink, SUB_ALPHA),
+        glow: gdk::RGBA::WHITE,
         glow_strength: 1.0,
         hover_pill: with_alpha(ink, if use_blend { 0.085 } else { 0.08 }),
         dot_active: with_alpha(ink, 0.95),
@@ -306,13 +300,12 @@ pub fn prepare_blurred_line_caches(
 
 #[inline]
 #[must_use]
-pub fn compute_secondary_line_alpha(bright_mix: f32, hover_boost: f32, is_unsynced: bool) -> f32 {
-    if is_unsynced {
-        0.42
-    } else {
-        let base = lerp_f32(SUB_ALPHA_INACTIVE, SUB_ALPHA_ACTIVE, bright_mix);
-        lerp_f32(base, SUB_ALPHA_ACTIVE, hover_boost * 0.55)
-    }
+pub fn compute_secondary_line_alpha(
+    _bright_mix: f32,
+    _hover_boost: f32,
+    _is_unsynced: bool,
+) -> f32 {
+    SUB_ALPHA
 }
 
 #[must_use]
@@ -936,6 +929,7 @@ fn capture_single_line_group(
             line_x_off,
             bg_y,
             anchor_x - line_x_off,
+            (main_font_px * 0.7).max(10.0),
             bg_active_prog,
             hover_boost,
             is_unsynced,
@@ -983,12 +977,7 @@ fn capture_single_line_group(
 
     // 翻译与音译副行（位于同一加色合成通道内，保持柔和次要层次）
     if show_translations {
-        let sub_alpha_factor = compute_secondary_line_alpha(
-            anim.main_anim.bright_mix as f32,
-            hover_boost,
-            is_unsynced,
-        );
-        let sub_color = with_alpha(colors.sub_active, sub_alpha_factor);
+        let sub_color = colors.sub_active;
 
         if let Some(ref tr) = cached.trans_layout {
             snapshot.save();
@@ -1021,6 +1010,7 @@ fn capture_single_line_group(
             line_x_off,
             bg_y,
             anchor_x - line_x_off,
+            (main_font_px * 0.7).max(10.0),
             bg_active_prog,
             hover_boost,
             is_unsynced,
@@ -1260,7 +1250,6 @@ fn draw_main_line(
         dark_rgba,
         colors.glow,
         colors.glow_strength,
-        mix,
     );
     snapshot.restore();
 }
@@ -1273,6 +1262,7 @@ fn draw_bg_line(
     line_x_off: f32,
     y_top: f32,
     local_anchor_x: f32,
+    bg_font_px: f32,
     bg_active_prog: f32,
     hover_boost: f32,
     is_unsynced: bool,
@@ -1337,12 +1327,11 @@ fn draw_bg_line(
         &anim.bg_anim.emp_chars,
         wave_pos,
         fade_width,
-        ref_h,
+        bg_font_px,
         bright_rgba,
         dark_rgba,
         colors.glow,
-        colors.glow_strength * 0.45 * bg_active_prog,
-        mix,
+        colors.glow_strength,
     );
     snapshot.restore();
 }
@@ -1360,12 +1349,7 @@ fn draw_word_units(
     dark_rgba: gdk::RGBA,
     glow_base: gdk::RGBA,
     glow_strength: f32,
-    bright_mix: f32,
 ) {
-    let ambient_radius =
-        (AMBIENT_GLOW_RADIUS_EM * font_px * GTK_SHADOW_RADIUS_SCALE).clamp(4.0, 26.0);
-    let full_ambient_alpha = (AMBIENT_GLOW_ALPHA * bright_mix * glow_strength).clamp(0.0, 0.30);
-
     // Share the same floating baseline for the fast texture path, the layout
     // fallback and the sweep.
     let word_origin = |word: &WordUnit| {
@@ -1376,55 +1360,7 @@ fn draw_word_units(
         graphene::Point::new(word.x_left, word.y_top + dy)
     };
 
-    let is_fully_sung_normal = |word: &WordUnit| -> bool {
-        if !word.emp_chars.is_empty() {
-            return false;
-        }
-        let local_front = wave_pos - (word.width_before + fade_width);
-        local_front - fade_width >= word.width
-    };
-
-    if full_ambient_alpha > 0.015 && words.iter().any(is_fully_sung_normal) {
-        snapshot.push_shadow(&[glow_shadow(
-            with_alpha(glow_base, full_ambient_alpha),
-            ambient_radius,
-        )]);
-        let has_tex = words
-            .iter()
-            .any(|w| is_fully_sung_normal(w) && w.glyph_tex.is_some());
-        if has_tex {
-            let (mat, off) = tint_color_matrix(&bright_rgba);
-            snapshot.push_color_matrix(&mat, &off);
-            for word in words {
-                if !is_fully_sung_normal(word) {
-                    continue;
-                }
-                let Some(ref gt) = word.glyph_tex else {
-                    continue;
-                };
-                snapshot.save();
-                snapshot.translate(&word_origin(word));
-                snapshot.append_texture(&gt.texture, &gt.logical_rect);
-                snapshot.restore();
-            }
-            snapshot.pop();
-        }
-        for word in words {
-            if !is_fully_sung_normal(word) || word.glyph_tex.is_some() {
-                continue;
-            }
-            snapshot.save();
-            snapshot.translate(&word_origin(word));
-            snapshot.append_layout(&word.layout, &bright_rgba);
-            snapshot.restore();
-        }
-        snapshot.pop();
-    }
-
     for word in words {
-        if is_fully_sung_normal(word) && full_ambient_alpha > 0.015 {
-            continue;
-        }
         if !word.emp_chars.is_empty() {
             for ch in &word.emp_chars {
                 let xform = emp_chars
@@ -1442,24 +1378,13 @@ fn draw_word_units(
                     dark_rgba,
                     glow_base,
                     glow_strength,
-                    bright_mix,
                 );
             }
             continue;
         }
 
-        let local_front = wave_pos - (word.width_before + fade_width);
-        let sung_frac = (local_front / (word.width + fade_width * 0.5)).clamp(0.0, 1.0);
-        let ambient_alpha =
-            (AMBIENT_GLOW_ALPHA * bright_mix * sung_frac * glow_strength).clamp(0.0, 0.30);
-
         snapshot.save();
         snapshot.translate(&word_origin(word));
-        let use_ambient = ambient_alpha > 0.015;
-        if use_ambient {
-            let shadow_color = with_alpha(glow_base, ambient_alpha);
-            snapshot.push_shadow(&[glow_shadow(shadow_color, ambient_radius)]);
-        }
         draw_swept_layout(
             snapshot,
             &word.layout,
@@ -1472,9 +1397,6 @@ fn draw_word_units(
             bright_rgba,
             dark_rgba,
         );
-        if use_ambient {
-            snapshot.pop();
-        }
         snapshot.restore();
     }
 }
@@ -1491,7 +1413,6 @@ fn draw_char_unit(
     dark_rgba: gdk::RGBA,
     glow_base: gdk::RGBA,
     glow_strength: f32,
-    bright_mix: f32,
 ) {
     let dx = xform.offset_x_em * font_px;
     let dy = xform.offset_y_em * font_px;
@@ -1507,31 +1428,11 @@ fn draw_char_unit(
         snapshot.translate(&graphene::Point::new(-ax, -ay));
     }
 
-    let local_front = wave_pos - (ch.width_before + fade_width);
-    let sung_frac = (local_front / (ch.width + fade_width * 0.5)).clamp(0.0, 1.0);
-    let ambient_alpha =
-        (AMBIENT_GLOW_ALPHA * bright_mix * sung_frac * glow_strength).clamp(0.0, 0.30);
-    let emp_alpha = (xform.glow_alpha * bright_mix * glow_strength).clamp(0.0, 0.92);
-
-    let pushed_shadow = if emp_alpha > 0.02 {
-        let css_r = (xform.glow_radius_em * font_px).max(font_px * 0.22);
-        let inner_r = (css_r * 0.48 * GTK_SHADOW_RADIUS_SCALE).clamp(2.5, 16.0);
-        let inner_a = (emp_alpha * 0.72 + ambient_alpha * 0.35).clamp(0.0, 0.78);
-        let outer_r = (css_r * 1.15 * GTK_SHADOW_RADIUS_SCALE).clamp(7.0, 36.0);
-        let outer_a = (emp_alpha * 0.44 + ambient_alpha * 0.25).clamp(0.0, 0.50);
-        snapshot.push_shadow(&[
-            glow_shadow(with_alpha(glow_base, inner_a), inner_r),
-            glow_shadow(with_alpha(glow_base, outer_a), outer_r),
-        ]);
-        true
-    } else if ambient_alpha > 0.015 {
-        let ambient_r =
-            (AMBIENT_GLOW_RADIUS_EM * font_px * GTK_SHADOW_RADIUS_SCALE).clamp(4.0, 26.0);
-        snapshot.push_shadow(&[glow_shadow(with_alpha(glow_base, ambient_alpha), ambient_r)]);
-        true
-    } else {
-        false
-    };
+    let alpha = (xform.glow_alpha * glow_strength).clamp(0.0, 0.80);
+    if alpha > 0.0 {
+        let radius = xform.glow_radius_em * font_px * GTK_SHADOW_RADIUS_SCALE;
+        snapshot.push_shadow(&[glow_shadow(with_alpha(glow_base, alpha), radius)]);
+    }
 
     draw_swept_layout(
         snapshot,
@@ -1546,7 +1447,7 @@ fn draw_char_unit(
         dark_rgba,
     );
 
-    if pushed_shadow {
+    if alpha > 0.0 {
         snapshot.pop();
     }
     snapshot.restore();
@@ -1697,6 +1598,82 @@ mod tests {
     }
 
     #[test]
+    fn only_emphasis_paints_a_single_white_shadow_at_twice_css_radius() {
+        crate::run_gtk_test(|| {
+            let view = gtk::Label::new(None);
+            let layout = view.create_pango_layout(Some("X"));
+            let (w, h) = layout.pixel_size();
+            let ink = gdk::RGBA::new(0.8, 0.7, 0.2, 1.0);
+            let ch = CharUnit {
+                layout: layout.clone(),
+                glyph_tex: None,
+                x_left: 0.,
+                y_top: 0.,
+                width: w as f32,
+                height: h as f32,
+                baseline_local: 0.,
+                width_before: 0.,
+                begin_ms: 0,
+                end_ms: 3000,
+                emp_runtime_idx: 0,
+            };
+            let word = WordUnit {
+                layout,
+                glyph_tex: None,
+                x_left: 0.,
+                y_top: 0.,
+                width: ch.width,
+                height: ch.height,
+                baseline_local: 0.,
+                width_before: 0.,
+                begin_ms: 0,
+                end_ms: 3000,
+                float_runtime_idx: None,
+                emp_chars: Vec::new(),
+            };
+            let snapshot = gtk::Snapshot::new();
+            draw_word_units(
+                &snapshot,
+                &[word],
+                &[],
+                &[],
+                500.,
+                8.,
+                40.,
+                ink,
+                ink,
+                gdk::RGBA::WHITE,
+                1.,
+            );
+            let node = snapshot.to_node().unwrap();
+            assert!(node.downcast_ref::<gsk::ShadowNode>().is_none());
+            let snapshot = gtk::Snapshot::new();
+            let xform = WordCharTransform {
+                glow_alpha: 0.5,
+                glow_radius_em: 0.15,
+                ..WordCharTransform::IDENTITY
+            };
+            draw_char_unit(
+                &snapshot,
+                &ch,
+                xform,
+                500.,
+                8.,
+                40.,
+                ink,
+                ink,
+                gdk::RGBA::WHITE,
+                1.,
+            );
+            let node = snapshot.to_node().unwrap();
+            let shadow = node.downcast_ref::<gsk::ShadowNode>().unwrap();
+            assert_eq!(shadow.n_shadows(), 1);
+            assert_eq!(shadow.shadow(0).radius(), 12.0);
+            assert_eq!(*shadow.shadow(0).color(), with_alpha(gdk::RGBA::WHITE, 0.5));
+        });
+    }
+
+    #[test]
     fn cover_ink_keeps_its_hue_in_both_window_themes_and_blend_modes() {
         let ink = RgbaColor::new(0.98, 0.92, 0.84, 0.96);
         for mut palette in [
@@ -1707,11 +1684,11 @@ mod tests {
             for blend in [false, true] {
                 let colors = build_lyrics_color_set(&palette, blend);
                 assert_eq!(colors.active, to_gdk_rgba(ink));
-                assert_eq!(colors.glow, colors.active);
+                assert_eq!(colors.glow, gdk::RGBA::WHITE);
                 assert_eq!(colors.inactive, with_alpha(colors.active, 0.20));
-                assert_eq!(colors.bg_active, with_alpha(colors.active, 0.85));
-                assert_eq!(colors.sub_active, with_alpha(colors.active, 0.36));
-                assert_eq!(colors.sub_inactive, with_alpha(colors.active, 0.24));
+                assert_eq!(colors.bg_active, with_alpha(colors.active, 1.0));
+                assert_eq!(colors.sub_active, with_alpha(colors.active, 0.30));
+                assert_eq!(colors.sub_inactive, with_alpha(colors.active, 0.30));
             }
         }
     }
@@ -1789,16 +1766,13 @@ mod tests {
     }
 
     #[test]
-    fn secondary_line_alpha_is_softened_at_rest_active_and_hover() {
-        let inactive = compute_secondary_line_alpha(0.0, 0.0, false);
-        let active = compute_secondary_line_alpha(1.0, 0.0, false);
-        let active_hover = compute_secondary_line_alpha(1.0, 1.0, false);
-        let inactive_hover = compute_secondary_line_alpha(0.0, 1.0, false);
-
-        assert!((inactive - 0.24).abs() < 1e-5);
-        assert!((active - 0.36).abs() < 1e-5);
-        assert!((active_hover - 0.36).abs() < 1e-5);
-        assert!(inactive_hover > inactive && inactive_hover < active);
+    fn secondary_line_alpha_is_constant_during_playback_and_hover() {
+        for mix in [0.0, 0.5, 1.0] {
+            for hover in [0.0, 1.0] {
+                assert_eq!(compute_secondary_line_alpha(mix, hover, false), 0.30);
+            }
+        }
+        assert_eq!((MAIN_ALPHA_SUNG, MAIN_ALPHA_UNSUNG), (1.0, 0.40));
     }
 
     #[test]
@@ -2119,7 +2093,7 @@ mod tests {
             for (width, height, narrow) in [
                 (500, 800, true),
                 (740, 900, true),
-                (880, 800, false),
+                (840, 800, false),
                 (1280, 800, false),
                 (1920, 1080, false),
             ] {

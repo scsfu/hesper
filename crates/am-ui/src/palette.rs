@@ -839,7 +839,7 @@ mod tests {
                 assert_eq!(bar.compact_badge_text(), am_core::tr("Audio"));
                 let scheme = surface_schemes(Rgb::from_u32(palette.seed_argb));
                 let expected = if dark { scheme.dark } else { scheme.light }.on_surface_variant;
-                for label in [&*imp.live_label, &*imp.badge_label] {
+                for label in [&*imp.live_label, &bar.quality().current().label] {
                     let c = label.color();
                     let rgb = [c.red(), c.green(), c.blue()].map(|v| (v * 255.).round() as u8);
                     assert_eq!(c.alpha(), 1.0);
@@ -899,7 +899,7 @@ mod tests {
                 "hesper-lyrics-quality-badge",
                 "hesper-quality-neutral",
             ]);
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let row = gtk::Stack::new();
             row.add_css_class("ink-sample");
             badge.set_child(Some(&row));
 
@@ -954,7 +954,7 @@ mod tests {
             css.provider.load_from_string(&rules);
             let badge = gtk::MenuButton::new();
             badge.set_popover(Some(&gtk::Popover::new()));
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let row = gtk::Stack::new();
             row.add_css_class("ink-sample");
             row.set_hexpand(true);
             row.set_valign(gtk::Align::Center);

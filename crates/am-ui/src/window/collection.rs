@@ -164,12 +164,15 @@ impl HesperWindow {
         }
 
         for kind in &badges {
-            let item = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            let item = gtk::Box::new(
+                gtk::Orientation::Horizontal,
+                crate::quality_badge_layout::GAP,
+            );
             item.set_valign(gtk::Align::Center);
             item.add_css_class("hesper-collection-audio-badge");
 
-            let (icon_w, icon_h) = kind.icon_size();
-            let icon = SymbolicAspectIcon::new(kind.icon_name(), icon_w, icon_h);
+            let (name, width, height) = kind.icon();
+            let icon = SymbolicAspectIcon::new(name, width, height);
             item.append(&icon);
 
             let label = gtk::Label::builder()
@@ -1136,17 +1139,10 @@ pub(super) enum CollectionAudioBadgeKind {
 }
 
 impl CollectionAudioBadgeKind {
-    fn icon_name(self) -> &'static str {
+    fn icon(self) -> (&'static str, i32, i32) {
         match self {
-            Self::DolbyAtmos => "hesper-dolby-atmos-symbolic",
-            Self::HiResLossless | Self::Lossless => "hesper-lossless-symbolic",
-        }
-    }
-
-    fn icon_size(self) -> (i32, i32) {
-        match self {
-            Self::DolbyAtmos => (14, 10),
-            Self::HiResLossless | Self::Lossless => (16, 10),
+            Self::DolbyAtmos => crate::quality_badge_layout::ATMOS,
+            Self::HiResLossless | Self::Lossless => crate::quality_badge_layout::LOSSLESS,
         }
     }
 

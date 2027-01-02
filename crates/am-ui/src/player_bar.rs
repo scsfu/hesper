@@ -138,31 +138,25 @@ impl SourceQuality {
     }
 }
 
-pub(crate) fn apply_quality_badge<'a>(
+pub(crate) fn apply_quality_badge(
     button: &gtk::MenuButton,
-    icon: &gtk::Image,
-    source: Option<&'a SourceQuality>,
+    badge: &crate::quality_badge_layout::QualityBadge,
+    source: Option<&SourceQuality>,
     details: &BadgeDetails,
-) -> &'a str {
+) {
+    use crate::quality_badge_layout::{ATMOS, LOSSLESS};
     use AudioQualityPriority::*;
     use SourceQuality::*;
     let (label, symbol) = match source {
-        Some(Tier(DolbyAtmos)) => ("Atmos", Some("hesper-dolby-atmos-symbolic")),
-        Some(Tier(HiResLossless)) => ("Hi-Res", Some("hesper-lossless-symbolic")),
-        Some(Tier(Lossless48k)) => ("Lossless", Some("hesper-lossless-symbolic")),
+        Some(Tier(DolbyAtmos)) => ("Atmos", Some(ATMOS)),
+        Some(Tier(HiResLossless)) => ("Hi-Res", Some(LOSSLESS)),
+        Some(Tier(Lossless48k)) => ("Lossless", Some(LOSSLESS)),
         Some(Tier(HighQualityAac)) => ("AAC", None),
         Some(Codec(codec)) => (codec.as_str(), None),
         None if details.tone == BadgeTone::Error => (am_core::tr("Error"), None),
         None => (am_core::tr("Audio"), None),
     };
-    icon.set_icon_name(symbol);
-    // Keep the custom symbols visually close to the 12px badge label.
-    icon.set_pixel_size(if matches!(source, Some(Tier(DolbyAtmos))) {
-        13
-    } else {
-        16
-    });
-    icon.set_visible(symbol.is_some());
+    badge.update(label, symbol);
     for tone in [
         BadgeTone::Green,
         BadgeTone::Yellow,
@@ -177,7 +171,6 @@ pub(crate) fn apply_quality_badge<'a>(
     }
     button.set_tooltip_text(Some(&details.headline));
     button.update_property(&[gtk::accessible::Property::Description(&details.headline)]);
-    label
 }
 
 fn quality_btn_css_class(tone: BadgeTone) -> &'static str {
@@ -457,11 +450,8 @@ mod imp {
         #[template_child]
         pub quality_popover: TemplateChild<gtk::Popover>,
         #[template_child]
-        pub quality_icon: TemplateChild<gtk::Image>,
-        #[template_child]
-        pub badge_label_slot: TemplateChild<gtk::Box>,
-        #[template_child]
-        pub badge_label: TemplateChild<gtk::Label>,
+        pub quality_label_stack: TemplateChild<gtk::Stack>,
+        pub(super) quality: std::cell::OnceCell<crate::quality_badge_layout::QualityBadge>,
         #[template_child]
         pub quality_headline_label: TemplateChild<gtk::Label>,
         #[template_child]
@@ -542,9 +532,8 @@ mod imp {
                 duration_label: Default::default(),
                 quality_menu_button: Default::default(),
                 quality_popover: Default::default(),
-                quality_icon: Default::default(),
-                badge_label_slot: Default::default(),
-                badge_label: Default::default(),
+                quality_label_stack: Default::default(),
+                quality: Default::default(),
                 quality_headline_label: Default::default(),
                 quality_explanation_label: Default::default(),
                 quality_switcher_section: Default::default(),
@@ -607,7 +596,9 @@ mod imp {
                 .set_transition_duration(ARTWORK_CROSSFADE_MS);
             self.track_trigger_slot
                 .set_layout_manager(Some(glib::Object::new::<TrackTriggerLayout>()));
-            crate::quality_badge_layout::install(&self.quality_menu_button);
+            self.quality.get_or_init(|| {
+                crate::quality_badge_layout::QualityBadge::new(&self.quality_label_stack)
+            });
             // Center the digits and slash on the same axis as the badge.
             let mut child = self.time_display_box.first_child();
             while let Some(slot) = child {
@@ -1108,10 +1099,7 @@ impl HesperPlayerBar {
             .map(SourceQuality::Tier);
         let decoded = imp.decoded_source.borrow();
         let source = decoded.as_ref().or(resolved.as_ref());
-        let label =
-            apply_quality_badge(&imp.quality_menu_button, &imp.quality_icon, source, details);
-        imp.badge_label.set_label(label);
-        imp.badge_label_slot.queue_allocate();
+        apply_quality_badge(&imp.quality_menu_button, self.quality(), source, details);
         let headline = match imp.last_error.borrow().as_ref() {
             Some(PlaybackError::ClockMismatch { .. }) => am_core::tr("Strict Bit-Perfect Halted"),
             Some(_) => &details.pill_text,
@@ -1340,16 +1328,6 @@ impl HesperPlayerBar {
         imp.quality_menu_button.set_visible(show_quality);
         imp.shuffle_button.set_visible(!compact);
         imp.repeat_button.set_visible(!compact);
-
-        if compact {
-            self.add_css_class("is-compact");
-        } else {
-            self.remove_css_class("is-compact");
-        }
-        imp.track_info_box.set_spacing(if compact { 8 } else { 12 });
-        for label in [&*imp.track_subtitle_label, &*imp.track_subtitle_alt] {
-            label.set_margin_top(if compact { 2 } else { 4 });
-        }
     }
 
     pub fn quality_options_box(&self) -> &gtk::Box {
@@ -1434,8 +1412,12 @@ impl HesperPlayerBar {
         &self.imp().quality_menu_button
     }
 
+    pub(crate) fn quality(&self) -> &crate::quality_badge_layout::QualityBadge {
+        self.imp().quality.get().expect("constructed quality badge")
+    }
+
     pub fn compact_badge_text(&self) -> String {
-        self.imp().badge_label.label().to_string()
+        self.quality().current().label.label().to_string()
     }
 
     pub fn is_volume_locked(&self) -> bool {
@@ -1856,10 +1838,6 @@ mod tests {
             let btn = bar.quality_menu_button();
             assert_eq!(bar.track_meta_box().margin_top(), 0);
             assert_eq!(bar.track_subtitle_label().margin_top(), 4);
-            let icon = &*bar.imp().quality_icon;
-            let label = &*bar.imp().badge_label;
-            let slot = &*bar.imp().badge_label_slot;
-
             let layout_bar = || {
                 drain();
                 let _ = bar.measure(gtk::Orientation::Horizontal, -1);
@@ -1869,6 +1847,10 @@ mod tests {
 
             let assert_centered = |case: &str| {
                 layout_bar();
+                let badge = bar.quality().current();
+                let icon = &badge.icon;
+                let label = &badge.label;
+                let slot = label.parent().unwrap();
                 assert!(!label.has_css_class("hesper-quality-label-latin"));
                 assert!(!label.has_css_class("hesper-quality-label-cjk"));
                 assert_eq!(label.margin_top(), 0);
@@ -1950,13 +1932,14 @@ mod tests {
                     },
                     ..Default::default()
                 });
+                let label = &bar.quality().current().label;
+                let icon = &bar.quality().current().icon;
                 if tier == "Lossless" {
                     crate::apply_widget_tree_translations(label, am_core::ResolvedLanguage::ZhCn);
                 }
                 assert_eq!(bar.compact_badge_text(), tier);
                 assert_eq!(icon.get_visible(), symbol.is_some());
-                assert_eq!(icon.icon_name().as_deref(), symbol);
-                assert_eq!(icon.pixel_size(), if tier == "Atmos" { 13 } else { 16 });
+                assert_eq!(icon.icon_name(), symbol.unwrap_or_default());
                 assert!(btn.has_css_class("hesper-quality-warning"));
                 assert!(btn.tooltip_text().unwrap().contains("192"));
                 assert_centered(tier);
@@ -2005,12 +1988,15 @@ mod tests {
                     let mut foreground = color;
                     if button == page.quality_badge_button() {
                         foreground.set_alpha(0.60);
-                        assert_eq!(page.imp().quality_label_a.color(), foreground);
-                        assert_eq!(page.imp().quality_label_b.color(), foreground);
-                        assert_eq!(page.imp().quality_icon.color(), foreground);
+                    }
+                    let badge = if button == page.quality_badge_button() {
+                        page.quality()
                     } else {
-                        assert_eq!(bar.imp().badge_label.color(), foreground);
-                        assert_eq!(bar.imp().quality_icon.color(), foreground);
+                        bar.quality()
+                    };
+                    for slot in &badge.pages {
+                        assert_eq!(slot.label.color(), foreground);
+                        assert_eq!(slot.icon.color(), foreground);
                     }
                     let [r, g, b] = [color.red(), color.green(), color.blue()]
                         .map(|c| (c * 255.0).round() as u8);
@@ -2374,7 +2360,7 @@ mod tests {
                 for label in [
                     &*imp.position_label,
                     &*imp.duration_label,
-                    &*imp.badge_label,
+                    &bar.quality().current().label,
                 ] {
                     let (ink, _) = label.layout().extents();
                     let bounds = label.compute_bounds(&bar).unwrap();

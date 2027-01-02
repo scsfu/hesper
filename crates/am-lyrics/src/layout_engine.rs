@@ -23,8 +23,8 @@ use crate::word_anim::{
 pub const ALIGN_POSITION: f64 = 0.35;
 pub const NARROW_FULLSCREEN_LYRICS_INSET_PX: i32 = 34;
 /// Window and lyric column widths at the switch to the two-column layout.
-pub const FULLSCREEN_SPLIT_WIDTH: i32 = 880;
-pub const FULLSCREEN_SPLIT_LYRICS_WIDTH: i32 = 404;
+pub const FULLSCREEN_SPLIT_WIDTH: i32 = 840;
+pub const FULLSCREEN_SPLIT_LYRICS_WIDTH: i32 = 382;
 const UNSYNCED_FONT_SCALE: f32 = 0.75;
 const NARROW_FONT_CAP_PX: f32 = 34.0;
 const MAIN_LINE_HEIGHT_EM: f32 = 1.2;
@@ -698,13 +698,14 @@ impl LyricsLayoutEngine {
             main_layout.set_wrap(pango::WrapMode::WordChar);
             main_layout.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
             main_layout.set_text(&line.main_text);
-            let balance_offset = if immersive_style && !proc_lyrics.is_unsynced {
-                let offset = balance_wrapped_line(&main_layout);
+            if immersive_style && !proc_lyrics.is_unsynced {
+                crate::line_break::balance(
+                    &main_layout,
+                    &line.main_syllables,
+                    proc_lyrics.is_non_dynamic,
+                );
                 normalize_row_heights(&main_layout, self.main_font_px * MAIN_LINE_HEIGHT_EM);
-                offset
-            } else {
-                0.0
-            };
+            }
             let (mx0, mx1, main_h, main_ink_y) =
                 measure_layout_bounds(&main_layout, self.main_font_px * 1.15);
             let main_ink_offset_x =
@@ -714,7 +715,7 @@ impl LyricsLayoutEngine {
                     let (ink, _) = main_layout.extents();
                     -(ink.x() as f32 / pango::SCALE as f32)
                 } else {
-                    balance_offset
+                    0.0
                 };
             let mut raw_min_x = mx0 + main_ink_offset_x;
             let mut raw_max_x = mx1 + main_ink_offset_x;
@@ -765,6 +766,10 @@ impl LyricsLayoutEngine {
                 l.set_wrap(pango::WrapMode::WordChar);
                 l.set_width((max_w * (pango::SCALE as f32)).floor() as i32);
                 l.set_text(bt);
+                if immersive_style && !proc_lyrics.is_unsynced {
+                    crate::line_break::balance(&l, &line.bg_syllables, proc_lyrics.is_non_dynamic);
+                    normalize_row_heights(&l, self.bg_font_px * MAIN_LINE_HEIGHT_EM);
+                }
                 let (bx0, bx1, bh, by) = measure_layout_bounds(&l, self.bg_font_px * 1.15);
                 raw_min_x = raw_min_x.min(bx0);
                 raw_max_x = raw_max_x.max(bx1);
@@ -1023,52 +1028,19 @@ fn normalize_row_heights(layout: &pango::Layout, px: f32) {
     if layout.size().1 == layout.line_count() * target {
         return;
     }
-    let attrs = pango::AttrList::new();
+    let attrs = layout
+        .attributes()
+        .and_then(|list| list.copy())
+        .unwrap_or_default();
     for line in layout.lines_readonly() {
         let (_, logical) = line.extents();
         let height = (2 * target - logical.height()).max(1);
         let mut attr = pango::AttrInt::new_line_height_absolute(height);
         attr.set_start_index(line.start_index() as u32);
         attr.set_end_index((line.start_index() + line.length()) as u32);
-        attrs.insert(attr);
+        attrs.change(attr);
     }
     layout.set_attributes(Some(&attrs));
-}
-
-// Balance wrapped rows at measurement time, retaining Pango's native word
-// and grapheme boundaries and the original TTML byte offsets for the sweep.
-// Find the narrowest measure that preserves the minimum row count. Keep
-// the right edge fixed for duet responses.
-fn balance_wrapped_line(layout: &pango::Layout) -> f32 {
-    if !layout.is_wrapped() {
-        return 0.0;
-    }
-    let width = layout.width();
-    // Never introduce a mid-word break for balance. An oversized token
-    // already needs WordChar fallback at full width.
-    layout.set_wrap(pango::WrapMode::Word);
-    if layout.size().0 > width {
-        layout.set_wrap(pango::WrapMode::WordChar);
-        return 0.0;
-    }
-    let rows = layout.line_count();
-    let mut lo = 1;
-    let mut hi = width;
-    while hi - lo > pango::SCALE {
-        let mid = lo + (hi - lo) / 2;
-        layout.set_width(mid);
-        if layout.line_count() > rows || layout.size().0 > mid {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    layout.set_width(hi);
-    if layout.alignment() == pango::Alignment::Right {
-        (width - hi) as f32 / pango::SCALE as f32
-    } else {
-        0.0
-    }
 }
 
 fn extract_visual_lines(layout: &pango::Layout) -> Vec<VisualLineMetrics> {
@@ -1496,7 +1468,7 @@ mod tests {
             ).unwrap());
             let mut engine = LyricsLayoutEngine::default();
             engine.set_narrow_fullscreen_layout(true);
-            for (width, height) in [(500, 600), (500, 800), (740, 900), (879, 1080)] {
+            for (width, height) in [(500, 600), (500, 800), (740, 900), (839, 1080)] {
                 let viewport = height - 154;
                 engine.set_fullscreen_size(width, height);
                 engine.ensure_measured(&context, width, viewport, Some(&lyrics), true, true);
@@ -1521,13 +1493,13 @@ mod tests {
         let context = pango::Context::new();
         let inset = NARROW_FULLSCREEN_LYRICS_INSET_PX as f32;
         engine.set_narrow_fullscreen_layout(true);
-        for width in [500, 768, 879] {
+        for width in [500, 768, 839] {
             assert!(engine.ensure_measured(&context, width, 600, None, true, true));
             assert!((engine.horizontal_padding - inset).abs() < f32::EPSILON);
             assert!((engine.content_width - (width as f32 - inset * 2.0)).abs() < f32::EPSILON);
         }
         engine.set_narrow_fullscreen_layout(false);
-        assert!(engine.ensure_measured(&context, 879, 600, None, true, true));
+        assert!(engine.ensure_measured(&context, 839, 600, None, true, true));
         // Wide immersive mode uses AMLL's `1em` horizontal padding (`48 * 600 / 1080`).
         let expected_em = 48.0 * 600.0 / 1080.0;
         assert!((engine.horizontal_padding - expected_em).abs() < 0.001);
@@ -1541,8 +1513,8 @@ mod tests {
             (1600, 1000, 800, 44.444_443),
             (2560, 1000, 1328, 44.444_443),
             (1920, 1080, 976, 48.0),
-            (880, 800, FULLSCREEN_SPLIT_LYRICS_WIDTH, 35.555_557),
-            (879, 800, 879, 34.0),
+            (840, 800, FULLSCREEN_SPLIT_LYRICS_WIDTH, 35.555_557),
+            (839, 800, 839, 34.0),
             (500, 600, 500, 30.0),
             (500, 260, 500, 14.0),
         ] {
@@ -1571,7 +1543,7 @@ mod tests {
                     "<tt xmlns:ttm='http://www.w3.org/ns/ttml#metadata'><body><div>\
                     <p begin='0s' end='4s' ttm:agent='v1'>中文 Test</p>\
                     <p begin='4s' end='8s' ttm:agent='{singer}'>应答</p>\
-                    <p begin='8s' end='12s' ttm:agent='{singer}'>一二三四五六七八九十一二三四五六七八九十</p>\
+                    <p begin='8s' end='12s' ttm:agent='{singer}'>中文中文中文中文中文中文中文中文中文中文</p>\
                     </div></body></tt>"
                 )).unwrap());
                 // Match LyricsView::set_lyrics. A new fixture can reuse the
@@ -1606,7 +1578,7 @@ mod tests {
                     }
                     let rows = extract_visual_lines(&lines[2].main_layout);
                     assert_eq!(rows.len(), 2);
-                    assert!((rows[0].width - rows[1].width).abs() < 1.0);
+                    assert!((rows[0].width - rows[1].width).abs() < 1.0, "{rows:?}");
                     assert_eq!(rows[0].byte_end, rows[1].byte_start);
                     assert_eq!(rows[1].byte_end, 60);
                     for line in &lines[1..] {
@@ -1618,6 +1590,52 @@ mod tests {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn balanced_punctuation_preserves_timed_words_and_alignment() {
+        crate::run_gtk_test(|| {
+            use gtk4::prelude::WidgetExt;
+            let context = gtk4::Label::new(None).pango_context();
+            let desc = LyricsLayoutEngine::font_desc(32.0, pango::Weight::Bold);
+            let text = "春天，山川河海";
+            let syllables: Vec<_> = text
+                .chars()
+                .enumerate()
+                .map(|(i, ch)| crate::LyricSyllable {
+                    text: ch.to_string(),
+                    begin_ms: i as u64 * 200,
+                    end_ms: (i as u64 + 1) * 200,
+                    is_background: false,
+                })
+                .collect();
+            let layout = pango::Layout::new(&context);
+            layout.set_font_description(Some(&desc));
+            layout.set_text(text);
+            layout.set_alignment(pango::Alignment::Right);
+            layout.set_wrap(pango::WrapMode::WordChar);
+            layout.set_width(5 * 32 * pango::SCALE);
+            crate::line_break::balance(&layout, &syllables, false);
+            normalize_row_heights(&layout, 38.4);
+            let rows = extract_visual_lines(&layout);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].byte_end, "春天，".len());
+            assert_eq!(rows[1].byte_start, rows[0].byte_end);
+            assert_eq!(layout.text(), text);
+            for row in rows {
+                assert!((row.x_left + row.width - 160.0).abs() < 0.01);
+            }
+            let (words, spans, _, _) =
+                build_word_units(&context, &layout, text, &syllables, &desc, false);
+            assert_eq!(spans.len(), syllables.len());
+            assert!(words[3].y_top > words[2].y_top);
+            for (span, syllable) in spans.iter().zip(&syllables) {
+                assert_eq!(
+                    (span.begin_ms, span.end_ms),
+                    (syllable.begin_ms, syllable.end_ms)
+                );
             }
         });
     }
@@ -1672,7 +1690,7 @@ mod tests {
     fn wide_content_width_uses_symmetric_padding_without_double_margin() {
         let context = pango::Context::new();
         let mut engine = LyricsLayoutEngine::default();
-        for (col_w, page_w, page_h) in [(404, 880, 800), (624, 1280, 800), (976, 1920, 1080)] {
+        for (col_w, page_w, page_h) in [(382, 840, 800), (624, 1280, 800), (976, 1920, 1080)] {
             engine.set_narrow_fullscreen_layout(false);
             engine.set_fullscreen_size(page_w, page_h);
             engine.ensure_measured(&context, col_w, page_h - 136, None, true, true);

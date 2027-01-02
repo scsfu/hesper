@@ -5,6 +5,7 @@ pub mod fluid_gl;
 pub mod fluid_view;
 pub mod interlude;
 pub mod layout_engine;
+mod line_break;
 mod mesh;
 pub mod metrics;
 pub mod render;

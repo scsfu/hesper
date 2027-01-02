@@ -866,20 +866,13 @@ fn assert_collection_ink_spacing(win: &HesperWindow) {
             let top = origin + first.y();
             ink.push((top, top + first.height()));
             if iter.next_line() {
-                // The wrapped row keeps the first line anchored to the top
-                // and places the second line against its allocated bottom.
                 let row = label.parent().unwrap();
                 let mut last = iter.line_extents().0;
                 gtk::pango::extents_to_pixels(Some(&mut last), None);
-                let description = label.has_css_class("hesper-collection-description");
-                if description {
-                    let gap = last.y() - first.y() - first.height();
-                    assert!(gap >= 1, "overlapping description lines: {gap}px");
-                    assert_eq!(row.height(), first.height() + gap + last.height());
-                    ink.last_mut().unwrap().1 = top + row.height();
-                } else {
-                    ink.push((top + row.height() - last.height(), top + row.height()));
-                }
+                let gap = last.y() - first.y() - first.height();
+                assert!(gap >= 1, "overlapping lines: {gap}px");
+                assert_eq!(row.height(), first.height() + gap + last.height());
+                ink.last_mut().unwrap().1 = top + row.height();
                 let snap = gtk::Snapshot::new();
                 let parent = row.parent().unwrap();
                 parent.snapshot_child(&row, &snap);
@@ -919,6 +912,9 @@ fn assert_collection_ink_spacing(win: &HesperWindow) {
 
     let imp = win.imp();
     let cover = imp.collection_artwork.upcast_ref::<gtk::Widget>();
+    assert_eq!(imp.collection_artist_links.row_spacing(), 4);
+    assert_eq!(imp.collection_metadata_flow.row_spacing(), 4);
+    assert_eq!(imp.collection_meta_column.spacing(), 14);
     let rows: [&gtk::Widget; 4] = [
         imp.collection_title_slot.upcast_ref(),
         imp.collection_artist_links.upcast_ref(),
@@ -944,8 +940,9 @@ fn assert_collection_ink_spacing(win: &HesperWindow) {
                 );
             }
             row_bottom = row_bottom.max(bottom);
-            expected_top = row_bottom + 14;
+            expected_top = row_bottom + 4;
         }
+        expected_top = row_bottom + 14;
     }
     let button = imp.collection_play_all_btn.compute_bounds(cover).unwrap();
     assert_eq!(button.bottom_right().y(), cover.height() as f32);
@@ -1049,7 +1046,12 @@ fn album_metadata_keeps_mixed_scripts_on_the_same_baseline() {
             -1,
             None,
         );
-        let icon_y = icon.compute_bounds(&**flow).unwrap().center().y();
+        let icon_bounds = icon.compute_bounds(&**flow).unwrap();
+        let icon_y = icon_bounds.center().y();
+        assert_eq!(
+            badge.compute_bounds(&**flow).unwrap().x() - icon_bounds.bottom_right().x(),
+            4.0
+        );
         let baseline = |label: &gtk::Label| {
             label.compute_bounds(&**flow).unwrap().y()
                 + label.layout_offsets().1 as f32
@@ -1825,9 +1827,10 @@ fn player_bar_centers_transport_at_responsive_breakpoints() {
             let player_bar = win.player_bar();
             let track_info = &*player_bar.imp().track_info_box;
             player_bar.set_position_ms(3_681_000, 7_323_000);
-            player_bar.imp().badge_label.set_label("Lossless");
-            player_bar.imp().quality_icon.set_visible(true);
-            player_bar.track_title_label().set_label("Short Track");
+            player_bar
+                .quality()
+                .update("Lossless", Some(crate::quality_badge_layout::LOSSLESS));
+            player_bar.track_title_label().set_label("Track");
             player_bar.track_subtitle_label().set_label("Artist");
             let height = win
                 .imp()
@@ -1839,6 +1842,7 @@ fn player_bar_centers_transport_at_responsive_breakpoints() {
             // The breakpoint bin defers allocating its updated child until the next frame.
             player_bar.allocate(width, height, -1, None);
 
+            assert_eq!(player_bar.imp().track_subtitle_alt.margin_top(), 4);
             let short_width = track_info.width();
             let short_bounds = track_info.compute_bounds(player_bar).unwrap();
             let (_, short_natural, _, _) = track_info.measure(gtk::Orientation::Horizontal, -1);
@@ -1884,14 +1888,8 @@ fn player_bar_centers_transport_at_responsive_breakpoints() {
                 cover_button.compute_bounds(player_bar).unwrap(),
                 artwork_bounds
             );
-            assert_eq!(
-                meta_bounds.x() - artwork_bounds.bottom_right().x(),
-                if width < 640 { 8.0 } else { 12.0 }
-            );
-            assert_eq!(
-                player_bar.track_subtitle_label().margin_top(),
-                if width < 640 { 2 } else { 4 }
-            );
+            assert_eq!(meta_bounds.x() - artwork_bounds.bottom_right().x(), 12.0);
+            assert_eq!(player_bar.track_subtitle_label().margin_top(), 4);
             let card_center_y = short_bounds.y() + short_bounds.height() / 2.0;
             let artwork_center_y = artwork_bounds.y() + artwork_bounds.height() / 2.0;
             let meta_center_y = meta_bounds.y() + meta_bounds.height() / 2.0;
@@ -7406,7 +7404,8 @@ fn drawer_rows_match_layout_alignment_divider_and_double_click_playback() {
             let upper = top.y();
             let lower = row.height() as f32 - bottom.y() - bottom.height();
             eprintln!("drawer gap={gap} top={upper} bottom={lower} lines={line_gap}");
-            assert_eq!((gap, line_gap), (10.0, 2.0));
+            assert_eq!((cover.width(), cover.height()), (44.0, 44.0));
+            assert_eq!((gap, line_gap), (12.0, 2.0));
             assert!((upper - lower).abs() <= 1.0);
         }
         let q_dur_b = q_dur.compute_bounds(drawer_ref).unwrap();
@@ -7414,8 +7413,8 @@ fn drawer_rows_match_layout_alignment_divider_and_double_click_playback() {
         let q_thumb2_b = q_thumb2.compute_bounds(drawer_ref).unwrap();
         let q_dur2_b = q_dur2.compute_bounds(drawer_ref).unwrap();
         assert!(
-            q_meta_b.height() <= 40.5,
-            "CJK + explicit drawer meta_box height ({}) must stay <= 40px so it never stretches the 40x40 cover row",
+            q_meta_b.height() <= 44.5,
+            "CJK + explicit drawer meta_box height ({}) must stay <= 44px so it never stretches the 44x44 cover row",
             q_meta_b.height()
         );
         for (label, outer_b, thumb_b) in [
@@ -7884,7 +7883,7 @@ fn drawer_reorderable_alignment_clear_state_and_menu_hold() {
         let cached: gdk::Texture =
             gdk::MemoryTexture::new(16, 16, gdk::MemoryFormat::R8g8b8a8, &pixels, 64).upcast();
         let cover_url = "https://example.invalid/queue-cover";
-        win.set_artwork_thumbnail(cover_url, thumbnail_bucket_px(40, 40), &cached);
+        win.set_artwork_thumbnail(cover_url, thumbnail_bucket_px(44, 44), &cached);
         let mut manual = make_track("manual", 1, false, false);
         manual.artwork_url = Some(cover_url.into());
         win.set_queue(

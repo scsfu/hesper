@@ -172,7 +172,7 @@ impl HesperWindow {
                 }
                 let thumb = self.create_bound_thumb(
                     track.artwork_url.as_deref(),
-                    40,
+                    44,
                     "hesper-drawer-thumb",
                 );
                 let kind = Rc::new(Cell::new(if track.is_current {
@@ -210,7 +210,7 @@ impl HesperWindow {
             for (idx, track) in tracks.iter().enumerate() {
                 let thumb = self.create_bound_thumb(
                     track.artwork_url.as_deref(),
-                    40,
+                    44,
                     "hesper-drawer-thumb",
                 );
                 let row = build_drawer_history_row(idx, track, self, thumb);
@@ -344,7 +344,7 @@ fn build_drawer_track_row(
         row.add_css_class("hesper-drawer-row-current");
     }
 
-    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     outer.add_css_class("hesper-drawer-row-content");
     outer.set_valign(gtk::Align::Center);
     thumb.set_valign(gtk::Align::Center);

@@ -2,7 +2,7 @@ using Gtk 4.0;
 using Adw 1;
 
 // SPlayer-Next 风格全屏沉浸歌词页：
-// 底层为共享流体渐变背景，前景在宽度小于 880px 时将曲目信息放到歌词上方。
+// 底层为共享流体渐变背景，前景在宽度小于 840px 时将曲目信息放到歌词上方。
 template $HesperLyricsPage: Gtk.Widget {
   hexpand: true;
   vexpand: true;
@@ -151,45 +151,12 @@ template $HesperLyricsPage: Gtk.Widget {
                           tooltip-text: "Audio Quality &amp; Bit-Perfect Details";
                           styles ["flat", "hesper-lyrics-quality-badge", "hesper-quality-neutral"]
 
-                          child: Gtk.Box {
-                            orientation: horizontal;
+                          child: Gtk.Stack quality_label_stack {
+                            transition-type: crossfade;
+                            transition-duration: 220;
+                            hhomogeneous: false;
+                            vhomogeneous: true;
                             valign: fill;
-
-                            Gtk.Image quality_icon {
-                              pixel-size: 18;
-                              valign: center;
-                              visible: false;
-                            }
-
-                            Gtk.Stack quality_label_stack {
-                              transition-type: crossfade;
-                              transition-duration: 220;
-                              hhomogeneous: false;
-                              vhomogeneous: true;
-                              valign: fill;
-
-                              Gtk.StackPage {
-                                name: "a";
-                                child: $HesperBadgeLabelSlot {
-                                  Gtk.Label quality_label_a {
-                                    label: "Audio";
-                                    single-line-mode: true;
-                                    styles ["hesper-quality-badge-label"]
-                                  }
-                                };
-                              }
-
-                              Gtk.StackPage {
-                                name: "b";
-                                child: $HesperBadgeLabelSlot {
-                                  Gtk.Label quality_label_b {
-                                    label: "Audio";
-                                    single-line-mode: true;
-                                    styles ["hesper-quality-badge-label"]
-                                  }
-                                };
-                              }
-                            }
                           };
                         }
                       }

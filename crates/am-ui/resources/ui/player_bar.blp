@@ -262,25 +262,12 @@ template $HesperPlayerBar: Gtk.Box {
             valign: center;
             styles ["flat", "hesper-quality-button", "hesper-quality-neutral"]
 
-            child: Gtk.Box {
-              orientation: horizontal;
+            child: Gtk.Stack quality_label_stack {
+              transition-type: crossfade;
+              transition-duration: 200;
+              hhomogeneous: false;
+              vhomogeneous: true;
               valign: fill;
-
-              Gtk.Image quality_icon {
-                pixel-size: 18;
-                valign: center;
-                visible: false;
-              }
-
-              $HesperBadgeLabelSlot badge_label_slot {
-                valign: fill;
-
-                Gtk.Label badge_label {
-                  label: "Audio";
-                  valign: fill;
-                  styles ["hesper-quality-badge-label"]
-                }
-              }
             };
 
             popover: Gtk.Popover quality_popover {
